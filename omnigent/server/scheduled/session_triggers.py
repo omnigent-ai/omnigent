@@ -23,7 +23,7 @@ import queue
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, get_args
@@ -38,17 +38,23 @@ from pydantic import (
     model_validator,
 )
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.db.utils import shared_read_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event
-from omnigent.entities import Conversation, ScheduledTask
+from omnigent.entities import Conversation, ResolvedAccess, ScheduledTask
 from omnigent.runtime import pending_elicitations
-from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.permissions import project_level, project_session_access_scope
 from omnigent.server.scheduled.schedule import (
     EVENT_TRIGGER_KEY_PREFIX,
     event_trigger_key,
     events_share_hosts,
     original_trigger_key,
+)
+from omnigent.server.session_sharing import (
+    factory_session_policy_enabled,
+    project_policy_read_scope,
 )
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -556,6 +562,18 @@ class _Wiring:
     factory_runtime: FactoryRuntime | None = None
     is_enabled: Callable[[], bool] | None = None
     unsubscribe_tickets: Callable[[], None] | None = None
+    # Whether this recorder's executor delivers event runs grouped; None follows the
+    # scheduler wake's answer, as a session plane does.
+    groups_events: bool | None = None
+
+
+@dataclass(frozen=True)
+class _TriggerTasks:
+    """Validated event candidates and loop guards for one cached task list."""
+
+    by_event: dict[str, tuple[tuple[ScheduledTask, SessionTriggerConfig], ...]]
+    task_ids: frozenset[str]
+    session_ids: frozenset[str]
 
 
 _wiring: _Wiring | None = None
@@ -573,8 +591,8 @@ _pending: collections.deque[None] = collections.deque()
 _scheduler_wake: Callable[[], None] | None = None
 # Whether that scheduler delivers a task's events together; see install_scheduler_wake.
 _groups_events = False
-# (loaded_at, tasks) per workspace; the workspace scope keys it.
-_task_lists: WorkspaceScopedCache[str, tuple[float, list[ScheduledTask]]] = WorkspaceScopedCache()
+# (loaded_at, compiled tasks) per workspace; the workspace scope keys it.
+_task_lists: WorkspaceScopedCache[str, tuple[float, _TriggerTasks]] = WorkspaceScopedCache()
 _TASK_LIST_KEY = "session_triggered_tasks"
 # When each workspace's task list was last invalidated (monotonic time). Routes write it
 # on the event loop with a plain dict assignment, which takes no lock the worker holds;
@@ -602,12 +620,18 @@ def configure(
     *,
     factory_runtime: FactoryRuntime | None = None,
     is_enabled: Callable[[], bool] | None = None,
+    listen_for_tickets: bool = True,
+    groups_events: bool | None = None,
 ) -> None:
     """Turn omnigent event triggers on with the server's stores, or off with ``None``.
 
     Only the database scheduler claims the pending runs this records, so the
     server configures it only when that scheduler runs. Passing *is_enabled*
     lets deployments turn event triggers on and off live without restarting.
+
+    With *listen_for_tickets* off, ticket writes are recorded by
+    :func:`record_ticket_changes` instead, from a request's own background task. A
+    process that does this starts no worker thread for them.
     """
     global _wiring, _worker
     previous = _wiring
@@ -632,7 +656,9 @@ def configure(
         notify_ticket_change(change)
 
     unsubscribe = (
-        factory_runtime.on_ticket_events(_on_ticket_event) if factory_runtime is not None else None
+        factory_runtime.on_ticket_events(_on_ticket_event)
+        if factory_runtime is not None and listen_for_tickets
+        else None
     )
     _wiring = _Wiring(
         scheduled_task_store=scheduled_task_store,
@@ -641,6 +667,7 @@ def configure(
         factory_runtime=factory_runtime,
         is_enabled=is_enabled,
         unsubscribe_tickets=unsubscribe,
+        groups_events=groups_events,
     )
 
 
@@ -660,7 +687,13 @@ def install_scheduler_wake(
 
 def max_event_runs_per_minute(task: ScheduledTask) -> int:
     """The per-minute cap on *task*'s event runs on this server."""
-    if _groups_events and events_share_hosts(task):
+    wiring = _wiring
+    grouped = (
+        wiring.groups_events
+        if wiring is not None and wiring.groups_events is not None
+        else _groups_events
+    )
+    if grouped and events_share_hosts(task):
         return MAX_EVENT_RUNS_PER_MINUTE
     return MAX_UNGROUPED_EVENT_RUNS_PER_MINUTE
 
@@ -744,6 +777,32 @@ def notify(
     return _submit(_record, event, conversation)
 
 
+def records_ticket_writes() -> bool:
+    """Whether ticket writes must record their own occurrences: triggers are on and no
+    ticket listener records them, as on the project plane."""
+    wiring = _wiring
+    return (
+        wiring is not None
+        and wiring.factory_runtime is not None
+        and wiring.unsubscribe_tickets is None
+        and enabled()
+    )
+
+
+def record_ticket_changes(changes: Sequence[TicketActivityChange]) -> None:
+    """Record the automation occurrences of ticket writes a request just made.
+
+    Blocking: call it through a joined worker thread from a request's background task.
+    Each change is recorded in its own workspace, as the trigger worker would. Where a
+    ticket listener records writes, this records nothing, so no occurrence is doubled.
+    """
+    if not records_ticket_writes():
+        return
+    for change in changes:
+        with workspace_scope(change.workspace_id):
+            _record_ticket(change)
+
+
 def notify_ticket_change(change: TicketActivityChange) -> Future[None] | None:
     """Queue one Factory/project ticket activity hint for matching."""
     if not enabled():
@@ -803,21 +862,62 @@ def _effective_owner(task: ScheduledTask) -> str:
 
 
 def _holds_grant(
-    wiring: _Wiring,
+    permission_store: PermissionStore,
     user_id: str,
     session_id: str,
     cache: dict[tuple[str, str], bool] | None = None,
+    *,
+    load_root: Callable[[], Conversation | None],
+    refresh_root: Callable[[], Conversation | None] | None = None,
 ) -> bool:
-    """Whether *user_id* has its own grant on the session: one indexed row.
+    """Whether *user_id* has its own grant on the root session *session_id*: one indexed row.
+
+    While Factory may be on, a grant short of ownership on a filed root also passes the
+    store's Factory filter; one the filter drops still holds if the project gives a level.
 
     :param cache: Answers already read while matching this one event, reused so
         several tasks of one owner read the grant once.
+    :param load_root: The root's row, loaded only for such a grant.
+    :param refresh_root: The root's stored row, for a *load_root* row captured before this
+        check; read only when that row names a live Factory project.
     """
-    assert wiring.permission_store is not None
     key = (user_id, session_id)
     if cache is not None and key in cache:
         return cache[key]
-    held = wiring.permission_store.get(user_id, session_id) is not None
+    gated = factory_session_policy_enabled()
+    # One checkout for the grant and its filter's reads, as an access check shares one.
+    with shared_read_scope() if gated else contextlib.nullcontext():
+        grant = permission_store.get(user_id, session_id)
+        held = grant is not None
+        if grant is not None and grant.level != LEVEL_OWNER and gated:
+            root = load_root()
+            if root is not None and root.project_id is not None:
+                # The filter and the project's level share one read of the project row.
+                with project_policy_read_scope():
+                    # A live project's access follows where the root is filed now.
+                    if refresh_root is not None and permission_store.factory_projects(
+                        [root.project_id]
+                    ):
+                        root = refresh_root()
+                    access = (
+                        None
+                        if root is None
+                        else permission_store.filter_session_access(
+                            user_id,
+                            session_id,
+                            ResolvedAccess(False, grant.level, None),
+                            project_id=root.project_id,
+                        )
+                    )
+                    # As an access check does, the project's level stands in for a dropped share.
+                    held = (
+                        access is not None
+                        and root is not None
+                        and (
+                            access.user_grant_level is not None
+                            or project_level(user_id, root, None) is not None
+                        )
+                    )
     if cache is not None:
         cache[key] = held
     return held
@@ -1054,7 +1154,7 @@ def _record_held(events: list[_Held]) -> bool:
     return False
 
 
-def _session_triggered_tasks(wiring: _Wiring) -> list[ScheduledTask]:
+def _session_triggered_tasks(wiring: _Wiring) -> _TriggerTasks:
     cached = _task_lists.get(_TASK_LIST_KEY)
     now = time.monotonic()
     invalidated = _invalidated_at.get(current_workspace_id())
@@ -1069,14 +1169,27 @@ def _session_triggered_tasks(wiring: _Wiring) -> list[ScheduledTask]:
     while True:
         if not enabled():
             # Turned off mid-refill: read no more pages, and cache nothing.
-            return []
+            return _TriggerTasks({}, frozenset(), frozenset())
         page, after = wiring.scheduled_task_store.list_event_triggered_tasks(
             provider=SESSION_TRIGGER_PROVIDER, after=after, limit=_TASK_PAGE_SIZE
         )
         tasks.extend(page)
         if after is None:
             break
-    _task_lists[_TASK_LIST_KEY] = (now, tasks)
+    by_event: dict[str, list[tuple[ScheduledTask, SessionTriggerConfig]]] = {}
+    for task in tasks:
+        config = parse_session_trigger(task.trigger_config)
+        if config is not None:
+            candidate = (task, config)
+            for event_type in config.events:
+                by_event.setdefault(event_type, []).append(candidate)
+    listed = _TriggerTasks(
+        by_event={event_type: tuple(candidates) for event_type, candidates in by_event.items()},
+        # Unreadable triggers still identify automation-owned sessions for the loop guard.
+        task_ids=frozenset(task.id for task in tasks),
+        session_ids=frozenset(task.session_id for task in tasks if task.session_id is not None),
+    )
+    _task_lists[_TASK_LIST_KEY] = (now, listed)
     # From the first tasks only, so a refill does a bounded amount of work for it; a
     # session past them waits for the next poll instead of waking it.
     _continued_sessions[current_workspace_id()] = frozenset(
@@ -1084,7 +1197,7 @@ def _session_triggered_tasks(wiring: _Wiring) -> list[ScheduledTask]:
         for task in itertools.islice(tasks, _MAX_WAKE_TASKS)
         if task.session_mode == "continue" and task.session_id is not None
     )
-    return tasks
+    return listed
 
 
 def _access_root_id(conversation: Conversation) -> str:
@@ -1095,20 +1208,18 @@ def _access_root_id(conversation: Conversation) -> str:
 
 
 def _is_event_automation_session(
-    tasks: list[ScheduledTask], conversation: Conversation | None, root: Conversation | None
+    tasks: _TriggerTasks, conversation: Conversation | None, root: Conversation | None
 ) -> bool:
     """Whether any of *tasks*, the event-triggered ones, created or continues the session.
 
     Such a session's routine events don't wake other event automations either, so two
     of them cannot keep waking each other.
     """
-    task_ids = {task.id for task in tasks}
-    continued = {task.session_id for task in tasks if task.session_id is not None}
     return any(
         session is not None
         and (
-            session.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) in task_ids
-            or session.id in continued
+            session.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) in tasks.task_ids
+            or session.id in tasks.session_ids
         )
         for session in (conversation, root)
     )
@@ -1158,17 +1269,25 @@ def _is_own_session(task: ScheduledTask, conversation: Conversation, root: Conve
     )
 
 
+@contextlib.contextmanager
+def _event_project_policy() -> Iterator[None]:
+    """Apply the live Factory session policy and the session access projects confer, as a
+    request does; the trigger worker has no request. Every subscriber shares one read of each
+    project, whose row is the same for every viewer."""
+    with (
+        project_session_access_scope(_wiring.factory_runtime if _wiring is not None else None),
+        project_policy_read_scope(),
+    ):
+        yield
+
+
+@_event_project_policy()
 def _record(event: SessionEvent, conversation: Conversation | None) -> None:
     wiring = _wiring
     if not enabled() or wiring is None:
         return
     listed = _session_triggered_tasks(wiring)
-    matched = [
-        (task, config)
-        for task in listed
-        if (config := parse_session_trigger(task.trigger_config)) is not None
-        and event.type in config.events
-    ]
+    matched = listed.by_event.get(event.type, ())
     if not matched:
         return
     conv = conversation or wiring.conversation_store.get_conversation(event.session_id)
@@ -1187,13 +1306,24 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
     projects: dict[str, str | None] = {}
     grants: dict[tuple[str, str], bool] = {}
     conversations: dict[str, Conversation | None] = {conv.id: conv, root.id: root}
-    for task, _config in matched:
+    stored: dict[str, Conversation | None] = {}
+
+    def stored_root() -> Conversation | None:
+        # A session moved since it was notified is checked where it is now, read once.
+        if root_id not in stored:
+            stored[root_id] = wiring.conversation_store.get_conversation(root_id, label_keys=())
+        return stored[root_id]
+
+    # Only a root notified with the event can be stale; the worker read any other.
+    refresh_root = stored_root if root is conversation else None
+    for task, config in matched:
         if not enabled():
             return
         try:
             _record_for_task(
                 wiring,
                 task,
+                config,
                 event,
                 conv,
                 root,
@@ -1203,6 +1333,7 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
                 projects,
                 grants,
                 conversations,
+                refresh_root,
             )
         except Exception:
             # One task's failure (a store error, a bad row) must not cost later matches their run.
@@ -1217,6 +1348,7 @@ def _record(event: SessionEvent, conversation: Conversation | None) -> None:
 def _record_for_task(
     wiring: _Wiring,
     task: ScheduledTask,
+    config: SessionTriggerConfig,
     event: SessionEvent,
     conv: Conversation,
     root: Conversation,
@@ -1226,6 +1358,7 @@ def _record_for_task(
     projects: dict[str, str | None] | None = None,
     grants: dict[tuple[str, str], bool] | None = None,
     conversations: dict[str, Conversation | None] | None = None,
+    refresh_root: Callable[[], Conversation | None] | None = None,
 ) -> None:
     continued_projects: dict[str, str | None] = {} if projects is None else projects
     held_grants: dict[tuple[str, str], bool] = {} if grants is None else grants
@@ -1244,7 +1377,12 @@ def _record_for_task(
         # Checked before the continued session is read, so an owner without access costs
         # no read of it.
         if wiring.permission_store is not None and not _holds_grant(
-            wiring, _effective_owner(task), root_id, held_grants
+            wiring.permission_store,
+            _effective_owner(task),
+            root_id,
+            held_grants,
+            load_root=lambda: root,
+            refresh_root=refresh_root,
         ):
             return False
         # Checked on every try, so a task rebound to another session is checked again.
@@ -1272,7 +1410,7 @@ def _record_for_task(
             ),
         )
 
-    _hold_matching(task, matches, trigger_key, now, report)
+    _hold_matching(task, config, matches, trigger_key, now, report)
 
 
 def _record_ticket(change: TicketActivityChange) -> None:
@@ -1282,13 +1420,7 @@ def _record_ticket(change: TicketActivityChange) -> None:
         return
     factory = wiring.factory_runtime
     listed = _session_triggered_tasks(wiring)
-    candidates = [
-        (task, config)
-        for task in listed
-        if (config := parse_session_trigger(task.trigger_config)) is not None
-        and any(ev in TICKET_EVENT_TYPES for ev in config.events)
-    ]
-    if not candidates:
+    if not any(listed.by_event.get(event_type) for event_type in TICKET_EVENT_TYPES):
         return
     events_page = factory.tickets.list_events(
         change.project_id,
@@ -1303,7 +1435,7 @@ def _record_ticket(change: TicketActivityChange) -> None:
     event_type = _TICKET_KIND_TO_EVENT.get(ticket_event.kind)
     if event_type is None:
         return
-    matched = [(task, config) for task, config in candidates if event_type in config.events]
+    matched = listed.by_event.get(event_type, ())
     if not matched:
         return
     ticket = factory.tickets.get_ticket(change.project_id, change.ticket_id)
@@ -1385,11 +1517,11 @@ def _record_ticket(change: TicketActivityChange) -> None:
 
         return report
 
-    for task, _config in matched:
+    for task, config in matched:
         if not enabled():
             return
         try:
-            _hold_matching(task, matches, trigger_key, now, reporter(task))
+            _hold_matching(task, config, matches, trigger_key, now, reporter(task))
         except Exception:
             _logger.exception(
                 "Recording ticket event %s on %s/%s for task %s failed",
@@ -1402,6 +1534,7 @@ def _record_ticket(change: TicketActivityChange) -> None:
 
 def _hold_matching(
     task: ScheduledTask,
+    config: SessionTriggerConfig,
     matches: Callable[[ScheduledTask, SessionTriggerConfig], bool],
     trigger_key: str,
     now: int,
@@ -1413,20 +1546,22 @@ def _hold_matching(
     written, the event is matched against it as read then, so an edit on another
     replica loses no event; see :func:`_record_held`.
     """
-    config = parse_session_trigger(task.trigger_config)
-    worker = _worker
-    if config is None or worker is None or not matches(task, config):
+    if not matches(task, config):
         return
-    worker.hold(
-        _Held(
-            task=task,
-            trigger_key=trigger_key,
-            matched_at=now,
-            matches=matches,
-            report=report,
-            ctx=contextvars.copy_context(),
-        )
+    held = _Held(
+        task=task,
+        trigger_key=trigger_key,
+        matched_at=now,
+        matches=matches,
+        report=report,
+        ctx=contextvars.copy_context(),
     )
+    worker = _worker
+    if worker is None:
+        # A request-scoped write, on a process with no batching worker, records at once.
+        _record_held([held])
+        return
+    worker.hold(held)
 
 
 def _clip(text: str, limit: int) -> str:
@@ -1493,11 +1628,14 @@ def _enrich_session_entry(
         return entry
     if permission_store is not None:
         owner = owner_user_id or RESERVED_USER_LOCAL
-        key = (owner, _access_root_id(conv))
-        grants = {} if grant_cache is None else grant_cache
-        if key not in grants:
-            grants[key] = permission_store.get(*key) is not None
-        if not grants[key]:
+        access_root_id = _access_root_id(conv)
+        if not _holds_grant(
+            permission_store,
+            owner,
+            access_root_id,
+            grant_cache,
+            load_root=lambda: _cached_conversation(conversation_store, access_root_id, conv_cache),
+        ):
             return entry
     root = None
     if conv.project_id is None and (root_id := _access_root_id(conv)) != conv.id:
@@ -1693,6 +1831,7 @@ def render_event_prompt(
     return rendered
 
 
+@_event_project_policy()
 def render_events_prompt(
     prompt: str,
     trigger_keys: Sequence[str | None],

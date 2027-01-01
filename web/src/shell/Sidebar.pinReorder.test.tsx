@@ -50,6 +50,7 @@ import { useConversations } from "@/hooks/useConversations";
 import { Toaster } from "@/components/ui/sonner";
 import { toast } from "sonner";
 import { PINNED_CONVERSATION_IDS_STORAGE_KEY } from "./sidebarNav";
+import { writeSidebarOwnerFilter } from "@/lib/sessionFilterPreferences";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 
@@ -267,8 +268,21 @@ it.each([
 );
 
 describe("dropping an unpinned session onto a pinned row", () => {
+  it("doesn't pin a Factory role's current session", async () => {
+    vi.mocked(useConversations).mockReturnValue(
+      conversationPage([
+        conv("conv_c", { labels: { "omnigent.project_identity_id": "reviewer-role" } }),
+        conv("conv_d"),
+      ]),
+    );
+    renderSidebar({ info: { ...FALLBACK_SERVER_INFO, factory_available: true } });
+    await dropOnto("conv_c", "conv_b");
+    expect(mocks.pinFn).not.toHaveBeenCalled();
+    expect(mocks.reorderPins).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])(
-    "pins it into that slot and renumbers the existing pins (Factory role=%s)",
+    "pins it into that slot and renumbers the existing pins (Factory-off role=%s)",
     async (factoryRole) => {
       if (factoryRole)
         vi.mocked(useConversations).mockReturnValue(
@@ -281,7 +295,7 @@ describe("dropping an unpinned session onto a pinned row", () => {
       mocks.pinned[1].family = family;
       mocks.pinned.push(conv("conv_peer", { family }));
       mocks.pinFn.mockResolvedValue({});
-      renderSidebar({ info: { ...FALLBACK_SERVER_INFO, factory_available: true } });
+      renderSidebar({ info: { ...FALLBACK_SERVER_INFO, factory_available: !factoryRole } });
 
       await dropOnto("conv_c", "conv_b");
 
@@ -564,9 +578,15 @@ describe("unpinning from a sidebar row", () => {
     expect(mocks.pinFn).not.toHaveBeenCalled();
   });
 
-  // Sonner keeps toasts in module state across mounts.
+  beforeEach(() => {
+    vi.spyOn(globalThis, "setTimeout");
+  });
+
+  // Sonner keeps toasts in module state across mounts. The pill's close timer outlasts the
+  // test, and must not fire once the page is gone.
   afterEach(() => {
     toast.dismiss();
+    for (const { value } of vi.mocked(setTimeout).mock.results) clearTimeout(value);
   });
 
   it.each([
@@ -727,7 +747,7 @@ describe("Custom session order", () => {
       "omnigent:sidebar-view",
       JSON.stringify({ grouping: "status", ordering: "created" }),
     );
-    localStorage.setItem("omnigent:session-filter", "all");
+    writeSidebarOwnerFilter("all");
     listRows(conv("conv_f", { created_at: 0, updated_at: 0, owner: "other@example.com" }));
     renderGrouping();
     expect(rowOrder()).toEqual(["conv_d", "conv_c", "conv_e", "conv_f"]);

@@ -30,6 +30,7 @@ from tests.e2e_ui.github._gh_shim import GH_STAND_IN_PRELUDE, install_gh_stand_i
 FAKE_GH = (
     GH_STAND_IN_PRELUDE
     + r"""
+import os
 import subprocess
 import time
 
@@ -45,6 +46,13 @@ revision = config.get("revisions", {}).get(head, {"files": [], "patch": ""})
 
 def answer(value):
     finish(0, json.dumps(value))
+
+
+# Swaps in the whole file, so a test polling it never reads a half-written one.
+def save_state(value):
+    written = root / f"pending.{os.getpid()}.tmp"
+    written.write_text(json.dumps(value))
+    written.replace(state_file)
 
 
 # The repository's labels; a PR's are the ones added through the issue labels API.
@@ -162,7 +170,7 @@ if args[:2] == ["pr", "diff"] and number in args:
 if args[:2] == ["pr", "ready"]:
     state["draft"] = "--undo" in args
     state.setdefault("draft_changes", []).append(state["draft"])
-    state_file.write_text(json.dumps(state))
+    save_state(state)
     finish(0, text="")
 # The checkout's branch has this one PR, from its fork's owner when it has one.
 head_label = f"head={config['pr']['headRepositoryOwner']['login']}:{config['pr']['headRefName']}"
@@ -238,7 +246,7 @@ if args[:2] == ["label", "list"]:
 if args[:1] == ["api"] and "POST" in args and f"repos/{repo}/issues/{number}/labels" in args:
     added = {arg.split("=", 1)[1] for arg in args if arg.startswith("labels[]=")}
     now = [label for label in repo_labels if label["name"] in added | set(state.get("labels", []))]
-    state_file.write_text(json.dumps({**state, "labels": [label["name"] for label in now]}))
+    save_state({**state, "labels": [label["name"] for label in now]})
     answer(now)
 finish(1, err="gh fake: unexpected command " + json.dumps(args))
 """
@@ -360,6 +368,7 @@ def pull_request_config(
     comments: list[dict[str, Any]] | None = None,
     threads: list[dict[str, Any]] | None = None,
     size: dict[str, Any] | None = None,
+    overview: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One open PR on the checkout's ``feature`` branch, signed in as ``login``.
 
@@ -376,9 +385,11 @@ def pull_request_config(
     :param threads: The PR's review conversations, as GraphQL's ``reviewThreads`` nodes.
     :param size: The ``additions``, ``deletions``, ``changedFiles`` and ``updatedAt`` the PR's
         overview reports, as newer hosts read them; absent, the overview has none.
+    :param overview: More of the PR's ``gh pr view`` fields, such as its reviews and checks.
     """
     pr = _overview(repo, number, title, draft=draft, branch=head_ref or "feature")
     pr.update(size or {})
+    pr.update(overview or {})
     if head_owner is not None:
         pr["headRepositoryOwner"] = {"login": head_owner}
     if body is not None:

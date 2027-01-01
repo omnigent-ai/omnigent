@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
@@ -22,10 +22,35 @@ if TYPE_CHECKING:
     from omnigent.stores.project_store.access import ProjectAccessProvider
 
 from omnigent.entities import Project
+from omnigent.errors import ErrorCode, OmnigentError
 
 #: ``projects.config`` key reserved for the Factory module's per-project settings.
 #: Generic config writes ignore a client-supplied value and keep the stored one.
 FACTORY_CONFIG_KEY = "factory"
+PROJECT_FILES_DELETING = "files_deleting"
+PROJECT_SESSION_CLEANUP_STARTED = "session_cleanup_started"
+# Kept outside the seal so membership changes need no encryption key.
+APPROVAL_MEMBERSHIP = "factory_approval_membership"
+
+
+class ProjectAdmissionError(OmnigentError):
+    """A destination disappeared or stopped accepting new members."""
+
+
+def require_project_admission(config: Mapping[str, Any]) -> None:
+    """Reject a destination whose file deletion has started."""
+    settings = config.get(FACTORY_CONFIG_KEY)
+    if isinstance(settings, dict) and settings.get(PROJECT_FILES_DELETING):
+        raise ProjectAdmissionError(
+            "Project deletion is in progress; choose another project.",
+            code=ErrorCode.CONFLICT,
+        )
+
+
+def factory_config_enabled(config: Mapping[str, Any]) -> bool:
+    """Whether a project's *config* turns Factory on, read from its plain flag."""
+    settings = config.get(FACTORY_CONFIG_KEY)
+    return isinstance(settings, dict) and settings.get("enabled") is True
 
 
 class ProjectOrderPreference(TypedDict):
@@ -116,6 +141,22 @@ class ProjectStore(ABC):
         """
         ...
 
+    def get_many(
+        self, project_ids: Sequence[str], *, user_id: str | None
+    ) -> builtins.list[Project]:
+        """
+        Return the owner's projects among ``project_ids`` in ``list`` order.
+
+        Ids that are unknown or owned by someone else are skipped. This default
+        filters ``list``; the SQL store reads only the given ids.
+
+        :param project_ids: Candidate project ids, e.g. a caller's session projects.
+        :param user_id: The owner whose projects to return.
+        :returns: The matching owned projects.
+        """
+        wanted = set(project_ids)
+        return [project for project in self.list(user_id=user_id) if project.id in wanted]
+
     @abstractmethod
     def list_page(
         self, *, user_id: str | None, limit: int, after_id: str | None = None
@@ -162,7 +203,9 @@ class ProjectStore(ABC):
         ...
 
     @abstractmethod
-    def delete(self, project_id: str, *, user_id: str | None) -> bool:
+    def delete(
+        self, project_id: str, *, user_id: str | None, actor_user_id: str | None = None
+    ) -> bool:
         """
         Delete an owned project. Idempotent.
 
@@ -171,6 +214,7 @@ class ProjectStore(ABC):
 
         :param project_id: Opaque project identifier.
         :param user_id: The requesting owner.
+        :param actor_user_id: A deleting Manager whose grant must survive cleanup retries.
         :returns: ``True`` if removed; ``False`` if not found / not owned.
         """
         ...

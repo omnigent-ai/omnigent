@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import secrets
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.host.frames import (
     CAP_MEMORY_IMPORT_SKILL,
     CAP_ORCHESTRATOR_SKILL,
+    CAP_SESSION_SKILLS,
     CAP_WORKFLOWS,
     HostSkillsFrame,
     HostSkillsResultFrame,
@@ -24,9 +25,11 @@ from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
+from omnigent.server.routes._host_access import HostAccessCheck
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes._session_create_validation import validate_session_agent
 from omnigent.server.schemas import SkillSummary
+from omnigent.server.session_instructions import current_session_skills
 from omnigent.spec.skill_sources import framework_skills
 from omnigent.spec.types import AgentSpec
 from omnigent.stores import AgentStore, ConversationStore
@@ -55,7 +58,9 @@ def create_skills_router(
     permission_store: PermissionStore | None = None,
 ) -> APIRouter:
     """Build the discovery route, mounted under ``/v1``."""
-    router = APIRouter()
+    router = APIRouter(
+        dependencies=[Depends(HostAccessCheck(auth_provider, check_query_host_id=True))]
+    )
 
     @router.get("/skills")
     async def get_skills(
@@ -81,6 +86,7 @@ def create_skills_router(
         agent_version = sub_agent_name = None
         spec: AgentSpec | None = None
         host = None
+        conv = None
         if session_id is not None:
             await require_session_scope(request, session_id, "read")
             if any(value is not None for value in (host_id, harness, path, agent_id)):
@@ -171,6 +177,13 @@ def create_skills_router(
             skills_filter=spec.skills_filter if spec is not None else "all",
             workflows_enabled=workflows_enabled,
             session_triggers_enabled=session_triggers_enabled,
+            # The skills a feature offers this session alone, e.g. a Factory Lead's
+            # ``setup-project``. An older host's runner doesn't keep them, so it lists none.
+            session_skills=(
+                sorted(await asyncio.to_thread(current_session_skills, conv))
+                if conv is not None and CAP_SESSION_SKILLS in conn.hello.capabilities
+                else []
+            ),
         )
         if result.status != "ok":
             raise HTTPException(
@@ -240,6 +253,7 @@ async def request_host_skills(
     skills_filter: str | list[str] = "all",
     workflows_enabled: bool = False,
     session_triggers_enabled: bool = False,
+    session_skills: list[str] | None = None,
 ) -> HostSkillsResultFrame:
     """Request skill metadata over the host tunnel, with bounded waiting and cleanup."""
     request_id = secrets.token_hex(8)
@@ -260,6 +274,7 @@ async def request_host_skills(
                     skills_filter=skills_filter,
                     workflows_enabled=workflows_enabled,
                     session_triggers_enabled=session_triggers_enabled,
+                    session_skills=session_skills or [],
                 )
             ),
         )

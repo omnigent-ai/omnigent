@@ -29,6 +29,7 @@ function info(overrides: Partial<ServerInfo>): ServerInfo {
     enabled_connections: [],
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     smart_routing_sources: { external: false, oss: false },
@@ -69,6 +70,24 @@ async function probe(body: unknown) {
   return resolveServerInfo();
 }
 
+it.each([
+  [{ memory: true }, true],
+  [{ memory: false }, false],
+  [{ memory: "true" }, false],
+  [{}, false],
+])("parses the memory capability fail closed for %j", async (body, expected) => {
+  expect((await probe(body)).memory).toBe(expected);
+});
+
+it.each([
+  [{ memory_search: true }, true],
+  [{ memory_search: false }, false],
+  [{ memory_search: "true" }, false],
+  [{}, false],
+])("parses the memory search capability fail closed for %j", async (body, expected) => {
+  expect((await probe(body)).memory_search).toBe(expected);
+});
+
 describe("sandboxProviderOptions", () => {
   it("yields one entry per configured provider, in order", () => {
     // The order the operator configured is the order the user sees.
@@ -91,6 +110,25 @@ describe("sandboxProviderOptions", () => {
     const options = sandboxProviderOptions(info({}));
     expect(options).toEqual([null]);
     expect(sandboxOptionLabel(options[0])).toBe("New Sandbox");
+  });
+});
+
+describe("sandboxOptionLabel", () => {
+  it("uses the friendly agent-sandbox provider name", () => {
+    expect(sandboxOptionLabel("agent_sandbox")).toBe("Agent Sandbox");
+  });
+
+  it("humanizes underscores in unknown provider ids", () => {
+    expect(sandboxOptionLabel("foo_bar")).toBe("Foo Bar Sandbox");
+  });
+
+  it.each([
+    ["_foo", "Foo Sandbox"],
+    ["foo__bar", "Foo Bar Sandbox"],
+    ["foo_", "Foo Sandbox"],
+    ["foo__", "Foo Sandbox"],
+  ])("avoids stray spaces when humanizing %s", (provider, expected) => {
+    expect(sandboxOptionLabel(provider)).toBe(expected);
   });
 });
 
@@ -186,6 +224,16 @@ describe("resolveServerInfo sandbox_providers", () => {
     },
   );
 
+  it.each([
+    [true, true],
+    [false, false],
+    [undefined, undefined],
+    ["false", undefined],
+    [null, undefined],
+  ])("keeps only a boolean ticket-cleanup answer (%j)", async (value, expected) => {
+    expect((await probe({ factory_ticket_cleanup: value })).factory_ticket_cleanup).toBe(expected);
+  });
+
   it.each([undefined, false, "true", true])(
     "requires an explicit durable-input capability (%s)",
     async (value) => {
@@ -250,6 +298,24 @@ describe("resolveServerInfo sandbox_providers", () => {
   });
 });
 
+describe("resolveServerInfo comment_sharing_enabled", () => {
+  it("keeps an explicit true", async () => {
+    const resolved = await probe({ comment_sharing_enabled: true });
+    expect(resolved.comment_sharing_enabled).toBe(true);
+  });
+
+  it("fails closed when an older server omits the field", async () => {
+    // A missing field means the server can't accept comment grants.
+    const resolved = await probe({ sharing_mode: "on" });
+    expect(resolved.comment_sharing_enabled).toBe(false);
+  });
+
+  it("fails closed on a non-boolean value", async () => {
+    const resolved = await probe({ comment_sharing_enabled: "true" });
+    expect(resolved.comment_sharing_enabled).toBe(false);
+  });
+});
+
 describe("resolveServerInfo release features", () => {
   it("keeps boolean feature values and drops malformed entries", async () => {
     const parsed = await probe({
@@ -289,6 +355,7 @@ describe("resolveServerInfo release features", () => {
     const parsed = await resolveServerInfo();
     expect(isFeatureEnabled(parsed, "usage_page")).toBe(false);
     expect(isFeatureEnabled(parsed, "harness_install")).toBe(false);
+    expect(parsed.memory).not.toBe(true);
   });
 });
 
@@ -310,6 +377,20 @@ describe("resolveServerInfo after a failed read", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("retains the last memory capability on refresh failure until a later successful refresh", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockJsonResponse({ memory: true }))
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(mockJsonResponse({ memory: false }));
+    const { resolveServerInfo } = await import("./capabilities");
+    expect((await resolveServerInfo()).memory).toBe(true);
+    await vi.advanceTimersByTimeAsync(300_001);
+    expect((await resolveServerInfo(true)).memory).toBe(true);
+    await vi.advanceTimersByTimeAsync(300_001);
+    expect((await resolveServerInfo(true)).memory).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("serves the fallback, then the answer of a retry that honors Retry-After", async () => {
@@ -466,6 +547,7 @@ describe.each([
   "space_copy",
   "space_templates",
   "space_template_links",
+  "managed_host_sandbox_profile",
 ] as const)("resolveServerInfo %s", (capability) => {
   it.each([
     [true, true],
@@ -504,6 +586,64 @@ it.each([
   expect((await probe({ session_message_max_chars: advertised })).session_message_max_chars).toBe(
     expected,
   );
+});
+
+it.each([
+  [{ session_leave_enabled: true }, true],
+  [{ session_leave_enabled: false }, false],
+  // Leave shows only when the server advertises it.
+  [{ sharing_mode: "on" }, false],
+])("parses session_leave_enabled fail closed for %j", async (body, expected) => {
+  expect((await probe(body)).session_leave_enabled).toBe(expected);
+});
+
+describe("resolveServerInfo user_directory_available", () => {
+  // Only an explicit false rules Members out. A server that predates the field
+  // omits it, and Members then follows the usual admin and single-user rules.
+  it.each([
+    [true, true, true],
+    [false, false, false],
+    [undefined, undefined, true],
+    ["false", undefined, true],
+  ] as const)("reads %j as %j, so Members can load: %j", async (advertised, decoded, available) => {
+    const resolved = await probe({
+      sharing_mode: "on",
+      ...(advertised === undefined ? {} : { user_directory_available: advertised }),
+    });
+    const { userDirectoryAvailable } = await import("./capabilities");
+    expect(resolved.user_directory_available).toBe(decoded);
+    expect(userDirectoryAvailable(resolved)).toBe(available);
+  });
+
+  it("leaves Members to the usual rules while the probe loads", async () => {
+    const { userDirectoryAvailable } = await import("./capabilities");
+    expect(userDirectoryAvailable("loading")).toBe(true);
+  });
+});
+
+describe("resolveServerInfo sharing_settings_editable", () => {
+  // Only an explicit false rules the Sharing page out. A server that predates
+  // the field omits it, and Sharing then follows the usual admin and
+  // single-user rules.
+  it.each([
+    [true, true, true],
+    [false, false, false],
+    [undefined, undefined, true],
+    ["false", undefined, true],
+  ] as const)("reads %j as %j, so Sharing can load: %j", async (advertised, decoded, available) => {
+    const resolved = await probe({
+      sharing_mode: "on",
+      ...(advertised === undefined ? {} : { sharing_settings_editable: advertised }),
+    });
+    const { sharingSettingsAvailable } = await import("./capabilities");
+    expect(resolved.sharing_settings_editable).toBe(decoded);
+    expect(sharingSettingsAvailable(resolved)).toBe(available);
+  });
+
+  it("leaves Sharing to the usual rules while the probe loads", async () => {
+    const { sharingSettingsAvailable } = await import("./capabilities");
+    expect(sharingSettingsAvailable("loading")).toBe(true);
+  });
 });
 
 describe("resolveServerInfo scheduled_task_session_modes", () => {

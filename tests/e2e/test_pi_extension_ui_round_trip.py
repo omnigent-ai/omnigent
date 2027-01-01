@@ -140,7 +140,6 @@ module.exports = pi => {
             metadata={
                 "workspace": str(stack.workspace),
                 "labels": labels,
-                "terminal_launch_args": ["--approve"] if transport == "native" else [],
             },
         )
         response.raise_for_status()
@@ -182,13 +181,19 @@ module.exports = pi => {
         )
         send_user_text(client, session_id=session_id, text="PI_DIALOG_START")
         previous_id = None
-        for title, action, content in [
+        cards = [
             ("Confirm choice", "decline", None),
             ("Select color", "accept", {"0": "Blue"}),
             ("Enter name", "accept", {"0": "Ada"}),
             ("Edit note", "accept", {"0": "Keep as-is"}),
             ("Cancel edit", "decline", None),
-        ]:
+        ]
+        if transport == "native":
+            # The project extension loads only after the user trusts the workspace from chat.
+            cards.insert(
+                0, ("Trust project folder?", "accept", {"0": "Trust (this session only)"})
+            )
+        for title, action, content in cards:
             poll_until(
                 lambda previous_id=previous_id: any(
                     c.get("elicitation_id") != previous_id for c in pending()

@@ -133,6 +133,123 @@ def test_filters_narrow_the_sessions_that_fire(stores: _Stores) -> None:
     assert [e["session_id"] for e in stores.events(by_project)] == [match.id]
 
 
+@pytest.mark.parametrize("task_count", [4, 32])
+@pytest.mark.parametrize("event_kind", ["session", "ticket"])
+def test_cached_triggers_are_validated_once_for_repeated_unrelated_events(
+    stores: _Stores,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+    task_count: int,
+    event_kind: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from types import SimpleNamespace
+
+    from omnigent.factory.runtime import TicketActivityChange
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr(session_triggers, "_TASK_LIST_TTL_SECONDS", float("inf"))
+    for _ in range(task_count):
+        stores.task(events=["ticket.ask" if event_kind == "session" else "turn.completed"])
+    if event_kind == "ticket":
+        # An unrelated ticket hint must not reach any Factory reads.
+        factory = SimpleNamespace(on_ticket_events=lambda _: lambda: None)
+        session_triggers.configure(
+            stores.tasks, stores.conversations, stores.permissions, factory_runtime=factory
+        )
+    validations = 0
+    parse = session_triggers.parse_session_trigger
+
+    def counted_parse(config: dict[str, Any] | None) -> Any:
+        nonlocal validations
+        validations += 1
+        return parse(config)
+
+    monkeypatch.setattr(session_triggers, "parse_session_trigger", counted_parse)
+    with recorded_statements(db_uri) as statements:
+        for index in range(16):
+            if event_kind == "session":
+                _notify("turn.completed", "a" * 32, occurrence=f"r{index}")
+            else:
+                future = session_triggers.notify_ticket_change(
+                    TicketActivityChange(0, "a" * 32, "b" * 32, index)
+                )
+                assert future is not None
+                future.result(timeout=10)
+    # Unrelated events read neither a session nor runs, and reuse the task snapshot.
+    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    assert len(reads) == 1 and "FROM scheduled_tasks" in reads[0], reads
+    assert "Could not record omnigent-triggered runs" not in caplog.text
+    assert stores.tasks.list_pending_runs() == []
+    assert validations == task_count
+
+
+def test_cached_trigger_candidates_remain_workspace_scoped(stores: _Stores) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    scenarios = []
+    for workspace_id, event_type in ((1, "turn.completed"), (2, "session.renamed")):
+        with workspace_scope(workspace_id):
+            stores.permissions.ensure_user(ALICE)
+            task = stores.task(events=[event_type])
+            conv = stores.session()
+            scenarios.append((workspace_id, event_type, task, conv))
+    for index in range(2):
+        for workspace_id, event_type, task, conv in scenarios:
+            with workspace_scope(workspace_id):
+                _notify(event_type, conv.id, occurrence=f"r{index}")
+                assert len(stores.events(task)) == index + 1
+
+
+@pytest.mark.parametrize("refresh", ["invalidate", "expire"])
+def test_cached_trigger_candidates_refresh_after_an_edit(
+    stores: _Stores, monkeypatch: pytest.MonkeyPatch, refresh: str
+) -> None:
+    monkeypatch.setattr(session_triggers, "_TASK_LIST_TTL_SECONDS", 3600)
+    task = stores.task(events=["ticket.ask"])
+    conv = stores.session()
+    _notify("turn.completed", conv.id, occurrence="before_edit")
+    stores.tasks.update(
+        task.id, trigger_config={"provider": "omnigent", "events": ["turn.completed"]}
+    )
+    _notify("turn.completed", conv.id, occurrence="before_refresh")
+    assert stores.events(task) == []
+    if refresh == "invalidate":
+        session_triggers.invalidate_tasks()
+    else:
+        monkeypatch.setattr(session_triggers, "_TASK_LIST_TTL_SECONDS", 0)
+    _notify("turn.completed", conv.id, occurrence="after_refresh")
+    _notify("turn.completed", conv.id, occurrence="after_refresh")
+    assert stores.events(task) == [{"type": "turn.completed", "session_id": conv.id}]
+
+
+@pytest.mark.parametrize("source", ["created", "continued"])
+def test_unreadable_trigger_rows_still_prevent_automation_loops(
+    stores: _Stores, caplog: pytest.LogCaptureFixture, source: str
+) -> None:
+    continued = stores.session()
+    unreadable = stores.task(
+        events=["unknown.event"],
+        **(
+            {"session_mode": "continue", "session_id": continued.id}
+            if source == "continued"
+            else {}
+        ),
+    )
+    listener = stores.task(events=["turn.completed", "turn.failed"])
+    conv = (
+        continued
+        if source == "continued"
+        else stores.session(labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: unreadable.id})
+    )
+    _notify("turn.completed", conv.id, occurrence="routine")
+    assert stores.events(listener) == []
+    _notify("turn.failed", conv.id, occurrence="failure")
+    assert stores.events(listener) == [{"type": "turn.failed", "session_id": conv.id}]
+    assert stores.events(unreadable) == []
+    assert "Ignoring a session trigger that no longer validates" in caplog.text
+
+
 def test_one_tasks_recording_failure_leaves_later_matches_their_run(
     monkeypatch: pytest.MonkeyPatch, stores: _Stores
 ) -> None:
@@ -234,20 +351,138 @@ def test_admin_access_alone_does_not_fire(stores: _Stores) -> None:
     assert stores.events(task) == []
 
 
-def test_only_sessions_the_owner_holds_a_grant_on_fire(stores: _Stores) -> None:
+@pytest.mark.parametrize(
+    "owner_on", [None, False, True], ids=["no-factory", "owner-off", "owner-on"]
+)
+def test_only_sessions_the_owner_holds_a_grant_on_fire(
+    stores: _Stores, db_uri: str, owner_on: bool | None, request: pytest.FixtureRequest
+) -> None:
+    """In a project live for its owner, a subscriber's grant short of ownership is hidden,
+    unless the project itself gives that subscriber a level, as an access check allows."""
+    from tests._helpers.statements import recorded_statements
+
+    member = "member@example.com"
+    stores.permissions.ensure_user(member)
+    project_id = None
+    if owner_on is not None:
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+        from omnigent.factory.runtime import FactoryRuntime
+        from omnigent.factory.share_provider import SqlProjectShareProvider
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        project_id = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(project_id, "Work", BOB)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=BOB, changes={"enabled": True}
+        )
+        runtime = FactoryRuntime(
+            db_uri,
+            enabled_for=lambda _: owner_on,
+            access_provider=SqlProjectShareProvider(db_uri),
+            project_store=SqlAlchemyProjectStore(db_uri),
+        )
+        request.addfinalizer(runtime.close)
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=runtime,
+            listen_for_tickets=False,
+        )
+        project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=BOB)
+        assert project is not None
+        SqlProjectShareProvider(db_uri).grant(project, member, LEVEL_READ, actor=BOB)
     task = stores.task()
+    owner_task = stores.task(owner=BOB)
+    observer = "viewer@example.com"
+    stores.permissions.ensure_user(observer)
+    observer_task = stores.task(owner=observer)
+    member_task = stores.task(owner=member)
     bobs = stores.session(owner=BOB)
     public = stores.session(owner=BOB)
     stores.permissions.grant(RESERVED_USER_PUBLIC, public.id, LEVEL_READ)
-    shared = stores.session(owner=BOB)
+    shared = stores.session(owner=BOB, project_id=project_id, title="Project work")
     stores.permissions.grant(ALICE, shared.id, LEVEL_READ)
+    stores.permissions.grant(observer, shared.id, LEVEL_READ)
+    # A project member's own grant, which the live project's share filter drops.
+    stores.permissions.grant(member, shared.id, LEVEL_READ)
     child = stores.conversations.create_conversation(
-        agent_id=AGENT, parent_conversation_id=shared.id, kind="sub_agent"
+        agent_id=AGENT, parent_conversation_id=shared.id, kind="sub_agent", title="Child work"
     )
+    project_reads = []
+    # Project reads that opened their own checkout, whose first statements are PRAGMAs.
+    own_checkouts = 0
+
+    def read_projects(statements: list[str]) -> tuple[int, int, int]:
+        """Reads of the project row, joined or not, of its Lead, and of one user's share."""
+        nonlocal own_checkouts
+        counted = [
+            re.compile(r"\b(?:FROM|JOIN)\s+projects\b"),
+            re.compile(r"\bFROM\s+project_identities\b"),
+            re.compile(r"\bFROM\s+project_shares\b"),
+        ]
+        reads = [[i for i, sql in enumerate(statements) if read.search(sql)] for read in counted]
+        own_checkouts += sum(statements[index - 1].startswith("PRAGMA") for index in reads[0])
+        projects, leads, shares = map(len, reads)
+        return projects, leads, shares
+
+    session_reads = []
     for conv in (bobs, public, shared, child):
-        _notify("turn.completed", conv.id, occurrence="r")
+        with recorded_statements(db_uri) as statements:
+            # As a turn's end does, the caller hands over the session it already has.
+            _notify("turn.completed", conv.id, occurrence="r", conversation=conv)
+        project_reads.append(read_projects(statements))
+        session_reads.append(
+            sum(bool(re.search(r"\bFROM\s+conversations\b", s)) for s in statements)
+        )
     # A sub-agent is read through its root session's grants.
-    assert {e["session_id"] for e in stores.events(task)} == {shared.id, child.id}
+    heard = set() if owner_on else {shared.id, child.id}
+    assert {e["session_id"] for e in stores.events(task)} == heard
+    assert {e["session_id"] for e in stores.events(observer_task)} == heard
+    # The member's dropped grant still holds through the project's level.
+    assert {e["session_id"] for e in stores.events(member_task)} == {shared.id, child.id}
+    assert {e["session_id"] for e in stores.events(owner_task)} == {
+        bobs.id,
+        public.id,
+        shared.id,
+        child.id,
+    }
+    # The three subscribers' grants on the filed root share one read of its project and of its
+    # Lead. Each grant the live project drops then reads only that subscriber's share.
+    filed_reads = (0, 0, 0) if owner_on is None else (1, 1, 3) if owner_on else (1, 0, 0)
+    assert project_reads == [(0, 0, 0), (0, 0, 0), filed_reads, filed_reads]
+    # A sub-agent's event reads its root. A notified root is read again only in a live project,
+    # whose access follows where the root is filed now.
+    assert session_reads == [0, 0, int(bool(owner_on)), 1]
+    for session in (shared, child):
+        key = f"event:omnigent:{session.id}:turn.completed:r"
+        with recorded_statements(db_uri) as statements:
+            alices = render_event_prompt("Review.", key, owner_user_id=ALICE)
+        rendered_reads = (0, 0, 0) if owner_on is None else (1, 1, 1) if owner_on else (1, 0, 0)
+        assert read_projects(statements) == rendered_reads
+        assert ('"title"' in alices) == (not owner_on), alices
+        for reader in (BOB, member):
+            assert f'"title": "{session.title}"' in render_event_prompt(
+                "Review.", key, owner_user_id=reader
+            )
+    # The filter reads the project on its grant read's checkout, adding no connection.
+    assert own_checkouts == 0
+    if owner_on:
+        from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+        from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+        # Notified in the project that shares it with the member, then moved to another live
+        # project they have no share in before the worker ran: the member hears nothing.
+        moved_task = stores.task(owner=member)
+        other_id = uuid.uuid4().hex
+        SqlAlchemyProjectStore(db_uri).create(other_id, "Other work", BOB)
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            other_id, actor_user_id=BOB, changes={"enabled": True}
+        )
+        notified = stores.conversations.get_conversation(shared.id)
+        assert stores.conversations.set_conversation_project(shared.id, other_id)
+        _notify("turn.completed", shared.id, occurrence="moved", conversation=notified)
+        assert stores.events(moved_task) == []
 
 
 def test_a_task_without_an_owner_hears_only_the_local_users_sessions(stores: _Stores) -> None:
@@ -997,6 +1232,43 @@ def test_configuring_triggers_while_off_makes_no_worker(db_uri: str) -> None:
     assert session_triggers._worker is None
 
 
+def test_ticket_writes_record_themselves_only_without_a_ticket_listener(db_uri: str) -> None:
+    # With the listener recording writes, a request recording them too would double each run.
+    from types import SimpleNamespace
+
+    stores = _Stores(db_uri)
+    listeners: list[Any] = []
+    # Only the listener subscription is read; a full runtime needs Factory's stores.
+    runtime: Any = SimpleNamespace(
+        on_ticket_events=lambda listener: listeners.append(listener) or (lambda: None)
+    )
+    try:
+        session_triggers.configure(
+            stores.tasks, stores.conversations, stores.permissions, factory_runtime=runtime
+        )
+        assert listeners and not session_triggers.records_ticket_writes()
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=runtime,
+            listen_for_tickets=False,
+        )
+        assert session_triggers.records_ticket_writes()
+        session_triggers.configure(
+            stores.tasks,
+            stores.conversations,
+            stores.permissions,
+            factory_runtime=runtime,
+            is_enabled=lambda: False,
+            listen_for_tickets=False,
+        )
+        assert not session_triggers.records_ticket_writes()
+    finally:
+        session_triggers.configure(None)
+    assert not session_triggers.records_ticket_writes()
+
+
 def test_an_oversized_raw_collection_is_refused_before_its_items_are_validated() -> None:
     from pydantic import ValidationError
 
@@ -1299,3 +1571,19 @@ def test_a_task_whose_events_go_out_alone_keeps_the_lower_cap(
     assert len([run for run in runs if run.status == "scheduled"]) == recorded
     skips = [run.error_code for run in runs if run.status == "skipped"]
     assert skips == ([] if recorded == 11 else ["rate_limited"])
+
+
+def test_the_recorders_grouping_is_independent_of_the_scheduler_wake(stores: _Stores) -> None:
+    # The project recorder sizes its cap to the build's grouped executor, while a session
+    # scheduler that doesn't group keeps the ungrouped cap, whatever the recorder says.
+    task = stores.task(events=["ticket.created"])
+    session_triggers.configure(
+        stores.tasks, stores.conversations, stores.permissions, groups_events=True
+    )
+    assert session_triggers.max_event_runs_per_minute(task) == 60
+    session_triggers.configure(stores.tasks, stores.conversations, stores.permissions)
+    session_triggers.install_scheduler_wake(lambda: None, groups_events=False)
+    try:
+        assert session_triggers.max_event_runs_per_minute(task) == 10
+    finally:
+        session_triggers.install_scheduler_wake(None)

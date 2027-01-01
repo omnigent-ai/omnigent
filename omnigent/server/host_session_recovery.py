@@ -11,6 +11,7 @@ from uuid import uuid4
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
+from omnigent.server.runner_session_init import SESSION_HANDSHAKE_DEADLINE_S
 from omnigent.server.schemas import ErrorDetail
 from omnigent.session_recovery import (
     MAX_RECOVERY_ATTEMPTS,
@@ -402,7 +403,7 @@ class HostSessionRecoverer:
             or not _restorable(conv)
             or conv.pending_elicitation_count
             or conv.live_status == "waiting"
-            or is_session_closed(conv.labels, conv.title)
+            or is_session_closed(conv.labels, conv.title, conversation_id=conv.id)
         ):
             return
         owner = await asyncio.to_thread(self.store.get_session_owner, session_id, owner_only=True)
@@ -646,7 +647,7 @@ class HostSessionRecoverer:
             response = await self.initializer.initialize(
                 conv,
                 routed.client,
-                timeout=60,
+                timeout=SESSION_HANDSHAKE_DEADLINE_S,
                 resume_interrupted_turn=True,
                 recovery_id=attempt.attempt_id,
                 recovery_prompt=prompt,

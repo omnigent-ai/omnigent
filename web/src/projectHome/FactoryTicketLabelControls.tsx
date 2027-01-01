@@ -2,9 +2,9 @@
 // for Editors a label editor and an assignee picker. Every change is an ordinary
 // ticket edit, so the server keeps deciding who may add a sign-off, `kind` or `risk`.
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import type { UseMutationResult } from "@tanstack/react-query";
-import { CircleCheckIcon, HandIcon, PlusIcon, TagIcon, UserRoundIcon } from "lucide-react";
+import { CircleCheckIcon, HandIcon, PlusIcon, UserRoundIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -39,7 +39,6 @@ import {
   approvedText,
   assigneeEdit,
   assigneeIsRole,
-  defaultAssigneeRoleId,
   labelAddEdit,
   labelProblem,
   isCommitSha,
@@ -53,7 +52,7 @@ const LABEL_KEY_MAX_CHARS = 64;
 const LABEL_VALUE_MAX_CHARS = 256;
 /** The picker's value for a ticket with no assignee, which the default role takes. */
 const UNASSIGNED = "__unassigned__";
-const LABEL_ICONS = new Map<string, typeof TagIcon>([
+const LABEL_ICONS = new Map<string, typeof CircleCheckIcon>([
   [NEEDS_HUMAN_LABEL, HandIcon],
   [ASSIGNEE_LABEL, UserRoundIcon],
   [APPROVED_LABEL, CircleCheckIcon],
@@ -159,10 +158,14 @@ export function TicketLabelChips({
   ask: TicketAsk | null | undefined;
   viewerId: string | null;
   compact?: boolean;
-  /** Only the ticket panel's chips take focus and show their full text, never a card's. */
+  /** The ticket panel's chips take focus and show their full text; board cards use hover-only chips. */
   fullTextTooltips?: boolean;
   children?: ReactNode;
 }) {
+  const visibleLabels = orderedLabels(labels).filter(
+    (label) => !compact || LABEL_ICONS.has(label.key),
+  );
+  if (visibleLabels.length === 0 && !children) return null;
   return (
     <span
       className={cn(
@@ -170,7 +173,7 @@ export function TicketLabelChips({
         compact ? "gap-1" : "gap-1.5",
       )}
     >
-      {orderedLabels(labels).map((label) =>
+      {visibleLabels.map((label) =>
         compact ? (
           <CompactLabel key={label.key} label={label} ask={ask} viewerId={viewerId} />
         ) : !fullTextTooltips ? (
@@ -232,7 +235,8 @@ function CompactLabel({
   if (label.key === NEEDS_HUMAN_LABEL)
     text = `${needsChip(ask, viewerId).text}${label.value ? `: ${label.value}` : ""}`;
   else if (label.key === APPROVED_LABEL) text = approvedText(label);
-  const Icon = LABEL_ICONS.get(label.key) ?? TagIcon;
+  const Icon = LABEL_ICONS.get(label.key);
+  if (!Icon) return null;
   return (
     <TooltipProvider delayDuration={0}>
       <Tooltip>
@@ -263,8 +267,6 @@ function CompactLabel({
 }
 
 /** Add, replace or remove a ticket's labels; the server checks protected labels. */
-const ADD_LABEL_VALUE = "__add_label__";
-
 export function TicketLabelEditor({
   labels,
   write,
@@ -273,10 +275,7 @@ export function TicketLabelEditor({
   write: TicketEditWrite;
 }) {
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const newLabelRef = useRef<HTMLSpanElement | null>(null);
-  const returnToNew = useRef(false);
   const [open, setOpen] = useState(false);
-  const [creating, setCreating] = useState(false);
   const [draft, setDraft] = useState({ key: "", value: "" });
   const draftRef = useRef(draft);
   const [selected, setSelected] = useState("");
@@ -288,23 +287,10 @@ export function TicketLabelEditor({
   const rows = new Map(choices.map((label) => [label.key, label]));
   for (const label of labels) rows.set(label.key, label);
 
-  useEffect(() => {
-    if (creating) inputRef.current?.focus();
-    else if (returnToNew.current) {
-      newLabelRef.current?.closest<HTMLElement>("[role=option]")?.focus();
-      returnToNew.current = false;
-    }
-  }, [creating]);
-
   function changeDraft(next: typeof draft) {
     draftRef.current = next;
     setDraft(next);
     setProblem(null);
-  }
-  function cancel() {
-    returnToNew.current = true;
-    setCreating(false);
-    changeDraft({ key: "", value: "" });
   }
   function add() {
     const found =
@@ -320,7 +306,10 @@ export function TicketLabelEditor({
     write.mutate(labelAddEdit(key, value), {
       onSuccess: () => {
         // Keep edits made while the save was pending.
-        if (draftRef.current === submitted) cancel();
+        if (draftRef.current === submitted) {
+          changeDraft({ key: "", value: "" });
+          inputRef.current?.focus();
+        }
       },
     });
   }
@@ -343,9 +332,8 @@ export function TicketLabelEditor({
         setOpen(next);
         if (next) {
           setChoices(labels);
-          setSelected(labels[0]?.key ?? ADD_LABEL_VALUE);
+          setSelected(labels[0]?.key ?? "");
         } else {
-          setCreating(false);
           changeDraft({ key: "", value: "" });
           // A write still in flight keeps its result or refusal visible.
           if (!write.isPending) write.reset();
@@ -370,124 +358,106 @@ export function TicketLabelEditor({
         className="w-80 max-w-[calc(100vw-1rem)] gap-2 p-1"
         onOpenAutoFocus={(event) => {
           event.preventDefault();
-          (event.currentTarget as HTMLElement).querySelector<HTMLElement>("[role=option]")?.focus();
-        }}
-        onEscapeKeyDown={(event) => {
-          if (creating) {
-            event.preventDefault();
-            cancel();
-          }
+          inputRef.current?.focus();
         }}
       >
-        <Command
-          shouldFilter={false}
-          value={selected}
-          onValueChange={setSelected}
-          onKeyDownCapture={(event) => {
-            if (event.nativeEvent.isComposing) return;
-            const options = Array.from(
-              event.currentTarget.querySelectorAll<HTMLElement>("[role=option]"),
-            );
-            const activeRow = document.activeElement?.closest<HTMLElement>("[role=option]");
-            const index = activeRow ? options.indexOf(activeRow) : -1;
-            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-              event.preventDefault();
-              event.stopPropagation();
-              const step = event.key === "ArrowDown" ? 1 : -1;
-              options[(index + step + options.length) % options.length]?.focus();
-            } else if (event.key === " " || event.key === "Enter") {
-              event.preventDefault();
-              event.stopPropagation();
-              options[index]?.click();
-            }
+        <form
+          className="flex flex-col gap-2 p-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            add();
           }}
         >
-          <CommandList aria-label="Labels">
-            {Array.from(rows.values()).map((label) => {
-              const checked = labels.some((current) => current.key === label.key);
-              return (
-                <CommandItem
-                  key={label.key}
-                  value={label.key}
-                  tabIndex={0}
-                  onFocus={() => setSelected(label.key)}
-                  disabled={write.isPending}
-                  onSelect={() => toggle(label)}
-                  aria-label={label.value ? `${label.key}: ${label.value}` : label.key}
-                  aria-checked={checked}
-                  className="[&>svg:last-child]:hidden"
-                >
-                  <Checkbox
-                    checked={checked}
-                    tabIndex={-1}
-                    aria-hidden
-                    disabled={write.isPending}
-                    onClick={(event) => event.stopPropagation()}
-                    onCheckedChange={() => toggle(label)}
-                  />
-                  <span className="max-w-1/2 shrink-0 whitespace-normal wrap-anywhere font-normal">
-                    {label.key}
-                  </span>
-                  <span
-                    title={label.value}
-                    className="ml-auto min-w-0 truncate text-muted-foreground"
-                  >
-                    {label.value}
-                  </span>
-                </CommandItem>
-              );
-            })}
-            {!creating && (
-              <CommandItem
-                value={ADD_LABEL_VALUE}
-                tabIndex={0}
-                onFocus={() => setSelected(ADD_LABEL_VALUE)}
-                onSelect={() => setCreating(true)}
-                aria-label="+ New label"
-                className="[&>svg:last-child]:hidden"
-              >
-                <PlusIcon />
-                <span ref={newLabelRef}>New label</span>
-              </CommandItem>
-            )}
-          </CommandList>
-        </Command>
-        {creating && (
-          <form
-            className="flex flex-col gap-2 p-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              add();
-            }}
-          >
-            <label className="flex flex-col gap-1 text-sm">
+          <div className="flex gap-2">
+            <label className="flex min-w-0 flex-1 flex-col gap-1 text-sm">
               Key
               <Input
                 ref={inputRef}
                 required
+                placeholder="Key"
                 value={draft.key}
                 onChange={(event) => changeDraft({ ...draft, key: event.target.value })}
               />
             </label>
-            <label className="flex flex-col gap-1 text-sm">
+            <label className="flex min-w-0 flex-1 flex-col gap-1 text-sm">
               Value
               <Input
+                placeholder="Value"
                 value={draft.value}
                 onChange={(event) => changeDraft({ ...draft, value: event.target.value })}
               />
             </label>
-            {sameKey && (
-              <p className="text-xs text-muted-foreground">Replaces {labelText(sameKey)}</p>
-            )}
-            <div className="flex gap-2">
-              <Button type="submit" size="sm" disabled={!key || write.isPending}>
-                Add
-              </Button>
-              <Button type="button" variant="ghost" size="sm" onClick={cancel}>
-                Cancel
-              </Button>
-            </div>
-          </form>
+          </div>
+          {sameKey && (
+            <p className="text-xs text-muted-foreground">Replaces {labelText(sameKey)}</p>
+          )}
+          <div className="flex gap-2">
+            <Button type="submit" size="sm" disabled={!key || write.isPending}>
+              Add
+            </Button>
+          </div>
+        </form>
+        {rows.size > 0 && (
+          <Command
+            shouldFilter={false}
+            value={selected}
+            onValueChange={setSelected}
+            onKeyDownCapture={(event) => {
+              if (event.nativeEvent.isComposing) return;
+              const options = Array.from(
+                event.currentTarget.querySelectorAll<HTMLElement>("[role=option]"),
+              );
+              const activeRow = document.activeElement?.closest<HTMLElement>("[role=option]");
+              const index = activeRow ? options.indexOf(activeRow) : -1;
+              if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+                event.preventDefault();
+                event.stopPropagation();
+                const step = event.key === "ArrowDown" ? 1 : -1;
+                options[(index + step + options.length) % options.length]?.focus();
+              } else if (event.key === " " || event.key === "Enter") {
+                event.preventDefault();
+                event.stopPropagation();
+                options[index]?.click();
+              }
+            }}
+          >
+            <CommandList aria-label="Labels">
+              {Array.from(rows.values()).map((label) => {
+                const checked = labels.some((current) => current.key === label.key);
+                return (
+                  <CommandItem
+                    key={label.key}
+                    value={label.key}
+                    tabIndex={0}
+                    onFocus={() => setSelected(label.key)}
+                    disabled={write.isPending}
+                    onSelect={() => toggle(label)}
+                    aria-label={label.value ? `${label.key}: ${label.value}` : label.key}
+                    aria-checked={checked}
+                    className="[&>svg:last-child]:hidden"
+                  >
+                    <Checkbox
+                      checked={checked}
+                      tabIndex={-1}
+                      aria-hidden
+                      disabled={write.isPending}
+                      onClick={(event) => event.stopPropagation()}
+                      onCheckedChange={() => toggle(label)}
+                    />
+                    <span className="max-w-1/2 shrink-0 whitespace-normal wrap-anywhere font-normal">
+                      {label.key}
+                    </span>
+                    <span
+                      title={label.value}
+                      className="ml-auto min-w-0 truncate text-muted-foreground"
+                    >
+                      {label.value}
+                    </span>
+                  </CommandItem>
+                );
+              })}
+            </CommandList>
+          </Command>
         )}
         <p className="px-2 pb-1 text-xs text-muted-foreground">
           A label with the same name is replaced. Up to {TICKET_LABELS_MAX} labels.
@@ -503,9 +473,8 @@ export function TicketLabelEditor({
 }
 
 /**
- * Picks the role a ticket is assigned to, shown with its avatar. "(default)" leaves it
- * unassigned, for the role that takes unassigned tickets; picking a role assigns it, the
- * default one included. Retired roles aren't offered; a person or removed role still shows.
+ * Picks a role or leaves the ticket unassigned for the project's default role.
+ * Retired roles aren't offered; a person or removed role still shows.
  */
 export function TicketAssigneePicker({
   labels,
@@ -527,8 +496,6 @@ export function TicketAssigneePicker({
     .sort(
       (left, right) => Number(right.id === LEAD_IDENTITY_ID) - Number(left.id === LEAD_IDENTITY_ID),
     );
-  const defaultRoleId = defaultAssigneeRoleId(identities?.router_identity_id);
-  const defaultRole = roles.find((role) => role.id === defaultRoleId);
   const chosen = assignee ? roles.find((role) => assigneeIsRole(assignee, role)) : undefined;
   if (!canEdit || roles.length === 0) {
     return assignee ? (
@@ -539,11 +506,10 @@ export function TicketAssigneePicker({
   }
   // Unassigned is its own choice, so a ticket assigned to the default role can be cleared.
   let value = "";
-  if (!assignee) value = defaultRole ? UNASSIGNED : "";
+  if (!assignee) value = UNASSIGNED;
   else if (chosen) value = chosen.id;
   let placeholder = "Unassigned";
   if (assignee) placeholder = `${assignee.value}${assignee.retired ? " (retired)" : ""}`;
-  const shown = value === UNASSIGNED ? defaultRole : chosen;
   return (
     <span className="flex min-w-0 flex-col gap-1">
       <Select
@@ -561,25 +527,16 @@ export function TicketAssigneePicker({
         >
           {/* Without a matching role, the select shows its placeholder: who has it instead. */}
           <SelectValue placeholder={placeholder}>
-            {shown && (
+            {chosen && (
               <span className="flex min-w-0 items-center gap-1.5">
-                <FactoryAvatar name={shown.name} colorKey={shown.id} />
-                <span className="truncate">
-                  {value === UNASSIGNED ? `${shown.name} (default)` : shown.name}
-                </span>
+                <FactoryAvatar name={chosen.name} colorKey={chosen.id} />
+                <span className="truncate">{chosen.name}</span>
               </span>
             )}
           </SelectValue>
         </SelectTrigger>
         <SelectContent position="popper" side="bottom" align="start">
-          {defaultRole && (
-            <SelectItem value={UNASSIGNED}>
-              <span className="flex items-center gap-1.5">
-                <FactoryAvatar name={defaultRole.name} colorKey={defaultRole.id} />
-                {defaultRole.name} (default)
-              </span>
-            </SelectItem>
-          )}
+          <SelectItem value={UNASSIGNED}>Unassigned</SelectItem>
           {roles.map((role) => (
             <SelectItem key={role.id} value={role.id}>
               <span className="flex items-center gap-1.5">

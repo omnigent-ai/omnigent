@@ -21,6 +21,7 @@ import asyncio
 import hashlib
 import logging
 from collections.abc import Callable, Coroutine
+from threading import Lock
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
@@ -52,6 +53,7 @@ from omnigent.server.schemas import (
     ErrorResponse,
     MCPServerSummary,
     SkillSummary,
+    mcp_server_summary,
 )
 from omnigent.spec import AgentSpec
 from omnigent.stores import AgentStore, ConversationStore
@@ -67,9 +69,36 @@ _MULTIPART_OVERHEAD_BYTES = 64 * 1024
 _USER_AGENTS_PAGE_LIMIT = 50
 # How many sessions using an agent we count before reporting "N+".
 _IN_USE_COUNT_CAP = 100
+# ``install_agent`` always calls the synchronous installer through
+# ``asyncio.to_thread``. Serialize its durable write and best-effort cache
+# publication so two installs in one server process cannot publish cache
+# entries in the opposite order from their database rows.
+_USER_AGENT_INSTALL_LOCK = Lock()
 
 
-def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
+def _owns_user_agent(agent: Agent, user_id: str | None) -> bool:
+    """
+    Whether *agent* is the caller's own user agent.
+
+    :param agent: Agent row.
+    :param user_id: Authenticated caller id.
+    :returns: ``True`` for a user agent the caller created.
+    """
+    return (
+        agent.kind == "user"
+        and not agent.operator_authored
+        and user_id is not None
+        and agent.created_by == user_id
+    )
+
+
+def _to_agent_object(
+    agent: Agent,
+    agent_cache: AgentCache,
+    *,
+    validated_spec: AgentSpec | None = None,
+    reveal_endpoints: bool = False,
+) -> AgentObject:
     """
     Convert a runtime Agent entity to an API-layer AgentObject.
 
@@ -82,6 +111,8 @@ def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
     :param agent: The runtime agent entity, e.g. the seeded
         ``claude-native-ui`` agent.
     :param agent_cache: Cache used to load the agent spec.
+    :param validated_spec: Optional already-validated upload spec used to
+        build a read-after-write-safe install response.
     :returns: An :class:`AgentObject` for the API response.
     """
     mcp_servers: list[MCPServerSummary] = []
@@ -95,38 +126,37 @@ def _to_agent_object(agent: Agent, agent_cache: AgentCache) -> AgentObject:
     # new-session picker show a hover description without a migration.
     description: str | None = agent.description
     try:
-        # Only operator-authored agents (built-ins, ``--agent``) expand
-        # ${VAR} against the server env; user agents are tenant input.
-        loaded = agent_cache.load(
-            agent.id, agent.bundle_location, expand_env=agent.operator_authored
-        )
+        spec = validated_spec
+        if spec is None:
+            # Only operator-authored agents (built-ins, ``--agent``) expand
+            # ${VAR} against the server env; user agents are tenant input.
+            spec = agent_cache.load(
+                agent.id, agent.bundle_location, expand_env=agent.operator_authored
+            ).spec
         if description is None:
-            description = loaded.spec.description
+            description = spec.description
         # Declared terminal names, in spec order (mirrors the
         # session-agent endpoint so both report it consistently).
-        terminals = list(loaded.spec.terminals or {})
+        terminals = list(spec.terminals or {})
         # Bundled suggestions stay available while the host catalog loads.
         skills = [
             SkillSummary(name=s.name, description=s.description, display_name=s.display_name)
-            for s in loaded.spec.skills
+            for s in spec.skills
             if s.user_invocable
         ]
+        # Server agents carry ${VAR} values expanded from the server env and
+        # are listed to every account, so only a user's own agent shows its
+        # full endpoints.
         mcp_servers = [
-            MCPServerSummary(
-                name=srv.name,
-                transport=srv.transport,
-                description=srv.description,
-                url=srv.url,
-                headers=dict.fromkeys(srv.headers, "[REDACTED]") if srv.headers else {},
-                command=srv.command,
-                args=srv.args,
+            mcp_server_summary(
+                srv, reveal_endpoint=reveal_endpoints and not agent.operator_authored
             )
-            for srv in loaded.spec.mcp_servers
+            for srv in spec.mcp_servers
         ]
         # Kind for the Add Agent picker (Codex vs Claude). Stays None
         # when the bundle can't be loaded (the except below).
-        harness = loaded.spec.executor.harness_kind
-        loads_user_settings = loaded.spec.loads_user_settings
+        harness = spec.executor.harness_kind
+        loads_user_settings = spec.loads_user_settings
     except Exception:  # spec load failure must not break the list
         _logger.debug(
             "Failed to load spec for agent %s; mcp_servers/skills will be empty",
@@ -189,7 +219,8 @@ class _AgentRoute(APIRoute):
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
-        patch = "PATCH" in self.methods
+        # APIRoute.methods is Optional on fastapi 0.162.
+        patch = "PATCH" in (self.methods or ())
         if not patch and not self.path.endswith("/{agent_id}/config"):
             return handler
 
@@ -263,6 +294,26 @@ def install_user_agent(
     :returns: The created or updated agent.
     :raises OmnigentError: ``CONFLICT`` when a server agent uses the name.
     """
+    with _USER_AGENT_INSTALL_LOCK:
+        return _install_user_agent_locked(
+            agent_store,
+            artifact_store,
+            agent_cache,
+            owner=owner,
+            name=name,
+            bundle_bytes=bundle_bytes,
+        )
+
+
+def _install_user_agent_locked(
+    agent_store: AgentStore,
+    artifact_store: ArtifactStore,
+    agent_cache: AgentCache,
+    *,
+    owner: str | None,
+    name: str,
+    bundle_bytes: bytes,
+) -> Agent:
     if agent_store.get_by_name(name) is not None:
         # A same-named user agent would be hidden behind the server agent.
         raise OmnigentError(
@@ -273,13 +324,35 @@ def install_user_agent(
     # Named by content, so reinstalling the same files is a no-op however the
     # client tarred them.
     location = content_bundle_location(agent_id, bundle_bytes)
+
+    def warm_cache(agent: Agent) -> Agent:
+        # An artifact store can be eventually consistent immediately
+        # after put(). Populate the cache from the exact bytes we just
+        # validated and uploaded so the install response and the first list
+        # request do not depend on reading the artifact back.
+        try:
+            agent_cache.replace(
+                agent.id,
+                agent.bundle_location,
+                bundle_bytes,
+                expand_env=False,
+            )
+        except Exception:  # the durable install already committed
+            _logger.warning(
+                "Could not warm cache for installed user agent %s",
+                agent.id,
+                exc_info=True,
+            )
+        return agent
+
     existing = agent_store.get(agent_id)
     if existing is None:
         artifact_store.put(location, bundle_bytes)
         try:
             # No stored description: the listing reads it from the current
             # bundle's spec, so a reinstall never shows a stale one.
-            return agent_store.create_user_agent(agent_id, name, location, owner=owner)
+            created = agent_store.create_user_agent(agent_id, name, location, owner=owner)
+            return warm_cache(created)
         except IntegrityError:
             # A concurrent install of the same agent won; update that row instead.
             existing = agent_store.get(agent_id)
@@ -289,7 +362,7 @@ def install_user_agent(
         # Same files: restore the blob if it vanished while the row survived.
         if not artifact_store.exists(location):
             artifact_store.put(location, bundle_bytes)
-        return existing
+        return warm_cache(existing)
     artifact_store.put(location, bundle_bytes)
     if agent_store.supports_config_edit:
         updated = agent_store.update(agent_id, location, description=None)
@@ -298,7 +371,7 @@ def install_user_agent(
     agent_cache.evict(agent_id)
     if updated is None:  # removed concurrently
         raise OmnigentError(f"Agent not found: {agent_id!r}", code=ErrorCode.NOT_FOUND)
-    return updated
+    return warm_cache(updated)
 
 
 def create_builtin_agents_router(
@@ -515,8 +588,12 @@ def create_builtin_agents_router(
             limit=min(limit, _USER_AGENTS_PAGE_LIMIT),
             after=after,
         )
+        # ``list_user_agents`` returns only the caller's own agents.
         data = await asyncio.to_thread(
-            lambda: [_to_agent_object(a, agent_cache) for a in page.data]
+            lambda: [
+                _to_agent_object(a, agent_cache, reveal_endpoints=_owns_user_agent(a, user_id))
+                for a in page.data
+            ]
         )
         return AgentList(
             data=data, first_id=page.first_id, last_id=page.last_id, has_more=page.has_more
@@ -544,7 +621,12 @@ def create_builtin_agents_router(
             )
         ):
             raise OmnigentError(f"Agent not found: {agent_id!r}", code=ErrorCode.NOT_FOUND)
-        summary = await asyncio.to_thread(_to_agent_object, agent, agent_cache)
+        summary = await asyncio.to_thread(
+            _to_agent_object,
+            agent,
+            agent_cache,
+            reveal_endpoints=_owns_user_agent(agent, user_id),
+        )
         return AgentDetailObject(**summary.model_dump(), user_owned=agent.kind == "user")
 
     # Multipart is CORS-safelisted, so a cross-site form post needs the Origin check.
@@ -589,8 +671,16 @@ def create_builtin_agents_router(
             name=spec.name,
             bundle_bytes=bundle_bytes,
         )
-        # Loads (extracts) the just-written bundle; keep it off the event loop.
-        return await asyncio.to_thread(_to_agent_object, agent, agent_cache)
+        # Build the immediate response from the spec validated above. An
+        # eventually consistent artifact store can lag a successful put, so a
+        # read-back here could return a null harness and description.
+        return await asyncio.to_thread(
+            _to_agent_object,
+            agent,
+            agent_cache,
+            validated_spec=spec,
+            reveal_endpoints=_owns_user_agent(agent, user_id),
+        )
 
     @router.delete("/agents/{agent_id}")
     async def remove_agent(

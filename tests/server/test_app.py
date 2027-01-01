@@ -10,10 +10,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -26,6 +28,7 @@ from omnigent.native.native_coding_agents import (
     ANTIGRAVITY_NATIVE_AGENT_NAME,
     QWEN_NATIVE_AGENT_NAME,
 )
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as server_app
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME
@@ -34,6 +37,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests._helpers.statements import recorded_statements
+from tests.budgets import budget
 from tests.server.test_session_read_checkout_budget import meter_engine
 
 
@@ -72,13 +76,6 @@ async def test_version_returns_source_of_truth_version(
     assert body["version"] == VERSION, (
         f"Expected version {VERSION!r} from omnigent.version.VERSION, got {body['version']!r}."
     )
-
-
-def test_server_version_reads_version_constant() -> None:
-    """The server version is the shared ``omnigent.version.VERSION`` constant."""
-    from omnigent.version import VERSION
-
-    assert server_app._server_version() == VERSION
 
 
 @pytest.mark.asyncio
@@ -378,6 +375,42 @@ async def test_health_batch_reports_strict_runner_and_host_liveness(
 
 
 @pytest.mark.asyncio
+async def test_health_polls_share_connectivity_reads_until_the_ttl(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import health_liveness_cache
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(
+        health_liveness_cache, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+    wired = _build_liveness_app(db_uri, tmp_path)
+    conversation = wired.conversation_store.create_conversation(runner_id="runner_live")
+    transport = httpx.ASGITransport(app=wired.app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        with recorded_statements(db_uri) as statements:
+            first = await client.get("/health", params={"session_ids": conversation.id})
+            _register_live_runner(wired.app, "runner_live")
+            clock.now += 1.9
+            second = await client.get("/health", params={"session_ids": conversation.id})
+        connectivity_reads = [
+            sql for sql in statements if "omnigent_conversation_metadata.runner_last_seen" in sql
+        ]
+        assert len(connectivity_reads) == 1
+        assert first.status_code == second.status_code == 200
+        assert first.json()["sessions"][conversation.id]["runner_online"] is False
+        assert second.json()["sessions"][conversation.id]["runner_online"] is True
+        clock.now += 0.1
+        with recorded_statements(db_uri) as statements:
+            third = await client.get("/health", params={"session_ids": conversation.id})
+        assert third.status_code == 200
+        assert (
+            sum("omnigent_conversation_metadata.runner_last_seen" in sql for sql in statements)
+            == 1
+        )
+
+
+@pytest.mark.asyncio
 async def test_health_single_session_reports_both_liveness_fields(
     db_uri: str,
     tmp_path: Path,
@@ -521,13 +554,14 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Static and callable gates keep both info fields synchronized."""
-    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_install")
+    monkeypatch.setenv("OMNIGENT_FEATURES", "harness_install,sidebar_owner_filter_all_default")
     env_app = _build_branding_app(db_uri, tmp_path, "install-env")
     static_off_app = _build_branding_app(
         db_uri,
         tmp_path,
         "install-off",
         harness_install=False,
+        sidebar_owner_filter_all_default=False,
     )
     monkeypatch.setenv("OMNIGENT_FEATURES", "")
     static_on_app = _build_branding_app(
@@ -537,11 +571,13 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
         harness_install=True,
     )
     values = iter([False, True])
+    default_all = False
     callable_app = _build_branding_app(
         db_uri,
         tmp_path,
         "install-callable",
         harness_install=lambda: next(values),
+        sidebar_owner_filter_all_default=lambda: default_all,
     )
 
     async def info(app: FastAPI) -> dict[str, Any]:
@@ -551,15 +587,18 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
             return (await client.get("/v1/info")).json()
 
     env_info = await info(env_app)
+    assert env_info["features"]["sidebar_owner_filter_all_default"] is True
     assert env_info["features"]["harness_install"] is True
     assert env_info["harness_install_enabled"] is True
 
     off_info = await info(static_off_app)
+    assert off_info["features"]["sidebar_owner_filter_all_default"] is False
     assert off_info["features"]["harness_install"] is False
     assert off_info["harness_install_enabled"] is False
     assert off_info["installable_harnesses"] == []
 
     on_info = await info(static_on_app)
+    assert on_info["features"]["sidebar_owner_filter_all_default"] is False
     assert on_info["features"]["harness_install"] is True
     assert on_info["harness_install_enabled"] is True
 
@@ -567,7 +606,10 @@ async def test_info_harness_install_gate_overrides_feature_snapshot(
         transport=httpx.ASGITransport(app=callable_app), base_url="http://test"
     ) as client:
         first = (await client.get("/v1/info")).json()
+        default_all = True
         second = (await client.get("/v1/info")).json()
+    assert first["features"]["sidebar_owner_filter_all_default"] is False
+    assert second["features"]["sidebar_owner_filter_all_default"] is True
     assert first["features"]["harness_install"] is first["harness_install_enabled"] is False
     assert second["features"]["harness_install"] is second["harness_install_enabled"] is True
     assert second["installable_harnesses"]
@@ -1117,8 +1159,10 @@ def test_generic_credentials_route_does_not_shadow_detected(
     )
 
     def endpoint_for(path: str) -> str | None:
+        # Flatten fastapi 0.162's included-router markers so registration order
+        # across routers still decides which endpoint a literal path resolves to.
         scope = {"type": "http", "method": "GET", "path": path}
-        for route in app.router.routes:
+        for route in iter_effective_routes(app.router.routes):
             match, _ = route.matches(scope)
             if match == Match.FULL:
                 return getattr(getattr(route, "endpoint", None), "__name__", None)
@@ -1582,6 +1626,88 @@ def test_ensure_extra_builtin_agents_skips_bad_path_and_seeds_good(
     assert seeded is not None, "valid extra built-in must seed even after a bad entry"
     assert seeded.session_id is None, "extra built-ins must be session-scope NULL"
     assert seed_stores.agent_store.get_by_name("does-not-exist") is None
+
+
+@pytest.mark.posix_only
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", [False, True], ids=["normal", "cancelled"])
+async def test_startup_keeps_loop_responsive_during_login_shell_lookup(
+    runtime_init: None,
+    seed_stores: _SeedStores,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: bool,
+) -> None:
+    """A slow login lookup lets the loop run and cancellation still finishes ordered writes."""
+    import pwd
+    import shutil
+
+    from omnigent.spec.types import AgentSpec
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+    from omnigent.stores.proactive_agent_settings_store import ProactiveAgentSettingsStore
+
+    settings = ProactiveAgentSettingsStore(db_uri)
+    settings.set_prompt_override("Use the workspace prompt.", actor=None)
+    app = server_app.create_app(
+        agent_store=seed_stores.agent_store,
+        artifact_store=seed_stores.artifact_store,
+        agent_cache=seed_stores.agent_cache,
+        file_store=SqlAlchemyFileStore(db_uri),
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        proactive_agent_settings_store=settings,
+    )
+    zsh = tmp_path / "zsh"
+    zsh.touch(mode=0o755)
+    harness_root = tmp_path / "harness"
+    monkeypatch.setenv("OMNIGENT_HARNESS_TMP_PARENT", str(harness_root))
+    monkeypatch.delenv("SHELL", raising=False)
+    loop = asyncio.get_running_loop()
+    lookup_started = asyncio.Event()
+    release_lookup = threading.Event()
+
+    def slow_lookup(uid: int) -> pwd.struct_passwd:
+        loop.call_soon_threadsafe(lookup_started.set)
+        assert release_lookup.wait(timeout=budget(5)), "account lookup blocked the event loop"
+        return pwd.struct_passwd(("user", "", uid, 0, "", str(tmp_path), str(zsh)))
+
+    # Watch the real teardown on both normal exit and cancellation during startup.
+    rmtree = shutil.rmtree
+    cleanup_threads: list[int] = []
+
+    def record_cleanup(path: Any, *args: Any, **kwargs: Any) -> None:
+        if isinstance(path, Path) and path.parent == harness_root:
+            cleanup_threads.append(threading.get_ident())
+        rmtree(path, *args, **kwargs)
+
+    async def start() -> None:
+        async with app.router.lifespan_context(app):
+            assert not cancel
+
+    monkeypatch.setattr(pwd, "getpwuid", slow_lookup)
+    monkeypatch.setattr(shutil, "rmtree", record_cleanup)
+    async with asyncio.TaskGroup() as tasks:
+        startup = tasks.create_task(start())
+        try:
+            await asyncio.wait_for(lookup_started.wait(), timeout=budget(10))
+            if cancel:
+                startup.cancel()
+        finally:
+            release_lookup.set()
+
+    def seeded_spec(name: str) -> AgentSpec:
+        agent = seed_stores.agent_store.get_by_name(name)
+        assert agent is not None
+        return seed_stores.agent_cache.load_spec(
+            agent.id, agent.bundle_location, expand_env=agent.operator_authored
+        )
+
+    assert startup.cancelled() is cancel
+    terminals = seeded_spec(QWEN_NATIVE_AGENT_NAME).terminals
+    assert terminals and next(iter(terminals)) == "zsh"
+    assert seeded_spec(PROACTIVE_AGENT_NAME).instructions == "Use the workspace prompt."
+    assert cleanup_threads and threading.get_ident() not in cleanup_threads
+    assert not list(harness_root.glob("ap-*"))
 
 
 def test_ensure_default_native_agents_seeds_qwen_card(seed_stores: _SeedStores) -> None:
@@ -2702,7 +2828,7 @@ async def test_offline_runner_is_logged_as_state_while_real_faults_stay_errors(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
-    ``RUNNER_UNAVAILABLE`` logs a stateful WARN; other 5xx keep ERROR.
+    Runner/host/sandbox state 503s log a stateful WARN; other 5xx keep ERROR.
 
     Both arms are asserted together because the point is the contrast:
     downgrading every 5xx would hide genuine faults just as effectively
@@ -2726,27 +2852,30 @@ async def test_offline_runner_is_logged_as_state_while_real_faults_stay_errors(
         }
     )
 
+    state_codes = (
+        ErrorCode.RUNNER_UNAVAILABLE,
+        ErrorCode.HOST_OFFLINE,
+        ErrorCode.SANDBOX_STARTING,
+    )
     with caplog.at_level(logging.WARNING, logger="omnigent.server.app"):
-        offline = await handler(
-            request,
-            OmnigentError(
-                "runner 'runner_token_x' is offline",
-                code=ErrorCode.RUNNER_UNAVAILABLE,
-            ),
-        )
+        states = [
+            await handler(request, OmnigentError("runner 'runner_token_x' is offline", code=code))
+            for code in state_codes
+        ]
         fault = await handler(request, OmnigentError("boom", code=ErrorCode.INTERNAL_ERROR))
 
     # The wire contract is untouched: only the log level moves.
-    assert offline.status_code == 503
+    assert [r.status_code for r in states] == [503] * len(state_codes)
     assert fault.status_code == 500
 
     records = [r for r in caplog.records if r.name == "omnigent.server.app"]
-    assert len(records) == 2, f"expected one record per error, got {records}"
-    unavailable, internal = records
-    assert unavailable.levelno == logging.WARNING
-    # Raised deliberately from a known site, so a stack adds no information.
-    assert unavailable.exc_info is None
-    assert "Internal error" not in unavailable.getMessage()
+    assert len(records) == len(state_codes) + 1, f"expected one record per error, got {records}"
+    *unavailable, internal = records
+    for record in unavailable:
+        assert record.levelno == logging.WARNING
+        # Raised deliberately from a known site, so a stack adds no information.
+        assert record.exc_info is None
+        assert "Internal error" not in record.getMessage()
     assert internal.levelno == logging.ERROR
     assert internal.exc_info is not None
 
@@ -2766,19 +2895,20 @@ def _terminal_request() -> Request:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("retry_after_s", "header"),
+    ("retry_after_s", "header", "parent_answer"),
     [
-        pytest.param(1.2, "2", id="short-hint-rounded-up"),
-        pytest.param(0.2, "1", id="sub-second-hint"),
-        pytest.param(None, "60", id="no-hint"),
-        pytest.param(900.0, "60", id="long-hint-capped"),
+        pytest.param(1.2, "2", False, id="short-hint-rounded-up"),
+        pytest.param(0.2, "1", False, id="sub-second-hint"),
+        pytest.param(None, "60", False, id="no-hint"),
+        pytest.param(900.0, "60", False, id="long-hint-capped"),
+        pytest.param(None, "2", True, id="parent-answer-in-flight"),
     ],
 )
 async def test_rate_limited_error_says_when_to_retry(
-    app: FastAPI, retry_after_s: float | None, header: str
+    app: FastAPI, retry_after_s: float | None, header: str, parent_answer: bool
 ) -> None:
     """
-    A ``RATE_LIMITED`` 429 carries the limit's own hint as ``Retry-After``; others don't.
+    Rate limits and in-flight parent answers say when to retry; missing resources don't.
 
     :param app: The real application, for its registered handlers.
     :param retry_after_s: The limit's hint on the error.
@@ -2790,19 +2920,24 @@ async def test_rate_limited_error_says_when_to_retry(
     from omnigent.errors import ErrorCode, OmnigentError, RateLimitedError
 
     handler = app.exception_handlers[OmnigentError]
+    error = (
+        OmnigentError("The parent is answering.", code=ErrorCode.PARENT_ANSWER_IN_FLIGHT)
+        if parent_answer
+        else RateLimitedError("Rate limited by the server.", retry_after_s=retry_after_s)
+    )
     limited = await handler(
         _terminal_request(),
-        RateLimitedError("Rate limited by the server.", retry_after_s=retry_after_s),
+        error,
     )
     missing = await handler(
         _terminal_request(), OmnigentError("No such terminal.", code=ErrorCode.NOT_FOUND)
     )
 
-    assert limited.status_code == 429
+    assert limited.status_code == (409 if parent_answer else 429)
     assert limited.headers["retry-after"] == header
     assert json.loads(limited.body)["error"] == {
-        "code": "rate_limited",
-        "message": "Rate limited by the server.",
+        "code": error.code,
+        "message": error.message,
     }
     assert missing.status_code == 404
     assert "retry-after" not in missing.headers
@@ -3030,6 +3165,7 @@ def _attach_live_connection(
     app: FastAPI, monkeypatch: pytest.MonkeyPatch, runner_id: str
 ) -> object:
     """Make the tunnel registry report a live connection and stub relay helpers."""
+    import time
     import types
 
     import omnigent.server.routes.sessions as sessions_routes
@@ -3037,7 +3173,8 @@ def _attach_live_connection(
     async def _noop_async(*_a: object, **_k: object) -> None:
         return None
 
-    connection = types.SimpleNamespace(generation=1)
+    # Mirrors the RunnerSession fields _on_runner_connect reads.
+    connection = types.SimpleNamespace(generation=1, connected_at=time.time())
     monkeypatch.setattr(app.state.tunnel_registry, "get", lambda _rid: connection)
     monkeypatch.setattr(sessions_routes, "_ensure_runner_relay", lambda *a, **k: None)
     monkeypatch.setattr(sessions_routes, "prefetch_session_routing_catalogs", lambda *a, **k: None)

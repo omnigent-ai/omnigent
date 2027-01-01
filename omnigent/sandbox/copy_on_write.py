@@ -22,6 +22,11 @@ if TYPE_CHECKING:
 SHARED_ENVIRONMENT_VAR = "OMNIGENT_COPY_ON_WRITE_ENVIRONMENT"
 
 
+def _isolated_entry_argv(*options: str) -> list[str]:
+    """Return the wrapper entry point with isolated Python options."""
+    return [sys.executable, *options, "-I", str(Path(__file__).resolve())]
+
+
 def has_copy_on_write(spec: OSEnvSpec | None) -> bool:
     return bool(
         spec and spec.sandbox and any(p.copy_on_write for p in spec.sandbox.write_path_specs)
@@ -126,11 +131,7 @@ class CopyOnWriteEnvironment:
                     "--tmpfs",
                     probe_dir,
                     "--",
-                    sys.executable,
-                    "-u",
-                    "-P",
-                    "-m",
-                    "omnigent.sandbox.copy_on_write",
+                    *_isolated_entry_argv("-u"),
                     "--keeper",
                     probe_dir,
                 ]
@@ -199,14 +200,7 @@ def wrap_shared_namespace(argv: list[str], policy: SandboxPolicy) -> list[str]:
     namespace = policy.copy_on_write_namespace
     if namespace is None:
         raise RuntimeError("copy_on_write requires an owned, prepared OS environment")
-    return [
-        sys.executable,
-        "-P",
-        "-m",
-        "omnigent.sandbox.copy_on_write",
-        json.dumps(namespace),
-        *argv,
-    ]
+    return [*_isolated_entry_argv(), json.dumps(namespace), *argv]
 
 
 def _run_keeper(probe_dir: str) -> None:

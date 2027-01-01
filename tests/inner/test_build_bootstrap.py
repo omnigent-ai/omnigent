@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
+import http.client
 import json
 import os
 import shutil
@@ -16,22 +18,28 @@ import threading
 import time
 import tomllib
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from omnigent.inner.credential_proxy import CredentialRewriteRule
 from omnigent.inner.sandbox import SandboxPolicy
-from omnigent.sandbox import build_launch
+from omnigent.sandbox import build_bootstrap, build_launch
 from omnigent.sandbox.build_bootstrap import (
     _configuration,
     _connect_when_listening,
     builder_mapping,
     mapping_count,
     publish_endpoint,
+    require_loopback_only,
     require_network,
     rootless_launch,
     send_descriptor,
+    start_egress_relay,
 )
+from omnigent.sandbox.build_egress import BuildEgressGrant, start_build_egress
 from omnigent.sandbox.build_launch import (
     PreparedBuilder,
     builder_directories,
@@ -45,6 +53,7 @@ from omnigent.sandbox.build_launch import (
 )
 from omnigent.sandbox.build_policy import daemon_configuration
 from omnigent.sandbox.build_tool_download import FilteredReleaseSource
+from tests._helpers.egress_ca import prepare_isolated_egress_ca
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Bootstrap targets Linux")
 
@@ -66,7 +75,7 @@ time.sleep(600)
         "shared-library",
         "mapping-failure",
         "filtered-view",
-        "builtin-frontend",
+        "agent-relay",
         "private-instance",
         "stuck-helper",
         "unremovable-state",
@@ -138,6 +147,7 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
             tmp_path / "tools",
             Path(sys.executable),
             Path("/usr/bin/bwrap"),
+            tmp_path / "builder-egress",
         )
         assert "--unshare-net" in view and "--unshare-pid" in view
         help_text = subprocess.run(
@@ -157,13 +167,40 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         }
         with pytest.raises(ValueError):
             proxy_environment({"LD_PRELOAD": "/workspace/evil.so"})
-    elif case == "builtin-frontend":
-        assert daemon["frontend"] == {
-            "dockerfile.v0": {"enabled": True},
-            "gateway.v0": {"enabled": False},
-        }
-        assert daemon["insecure-entitlements"] == []
-        assert daemon["worker"]["containerd"]["enabled"] is False
+    elif case == "agent-relay":
+        # A Claude role's own relay socket carries model credentials; the build reaches
+        # only its endpoint, even from an agent whose profile shares the host network.
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        agent_socket = scratch / ".egress.sock"
+        policy = SandboxPolicy(
+            "linux_bwrap",
+            True,
+            None,
+            [scratch],
+            [],
+            True,
+            bind_host_proc=True,
+            egress_relay_port=40000,
+            egress_socket_path=str(agent_socket),
+        )
+        endpoint = tmp_path / "builder-egress"
+        view = builder_view(
+            policy,
+            tmp_path,
+            tmp_path / "builder",
+            tmp_path / "tools",
+            Path(sys.executable),
+            Path("/usr/bin/bwrap"),
+            endpoint,
+        )
+        options = view[: view.index("--")]
+        mounts = [options[index : index + 3] for index in range(len(options))]
+        assert mounts.index(["--bind-try", str(scratch), str(scratch)]) < mounts.index(
+            ["--bind-try", "/dev/null", str(agent_socket)]
+        )
+        assert ["--ro-bind", str(endpoint), str(endpoint)] in mounts
+        assert "--unshare-net" in options
     elif case == "private-instance":
         # A real external helper failure must refuse admission and remove both roots.
         root, state = tmp_path / "builder", tmp_path / "rootless"
@@ -186,7 +223,7 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
             launch.start()
         assert not root.exists() and not state.exists()
         assert parent.fileno() == child.fileno() == -1
-        assert launch._process is not None and launch._process.stderr.closed
+        assert launch._process is not None and launch._process.stderr is None
         with pytest.raises(RuntimeError, match="repeated or shared"):
             launch.start()
     elif case == "stuck-helper":
@@ -203,7 +240,7 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         with pytest.raises(RuntimeError, match="startup failed"):
             launch.start()
         assert not root.exists() and not state.exists()
-        assert launch._process is not None and launch._process.stderr.closed
+        assert launch._process is not None and launch._process.stderr is None
         # SIGTERM is ignored, so a reaped return code of -SIGKILL proves the kill path ran.
         assert launch._process.returncode == -signal.SIGKILL
     elif case == "unremovable-state":
@@ -244,6 +281,12 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
         for actual, agent, runner in [([1, 2], [3, 4], [5, 6]), ([1, 2], [1, 2], [1, 2])]:
             with pytest.raises(ValueError, match="isolated agent network"):
                 require_network(actual, agent, runner)
+        # Any interface besides loopback would bypass the relay, so the listing is refused.
+        header = "".join(Path("/proc/self/net/dev").read_text().splitlines(keepends=True)[:2])
+        counters = " 0" * 16
+        require_loopback_only(f"{header}    lo:{counters}\n")
+        with pytest.raises(ValueError, match="besides loopback"):
+            require_loopback_only(f"{header}    lo:{counters}\n  eth0:{counters}\n")
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         launch = PreparedBuilder(tmp_path / "builder", tmp_path / "rootless", (), parent, child)
@@ -254,6 +297,159 @@ def test_bootstrap_security(case: str, tmp_path: Path, monkeypatch: pytest.Monke
                 launch._ready()
         finally:
             launch.close()
+
+
+def test_builder_relay_carries_the_agent_filter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Build clients hold a tokenless URL; the relay adds the endpoint's authentication."""
+    with pytest.raises(ValueError, match="egress_rules"):
+        BuildEgressGrant(())
+    prepare_isolated_egress_ca(tmp_path / "ca", monkeypatch)
+    seen: list[tuple[str, str | None]] = []
+
+    class Upstream(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    upstream = f"http://127.0.0.1:{server.server_address[1]}"
+    grant = BuildEgressGrant(
+        (f"GET 127.0.0.1:{server.server_address[1]}/allowed/**",),
+        allow_private_destinations=True,
+        credential_rewrites=(
+            CredentialRewriteRule(host="127.0.0.1", scheme="bearer", real_secret="example-secret"),
+        ),
+    )
+    endpoint = tmp_path / "endpoint"
+    endpoint.mkdir(mode=0o700)
+    handle = start_build_egress(grant, endpoint)
+    assert handle.auth_token
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        relay_port = probe.getsockname()[1]
+    listener = start_egress_relay(relay_port, str(handle.socket_path), handle.auth_token)
+
+    def status(path: str, headers: dict[str, str] | None = None) -> int:
+        connection = http.client.HTTPConnection("127.0.0.1", relay_port, timeout=10)
+        try:
+            connection.request(
+                "GET", upstream + path, headers={"Connection": "close", **(headers or {})}
+            )
+            return connection.getresponse().status
+        finally:
+            connection.close()
+
+    try:
+        assert status("/allowed/layer") == 200
+        # The relay drops a client's own proxy credential, so the endpoint sees only its token.
+        forged = "Basic " + base64.b64encode(b"omnigent:wrong-token").decode()
+        assert status("/allowed/layer", {"Proxy-Authorization": forged}) == 200
+        assert status("/blocked") == 403
+        with socket.socket(socket.AF_UNIX) as direct:
+            direct.settimeout(10)
+            direct.connect(str(handle.socket_path))
+            direct.sendall(f"GET {upstream}/allowed/layer HTTP/1.1\r\n\r\n".encode())
+            assert direct.recv(64).startswith(b"HTTP/1.1 407")
+    finally:
+        listener.close()
+        handle.stop()
+        server.shutdown()
+        server.server_close()
+    # The agent's rewrite reached the allowed requests; the blocked one never left the proxy.
+    assert seen == [("/allowed/layer", "Bearer example-secret")] * 2
+
+
+@pytest.mark.parametrize("case", ["upstream-resets", "upstream-finishes"])
+def test_relay_ends_both_directions_when_upstream_ends(case: str, tmp_path: Path) -> None:
+    """Once the upstream is done, the relay must not keep waiting on an open build client."""
+    endpoint = tmp_path / "endpoint.sock"
+    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    upstream.bind(str(endpoint))
+    upstream.listen(1)
+    reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+
+    def end_upstream() -> None:
+        connection, _ = upstream.accept()
+        with connection:
+            if case == "upstream-resets":
+                connection.recv(1)  # Closing with unread bytes resets the relay's side.
+                return
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += connection.recv(4096)
+            connection.sendall(reply)
+
+    threading.Thread(target=end_upstream, daemon=True).start()
+    client, relay_side = socket.socketpair()
+    relay = threading.Thread(
+        target=build_bootstrap._relay_connection,
+        args=(relay_side, str(endpoint), b"Basic example"),
+        daemon=True,
+    )
+    try:
+        relay.start()
+        # The client keeps its write side open, so only the upstream's end can finish the relay.
+        request = b"POST http://registry.example.com/blobs HTTP/1.1\r\n"
+        if case == "upstream-resets":
+            request += b"Content-Length: 1000000\r\n\r\n" + b"x" * 100
+        else:
+            request += b"Content-Length: 0\r\n\r\n"
+        client.sendall(request)
+        client.settimeout(10)
+        received = b""
+        while chunk := client.recv(4096):
+            received += chunk
+        assert received == (reply if case == "upstream-finishes" else b"")
+        relay.join(10)
+        assert not relay.is_alive()
+    finally:
+        client.close()
+        upstream.close()
+
+
+def test_relay_bounds_active_connections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A full relay waits for a free slot before it serves another build connection."""
+    monkeypatch.setattr(build_bootstrap, "_RELAY_CONNECTION_LIMIT", 1)
+    endpoint = tmp_path / "endpoint.sock"
+    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    upstream.bind(str(endpoint))
+    upstream.listen(1)
+    served = threading.Event()
+
+    def answer() -> None:
+        connection, _ = upstream.accept()
+        with connection:
+            served.set()
+            connection.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+
+    threading.Thread(target=answer, daemon=True).start()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    listener = start_egress_relay(port, str(endpoint), "example-token")
+    first = socket.create_connection(("127.0.0.1", port), timeout=10)
+    second = socket.create_connection(("127.0.0.1", port), timeout=10)
+    try:
+        # The first connection holds the only slot while its request head is incomplete.
+        first.sendall(b"GET http://registry.example.com/ HTTP/1.1\r\n")
+        second.sendall(b"GET http://registry.example.com/ HTTP/1.1\r\n\r\n")
+        assert not served.wait(0.5)
+        first.close()
+        assert served.wait(10)
+        assert second.recv(64).startswith(b"HTTP/1.1 403")
+    finally:
+        first.close()
+        second.close()
+        listener.close()
+        upstream.close()
 
 
 @pytest.fixture
@@ -331,7 +527,7 @@ def test_preparation_refuses_runtime_inputs(
             FilteredReleaseSource(tmp_path / "no-proxy", tmp_path / "no-ca"),
             policy,
             tmp_path,
-            egress_environment={},
+            egress=BuildEgressGrant(("GET registry.example.com/**",)),
             snapshotter="native",
         )
     assert not (tmp_path / "cache").exists()
@@ -348,8 +544,45 @@ def _pidfd_open(pid: int) -> int:
 
 
 # The socket path exists after bind() but refuses connections until listen(); startup must wait.
-@pytest.mark.parametrize("case", ["listens-late", "daemon-exits"])
-def test_supervisor_connects_once_daemon_listens(case: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize("case", ["listens-late", "daemon-exits", "deadline"])
+def test_supervisor_connects_once_daemon_listens(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if case == "deadline":
+        clock = iter([0, 29, 29.75, 30])
+        timeouts: list[float] = []
+        closed: list[bool] = []
+
+        class RefusingSocket:
+            def settimeout(self, timeout: float) -> None:
+                timeouts.append(timeout)
+
+            def connect(self, path: str) -> None:
+                raise ConnectionRefusedError
+
+            def close(self) -> None:
+                closed.append(True)
+
+        monkeypatch.setattr(
+            build_bootstrap, "time", SimpleNamespace(monotonic=lambda: next(clock))
+        )
+        monkeypatch.setattr(
+            build_bootstrap,
+            "socket",
+            SimpleNamespace(
+                AF_UNIX=socket.AF_UNIX,
+                SOCK_STREAM=socket.SOCK_STREAM,
+                socket=lambda *args: RefusingSocket(),
+            ),
+        )
+        monkeypatch.setattr(
+            build_bootstrap, "select", SimpleNamespace(select=lambda *args: ([], [], []))
+        )
+        with pytest.raises(TimeoutError, match="did not start listening"):
+            _connect_when_listening(tmp_path / "missing.sock", -1)
+        assert timeouts == [1, 0.25]
+        assert closed == [True, True]
+        return
     endpoint = tmp_path / "buildkitd.sock"
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     listener.bind(str(endpoint))
@@ -409,3 +642,86 @@ def test_bootstrap_input_files(case: str, tmp_path: Path) -> None:
     else:
         with pytest.raises((ValueError, OSError)):
             _configuration(path, os.getuid())
+
+
+@pytest.mark.parametrize("case", ["socket-allocation", "removal-failure", "template-modes"])
+def test_preparation_cleans_partial_resources(
+    case: str,
+    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = tmp_path_factory.mktemp("builder")
+    monkeypatch.setattr(build_launch, "interpreter_locations", set)
+    monkeypatch.setattr(build_launch, "_interpreter_files", set)
+    monkeypatch.setattr(build_launch, "trusted_path", lambda path, grants: path)
+    monkeypatch.setattr(build_launch, "mapping_helper", lambda *args: None)
+    monkeypatch.setattr(build_launch, "prepare_tool_cache", lambda *args, **kwargs: cache)
+    original = OSError("preparation fault")
+    sockets: list[socket.socket] = []
+    prepared: list[PreparedBuilder] = []
+    modes: dict[str, int] = {}
+    socketpair = socket.socketpair
+
+    def allocate(*args: int) -> tuple[socket.socket, ...]:
+        if case == "socket-allocation":
+            raise original
+        pair = socketpair(*args)
+        sockets.extend(pair)
+        return pair
+
+    def fail_preparation(root: Path) -> None:
+        raise original
+
+    def fail_after_templates(*args, **kwargs) -> None:
+        launch = PreparedBuilder(*args, **kwargs)
+        prepared.append(launch)
+        modes.update(
+            (entry.name, entry.stat().st_mode & 0o777)
+            for entry in (launch.root / "templates").iterdir()
+        )
+        assert launch.egress is not None and launch.egress._thread.is_alive()
+        raise original
+
+    remove = shutil.rmtree
+    attempts: list[Path] = []
+
+    def remove_state(path: Path) -> None:
+        attempts.append(path)
+        if case == "removal-failure" and not path.name.endswith("-rootless"):
+            raise PermissionError("removal fault")
+        remove(path)
+
+    monkeypatch.setattr(build_launch.socket, "socketpair", allocate)
+    if case == "template-modes":
+        prepare_isolated_egress_ca(tmp_path / "ca", monkeypatch)
+        monkeypatch.setattr(build_launch, "PINNED_RELEASES", (SimpleNamespace(files=()),))
+        monkeypatch.setattr(build_launch, "PreparedBuilder", fail_after_templates)
+    else:
+        monkeypatch.setattr(build_launch, "builder_directories", fail_preparation)
+    monkeypatch.setattr(build_launch.shutil, "rmtree", remove_state)
+    policy = SandboxPolicy("linux_bwrap", True, None, [], [], False)
+    with pytest.raises(OSError, match="preparation fault") as failure:
+        prepare_builder(
+            cache,
+            FilteredReleaseSource(tmp_path / "proxy", tmp_path / "ca", "release-token"),
+            policy,
+            tmp_path,
+            egress=BuildEgressGrant(("GET registry.example.com/**",)),
+            snapshotter="native",
+        )
+    assert failure.value is original
+    assert all(control.fileno() == -1 for control in sockets)
+    if case == "socket-allocation":
+        assert not list(cache.iterdir())
+    elif case == "template-modes":
+        assert len(attempts) == 3 and all(not path.exists() for path in attempts)
+        endpoint = prepared[0].egress
+        assert endpoint is not None and not endpoint._thread.is_alive()
+        assert not endpoint.socket_path.parent.exists()
+        assert modes["ca.pem"] == 0o444
+        assert modes["daemon.toml"] == modes["bootstrap.json"] == modes["policy.json"] == 0o400
+        assert modes["bootstrap.py"] == modes["guard.py"] == 0o500
+    else:
+        assert len(attempts) == 2 and not attempts[1].exists()
+        assert any("removal fault" in note for note in original.__notes__)

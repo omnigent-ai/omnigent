@@ -20,15 +20,28 @@ SINGLE_FLIGHT_ENV = "OMNIGENT_POLL_SINGLE_FLIGHT"
 HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
     re.compile(pattern)
     for pattern in (
+        r"^/health$",
+        r"^/v1/hosts$",
+        r"^/v1/hosts/[^/]+$",
+        r"^/v1/hosts/[^/]+/harnesses/[^/]+/model-options$",
+        r"^/v1/hosts/[^/]+/(mcp-servers|plugins)$",
+        r"^/v1/sandbox-providers/[^/]+/harnesses/[^/]+/model-options$",
         r"^/v1/projects/[^/]+$",
         r"^/v1/projects/[^/]+/identities$",
         r"^/v1/projects/[^/]+/tickets$",
         r"^/v1/projects/[^/]+/tickets/(summary|stages|lanes|counts)$",
+        r"^/v1/scheduled-tasks/[^/]+/(runs|run-steps|run-pull-requests|run-stats)$",
+        r"^/v1/workflows/[^/]+/runs$",
+        r"^/v1/workflows/[^/]+/runs/[^/]+/descendant_runs$",
         r"^/v1/sessions$",
         r"^/v1/sessions/[^/]+$",
+        r"^/v1/sessions/[^/]+/live-mcp-servers$",
+        r"^/v1/sessions/[^/]+/(child_sessions|descendants|agent_costs)$",
         r"^/v1/sessions/[^/]+/labels$",
         r"^/v1/sessions/[^/]+/resources/environments/[^/]+/changes$",
-        r"^/v1/sessions/[^/]+/resources/github/changes$",
+        r"^/v1/sessions/[^/]+/resources/github$",
+        r"^/v1/sessions/[^/]+/resources/github/(changes|commits|review-threads)$",
+        r"^/v1/sessions/[^/]+/resources/github/review-threads/[^/]+/comments$",
     )
 )
 _MAX_SHARED_BODY_BYTES = 8 * 1024 * 1024
@@ -90,6 +103,10 @@ class _Result:
     shareable: bool
     streaming: bool
     route: Any = None
+    # fastapi 0.162's prefix-applied view of `route` (scope["fastapi"]
+    # ["effective_route_context"]); route-template readers need it, because
+    # the original route object's path lacks the include prefix.
+    route_context: Any = None
 
 
 @dataclass
@@ -162,6 +179,12 @@ class PollSingleFlightMiddleware:
             elif result.shareable:
                 if result.route is not None:
                     scope["route"] = result.route
+                if result.route_context is not None:
+                    # Let shared viewers resolve the same full route template
+                    # as the leading viewer (see _Result.route_context).
+                    fastapi_scope = scope.setdefault("fastapi", {})
+                    if isinstance(fastapi_scope, dict):
+                        fastapi_scope["effective_route_context"] = result.route_context
                 for message in result.messages:
                     await send(_copy_message(message))
             else:
@@ -215,7 +238,16 @@ class PollSingleFlightMiddleware:
 
         try:
             await self.app(scope, _empty_request, hold)
-            return _Result(held, not streaming and _shareable(held), streaming, scope.get("route"))
+            fastapi_scope = scope.get("fastapi")
+            return _Result(
+                held,
+                not streaming and _shareable(held),
+                streaming,
+                scope.get("route"),
+                route_context=fastapi_scope.get("effective_route_context")
+                if isinstance(fastapi_scope, dict)
+                else None,
+            )
         finally:
             if self._flights.get(key) is flight:
                 del self._flights[key]

@@ -12,6 +12,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from types import TracebackType
 from typing import Any, cast
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -313,6 +314,133 @@ class _ScriptedRunnerClient:
         """
         del method, path, timeout
         return _ScriptedStreamResponse(self._release, self._events)
+
+
+@pytest.mark.parametrize(
+    "wire",
+    [
+        "",
+        "\n",
+        "\n\n\n\n\n",
+        "data: first\n\ndata: second\n\nunfinished\n",
+        ": keepalive\n\nno data\n\ndata: {invalid}\n\n",
+        'data: {"text": "\\n\\n and \u03bb"}\n\n',
+        "data: first\r\n\r\ndata: second\n\n",
+    ],
+)
+def test_runner_relay_framing_preserves_chunk_boundaries(wire: str) -> None:
+    from omnigent.server.routes._sessions.orchestration import _runner_sse_frames
+
+    expected = wire.split("\n\n")
+    chunkings = [[wire[:split], "", wire[split:]] for split in range(len(wire) + 1)]
+    chunkings.append(list(wire))
+    for chunks in chunkings:
+        fragments: list[str] = []
+        frames = [frame for chunk in chunks for frame in _runner_sse_frames(chunk, fragments)]
+        assert frames == expected[:-1]
+        assert "".join(fragments) == expected[-1]
+
+
+@pytest.mark.parametrize("chunk_size", [128, 4096])
+@pytest.mark.asyncio
+async def test_runner_relay_framing_search_is_linear(
+    monkeypatch: pytest.MonkeyPatch, chunk_size: int
+) -> None:
+    """A fragmented large frame must not rescan its growing prefix on every chunk."""
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    searched_characters = 0
+
+    class SearchCountingText(str):
+        def __add__(self, other: str) -> SearchCountingText:
+            return SearchCountingText(super().__add__(other))
+
+        def __radd__(self, other: str) -> SearchCountingText:
+            return SearchCountingText(other + str(self))
+
+        def find(self, sub: str, start: int = 0) -> int:
+            nonlocal searched_characters
+            position = super().find(sub, start)
+            searched_characters += (
+                len(self) - start if position < 0 else position + len(sub) - start
+            )
+            return position
+
+        def __contains__(self, sub: str) -> bool:
+            return self.find(sub) >= 0
+
+        def partition(self, sep: str) -> tuple[str, str, str]:
+            self.find(sep)
+            before, separator, after = super().partition(sep)
+            return (
+                SearchCountingText(before),
+                SearchCountingText(separator),
+                SearchCountingText(after),
+            )
+
+    wire = (
+        "data: "
+        + json.dumps({"type": "session.heartbeat", "padding": "x" * (256 * 1024)})
+        + "\n\n"
+        + "data: [DONE]\n\n"
+    )
+
+    async def fragmented_text(self: _ScriptedStreamResponse) -> AsyncIterator[str]:
+        for offset in range(0, len(wire), chunk_size):
+            yield SearchCountingText(wire[offset : offset + chunk_size])
+
+    monkeypatch.setattr(_ScriptedStreamResponse, "aiter_text", fragmented_text)
+    ready = asyncio.Event()
+    await _relay_runner_stream_once(
+        "framing-search",
+        cast(httpx.AsyncClient, _ScriptedRunnerClient(asyncio.Event(), [])),
+        conversation_store=None,  # type: ignore[arg-type]
+        ready=ready,
+    )
+    assert ready.is_set()
+    print(f"chunk_size={chunk_size} input_chars={len(wire)} searched_chars={searched_characters}")
+    assert searched_characters <= 2 * len(wire)
+
+
+@pytest.mark.asyncio
+async def test_relay_forwards_deltas_without_status_or_item_work(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A burst of transient deltas needs neither status reads nor item conversion."""
+    from omnigent.runtime import session_stream
+    from omnigent.server.routes._sessions import orchestration
+
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    # Count the work directly so the budget doesn't depend on machine speed.
+    status_reads = Mock(wraps=orchestration._session_status_cache.get)
+    identity_reads = Mock(wraps=orchestration.input_attributes)
+    conversions = Mock(wraps=orchestration._extract_persistent_item_from_sse)
+    monkeypatch.setattr(orchestration._session_status_cache, "get", status_reads)
+    monkeypatch.setattr(orchestration, "input_attributes", identity_reads)
+    monkeypatch.setattr(orchestration, "_extract_persistent_item_from_sse", conversions)
+    expected = [
+        {"type": "response.reasoning_text.delta", "delta": "start"},
+        {"type": "response.reasoning_summary_text.delta", "delta": "summary"},
+        {"type": "response.function_call_output.delta", "call_id": "tool", "delta": "result"},
+        {"type": "response.output_text.delta", "delta": "answer"},
+        {"type": "response.output_text.delta", "message_id": "msg", "index": 0, "delta": "end"},
+    ]
+    release = asyncio.Event()
+    release.set()
+    # A replayed native chunk must still pass through the stream's deduplication.
+    runner = _ScriptedRunnerClient(release, [*expected, expected[-1]])
+    async with contextlib.aclosing(session_stream.subscribe(session_id, ready_event={})) as live:
+        await anext(live)
+        await orchestration._relay_runner_stream_once(
+            session_id, cast(httpx.AsyncClient, runner), store
+        )
+        session_stream.close(session_id)
+        assert [event async for event in live] == expected
+    assert not store.list_items(session_id).data
+    status_reads.assert_not_called()
+    identity_reads.assert_not_called()
+    conversions.assert_not_called()
 
 
 @pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])

@@ -54,7 +54,6 @@ pytestmark = pytest.mark.skipif(
     reason=f"pi-native smart-routing e2e requires a runnable 'pi' CLI; {_reason}.",
 )
 
-_REPO_ROOT = Path(__file__).resolve().parents[2]
 # Two OpenAI-family models served over the same chat wire (no cross-family
 # misroute): the session's spawn default, and the model the judge routes to.
 _DEFAULT_MODEL = "gpt-fake-5-1"
@@ -153,10 +152,13 @@ def _env(pi_home: Path) -> dict[str, str]:
 def _launch_pi(env: dict[str, str], server_url: str) -> tuple[Any, str, str]:
     omnigent_bin = Path(sys.executable).parent / "omnigent"
     assert omnigent_bin.exists(), f"omnigent CLI not found at {omnigent_bin}"
+    # An empty workspace: project resources such as .agents/skills make Pi ask for trust.
+    workspace = Path(env["HOME"]) / "workspace"
+    workspace.mkdir(exist_ok=True)
     child = pexpect.spawn(
         str(omnigent_bin),
         ["pi", "--server", server_url],
-        cwd=str(_REPO_ROOT),
+        cwd=str(workspace),
         env=env,
         encoding="utf-8",
         codec_errors="replace",

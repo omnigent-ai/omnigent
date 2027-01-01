@@ -1,3 +1,4 @@
+import { FactoryTicketLinksProvider } from "@/components/blocks/FactoryTicketLink";
 import {
   memo,
   startTransition,
@@ -5,11 +6,13 @@ import {
   useEffect,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
 } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { elementScroll, measureElement, useVirtualizer } from "@tanstack/react-virtual";
+import { DisplayedTranscriptContext } from "@/components/chat/displayedTranscript";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import {
   Conversation,
@@ -40,6 +43,12 @@ import { TurnRail, type Turn } from "@/pages/TurnRail";
 import { FloatingBannerStack, StreamBudgetBanner } from "@/components/StreamBudgetBanner";
 import { useSessionTasks } from "@/hooks/useSessionTasks";
 import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
+import {
+  FactoryCardPinsProvider,
+  PinnedFactoryCards,
+  useFactoryCardPins,
+} from "@/components/blocks/FactoryCardPins";
+import { showsUncommittedBelowReply } from "@/lib/factoryCardPins";
 import { useSearchParams } from "@/lib/routing";
 import { MESSAGE_QUERY_PARAM } from "@/lib/messageDeepLink";
 import { onFindOpened } from "@/lib/nativeBridge";
@@ -49,6 +58,7 @@ import { useUserMessageNav } from "@/hooks/useUserMessageNav";
 import { useQuickPickPaletteEnabled } from "@/shell/screenCommands/useQuickPickPaletteCommands";
 import { ChatTasksPreview, hasTaskPreview } from "@/shell/ChatTasksPreview";
 import { setChatPaneTasksShown, useChatPaneTasksHost } from "@/shell/chatPaneToolbarHost";
+import { useTranscriptBanners } from "@/shell/extensionSlots";
 import {
   RunnerStartingIndicator,
   McpStartupIndicator,
@@ -66,6 +76,8 @@ import {
   LatestTurnSpacer,
   ScrollToBottomOnSend,
   WorkingIndicatorRow,
+  isEmptyAssistantBubble,
+  replyHandoff,
   bubbleKey,
   collectPendingElicitations,
   computeIsWorking,
@@ -100,10 +112,13 @@ export interface TranscriptProps {
   /** Display-only "Working…" gate (edge-driven, from the parent). */
   showsWorking: boolean;
   agentsError: unknown;
+  canGreetOwner?: boolean;
   /** True while a managed-sandbox launch is in flight (cold-launch spinner). */
   sandboxLaunching: boolean;
   /** Pub/sub ref for the LatestTurnSpacer's synchronous re-measure handle. */
   spacerMeasureRef: React.RefObject<(() => void) | null>;
+  /** Hides approval verdict actions on pending elicitations (read-only sessions). */
+  readOnly?: boolean;
 }
 
 function isHiddenSubagentWakeBubble(bubble: Bubble): boolean {
@@ -209,6 +224,7 @@ export function visibleTranscriptBubbles(bubbles: Bubble[], hideSessionMessages 
   for (let index = 0; index < bubbles.length; index += 1) {
     const bubble = bubbles[index]!;
     if (
+      isEmptyAssistantBubble(bubble) ||
       isHiddenSubagentWakeBubble(bubble) ||
       (hideSessionMessages && isSessionMessageBubble(bubble))
     ) {
@@ -253,8 +269,10 @@ function TranscriptImpl({
   isMobileViewport,
   showsWorking,
   agentsError,
+  canGreetOwner,
   sandboxLaunching,
   spacerMeasureRef,
+  readOnly = false,
 }: TranscriptProps) {
   const blocks = useChatStore((s) => s.blocks);
   const loadedItemIds = useChatStore((s) => s.loadedItemIds);
@@ -355,6 +373,9 @@ function TranscriptImpl({
   ]);
 
   const pendingElicitations = useMemo(() => collectPendingElicitations(bubbles), [bubbles]);
+  // A message still sending, failed or queued shows below the newest reply, so nothing pins under it.
+  const showsUncommitted = useMemo(() => showsUncommittedBelowReply(bubbles), [bubbles]);
+  const factoryPins = useFactoryCardPins(blocks, showsUncommitted ? null : conversationId);
   const hideSessionMessages = usePeerSessionMessageDisplay() === "hide";
   const streamBubbles = useMemo(
     () =>
@@ -494,6 +515,22 @@ function TranscriptImpl({
   const showWorkingIndicator =
     !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
   const hasPinnedBanner = display.hasTasks;
+  // A downstream build's banners (see shell/extensionSlots.tsx). The default adds none.
+  const extensionBanners = useTranscriptBanners({ conversationId });
+  const empty = display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive;
+  const emptyState =
+    empty && !sandboxLaunching && !sandboxFailed ? (
+      <ConversationEmptyState>
+        <div className="space-y-1.5">
+          <h3 className="text-2xl font-medium tracking-[-0.02em]">What should we work on?</h3>
+          <p className="text-muted-foreground text-ui">
+            {agentsError
+              ? `Failed to load agents: ${agentsError instanceof Error ? agentsError.message : String(agentsError)}`
+              : "Send a message to get started."}
+          </p>
+        </div>
+      </ConversationEmptyState>
+    ) : null;
   return (
     <TaskMarkersProvider value={taskMarkers}>
       {/* Task preview pinned above the thread, or in the chat card's own toolbar row when it
@@ -542,43 +579,41 @@ function TranscriptImpl({
               scrollElement={scroller?.el ?? null}
               rowCount={display.streamBubbles.length}
             />
-            {!hasMoreHistory && !loadingConversation && conversationId && (
-              <FactorySessionIdentity sessionId={conversationId} />
+            {!hasMoreHistory && !loadingConversation && conversationId ? (
+              <FactorySessionIdentity sessionId={conversationId} canGreetOwner={canGreetOwner}>
+                {emptyState}
+              </FactorySessionIdentity>
+            ) : (
+              emptyState
             )}
-            {display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive ? (
+            {empty ? (
               sandboxLaunching || sandboxFailed ? (
                 <RunnerStartingIndicator variant="hero" />
-              ) : (
-                <ConversationEmptyState>
-                  <div className="space-y-1.5">
-                    <h3 className="text-2xl font-medium tracking-[-0.02em]">
-                      What should we work on?
-                    </h3>
-                    <p className="text-muted-foreground text-ui">
-                      {agentsError
-                        ? `Failed to load agents: ${agentsError instanceof Error ? agentsError.message : String(agentsError)}`
-                        : "Send a message to get started."}
-                    </p>
-                  </div>
-                </ConversationEmptyState>
-              )
+              ) : null
             ) : (
-              <>
+              <DisplayedTranscriptContext.Provider value={display.conversationId ?? null}>
                 {/* Older pages prepend here while their request is in flight. */}
                 {display.loadingMoreHistory && <HistoryLoadingIndicator />}
-                <VirtualBubbleList
-                  bubbles={display.streamBubbles}
-                  scrollEl={scroller?.el ?? null}
-                  lastAssistantIndex={lastAssistantIndex}
-                  showsWorking={display.showsWorking}
-                  sessionIdle={sessionStatus === "idle"}
-                  conversationId={display.conversationId}
-                  hasTasks={display.hasTasks}
-                  loadingMoreHistory={display.loadingMoreHistory}
-                  disableVirtualization={disableVirtualization}
-                  messageId={messageId}
-                  onGeometryChange={onGeometryChange}
-                />
+                <FactoryTicketLinksProvider sessionId={display.conversationId}>
+                  <FactoryCardPinsProvider pins={factoryPins}>
+                    <VirtualBubbleList
+                      bubbles={display.streamBubbles}
+                      scrollEl={scroller?.el ?? null}
+                      lastAssistantIndex={lastAssistantIndex}
+                      showsWorking={display.showsWorking}
+                      sessionIdle={sessionStatus === "idle"}
+                      conversationId={display.conversationId}
+                      hasTasks={display.hasTasks}
+                      loadingMoreHistory={display.loadingMoreHistory}
+                      disableVirtualization={disableVirtualization}
+                      recoveryDisabled={readOnly}
+                      messageId={messageId}
+                      onGeometryChange={onGeometryChange}
+                    />
+                    {/* The newest reply's waiting mandate proposal and team, pinned at its end. */}
+                    <PinnedFactoryCards pins={factoryPins} />
+                  </FactoryCardPinsProvider>
+                </FactoryTicketLinksProvider>
                 {/* Pending elicitation cards, floated to the bottom of the chat
                 so an outstanding question stays in view. Newest renders last,
                 nearest the composer. Above the Working… indicator. */}
@@ -591,7 +626,10 @@ function TranscriptImpl({
                     data-message-id={item.elicitationId}
                   >
                     <MessageContent className="w-full">
-                      <ElicitationCard item={item} />
+                      {/* Pending cards render ONLY here (stripPendingElicitations
+                          lifts them out of the inline stream), so gating this one
+                          callsite covers every actionable approval. */}
+                      <ElicitationCard item={item} readOnly={readOnly} />
                     </MessageContent>
                   </Message>
                 ))}
@@ -599,13 +637,14 @@ function TranscriptImpl({
                 <WorkingIndicatorRow
                   key={display.conversationId ?? "landing"}
                   show={showWorkingIndicator}
+                  handoff={replyHandoff(display.streamBubbles)}
                 />
                 {/* Managed-sandbox launch status; only when Working is absent. */}
                 {!showWorkingIndicator && <RunnerStartingIndicator variant="row" />}
                 {/* MCP-server startup band (codex-native); clears once the
                 round settles (failures stay in host logs, not the chat). */}
                 <McpStartupIndicator />
-              </>
+              </DisplayedTranscriptContext.Provider>
             )}
             {/* Frames the initially loaded turn at the top of the viewport. */}
             <LatestTurnSpacer
@@ -649,6 +688,7 @@ function TranscriptImpl({
         <FloatingBannerStack>
           <StreamBudgetBanner />
           <SandboxActionBanner />
+          {extensionBanners.floating}
         </FloatingBannerStack>
         {/* Left-edge minimap: one tick per turn. Desktop-only. */}
         {!isMobileViewport && (
@@ -872,7 +912,7 @@ function rememberTranscriptView(convId: string, snap: TranscriptViewSnapshot): v
 /** Physical "is this scroll element at (or within a hair of) its bottom". */
 const BOTTOM_EPSILON_PX = 8;
 /** Space between virtualized rows, shared by the virtualizer's offsets and the list's layout. */
-const ROW_GAP_PX = 16;
+const ROW_GAP_PX = 24;
 const RESTORE_CANCEL_EVENTS = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
 function bubbleIndexForItem(bubbles: readonly Bubble[], itemId: string): number {
   const index = bubbles.findIndex(
@@ -929,6 +969,7 @@ export function VirtualBubbleList({
   hasTasks,
   loadingMoreHistory,
   disableVirtualization,
+  recoveryDisabled = false,
   messageId,
   onGeometryChange,
 }: {
@@ -941,6 +982,8 @@ export function VirtualBubbleList({
   hasTasks: boolean;
   loadingMoreHistory: boolean;
   disableVirtualization: boolean;
+  /** Hide retry/recovery controls when the surrounding session is read-only. */
+  recoveryDisabled?: boolean;
   messageId?: string | null;
   /** Publishes virtualizer-derived geometry up to the rail/spacer. */
   onGeometryChange: (geometry: TranscriptGeometry) => void;
@@ -1266,7 +1309,9 @@ export function VirtualBubbleList({
     estimateSize: () => 280,
     getItemKey,
     gap: ROW_GAP_PX,
-    overscan: 6,
+    // Each row mounted beyond the viewport is a full markdown render on every session open,
+    // and assistant rows often outgrow the viewport, so two rows each side cover a scroll.
+    overscan: 2,
     scrollMargin,
     scrollToFn: (offset, options, instance) => {
       if (scrollEl && options.adjustments !== undefined && instance.scrollElement === scrollEl) {
@@ -1448,6 +1493,9 @@ export function VirtualBubbleList({
         void c.scrollToBottom("instant");
       };
       pinBottom();
+      // A measurement render before the scroll event can otherwise unmount the latest reply.
+      if (virtualizerRef.current.scrollElement === scrollEl && !prependCommitRef.current)
+        virtualizerRef.current.scrollOffset = scrollEl.scrollTop;
       // Runs after sibling layout effects (notably LatestTurnSpacer) but before
       // the browser's next paint.
       queueMicrotask(() => {
@@ -1486,6 +1534,19 @@ export function VirtualBubbleList({
   const totalSize = virtualizer.getTotalSize();
   const virtualItems = virtualizer.getVirtualItems();
   const range = virtualizer.range;
+
+  // The handoff offset comes from estimated heights. When the rows measure shorter than the
+  // viewport the browser keeps scrollTop where it was and fires no scroll event, so the range
+  // would stay at that estimated bottom and leave rows at the top of the viewport unmounted.
+  const [, rerange] = useReducer((revision: number) => revision + 1, 0);
+  useLayoutEffect(() => {
+    if (!scrollEl || disableVirtualization) return;
+    const offset = virtualizer.scrollOffset;
+    if (offset === null || offset <= scrollEl.scrollTop) return;
+    if (scrollEl.scrollHeight - scrollEl.clientHeight > 1) return;
+    virtualizer.scrollOffset = scrollEl.scrollTop;
+    rerange();
+  }, [conversationId, totalSize, scrollEl, disableVirtualization, virtualizer]);
 
   // The user turn owning the viewport midpoint, from the virtualizer's model —
   // NOT the windowed DOM. `getVirtualItemForOffset` maps a scroll offset to a
@@ -1611,6 +1672,7 @@ export function VirtualBubbleList({
               actionsPersistent={
                 index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
               }
+              recoveryDisabled={recoveryDisabled}
             />
           </div>
         ))}
@@ -1650,6 +1712,7 @@ export function VirtualBubbleList({
               actionsPersistent={
                 item.index === lastMessageIndex && bubble.kind === "assistant" && actionsPersist
               }
+              recoveryDisabled={recoveryDisabled}
             />
           </div>
         );

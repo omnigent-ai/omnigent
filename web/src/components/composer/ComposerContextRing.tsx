@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
 
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useFlyoutBoundary } from "@/hooks/useFlyoutBoundary";
+import { composeRefs } from "@/lib/composeRefs";
 import { formatTokenCount } from "@/lib/formatCost";
 import { cn } from "@/lib/utils";
 
@@ -77,13 +78,8 @@ export function ComposerContextRing({
     if (!next || !quietFocus.current) setSummaryOpen(next);
   }, []);
   const [setBoundaryTrigger, summaryBoundary] = useFlyoutBoundary<HTMLButtonElement>();
-  const setTrigger = useCallback(
-    (element: HTMLButtonElement | null) => {
-      ringElement.current = element;
-      setBoundaryTrigger(element);
-      if (typeof triggerRef === "function") triggerRef(element);
-      else if (triggerRef) (triggerRef as { current: HTMLButtonElement | null }).current = element;
-    },
+  const setTrigger = useMemo(
+    () => composeRefs(ringElement, setBoundaryTrigger, triggerRef),
     [setBoundaryTrigger, triggerRef],
   );
 

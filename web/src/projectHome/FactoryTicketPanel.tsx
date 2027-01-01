@@ -13,6 +13,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
   type RefObject,
+  type ReactNode,
 } from "react";
 import { createPortal, flushSync } from "react-dom";
 import {
@@ -40,6 +41,7 @@ import {
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { canReturnFocusTo } from "@/lib/focusReturn";
 import {
   isComposerAltNewlineKey,
@@ -59,12 +61,14 @@ import {
   updateTicket,
   writeErrorMessage,
   type FactoryStage,
+  type FactoryWorkRules,
   type Ticket,
   type TicketEdit,
   type ProjectIdentity,
 } from "@/lib/factoryApi";
 import { isSupersededWrite } from "@/lib/supersededWrite";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
+import { isLastingRefusal } from "@/lib/queryRetry";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { useSearchParams } from "@/lib/routing";
@@ -72,13 +76,23 @@ import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
 import { RoleMentionTextarea } from "./FactoryRoleMentions";
 import { StageIcon } from "./FactoryStageAppearance";
+import { isTicketPriority, TicketPriorityPicker } from "./FactoryTicketPriority";
 import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
-import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
+import {
+  FactoryTicketAttachments,
+  factoryTicketAttachmentsOptions,
+} from "./FactoryTicketAttachments";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import { FactoryTicketWaitCard } from "./FactoryTicketWaitCard";
 import { askCommentText } from "./factoryTicketEvents";
-import { useLoadedTicketEvents } from "./useFactoryTicketActivity";
+import {
+  factoryTicketActivityOptions,
+  getTrustedTicketActivityEvents,
+  useLoadedTicketEvents,
+} from "./useFactoryTicketActivity";
+import type { ActivityData } from "./ticketActivityPages";
 import { FactoryTicketSignOffs } from "./FactoryTicketSignOffs";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import {
@@ -86,7 +100,7 @@ import {
   TicketLabelChips,
   TicketLabelEditor,
 } from "./FactoryTicketLabelControls";
-import { ASSIGNEE_LABEL, personLabel, personName } from "./factoryTicketLabels";
+import { ASSIGNEE_LABEL, labelWithKindName, personLabel, personName } from "./factoryTicketLabels";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
 import { ProjectLinkCreate } from "./ProjectLinks";
 import {
@@ -96,6 +110,7 @@ import {
 } from "./FactoryTicketInlineEditor";
 import {
   FactoryTicketPullRequests,
+  factoryTicketPullRequestsOptions,
   refreshTicketPullRequests,
   useLoadedTicketPullRequests,
 } from "./FactoryTicketPullRequests";
@@ -146,6 +161,7 @@ export function FactoryTicketPanel(props: ComponentProps<typeof FactoryTicketPan
 function FactoryTicketPanelBody({
   projectId,
   ticketId,
+  kinds,
   stages,
   stageSettingsFingerprint,
   canEdit,
@@ -153,11 +169,13 @@ function FactoryTicketPanelBody({
   activityPaused = false,
   returnFocusSessionId = null,
   onFocusReturned,
+  onAvailabilityChange,
   permissionLevel,
   ...layout
 }: {
   projectId: string;
   ticketId: string;
+  kinds?: FactoryWorkRules["kinds"];
   stages: FactoryStage[];
   stageSettingsFingerprint?: string;
   canEdit: boolean;
@@ -167,6 +185,7 @@ function FactoryTicketPanelBody({
   /** The role chat just closed, whose card takes focus back. */
   returnFocusSessionId?: string | null;
   onFocusReturned?: () => void;
+  onAvailabilityChange?: (available: boolean) => void;
   permissionLevel?: number;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
@@ -233,6 +252,9 @@ function FactoryTicketPanelBody({
   const labelWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
     updateTicket(projectId, ticketId, changes),
   );
+  const priorityWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
+    updateTicket(projectId, ticketId, changes),
+  );
   const assigneeWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
     updateTicket(projectId, ticketId, changes),
   );
@@ -274,6 +296,8 @@ function FactoryTicketPanelBody({
   const { setEditing, setTitle, setDescription, changeStage, writePending } = editor;
   const removalRevision = useRef(0);
   const ticketKey = `${projectId}:${ticketId}`;
+  const [opening, setOpening] = useState(() => ({ key: ticketKey, at: Date.now() }));
+  if (opening.key !== ticketKey) setOpening({ key: ticketKey, at: Date.now() });
   const [removedKey, setRemovedKey] = useState<string | null>(null);
   const unavailable = removedKey === ticketKey;
   useEffect(() => {
@@ -299,6 +323,33 @@ function FactoryTicketPanelBody({
     ...factoryTicketQuery(client, projectId, ticketId),
     enabled: !unavailable,
   });
+  useEffect(() => {
+    if (!ticketId || !ticketQuery.isPending || unavailable) return;
+    // Sections that join a prefetch inherit its retry, so the options carry it: only
+    // transient errors retry, and a denied ticket costs one attempt per read.
+    void client.prefetchInfiniteQuery(factoryTicketAttachmentsOptions(projectId, ticketId));
+    void client.prefetchInfiniteQuery(factoryTicketPullRequestsOptions(projectId, ticketId));
+  }, [client, projectId, ticketId, ticketQuery.isPending, unavailable]);
+  const info = useServerInfo();
+  const activityTarget = parseEventPosition(search.get("event"));
+  const loadsOlder = info !== "loading" && info.factory_ticket_events_newest_first === true;
+  const incremental = info !== "loading" && info.ticket_activity_push === true;
+  const activityReady = info !== "loading" && !activityPaused && activityTarget === null;
+  useEffect(() => {
+    if (!ticketId || !ticketQuery.isPending || unavailable || !activityReady) return;
+    void client.prefetchInfiniteQuery(
+      factoryTicketActivityOptions(client, projectId, ticketId, loadsOlder, incremental),
+    );
+  }, [
+    client,
+    projectId,
+    ticketId,
+    ticketQuery.isPending,
+    unavailable,
+    activityReady,
+    loadsOlder,
+    incremental,
+  ]);
   const updateDescriptionMedia = (update: (current: string) => string) =>
     ticketQuery.data && editor.change(ticketQuery.data, "description", update);
   const descriptionMedia = useFactoryTicketMedia(
@@ -307,13 +358,25 @@ function FactoryTicketPanelBody({
     "description",
     updateDescriptionMedia,
   );
-  const accessLost =
-    ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
+  const accessLost = isLastingRefusal(ticketQuery.error);
   useEffect(() => {
     if (accessLost) setEditing(false);
   }, [accessLost, setEditing]);
+  useEffect(() => {
+    if (accessLost || unavailable) onAvailabilityChange?.(false);
+    else if (ticketQuery.isSuccess) onAvailabilityChange?.(true);
+  }, [accessLost, unavailable, ticketQuery.isSuccess, onAvailabilityChange]);
   const commentBox = useRef<HTMLTextAreaElement>(null);
   const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
+  const ask = ticket?.ask;
+  const loadedAskText =
+    typeof ask?.position === "number" ? askCommentText(loadedEvents, ask.position) : null;
+  const askKey = JSON.stringify([ticketKey, ask?.position, ask?.raised_at, ask?.question]);
+  // Retain only the readable ticket's current ask text when historical window pages expire.
+  const [retainedAsk, setRetainedAsk] = useState({ key: askKey, text: loadedAskText });
+  if (retainedAsk.key !== askKey || (loadedAskText !== null && loadedAskText !== retainedAsk.text))
+    setRetainedAsk({ key: askKey, text: loadedAskText });
+  const fullAskText = loadedAskText ?? (retainedAsk.key === askKey ? retainedAsk.text : null);
   if (!ticket) {
     return (
       <FactoryTicketLayout title="Ticket" {...layout}>
@@ -355,11 +418,14 @@ function FactoryTicketPanelBody({
   }
   const barPrefix = factoryTicketNumberWithFallback(ticket.number, stage?.name ?? ticket.stage_id);
   // The Assignee picker already shows who has the ticket, so the labels row leaves it out.
-  const rowLabels = ticket.labels.filter((label) => label.key !== ASSIGNEE_LABEL);
+  const rowLabels = ticket.labels
+    .filter((label) => label.key !== ASSIGNEE_LABEL)
+    .map((label) => labelWithKindName(label, kinds));
   const attachments = (
     <FactoryTicketAttachments
       projectId={projectId}
       ticketId={ticketId}
+      openedAt={opening.at}
       canEdit={canEdit}
       level={permissionLevel}
     />
@@ -431,6 +497,23 @@ function FactoryTicketPanelBody({
               )}
             </dd>
           </div>
+          {isTicketPriority(ticket.priority) && (
+            <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+              <dt className="sr-only group-data-[columns=2]/ticket:not-sr-only group-data-[columns=2]/ticket:text-muted-foreground">
+                Priority
+              </dt>
+              <dd className="min-w-0">
+                <TicketPriorityPicker
+                  key={ticketKey}
+                  ticketId={ticketId}
+                  priority={ticket.priority}
+                  canEdit={canEdit}
+                  active={!activityPaused}
+                  write={priorityWrite}
+                />
+              </dd>
+            </div>
+          )}
           {typeof ticket.completed_at === "number" && (
             <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
               <dt className="text-muted-foreground">Finished</dt>
@@ -512,6 +595,7 @@ function FactoryTicketPanelBody({
           ticketId={ticketId}
           labels={ticket.labels}
           ask={ticket.ask}
+          viewerId={viewerId}
           returnFocusSessionId={returnFocusSessionId}
           onFocusReturned={onFocusReturned}
         />
@@ -520,6 +604,7 @@ function FactoryTicketPanelBody({
         <FactoryTicketPullRequests
           projectId={projectId}
           ticketId={ticketId}
+          openedAt={opening.at}
           attachment={
             canEdit
               ? {
@@ -546,6 +631,39 @@ function FactoryTicketPanelBody({
       </div>
     </>
   );
+  const renderAsk = (pendingSignOffs?: ReactNode, hasSignableApproval = false) =>
+    ticket.ask ? (
+      <FactoryTicketDecision
+        projectId={projectId}
+        ask={ticket.ask}
+        hasSignableApproval={hasSignableApproval}
+        linkedPullRequests={linkedPullRequests}
+        viewerId={viewerId}
+        identities={identities.data}
+        canAnswer={canEdit}
+        answer={answer}
+        onReply={() => {
+          commentBox.current?.focus({ preventScroll: true });
+        }}
+        askText={fullAskText}
+        onShowAsk={(position) => {
+          // The timeline seeks to, scrolls to and highlights the linked entry, and
+          // scrolls again on each request, even when that entry was already linked.
+          if (search.get("event") !== String(position))
+            setSearch((current) => {
+              const next = new URLSearchParams(current);
+              next.set("event", String(position));
+              return next;
+            });
+          setScrollRequest((current) => ({
+            position,
+            count: (current?.count ?? 0) + 1,
+          }));
+        }}
+      >
+        {pendingSignOffs}
+      </FactoryTicketDecision>
+    ) : null;
   return (
     <FactoryTicketLayout
       title={ticket.title}
@@ -581,39 +699,8 @@ function FactoryTicketPanelBody({
             onStart={(field) => editor.start(ticket, field)}
             onCancel={() => editor.cancel("title")}
           />
-          <div className="w-full empty:hidden">
-            {ticket.ask && (
-              <FactoryTicketDecision
-                ask={ticket.ask}
-                linkedPullRequests={linkedPullRequests}
-                viewerId={viewerId}
-                identities={identities.data}
-                canAnswer={canEdit}
-                answer={answer}
-                onReply={() => {
-                  commentBox.current?.focus({ preventScroll: true });
-                }}
-                askText={
-                  typeof ticket.ask.position === "number"
-                    ? askCommentText(loadedEvents, ticket.ask.position)
-                    : null
-                }
-                onShowAsk={(position) => {
-                  // The timeline seeks to, scrolls to and highlights the linked entry, and
-                  // scrolls again on each request, even when that entry was already linked.
-                  if (search.get("event") !== String(position))
-                    setSearch((current) => {
-                      const next = new URLSearchParams(current);
-                      next.set("event", String(position));
-                      return next;
-                    });
-                  setScrollRequest((current) => ({
-                    position,
-                    count: (current?.count ?? 0) + 1,
-                  }));
-                }}
-              />
-            )}
+          <div className="flex w-full flex-col gap-2 empty:hidden">
+            {ticket.ask?.reason === "question" && renderAsk()}
             <FactoryTicketSignOffs
               key={`${projectId}:${ticketId}:${viewerId}`}
               projectId={projectId}
@@ -622,6 +709,7 @@ function FactoryTicketPanelBody({
               active={!activityPaused}
               updating={ticketQuery.isFetching}
               approve={signOff}
+              renderAsk={ticket.ask && ticket.ask.reason !== "question" ? renderAsk : undefined}
             />
           </div>
         </div>
@@ -696,6 +784,7 @@ function FactoryTicketPanelBody({
               }
             }}
           />
+          <FactoryTicketWaitCard projectId={projectId} labels={ticket.labels} />
           {isEndStage(stages, stage) && (
             <FactoryTicketFinalResult
               projectId={projectId}
@@ -713,6 +802,7 @@ function FactoryTicketPanelBody({
           <TicketActivity
             projectId={projectId}
             ticketId={ticketId}
+            openedAt={opening.at}
             lastPosition={ticket.last_position}
             paused={activityPaused}
             viewerId={viewerId}
@@ -1055,6 +1145,7 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
 function TicketActivity({
   projectId,
   ticketId,
+  openedAt,
   lastPosition,
   paused,
   viewerId,
@@ -1063,6 +1154,7 @@ function TicketActivity({
 }: {
   projectId: string;
   ticketId: string;
+  openedAt: number;
   lastPosition: number;
   paused: boolean;
   viewerId: string | null;
@@ -1074,6 +1166,7 @@ function TicketActivity({
     <FactoryTicketActivity
       projectId={projectId}
       ticketId={ticketId}
+      openedAt={openedAt}
       lastPosition={lastPosition}
       firstUnreadPosition={firstUnreadPosition}
       viewerId={viewerId}
@@ -1104,17 +1197,36 @@ function TicketComment({
   // made twice.
   const mutationKey = [...factoryKeys.ticket(projectId, ticketId), "comment"];
   const posting = useIsMutating({ mutationKey }) > 0;
-  const comment = useTicketWrite(
-    projectId,
-    ticketId,
-    ({ sent }: { sent: string; sender: FactoryDraftSender }) =>
+  const comment = useMutation({
+    mutationKey,
+    mutationFn: ({ sent }: { sent: string; sender: FactoryDraftSender }) =>
       commentOnTicket(projectId, ticketId, sent.trim()),
-    {
-      mutationKey,
-      onDone: ({ sent, sender }) =>
-        clearSentFactoryDrafts(projectId, ticketId, { comment: sent }, sender),
+    onSuccess: async ({ ticket }, { sent, sender }) => {
+      const queryKey = factoryKeys.ticket(projectId, ticketId);
+      // The response has the detail GET's fields; an older in-flight read must not replace it.
+      await queryClient.cancelQueries({ queryKey, exact: true });
+      const applied = queryClient.setQueryData<Ticket>(queryKey, (current) =>
+        !current || current.last_position > ticket.last_position ? current : ticket,
+      );
+      // Activity may still be ahead even after a catch-up read exhausted its retries.
+      const activityAhead =
+        applied !== undefined &&
+        queryClient
+          .getQueriesData<ActivityData>({ queryKey: [...queryKey, "events"] })
+          .some(([, data]) =>
+            getTrustedTicketActivityEvents(data).some(
+              (event) => event.position > applied.last_position,
+            ),
+          );
+      if (applied === undefined || activityAhead)
+        void queryClient.invalidateQueries({ queryKey, exact: true });
+      // A comment can also settle labels, so read all new events to preserve contiguous history.
+      void queryClient.invalidateQueries({ queryKey: [...queryKey, "events"] });
+      // Board pages add viewer-specific status and filter membership absent from the response.
+      void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) });
+      clearSentFactoryDrafts(projectId, ticketId, { comment: sent }, sender);
     },
-  );
+  });
   function post(event: FormEvent) {
     event.preventDefault();
     // Keyboard submits can arrive while the button is disabled.

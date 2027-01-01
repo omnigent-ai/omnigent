@@ -142,6 +142,8 @@ is saved.
   `scheduled` run keyed `retry:<attempt>:<original key>`. Its `scheduled_at` is
   the failure time, or one second after the failed run's own if the startup
   failed within that second, so a retry always sorts after the run it retries.
+  A run [skipped for an offline host](#offline-hosts) passes `retryable=True` to
+  `lease.finish("skipped")` by the same rules, so its retry is recorded the same way.
 - **Deferred starts.** With the `automation_deferred_starts` release feature, a
   startup whose runner launched but never connected while its host still
   reported it alive, as under a rate limit, fails with `rate_limited`. It never
@@ -274,6 +276,10 @@ saved.
   works the other way round: the claim supersedes the waiting retry, so it
   can't start. The scheduler passes `running_since` only in this case, so a
   store asked to claim for any other task never sees the argument.
+- **Awaiting an answer.** Under `allow`, a due occurrence of a task that continues
+  a session is skipped as `session_awaiting_answer` while that session waits on
+  an approval or a question (`session_awaits_answer`, `build_session_awaits_answer`).
+  A turn in progress doesn't count, and the last occurrence always starts.
 - **Queuing.** With `queue`, `queue_overlapping_occurrence` makes the same write
   but records the occurrence as a pending `scheduled` run under its own
   `schedule:<time>` key, or as `skipped` (`queue_full`) if the task already has
@@ -422,17 +428,18 @@ It records `succeeded` once the prompt is delivered, without waiting for the tur
 Trigger automations are the exception. A trigger automation is such a task whose
 prompt starts with the opening sentence of a Jira, Slack, GitHub, Linear, PagerDuty or
 Google Calendar trigger template, the same check the web form uses. The database scheduler
-checks a trigger again two minutes after each poll (`TRIGGER_POLL_SECONDS`)
+checks a trigger again after the live [trigger poll delay](#trigger-poll-delay)
+(two minutes by default, `TRIGGER_POLL_SECONDS`)
 instead of on its saved schedule, though never past the schedule's next
 occurrence: a schedule that ends (`COUNT` or `UNTIL`) still ends the trigger,
 and its last occurrence is sent even while the session is busy. It also
 configures the store so that a trigger
-that is created or resumed, or edited into a trigger, is first checked two
-minutes later; after an upgrade, an existing trigger switches over at its next
+that is created or resumed, or edited into a trigger, uses the same live delay;
+after an upgrade, an existing trigger switches over at its next
 saved poll. Before claiming a poll, the scheduler asks the check built by
 `build_busy_until` when the session can be polled. A session that shows as
 running (a turn in progress, or waiting on an approval or question) is checked
-again two minutes later. An idle one is polled once it has been quiet for two
+again after that delay. An idle one is polled once it has been quiet for two
 minutes after its last change (`updated_at`), since an agent can pause between
 steps. Either way, a poll goes out once the latest run went out (`fired_at`) ten
 minutes ago, so a stale status cannot stall the trigger. A skip only moves
@@ -468,11 +475,74 @@ the selected repository changed.
 Known failures record `failed` with the same `error_code` as legacy fires, such as
 `host_offline` or `launch_failed`. A managed launch records where it failed instead:
 `sandbox_create_failed` before the host connects, or `runner_start_failed` after.
-An unsupported target records `skipped`.
+An unsupported target records `skipped`, and so does a repeating task's scheduled run
+whose host is offline (see [Offline hosts](#offline-hosts)).
+
+### Offline hosts
+
+A scheduled run of a repeating task records `skipped`, not `failed`, when only its
+host being offline stops it:
+
+- `host_offline`: its pinned host, or its continued session's own host, has no
+  connection on this server, and the host's row, read again after the refusal, is not
+  live. A host whose row is live is connected to another server, so its run fails. So
+  does one with no row, and a managed sandbox.
+- `no_online_host`: an unpinned task finds no host of its owner connected, and none of
+  the owner's user hosts' rows, read again after the refusal, is live. A live row means
+  a host connected to another server, so the run fails. It also fails if the read fails
+  or the owner has more than 20 host rows. The read is one indexed query on
+  `uq_hosts_workspace_user_id_name`, made only for a run about to be skipped. A
+  connected host the owner can't use (not found, not owned or revoked) fails the run
+  too; an existing sandbox, which is never used, counts as no host. If a candidate's row
+  can't be read, the attempt stops and lease recovery records it `startup_expired`,
+  retried if its prompt was never sent. A host that connected while the candidates were
+  checked has a live row, so the run fails.
+
+The executor logs one INFO line, the card shows a neutral "Host offline" label from the
+latest run's `error_code` (`last_run_error_code` on the task), and the Inbox lists no
+failure. The task keeps its schedule, so the first slot after the host reconnects runs
+as usual, and skipped slots are not queued up to run later.
+
+Retries still apply, as they do to a failed run: each skipped try records the next one
+while the task has retries left. Retries are due at once and stop before the next
+occurrence, so a retry can run a missed slot late if the host reconnects shortly after
+it; this is the only way a skipped slot runs. A retry skipped for an offline host is not
+passed over like other retries that never started: it is the latest run, so the task
+list and the Inbox read it without extra lookups.
+
+A one-time task, a Run now request and an event run have no later slot for that run,
+so theirs still record `failed`. So does a worktree request that loses its host or
+times out (`host_offline`), and a host lost after the session was created
+(`launch_failed`). Older servers on the same database keep
+recording `failed`, and an older web client ignores `last_run_error_code`.
 
 Like legacy fires, it stamps `last_run_at` and `last_run_conversation_id` on the
 task. Both paths create sessions with the same helper, so per-task settings such as
 the model override apply to both.
+
+### Automations that keep failing to start
+
+With the default-off `automation_failure_backoff` release feature, an automation whose
+scheduled runs keep failing to start slows down instead of repeating at full pace:
+
+- **Waiting.** From the third failed start in a row, the next run waits 5 minutes, doubling
+  with each further failure up to 4 hours, then runs at the schedule's next time.
+  Occurrences inside the wait are passed over without a run. Any run that starts, including
+  Run now, ends the wait.
+- **Pausing.** Five in a row over at least an hour pause the automation if the last one
+  needs a person to fix it: `continued_session_archived`, `continued_session_context_full`,
+  `continued_session_incompatible` or `host_not_found`. If the automation was edited after
+  that run was claimed, it waits instead.
+- **Counting.** Any run that started ends the count, even if its turn failed later. Skipped
+  runs, failed retries and failed Run now requests are passed over. A start that recovery
+  fails after its server stopped counts, but sets no wait.
+- **Telling the owner.** The failed run's error says that the next one waits or that the
+  automation is paused. The Inbox shows that text once the automation is paused.
+
+Timers and the hidden proactive task are left alone. Each failed scheduled start adds one
+indexed read of at most 50 of the automation's runs; a run that starts adds none. Turning
+the feature off stops new waits and pauses. A wait already set still ends, and a paused
+automation stays paused until it is resumed.
 
 ### Acting as the owner
 
@@ -482,7 +552,7 @@ fires. If `fire_identity` is set, it enters that first:
 | When entering the identity… | Result |
 | --- | --- |
 | Raises `FireIdentityRevoked` | The run fails with `reauthorization_required`, no session is created, and an active task is paused with its run history, so a removed owner's task stops failing at every occurrence. A task completed, paused or re-authorized since the claim keeps its state. The pause skips the task's waiting Run now requests; a later Run now fails the same way. If the owner was deleted, the task is disabled with `owner_deleted` instead. |
-| Raises any other error | Treated as temporary: the run fails with `owner_identity_unavailable`, and the next occurrence tries again. A one-time (`COUNT=1`) task has no next occurrence, so its error says to set it again. |
+| Raises any other error | Treated as temporary: the run fails with `owner_identity_unavailable`, and the next occurrence tries again. A one-time (`COUNT=1`) task has no next occurrence, so its error says to set it again. With the `timer_identity_retries` release feature, a one-time timer is instead recorded `skipped` and due again on the same host after a jittered wait from `DEFERRED_START_STEPS_S`, until a try would land `DEFERRED_START_DEADLINE_S` after it was due. |
 
 Recovery enters the same identity before inspecting a session. A temporary error
 leaves the run for a later pass. `FireIdentityRevoked` records `failed` without
@@ -754,7 +824,7 @@ stateDiagram-v2
     Starting --> Running : prompt sent, or sandbox bound
     Starting --> Succeeded : prompt delivered into a continued session
     Starting --> Failed : known error, e.g. host_offline
-    Starting --> Skipped : unsupported target
+    Starting --> Skipped : unsupported target, or host offline
     Starting --> Recovering : lease expired
 
     Recovering --> Running : startup was handed off
@@ -872,7 +942,10 @@ deployment:
   idle runner stays on the host.
 - `host_offline` means the host is not connected to this server. With several
   replicas, this relies on `owned_hosts` sending the run to the server that holds
-  the host's connection.
+  the host's connection. A run sent to the wrong server fails rather than being
+  skipped, as long as the host's row is live (see [Offline hosts](#offline-hosts)).
+  An unpinned run on a server without the owner's host fails the same way when one of
+  the owner's host rows is live.
 - An interrupted occurrence is not retried. Recovery records `failed`, and the
   task waits for its next scheduled time.
 - Each poll reads one page of pending Run now requests, so on a server with many
@@ -930,12 +1003,38 @@ whether new loops are enabled. Cancellation remains available when creation is o
   The wake meets the session's REQUEST-phase input policies first: a deny, or an ASK
   no one can answer, skips that firing (`timer_policy_denied`). A runner that can't
   be reached or declines the wake fails the firing (`launch_failed`), which is not
-  retried.
-- **Hosts.** The replica that owns a timer's saved host claims its firings. When the
-  session has since moved to another host, or got one after the timer was saved, that
-  replica records the firing `skipped` (`timer_host_moved`) without sending it, saves
-  the session's host on the timer and makes it due a second later, so the replica
-  that owns the new host claims it at its next poll. A one-shot reopens for that.
+  retried, except when the session's host is connected to another replica (below).
+- **Repeated failures.** With the default-off `timer_wake_failure_pause` release feature,
+  a repeating timer is paused once five of its wakes in a row, spanning at least an hour,
+  reach no runner. Its last run fails `timer_wake_paused` and says why. A delivered wake
+  clears the count, a server-owned session label per timer
+  (`omnigent.timer_wake_failures.<timer id>`); a skipped firing leaves it unchanged.
+- **Hosts.** The replica that owns a timer's saved route claims its firings. The route
+  is the session's host, or `None` (the workspace's default route) when the session's
+  host is a managed sandbox that doesn't route by its own ID on a host-sharded
+  deployment; its tunnel connects there. When the route has since changed, that replica
+  records the firing `skipped` (`timer_host_moved`) without sending it, saves the new
+  route on the timer, and makes it due a second later (30 seconds for the workspace
+  route, so an older replica's bounce back to the host is slow). The replica that owns
+  the new route claims it at its next poll. A one-shot reopens for that. A firing
+  handed back once that would move again is skipped (`timer_route_bounced`) until its
+  next occurrence, so a tunnel on neither route's replica can't bounce it; a skipped
+  one-shot ends. An identity deferral between the two keeps the mark
+  (`owner_identity_unavailable_after_move`). A wake routed by the sandbox's own ID moves its tunnel to the
+  sandbox's route, so while the sandbox is live a firing runs on whichever of the two
+  routes holds its tunnel; once it is offline the firing wakes it from the workspace
+  route.
+  When the session's host is connected to another replica on the firing's own route,
+  the wake is refused before it starts, so a retry never restarts the host, and the
+  firing is recorded `skipped` (`host_on_another_replica`). It comes due again after
+  the deferred-start backoff: a one-shot until 30 minutes past its time, a repeating
+  timer until just before the next tick after the claimed one. Past that it fails. A
+  managed host whose provider reports its sandbox stopped is still woken, and so is any
+  managed host in a deployment that doesn't shard host traffic. A refusal that may have
+  come after the runner took the prompt fails (`host_on_another_replica`) and is never
+  resent, so a wake can't arrive twice. The `timer_host_retries` release feature is on by default;
+  turning it off (`-timer_host_retries`) skips the early refusal and fails such a
+  firing (`launch_failed`) instead.
 - **History.** A timer claims one firing at a time and keeps only its newest run. It
   never stamps `last_run_at`, and a spent one-shot is deleted. The automations list
   (unless `kind=all`) and the Inbox leave timers out, and PATCH, Run now, clone and
@@ -960,6 +1059,7 @@ it leaves out use the defaults:
 | `dispatch_enabled()` | Whether this replica may dispatch. Checked at the start of each poll. See [Pausing dispatch](#pausing-dispatch). | Always on |
 | `poll_interval()` | Seconds to wait before the next poll, read before each wait. Overrides `poll_seconds` without a restart. | `poll_seconds` |
 | `fire_stagger()` | Seconds past its scheduled time over which a task's fire is spread, read at each poll. See [Fire stagger](#fire-stagger). | No stagger |
+| `trigger_poll_policy()` | A function giving each trigger automation's delay in seconds before its next check, read at each poll. See [Trigger poll delay](#trigger-poll-delay). | `TRIGGER_POLL_SECONDS` for every trigger |
 
 Replace `on_fire` and `on_expired` together or not at all. `fire_identity` only
 works with the built-in executor; a replacement executor acts as the owner itself.
@@ -974,6 +1074,9 @@ same mode.
 - A key is the occurrence's host ID, or, for a task with no host, the workspace ID
   as a decimal string. Host IDs are bare lowercase 32-character hex, the same
   string a host or sandbox sends as its routing key.
+- An agent timer's route is its session's host, except that on a host-sharded
+  deployment a managed sandbox which doesn't route by its own ID has the workspace
+  route (`sandbox_route_host_id`), since that sandbox's tunnel connects there.
 - A task that continues a session keys every run, its first included, by one
   host: its pinned connected host, or for a sandbox task a host ID derived from
   the task alone, so the replica holding that sandbox's connection runs it. A
@@ -1056,6 +1159,28 @@ every replica agrees on it, and an occurrence is claimed only once
   searched again.
 - A `fire_stagger()` that raises, or returns a value that is not a positive
   finite number, means no stagger for that poll.
+
+### Trigger poll delay
+
+A [trigger automation](#the-built-in-executor) is checked again after a delay the
+scheduler picks, two minutes (`TRIGGER_POLL_SECONDS`) by default. With a
+`trigger_poll_policy()`, each poll reads the policy once and asks the function it
+returns for each trigger's delay, for example to space triggers further apart or
+give each its own offset.
+
+- The poll uses that function for each trigger's next check and for rechecking a
+  busy session, and hands it to the store: a trigger created, resumed or edited
+  into a trigger before the next poll uses it too. The store calls it while it
+  writes the task, so it should only compute from the task, without I/O.
+- A shorter saved schedule still wins, and `COUNT` or `UNTIL` still ends the
+  trigger. The idle quiet period and the stale-status backstop are unchanged.
+- Persisted due times are not rewritten when the policy changes: an existing
+  trigger adopts the new delay when its next check is calculated.
+- A `trigger_poll_policy()` that raises, or returns something that is not
+  callable, means `TRIGGER_POLL_SECONDS` for every trigger until the next poll.
+- A delay that raises, or is not a positive whole number of seconds, means
+  `TRIGGER_POLL_SECONDS` for that trigger, since zero or less would leave it
+  overdue at every poll.
 
 ### Writing an executor
 
@@ -1259,13 +1384,13 @@ not have the new delivery correlation.
 
 | Event | Logged when | Extra attributes |
 | --- | --- | --- |
-| `scheduled_run_occurrence_observed` | A replica reads a due occurrence, before schedule validation or host ownership lookup. Repeated polls are suppressed by a per-replica LRU cache of 4,096 tasks. May repeat across replicas, restarts, or cache eviction. | `target`, `observed_at`, `rrule`, `timezone`, `schedule_anchor` |
+| `scheduled_run_occurrence_observed` | A replica reads a valid due occurrence it owns, before the page's startup capacity and stagger checks. No new page is read while startup capacity is full. Repeated polls are suppressed by a per-replica LRU cache of 4,096 tasks. May repeat with overlapping or changed ownership, restarts, or cache eviction; an occurrence with no owner is not logged. | `target`, `observed_at`, `rrule`, `timezone`, `schedule_anchor` |
 | `scheduled_run_claim_attempted` | The owning replica tries a due schedule occurrence, before the DB claim. May repeat on later polls. | `target` |
 | `scheduled_run_claimed` | A due occurrence or Run now request was claimed. | `target`, `host_id`, `claim_delay_seconds` |
 | `scheduled_run_claim_skipped` | The occurrence was already claimed, or the task changed, paused, or was deleted. | `target` |
 | `scheduled_run_session_created` | A new session was created, before owner grants and host/sandbox startup. Continued-session sends do not emit this event. | `session_id`, `session_delay_seconds` |
 | `scheduled_run_session_attached` | The executor attached or replaced its session. | `target`, `session_delay_seconds` |
-| `scheduled_run_startup_ended` | Startup ended on its executing server. | `target`, `outcome`, `error_code`, known `failure_stage`, `startup_delay_seconds` |
+| `scheduled_run_startup_ended` | Startup ended on its executing server. | `target`, `outcome`, `error_code`, known `failure_stage`, `startup_delay_seconds`, `task_paused=True` if recording it paused the automation |
 | `scheduled_run_prompt_dispatch_started` | The server begins a direct send or processes a saved input through normal dispatch. A competing saved-input worker may lose the claim and send nothing. | `session_id`, `dispatch_id`, saved `input_id` when applicable |
 | `scheduled_run_prompt_sent` | Dispatch returned explicit runner acceptance, before saved-input housekeeping. Failures inside dispatch after acceptance can suppress this event (see below). Handled native startup refusals do not count. | `session_id`, `dispatch_id`, `input_id` when saved, `prompt_delay_seconds`, `target`, `session_mode` |
 | `scheduled_run_prompt_not_accepted` | Direct dispatch returns a handled refusal. Logs the non-delivery without raising or changing the existing run-status flow. | `session_id`, `dispatch_id`, `failure_stage=prompt_send`, `outcome=not_sent` |

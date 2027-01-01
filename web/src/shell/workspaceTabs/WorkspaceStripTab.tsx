@@ -315,7 +315,7 @@ export function NewTabButton({
   divider = true,
 }: {
   onClick: () => void;
-  /** Off where the strip draws its divider elsewhere: floating panes put it before All tabs. */
+  /** Off where the strip draws its divider elsewhere: the wide strip puts it before All tabs. */
   divider?: boolean;
 }) {
   return (

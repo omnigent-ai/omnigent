@@ -66,7 +66,11 @@ vi.mock("./TipTapCommentExtension", () => ({
 vi.mock("./MarkdownCommentPlugin", () => ({ MarkdownCommentPlugin: () => null }));
 vi.mock("./MarkdownEditorToolbar", () => ({ ToolbarPlugin: () => null }));
 
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn() }));
+vi.mock("@/hooks/usePermissions", () => {
+  const useCanEdit = vi.fn();
+  // A read-only viewer can't comment either; comment-only tests override this.
+  return { useCanEdit, useCanComment: vi.fn((id: string) => useCanEdit(id)) };
+});
 vi.mock("./useMarkdownEditorSync", () => ({ useMarkdownEditorSync: vi.fn() }));
 vi.mock("@/hooks/useWriteFileContent", () => ({ useWriteFileContent: vi.fn() }));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
@@ -186,15 +190,6 @@ describe("MarkdownRichTextViewer large documents", () => {
 });
 
 describe("MarkdownRichTextViewer read-only copy button", () => {
-  it("renders a Copy button in read-only mode", () => {
-    vi.stubGlobal("navigator", { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
-
-    renderViewer("# Hello");
-
-    // Button must be present so the user can copy the document.
-    expect(screen.getByTitle("Copy")).toBeDefined();
-  });
-
   it("calls navigator.clipboard.writeText with the raw content when clicked", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     vi.stubGlobal("navigator", { clipboard: { writeText } });

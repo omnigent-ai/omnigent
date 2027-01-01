@@ -182,6 +182,7 @@ from omnigent.server.routes._sessions.common import (
     _APPROVAL_TYPE as _APPROVAL_TYPE,
     _BROWSER_ACTION_AWAIT_S as _BROWSER_ACTION_AWAIT_S,
     _BROWSER_ACTION_CLAIM_GRACE_S as _BROWSER_ACTION_CLAIM_GRACE_S,
+    _BROWSER_ACTION_MAC_CHROME_HEAD_START_S as _BROWSER_ACTION_MAC_CHROME_HEAD_START_S,
     _BROWSER_ACTION_NO_RENDERER_RESULT as _BROWSER_ACTION_NO_RENDERER_RESULT,
     _BROWSER_ACTION_TIMEOUT_RESULT as _BROWSER_ACTION_TIMEOUT_RESULT,
     _CHILD_PREVIEW_LIMIT as _CHILD_PREVIEW_LIMIT,
@@ -314,6 +315,7 @@ from omnigent.server.routes._sessions.common import (
     _RelayHandle as _RelayHandle,
     _browser_action_claim_events as _browser_action_claim_events,
     _browser_action_claims as _browser_action_claims,
+    _browser_action_mac_chrome as _browser_action_mac_chrome,
     _browser_action_owners as _browser_action_owners,
     _browser_action_registry as _browser_action_registry,
     _deferred_elicitation_clear_tasks as _deferred_elicitation_clear_tasks,
@@ -331,6 +333,7 @@ from omnigent.server.routes._sessions.common import (
     _pushed_model_options_cache as _pushed_model_options_cache,
     _read_explicit_unread as _read_explicit_unread,
     _read_last_seen as _read_last_seen,
+    _read_state_revision as _read_state_revision,
     _recent_mirrored_tool_calls as _recent_mirrored_tool_calls,
     _runner_relay_tasks as _runner_relay_tasks,
     _runner_status_probe_backoff as _runner_status_probe_backoff,
@@ -753,7 +756,6 @@ from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
 from omnigent.stores.conversation_store import (
-    PROJECT_LABEL_KEY,
     ConversationNotFoundError,
 )
 from omnigent.stores.file_store import FileStore

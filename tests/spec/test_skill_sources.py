@@ -2056,11 +2056,21 @@ def test_orchestrator_framework_skill_requires_flag_and_scheduled_tasks_group(
             "sys_scheduled_task_create",
             "sys_trigger_subscription_update",
             "sys_user_inbox_post",
+            "sys_user_inbox_withdraw",
             "sys_journal_write_note",
             "memory_write",
             "sys_session_message",
         ):
             assert tool_name in skill.content
+
+
+def test_setup_project_is_only_for_a_session_its_init_offers_it_to() -> None:
+    """``setup-project`` follows no tool group; only the session's own init offers it."""
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=False, spaces=False))
+
+    assert framework_skills(spec) == []
+    [skill] = framework_skills(spec, session_skills=frozenset({"setup-project"}))
+    assert skill.name == "setup-project" and skill.user_invocable is True
 
 
 def test_claude_commands_follow_symlinks_and_load_each_file_once(

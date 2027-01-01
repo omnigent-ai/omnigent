@@ -1,6 +1,8 @@
-// Sends this tab hasn't seen answered, and queued messages, per session in sessionStorage.
+// Sends this tab hasn't seen answered, and queued messages, per session in sessionStorage
+// (localStorage in the phone apps, see `inPhoneApp`).
 // The server can hold a POST for minutes (a sandbox launch or wake) without persisting
 // it, and the queue lives in memory, so a reload would otherwise lose the text.
+import { isAndroidShell, isIOSShell } from "./nativeBridge";
 import { isPageHiding } from "./pageLifecycle";
 import { readComposerDraft, type StoredReplyDraft } from "./replyDraft";
 
@@ -40,28 +42,60 @@ function parseQueue(entry: unknown): UnsentSend[] | null {
   return sends.length > 0 ? sends : null;
 }
 
-function read<T>(key: string, parse: (entry: unknown) => T | null): Record<string, T> {
-  if (typeof window === "undefined") return {};
+/**
+ * A phone app's WebView starts each launch with empty sessionStorage, and the OS closes a
+ * backgrounded app at will, so the app keeps the records in localStorage. It has one WebView,
+ * so no other tab can offer back a message it still holds. A browser keeps sessionStorage's
+ * per-tab scope for that reason.
+ */
+function inPhoneApp(): boolean {
+  return isIOSShell() || isAndroidShell();
+}
+
+function parseRecordMap(raw: string | null): Record<string, unknown> {
   try {
-    const raw = window.sessionStorage.getItem(key);
     const entries: unknown = raw ? JSON.parse(raw) : {};
-    if (typeof entries !== "object" || entries === null || Array.isArray(entries)) return {};
-    const records: Record<string, T> = {};
-    for (const [conversationId, entry] of Object.entries(entries)) {
-      const record = parse(entry);
-      if (record !== null) records[conversationId] = record;
-    }
-    return records;
+    return typeof entries === "object" && entries !== null && !Array.isArray(entries)
+      ? (entries as Record<string, unknown>)
+      : {};
   } catch {
     return {};
   }
 }
 
+function readRecordMap(storage: () => Storage, key: string): Record<string, unknown> {
+  try {
+    return parseRecordMap(storage().getItem(key));
+  } catch {
+    return {};
+  }
+}
+
+function read<T>(key: string, parse: (entry: unknown) => T | null): Record<string, T> {
+  if (typeof window === "undefined") return {};
+  // Earlier builds kept the app's records in sessionStorage, which a WebView reload keeps.
+  const entries = inPhoneApp()
+    ? {
+        ...readRecordMap(() => window.sessionStorage, key),
+        ...readRecordMap(() => window.localStorage, key),
+      }
+    : readRecordMap(() => window.sessionStorage, key);
+  const records: Record<string, T> = {};
+  for (const [conversationId, entry] of Object.entries(entries)) {
+    const record = parse(entry);
+    if (record !== null) records[conversationId] = record;
+  }
+  return records;
+}
+
 function write(records: Record<string, unknown>, key: string): void {
   if (typeof window === "undefined") return;
   try {
-    if (Object.keys(records).length === 0) window.sessionStorage.removeItem(key);
-    else window.sessionStorage.setItem(key, JSON.stringify(records));
+    const storage = inPhoneApp() ? window.localStorage : window.sessionStorage;
+    if (Object.keys(records).length === 0) storage.removeItem(key);
+    else storage.setItem(key, JSON.stringify(records));
+    // `records` already holds what an earlier build left there, so drop that copy.
+    if (storage !== window.sessionStorage) window.sessionStorage.removeItem(key);
   } catch {
     // Storage full or unavailable: a reload mid-send loses the text, as before.
   }

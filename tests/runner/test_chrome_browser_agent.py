@@ -44,6 +44,8 @@ from omnigent.runner.chrome_browser_agent_routing import (
     agent_network_restricted,
     apply_host_chrome_answer,
     host_chrome_browser_enabled,
+    mac_chrome_eligible,
+    record_chrome_browser_answer,
     refresh_host_chrome_after_reconnect,
 )
 from omnigent.runner.chrome_browser_state import (
@@ -534,6 +536,146 @@ async def test_host_chrome_needs_a_host_owned_chrome_the_feature_and_an_open_net
     # The tab's own flag alone keeps agents on the desktop app's browser.
     async with _info_client({"chrome_browser": True}, requests) as client:
         assert await host_chrome_browser_enabled(client, _spec()) is False
+
+
+async def test_mac_chrome_eligibility_needs_chrome_browser_and_an_open_network(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
+    monkeypatch.delenv(CHROME_BROWSER_STATE_FILE_ENV, raising=False)
+    requests: list[str] = []
+    # chrome_browser alone: the host Chrome's agent tools flag isn't needed.
+    async with _info_client({"chrome_browser": True}, requests) as client:
+        assert await mac_chrome_eligible(client, _spec()) is True
+        assert await mac_chrome_eligible(client, _spec(OSEnvSandboxSpec(type="linux_bwrap")))
+        requests.clear()
+        # Without the spec there's no telling what its sandbox allows: fail closed.
+        assert await mac_chrome_eligible(client, None) is False
+        for sandbox in _RESTRICTED_SANDBOXES:
+            assert await mac_chrome_eligible(client, _spec(sandbox)) is False
+        assert await mac_chrome_eligible(client, _spec(), harness="pi-native") is False
+        assert requests == []
+        # Asked only once host routing wasn't taken, so a host that owns a Chrome qualifies.
+        _host_owns_chrome(monkeypatch, tmp_path / "state.json")
+        assert await mac_chrome_eligible(client, _spec()) is True
+    for features in ({"chrome_browser": False}, {"chrome_browser_agent_tools": True}, {}):
+        async with _info_client(features, requests) as client:
+            assert await mac_chrome_eligible(client, _spec()) is False
+
+
+def _action_request_server(
+    features: dict[str, bool], bodies: list[dict[str, Any]]
+) -> httpx.AsyncClient:
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/info":
+            return httpx.Response(200, json={"features": features})
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"ok": True})
+
+    return httpx.AsyncClient(base_url="http://server", transport=httpx.MockTransport(respond))
+
+
+@pytest.mark.parametrize(
+    ("features", "harness", "stamped"),
+    [
+        ({"chrome_browser": True}, "claude-sdk", True),
+        ({"chrome_browser": False}, "claude-sdk", False),
+        ({"chrome_browser": True}, "pi-native", False),
+    ],
+)
+async def test_a_desktop_browser_action_carries_the_mac_chrome_stamp(
+    monkeypatch: pytest.MonkeyPatch,
+    features: dict[str, bool],
+    harness: str,
+    stamped: bool,
+) -> None:
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
+    monkeypatch.delenv(CHROME_BROWSER_STATE_FILE_ENV, raising=False)
+    bodies: list[dict[str, Any]] = []
+    async with _action_request_server(features, bodies) as client:
+        output = await execute_tool(
+            tool_name="browser_snapshot",
+            arguments="{}",
+            server_client=client,
+            agent_spec=_spec(),
+            conversation_id="session-a",
+            effective_harness=harness,
+        )
+
+    assert json.loads(output) == {"ok": True}
+    expected: dict[str, Any] = {"action": "snapshot", "args": {}}
+    if stamped:
+        expected["mac_chrome_eligible"] = True
+    assert bodies == [expected]
+
+
+async def test_a_restricted_agent_sends_no_stamp(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
+    monkeypatch.delenv(CHROME_BROWSER_STATE_FILE_ENV, raising=False)
+    bodies: list[dict[str, Any]] = []
+    async with _action_request_server({"chrome_browser": True}, bodies) as client:
+        await execute_tool(
+            tool_name="browser_snapshot",
+            arguments="{}",
+            server_client=client,
+            agent_spec=_spec(OSEnvSandboxSpec(type="linux_bwrap", allow_network=False)),
+            conversation_id="session-a",
+        )
+
+    assert bodies == [{"action": "snapshot", "args": {}}]
+
+
+@pytest.mark.parametrize(("agent_tools", "stamped"), [(True, False), (False, True)])
+async def test_a_host_owned_chrome_rules_out_mac_chrome_only_while_agents_drive_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, agent_tools: bool, stamped: bool
+) -> None:
+    chrome = _AgentChrome()
+    await _dispatch_with(monkeypatch, tmp_path, chrome)
+    server = _Server()
+    server.features["chrome_browser_agent_tools"] = agent_tools
+    async with httpx.AsyncClient(
+        base_url="http://server", transport=httpx.MockTransport(server.respond)
+    ) as client:
+        output = await _execute_browser_tool(
+            "browser_screenshot",
+            {},
+            server_client=client,
+            conversation_id="session-a",
+            agent_spec=_spec(),
+        )
+
+    if stamped:
+        # Host routing wasn't taken: the desktop ran it, stamped for the owner's Mac Chrome.
+        assert json.loads(output) == {"ok": True, "from": "desktop"}
+        assert server.relayed_bodies == [
+            {"action": "screenshot", "args": {}, "mac_chrome_eligible": True}
+        ]
+    else:
+        # The host's Chrome took it and answered; nothing reached the desktop.
+        assert json.loads(output)["data_url"].startswith("data:image/png;base64,")
+        assert server.relayed_bodies == []
+
+
+@pytest.mark.parametrize("answer", [True, False])
+async def test_an_old_chrome_browser_answer_is_not_read_again(
+    monkeypatch: pytest.MonkeyPatch, answer: bool
+) -> None:
+    from omnigent.runner import journal_tools
+
+    monkeypatch.delenv(chrome_browser.CHROME_BROWSER_CDP_URL_ENV, raising=False)
+    monkeypatch.delenv(CHROME_BROWSER_STATE_FILE_ENV, raising=False)
+    requests: list[str] = []
+    async with _info_client({"chrome_browser": True}, requests) as client:
+        assert await mac_chrome_eligible(client, _spec()) is True
+        record_chrome_browser_answer(client, answer)
+        # An hour after the last stamp, far past any recheck, the stamped answer stands.
+        journal_tools._server_features[client].fetched_at -= 3600
+        assert await mac_chrome_eligible(client, _spec()) is answer
+    assert requests == ["/v1/info"]
 
 
 async def test_a_host_that_turned_its_chrome_off_keeps_agents_off_it(
@@ -1785,6 +1927,7 @@ class _Server:
         self.features = {"chrome_browser": True, "chrome_browser_agent_tools": True}
         self.labels: dict[str, str] | None = {"omnigent.browser_agent_tools": "on"}
         self.relayed: list[str] = []
+        self.relayed_bodies: list[dict[str, Any]] = []
 
     def respond(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/info":
@@ -1794,6 +1937,8 @@ class _Server:
                 return httpx.Response(503)
             return httpx.Response(200, json={"labels": self.labels})
         self.relayed.append(request.url.path)
+        if request.url.path.endswith("/browser/action_request"):
+            self.relayed_bodies.append(json.loads(request.content))
         return httpx.Response(200, json={"ok": True, "from": "desktop"})
 
 
@@ -2499,7 +2644,7 @@ async def test_requests_after_the_guard_retires_are_refused_not_let_through(
 
 
 @pytest.mark.parametrize("answer", [True, False, None])
-def test_the_session_init_envelope_carries_the_servers_host_chrome_answer(
+def test_the_session_init_envelope_carries_the_servers_chrome_browser_answers(
     answer: bool | None,
 ) -> None:
     from omnigent.entities import Conversation
@@ -2518,14 +2663,19 @@ def test_the_session_init_envelope_carries_the_servers_host_chrome_answer(
         root_conversation_id="conv_x",
     )
     payload = build_runner_session_init_payload(
-        conversation, server_version="0.0.0-test", chrome_browser_agent_tools=answer
+        conversation,
+        server_version="0.0.0-test",
+        chrome_browser_agent_tools=answer,
+        chrome_browser=answer,
     )
     if answer is None:
-        # An older server leaves it out.
+        # An older server leaves them out.
         payload[SESSION_INIT_PAYLOAD_KEY].pop("chrome_browser_agent_tools", None)
+        payload[SESSION_INIT_PAYLOAD_KEY].pop("chrome_browser", None)
     envelope = parse_runner_session_init_envelope(payload)
     assert envelope is not None
     assert envelope.chrome_browser_agent_tools is answer
+    assert envelope.chrome_browser is answer
 
 
 def _pid_beside(state_file: Path) -> Path:
@@ -2542,20 +2692,36 @@ async def test_a_watch_an_action_is_using_is_not_evicted_at_the_cap(
     chrome = _AgentChrome(targets=[_PAGE, _OTHER_PAGE])
     chrome.page_answers["locate"] = [_point()]
     # Session A's click is in its page script when session B's first action arrives.
-    chrome.slow["Runtime.callFunctionOn"] = 0.1
+    script_started = asyncio.Event()
+    release_script = asyncio.Event()
+    original_send = _Connection.send
+
+    async def hold_script(connection: _Connection, message: str) -> None:
+        if (
+            json.loads(message)["method"] == "Runtime.callFunctionOn"
+            and not script_started.is_set()
+        ):
+            script_started.set()
+            await release_script.wait()
+        await original_send(connection, message)
+
+    monkeypatch.setattr(_Connection, "send", hold_script)
 
     async def as_b() -> dict[str, Any]:
-        await poll_until_async(lambda: chrome_browser_agent_watch.has_tab_watches(), timeout_s=5)
-        output = await run_host_chrome_browser_action(
-            "browser_screenshot",
-            {},
-            session_id="session-b",
-            cdp_url=_CDP_URL,
-            state_file=state_file,
-            connect=lambda _url: _connected(chrome),
-            mode="on",
-        )
-        return json.loads(output)
+        try:
+            await asyncio.wait_for(script_started.wait(), timeout=5)
+            output = await run_host_chrome_browser_action(
+                "browser_screenshot",
+                {},
+                session_id="session-b",
+                cdp_url=_CDP_URL,
+                state_file=state_file,
+                connect=lambda _url: _connected(chrome),
+                mode="on",
+            )
+            return json.loads(output)
+        finally:
+            release_script.set()
 
     clicked, shot = await asyncio.gather(
         _run(chrome, "browser_click", {"selector": "#go"}, state_file), as_b()

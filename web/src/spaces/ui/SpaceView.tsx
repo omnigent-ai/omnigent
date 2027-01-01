@@ -1,13 +1,21 @@
 // A space with its controls and comments, as a session's side panel and New session show it.
 // Its actions, quotes and addressed comments go to `sessionId` when it is shown beside a
 // session, and otherwise to the viewer's space session.
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type ReactNode,
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import { InfoIcon, Loader2Icon, TriangleAlertIcon } from "lucide-react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Button } from "@/components/ui/button";
-import { CommentsPanel } from "@/shell/CommentsPanel";
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
 import { endSpaceOpening } from "@/lib/spaceRailTabs";
 import { CachedSpaceFrame } from "@/spaces/host/CachedSpaceFrame";
@@ -27,6 +35,10 @@ import { TemplateDraftBanner } from "./TemplateDraftBanner";
 import { spaceErrorMessage, useSpaceNavigate } from "./spaceNavigation";
 import { SPACES_KEY, permissionsKey, spaceContentKey, spaceContentQuery } from "./spaceQueries";
 import { useSpaceComments } from "./useSpaceComments";
+
+const CommentsPanel = lazy(() =>
+  import("@/shell/CommentsPanel").then((m) => ({ default: m.CommentsPanel })),
+);
 
 /**
  * While a newly published revision loads, the page keeps running the one before it, so a
@@ -67,6 +79,7 @@ function PublishedSpace({
   ticketsProject,
   ticketsViewerId,
   ticketsActive,
+  hostedComposer,
 }: {
   space: Space;
   revision: string;
@@ -78,6 +91,7 @@ function PublishedSpace({
   ticketsProject?: SpaceFrameProps["ticketsProject"];
   ticketsViewerId?: SpaceFrameProps["ticketsViewerId"];
   ticketsActive?: SpaceFrameProps["ticketsActive"];
+  hostedComposer?: SpaceFrameProps["hostedComposer"];
 }) {
   // Once the viewer has used the page, it keeps the content on screen until they reload. A newer
   // version, or a refresh of this one, would otherwise remount the frame and clear what they typed.
@@ -257,6 +271,7 @@ function PublishedSpace({
           ticketsProject={ticketsProject}
           ticketsViewerId={ticketsViewerId}
           ticketsActive={ticketsActive}
+          hostedComposer={hostedComposer}
         />
       </div>
     </div>
@@ -282,6 +297,8 @@ export interface SpaceViewProps {
   ticketsProject?: SpaceFrameProps["ticketsProject"];
   ticketsViewerId?: SpaceFrameProps["ticketsViewerId"];
   ticketsActive?: SpaceFrameProps["ticketsActive"];
+  /** Reply opens this session composer over the space instead of leaving the page. */
+  hostedComposer?: SpaceFrameProps["hostedComposer"];
 }
 
 export function SpaceView({
@@ -296,6 +313,7 @@ export function SpaceView({
   ticketsProject,
   ticketsViewerId,
   ticketsActive,
+  hostedComposer,
 }: SpaceViewProps) {
   const navigate = useSpaceNavigate();
   const queryClient = useQueryClient();
@@ -376,10 +394,12 @@ export function SpaceView({
               ticketsProject={ticketsProject}
               ticketsViewerId={ticketsViewerId}
               ticketsActive={ticketsActive}
+              hostedComposer={hostedComposer}
             />
           ) : (
             <SpaceBuildingState
               spaceId={space.id}
+              active={ticketsActive !== false}
               canPublish={space.permissions.publish}
               besideSession={sessionId !== undefined}
               onOpenSession={fullScreen ? onOpenSession : undefined}
@@ -388,12 +408,14 @@ export function SpaceView({
           )}
         </div>
         {comments.open && (
-          <CommentsPanel
-            {...comments.panel}
-            onClose={closeComments}
-            // Short screens keep part of the space: the panel takes at most 40% of the height.
-            className="max-md:h-[min(16rem,40dvh)]"
-          />
+          <Suspense fallback={null}>
+            <CommentsPanel
+              {...comments.panel}
+              onClose={closeComments}
+              // Short screens keep part of the space: the panel takes at most 40% of the height.
+              className="max-md:h-[min(16rem,40dvh)]"
+            />
+          </Suspense>
         )}
       </div>
     </div>

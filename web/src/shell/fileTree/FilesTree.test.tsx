@@ -273,6 +273,39 @@ describe("FilesTree", () => {
     );
   });
 
+  it("says each folder is loading until its listing arrives, on a chain's row too", async () => {
+    serveListings({
+      slowpoke: [file("slowpoke/a.txt")],
+      "lagging/inner": [file("lagging/inner/b.txt")],
+    });
+    const serve = vi.mocked(authenticatedFetch).getMockImplementation()!;
+    const held: (() => void)[] = [];
+    vi.mocked(authenticatedFetch).mockImplementation(
+      (...args) =>
+        new Promise<Response>((resolve) => {
+          held.push(() => resolve(serve(...args)));
+        }),
+    );
+    // Folders no other case opens: the tree remembers open folders per session.
+    renderTree([
+      folder("slowpoke"),
+      { ...folder("lagging"), leaf_directory_path: "lagging/inner" },
+    ]);
+
+    fireEvent.click(await screen.findByRole("treeitem", { name: "slowpoke" }));
+    fireEvent.click(await screen.findByRole("treeitem", { name: /lagging/ }));
+    expect(await screen.findByRole("status")).toHaveTextContent(/^Loading .+…$/);
+    for (const name of [/slowpoke/, /lagging/]) {
+      expect(screen.getByRole("treeitem", { name })).toHaveTextContent("Loading…");
+    }
+
+    act(() => held.forEach((release) => release()));
+    expect(await screen.findByRole("treeitem", { name: "a.txt" })).toBeInTheDocument();
+    expect(await screen.findByRole("treeitem", { name: "b.txt" })).toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    expect(screen.queryByText("Loading…")).not.toBeInTheDocument();
+  });
+
   it("says why a folder couldn't be listed", async () => {
     const reason = "This folder is outside what this session can open.";
     // The real workspace API routing, which finds no route here and lists through REST.

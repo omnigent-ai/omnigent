@@ -16,6 +16,7 @@ covers them all. A new harness quirk becomes one entry in
 from __future__ import annotations
 
 import re
+import signal as _signal_module
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -28,6 +29,8 @@ from omnigent.llms.errors import (
 )
 
 __all__ = [
+    "GATEWAY_CLI_VERSION_CHECK_FAILED",
+    "HOST_PROCESS_LIMIT",
     "TERMINAL_CLOSED_OUTSIDE_OMNIGENT",
     "FailureDiagnosis",
     "classify_native_turn_error",
@@ -48,6 +51,14 @@ CODEX_COMPACTION_MODEL_FAILED = "codex_compaction_model_failed"
 CODEX_PROVIDER_AUTH_FAILED = "codex_provider_auth_failed"
 # A runner that connected and then exited, as opposed to one that never came up.
 RUNNER_PROCESS_CRASH = "runner_process_crash"
+# An agent CLI stopped because the host reached its process and thread limit.
+HOST_PROCESS_LIMIT_CODE = "host_process_limit"
+# The gateway launcher could not read the Databricks CLI version, so it never started the agent.
+GATEWAY_CLI_VERSION_CHECK_FAILED_CODE = "gateway_cli_version_check_failed"
+# The model provider rejected the agent's credentials, or its token helper failed.
+PROVIDER_AUTH_FAILED = "provider_auth_failed"
+# The model provider rejected a malformed request, e.g. an unknown or oversized field.
+PROVIDER_INVALID_REQUEST = "provider_invalid_request"
 
 
 @dataclass(frozen=True)
@@ -61,12 +72,15 @@ class FailureDiagnosis:
     :param remediation: The concrete next step, e.g. a command to run or a
         config to change. ``None`` when there is no single clear fix.
     :param category: Fault attribution stamped on the failure's log row.
+    :param error_code: Turn error code naming this cause, e.g.
+        ``"host_process_limit"``. ``None`` keeps the caller's generic code.
     """
 
     title: str
     cause: str
     remediation: str | None = None
     category: ErrorCategory = ErrorCategory.CONFIG
+    error_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -76,11 +90,32 @@ class _Signal:
     :param command: Launched executable basename, lowercased (``""`` if unknown).
     :param exit_code: Inner process exit code, or ``None`` if unknown.
     :param output: Terminal's last captured output, lowercased (``""`` if none).
+    :param exit_signal: Signal name tmux reported for the dead pane, e.g.
+        ``"SIGABRT"``, or ``None`` when it exited with a status or is unknown.
+    :param process_start_refused: Whether the runner itself was recently refused
+        a new process on this host (``EAGAIN``), i.e. the host hit its process limit.
     """
 
     command: str
     exit_code: int | None
     output: str
+    exit_signal: str | None = None
+    process_start_refused: bool = False
+
+    def died_of(self, signal_name: str) -> bool:
+        """Whether the process died of *signal_name*, directly or via a shell's 128+N status.
+
+        :param signal_name: Signal name, e.g. ``"SIGKILL"``.
+        """
+        number = getattr(_signal_module, signal_name, None)
+        if self.exit_signal == signal_name:
+            return True
+        return number is not None and self.exit_code == 128 + int(number)
+
+    @property
+    def crashed(self) -> bool:
+        """Whether the exit was not a clean ``0``."""
+        return self.exit_code != 0
 
     def output_contains_any(self, needles: tuple[str, ...]) -> bool:
         return any(n in self.output for n in needles)
@@ -157,6 +192,56 @@ _BACKGROUND_SESSION_REFUSAL = re.compile(
 )
 
 
+# --- host ran out of processes ----------------------------------------------
+# Every program on the host shares its process and thread limit (``ulimit -u``,
+# a cgroup's ``pids.max``). At the limit, fork, posix_spawn and thread creation
+# fail with EAGAIN, and Claude Code aborts once it cannot start a thread.
+_PROCESS_LIMIT_MARKERS = (
+    "resource temporarily unavailable",
+    "eagain",
+    "can't start new thread",
+    "cannot fork",
+    "fork: retry",
+    # Node (the npm ``codex`` launcher) aborts when libuv cannot start a thread.
+    "== (uv_thread_create(",
+)
+
+HOST_PROCESS_LIMIT = FailureDiagnosis(
+    title="The host ran out of processes",
+    cause=(
+        "The agent CLI stopped because the host reached its limit on processes and threads, "
+        "so it could not start the commands, tools and threads it needs. Every session, "
+        "tool and background job on the host counts toward that limit."
+    ),
+    remediation=(
+        "Close sessions you no longer need or stop heavy background jobs on the host, "
+        "then send your message again to relaunch the agent."
+    ),
+    category=ErrorCategory.HOST,
+    error_code=HOST_PROCESS_LIMIT_CODE,
+)
+
+# --- gateway launcher could not read the Databricks CLI version -------------
+# The gateway launcher runs ``databricks --version`` with a short timeout before
+# it starts Claude Code, and exits when that times out on a busy host or its output
+# can't be parsed. Matched on compacted text because the pane wraps the long line.
+_GATEWAY_CLI_VERSION_MARKER = "couldnotparsedatabrickscliversion"
+
+GATEWAY_CLI_VERSION_CHECK_FAILED = FailureDiagnosis(
+    title="The gateway launcher couldn't read the Databricks CLI version",
+    cause=(
+        "The Databricks gateway launcher stopped before starting Claude Code because "
+        "`databricks --version` didn't answer in time or printed output it couldn't read. "
+        "This usually happens when the host is busy."
+    ),
+    remediation=(
+        "Check that `databricks --version` answers quickly on the host, close sessions or "
+        "stop heavy jobs you no longer need, then send your message again."
+    ),
+    category=ErrorCategory.HOST,
+    error_code=GATEWAY_CLI_VERSION_CHECK_FAILED_CODE,
+)
+
 # Ordered most-specific first: the root case also reads like a permission /
 # auth problem, and a broken install like a missing binary, so they must win
 # over the broader rules below them.
@@ -204,6 +289,12 @@ _TERMINAL_EXIT_MATCHERS: tuple[_TerminalMatcher, ...] = (
                 "output), stop it with `claude stop <session-id>`, then retry."
             ),
         ),
+    ),
+    # The launcher's own error names the cause; its pane can also carry broad markers.
+    _TerminalMatcher(
+        "gateway_cli_version_check_failed",
+        lambda s: _GATEWAY_CLI_VERSION_MARKER in _PANE_WRAP.sub("", s.output),
+        GATEWAY_CLI_VERSION_CHECK_FAILED,
     ),
     _TerminalMatcher(
         "missing_binary",
@@ -264,6 +355,65 @@ _TERMINAL_EXIT_MATCHERS: tuple[_TerminalMatcher, ...] = (
             ),
         ),
     ),
+    # Broad substrings that can appear in any pane, so they come after the specific
+    # launch, authentication and argument rules above.
+    _TerminalMatcher(
+        "host_process_limit",
+        lambda s: s.crashed and s.output_contains_any(_PROCESS_LIMIT_MARKERS),
+        HOST_PROCESS_LIMIT,
+    ),
+    # The pane text did not say why, but the runner was refused new processes on
+    # this host just before the exit. After the output-based rules: their text is
+    # specific to this terminal, while the refusal is host-wide.
+    _TerminalMatcher(
+        "host_process_limit_observed",
+        lambda s: s.crashed and s.process_start_refused,
+        HOST_PROCESS_LIMIT,
+    ),
+    _TerminalMatcher(
+        "killed",
+        lambda s: s.died_of("SIGKILL"),
+        FailureDiagnosis(
+            title="The agent CLI was killed",
+            cause=(
+                "Something outside Omnigent ended the agent CLI with SIGKILL. On Linux this is "
+                "most often the kernel's out-of-memory killer."
+            ),
+            remediation=(
+                "Check the host's memory (look for 'Out of memory' in `dmesg` or "
+                "`journalctl -k`), free memory or stop heavy jobs, then send your message "
+                "again to relaunch the agent."
+            ),
+            category=ErrorCategory.RUNNER,
+        ),
+    ),
+    _TerminalMatcher(
+        "terminated",
+        lambda s: s.died_of("SIGTERM"),
+        FailureDiagnosis(
+            title="The agent CLI was stopped from outside Omnigent",
+            cause=(
+                "The agent CLI received SIGTERM, which Omnigent did not send: for example a "
+                "`kill` or `pkill` on the host, a process manager, or a tool that stops "
+                "matching processes."
+            ),
+            remediation="Send your message again to relaunch the agent.",
+            category=ErrorCategory.RUNNER,
+        ),
+    ),
+    _TerminalMatcher(
+        "crashed",
+        lambda s: any(s.died_of(name) for name in ("SIGABRT", "SIGSEGV", "SIGBUS")),
+        FailureDiagnosis(
+            title="The agent CLI crashed",
+            cause="The agent CLI aborted with a fatal error (SIGABRT, SIGSEGV or SIGBUS).",
+            remediation=(
+                "Send your message again to relaunch the agent. If it keeps crashing, update "
+                "the agent CLI and check its logs on the host."
+            ),
+            category=ErrorCategory.RUNNER,
+        ),
+    ),
 )
 
 
@@ -297,6 +447,8 @@ def classify_terminal_failure(
     command: str | None,
     exit_status: int | None,
     output: str | None,
+    exit_signal: str | None = None,
+    process_start_refused: bool = False,
 ) -> FailureDiagnosis | None:
     """Classify a required-terminal exit into a :class:`FailureDiagnosis`.
 
@@ -304,6 +456,10 @@ def classify_terminal_failure(
         basename is matched, case-insensitively.
     :param exit_status: The inner process's exit code, or ``None`` if unknown.
     :param output: The terminal's last captured output, or ``None``.
+    :param exit_signal: The signal tmux reported for the dead pane, e.g.
+        ``"SIGABRT"``, or ``None``.
+    :param process_start_refused: Whether the runner was recently refused a new
+        process on this host (see :func:`omnigent.inner.terminal.process_start_refused_recently`).
     :returns: A diagnosis when a matcher recognizes the failure, else ``None``
         (the caller falls back to the generic message).
     """
@@ -311,6 +467,8 @@ def classify_terminal_failure(
         command=(command or "").rsplit("/", 1)[-1].lower(),
         exit_code=exit_status,
         output=(output or "").lower(),
+        exit_signal=exit_signal,
+        process_start_refused=process_start_refused,
     )
     for matcher in _TERMINAL_EXIT_MATCHERS:
         if matcher.predicate(signal):
@@ -335,8 +493,9 @@ _BUDGET_EXHAUSTED_FRAGMENTS = (
     "rate limit is set to 0",
 )
 # Claude Code's retry row can cut that message to the pane width, e.g.
-# '403 Budget "example" (00000000-…', before any fragment above.
-_CLAUDE_BUDGET_REJECTION = re.compile(r'\b403 Budget "')
+# '403 Budget "example" (00000000-…', before any fragment above. A narrow pane
+# cuts it to its 10-column minimum, leaving only '403 Budge…' or '403 Budget …'.
+_CLAUDE_BUDGET_REJECTION = re.compile(r'\b403 (?:Budget "|Budge(?:t ?)?…)')
 # An endpoint configured with a zero request rate is disabled, not an account
 # authentication failure. Require Claude's API-error prefix and an HTTP 403.
 _MODEL_ENDPOINT_DISABLED = re.compile(
@@ -386,10 +545,15 @@ _CLIENT_UPDATE_REQUIRED = re.compile(
 # Claude Code's reply when the model's safeguards refuse a request (``stop_reason: refusal``),
 # in its current and older wordings. The request succeeded, so the text has no HTTP status.
 _CONTENT_POLICY_REFUSAL = re.compile(
-    r"\A\s*(?:API Error:\s+[^\r\n]+?(?:['’]s safeguards flagged this message\b"
+    r"\A\s*(?:API Error:\s+[^\r\n]+?(?:['’]s safeguards flagged this (?:message|session)\b"
     r"| can['’]t help with this\. Start a new session to continue\b)"
     r"|(?:API Error:\s+)?Claude Code is unable to respond to this request, "
-    r"which appears to violate our Usage Policy\b)",
+    r"which appears to violate our Usage Policy\b"
+    # A gateway-served OpenAI model's cybersecurity safeguard, relayed by Claude Code.
+    r"|(?:API Error:\s+(?:400\s+)?)?This content was flagged for possible cybersecurity risk\."
+    # A gateway-served Gemini model's safety filter.
+    r"|(?:API Error:\s+(?:400\s+)?)?(?:BAD_REQUEST:\s+)?Request to model \S+ was blocked"
+    r" due to: SAFETY\b)",
     re.IGNORECASE,
 )
 # Codex's report that a model provider's ``auth.command`` gave it no token, e.g.
@@ -397,6 +561,25 @@ _CONTENT_POLICY_REFUSAL = re.compile(
 _CODEX_PROVIDER_AUTH_FAILURE = re.compile(
     r"provider auth command `(?P<command>[^`\n]+)` (?P<outcome>exited with status"
     r"|produced an empty token|timed out|failed to start|wrote non-UTF-8)"
+)
+# Claude Code's report that its ``apiKeyHelper`` token command failed, a gateway rejecting
+# the credential it was sent (a narrow pane cuts it to "401 Creden…"), or Claude Code's
+# own ``authentication_failed`` classification.
+_PROVIDER_AUTH_REJECTION = re.compile(
+    r"\A\s*(?:Your apiKeyHelper script is failing\b"
+    r"|(?:Please run /login\s*·\s*)?API Error:\s*(?:401 (?:Credential was not sent\b|Creden…)"
+    r"|40[13] Invalid (?:access )?token\b)"
+    r"|Claude Code ended the turn with an API error \(authentication_failed\))",
+    re.IGNORECASE,
+)
+# A provider's request validation naming the field it rejected, e.g.
+# "Invalid 'input[3].call_id': string too long" or "default_model: Extra inputs are not
+# permitted", or Claude Code's own ``invalid_request`` classification.
+_PROVIDER_INVALID_REQUEST = re.compile(
+    r"\A\s*(?:API Error:\s*(?:400\s+)?)?(?:\{\s*\"message\"\s*:\s*\")?(?:"
+    r"Invalid '[^'\r\n]+': string too long\b"
+    r"|[\w.\[\]-]+: Extra inputs are not permitted\b"
+    r"|Claude Code ended the turn with an API error \(invalid_request\))",
 )
 _EXIT_STATUS_PREFIX = re.compile(r"^\s*(?:exit status: -?\d+|signal: \d+[^:\n]*):?\s*")
 _STORAGE_EXHAUSTED_FRAGMENTS = ("no space left on device", "disk quota exceeded")
@@ -410,9 +593,9 @@ def classify_native_turn_error(code: str, message: str) -> str:
     """Refine a native turn's generic code when its text identifies the cause.
 
     Recognizes disabled model endpoints, rate limits, transient upstream failures,
-    unsupported CLI versions, safeguard refusals, request-size caps and output-token
-    limits. Specific error codes retain precedence over matching text in an unrelated
-    diagnosis.
+    unsupported CLI versions, safeguard refusals, request-size caps, output-token
+    limits, rejected provider credentials and malformed provider requests. Specific
+    error codes retain precedence over matching text in an unrelated diagnosis.
 
     Also corrects ``codex_reauth_required`` for budget exhaustion and failed provider
     token commands, which ``codex login`` cannot renew.
@@ -445,6 +628,10 @@ def classify_native_turn_error(code: str, message: str) -> str:
         return "context_length_exceeded"
     if _OUTPUT_LIMIT_ERROR.search(message):
         return "output_limit_exceeded"
+    if _PROVIDER_AUTH_REJECTION.search(message):
+        return PROVIDER_AUTH_FAILED
+    if _PROVIDER_INVALID_REQUEST.search(message):
+        return PROVIDER_INVALID_REQUEST
     status_match = _NATIVE_ERROR_HTTP_STATUS.search(message)
     status = status_match.group(1) if status_match else None
     if status in {"401", "403"}:
@@ -780,7 +967,41 @@ _FAILURE_CODE_DESCRIPTIONS: dict[str, str] = {
     "agent_startup_pending": "The agent is still starting in the session terminal.",
     "databricks_sign_in_completed": "The Databricks sign-in completed and the agent is ready.",
     "codex_thread_not_started": "Codex stopped before it could start, so this turn never ran.",
+    HOST_PROCESS_LIMIT_CODE: (
+        "The agent stopped because the host ran out of processes, so this turn never ran."
+    ),
+    GATEWAY_CLI_VERSION_CHECK_FAILED_CODE: (
+        "The gateway launcher couldn't read the Databricks CLI version, so the agent never "
+        "started."
+    ),
+    PROVIDER_AUTH_FAILED: (
+        "The model provider didn't accept the agent's credentials. Sign in again on the "
+        "host, then retry."
+    ),
+    PROVIDER_INVALID_REQUEST: "The model provider rejected a request as invalid.",
     "native_turn_error": "The agent ran into an error during this turn.",
+    "claude_prompt_pending": (
+        "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal."
+    ),
+    "claude_terminal_dialog_open": (
+        "Message not sent: a dialog in Claude Code's terminal is blocking its input box."
+    ),
+    "claude_input_box_occupied": (
+        "Message not sent: Claude Code's input box is in use in its terminal."
+    ),
+    "claude_composer_not_cleared": (
+        "Message not sent: Claude Code's input box held a draft that couldn't be cleared."
+    ),
+    "claude_message_not_accepted": (
+        "Claude Code didn't accept the message; it may still be in the input box."
+    ),
+    "claude_terminal_not_ready": (
+        "Message not sent: Claude Code's terminal didn't become ready in time."
+    ),
+    "claude_terminal_exited": ("Message not sent: Claude Code's terminal had already exited."),
+    "claude_terminal_not_advertised": (
+        "Message not sent: Claude Code's terminal wasn't ready to receive input."
+    ),
     "rate_limit_exceeded": "The model's rate limit was reached. You can retry this turn.",
     "model_endpoint_disabled": (
         "The selected model endpoint is disabled because its configured rate limit is 0."

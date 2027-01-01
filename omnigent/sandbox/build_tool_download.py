@@ -78,11 +78,8 @@ class _Tunnel(http.client.HTTPSConnection):
                 self.fp = io.BufferedReader(_DeadlineReader(sock, deadline, source.timeout))
 
         self.response_class = Response
-        headers = {}
-        if source.auth_token is not None:
-            token = base64.b64encode(f"omnigent:{source.auth_token}".encode()).decode()
-            headers["Proxy-Authorization"] = f"Basic {token}"
-        self.set_tunnel(host, port, headers)
+        token = base64.b64encode(f"omnigent:{source.auth_token}".encode()).decode()
+        self.set_tunnel(host, port, {"Proxy-Authorization": f"Basic {token}"})
 
     def connect(self) -> None:
         # Never call HTTPSConnection.connect: that would open a direct TCP socket.
@@ -113,6 +110,8 @@ class FilteredReleaseSource:
 
     @contextmanager
     def open(self, url: str, *, deadline: float | None = None) -> Iterator[_Body]:
+        if not self.auth_token:
+            raise ValueError("Build-tool downloads require a nonempty auth token")
         if deadline is None:
             deadline = time.monotonic() + 600
         for _ in range(6):

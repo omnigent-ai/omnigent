@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any
@@ -772,7 +773,18 @@ async def test_sys_session_list_include_archived_lists_archived_rows_on_every_pa
             client, {"limit": 100, "include_archived": True, "cursor": cursor}
         )
         mismatched = await _call_session(client, {"limit": 100, "cursor": cursor})
+        scope_reads = sum(path in {"/v1/info", "/v1/me"} for path, _ in requests)
         default = await _call_session(client, {"limit": 100})
+        everything = await _call_session(client, {"visibility": "all", "include_archived": True})
+        exhausted_cursor = tool_dispatch._encode_discovery_cursor(
+            "sys_session_list",
+            tool_dispatch._session_list_filters(None, True),
+            {"sessions": ("end", None)},
+        )
+        exhausted = await _call_session(
+            client, {"include_archived": True, "cursor": exhausted_cursor}
+        )
+        assert sum(path in {"/v1/info", "/v1/me"} for path, _ in requests) == scope_reads
         shared = await _call_session(client, {"visibility": "shared", "include_archived": True})
 
     owned_ids = [row["id"] for row in rows if row["owner"] == _VIEWER]
@@ -783,6 +795,7 @@ async def test_sys_session_list_include_archived_lists_archived_rows_on_every_pa
         "agent_name": "claude",
         "title": "GitHub acme/app#0",
         "status": "idle",
+        "turn_state": "idle",
         "runner_id": None,
         "runner_online": None,
         "parent_session_id": None,
@@ -796,6 +809,11 @@ async def test_sys_session_list_include_archived_lists_archived_rows_on_every_pa
     assert mismatched == {"error": "sys_session_list: cursor uses different filter arguments"}
     # Callers that don't ask keep the old row shape.
     assert "archived" not in default["sessions"][0]
+    assert [row["session_id"] for row in everything["sessions"]] == [
+        row["id"] for row in rows[: tool_dispatch._SESSION_LIST_DEFAULT_LIMIT]
+    ]
+    assert exhausted["sessions"] == []
+    assert exhausted["page"]["has_more"] == {"sessions": False}
     # Everything not owned is shared, including the ownerless session.
     assert [(row["session_id"], row["owner"]) for row in shared["sessions"]] == [
         (row["id"], row["owner"]) for row in rows if row["owner"] != _VIEWER
@@ -807,7 +825,13 @@ async def test_sys_session_list_include_archived_lists_archived_rows_on_every_pa
         (params.get("visibility"), params.get("include_archived"))
         for path, params in requests
         if path == "/v1/sessions"
-    ] == [(listing, "true"), (listing, "true"), ("mine", None), (shared_listing, "true")]
+    ] == [
+        (listing, "true"),
+        (listing, "true"),
+        ("mine", None),
+        ("all", "true"),
+        (shared_listing, "true"),
+    ]
     # Only an older server needs the caller's identity.
     assert ("/v1/me" in [path for path, _ in requests]) is not scoped_archives
 
@@ -822,7 +846,10 @@ def _worker_rows(total: int, worker_indexes: set[int]) -> list[dict[str, object]
 
 
 @pytest.mark.asyncio
-async def test_sys_session_list_created_by_this_session_finds_workers_in_one_call() -> None:
+@pytest.mark.parametrize("scoped_archives", [True, False], ids=["current-server", "older-server"])
+async def test_sys_session_list_created_by_this_session_finds_workers_in_one_call(
+    scoped_archives: bool,
+) -> None:
     """Workers scattered across many sessions come back from one call, archived included.
 
     The runner pages the server in large pages and keeps the caller's own rows, so
@@ -832,7 +859,7 @@ async def test_sys_session_list_created_by_this_session_finds_workers_in_one_cal
     workers = {3, 1_400, 2_999}
     rows = _worker_rows(3_000, workers)
     requests: list[tuple[str, dict[str, str]]] = []
-    handler = _archive_scope_server(rows, requests, scoped_archives=True)
+    handler = _archive_scope_server(rows, requests, scoped_archives=scoped_archives)
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://server"
@@ -854,6 +881,13 @@ async def test_sys_session_list_created_by_this_session_finds_workers_in_one_cal
         f"conv_{index:04d}" for index in sorted(workers)
     ]
     assert {row["archived"] for row in result["sessions"]} == {True, False}
+    assert {
+        path: filtered_paths.count(path) for path in ("/v1/info", "/v1/me", "/v1/sessions")
+    } == {
+        "/v1/info": 1,
+        "/v1/me": int(not scoped_archives),
+        "/v1/sessions": 3,
+    }
     listing_limits = [params["limit"] for path, params in requests if path == "/v1/sessions"]
     assert listing_limits[:3] == ["1000", "1000", "1000"]
     # A cursor minted without the filter can't continue a filtered listing.
@@ -861,18 +895,22 @@ async def test_sys_session_list_created_by_this_session_finds_workers_in_one_cal
 
 
 @pytest.mark.asyncio
-async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit() -> None:
+@pytest.mark.parametrize("scoped_archives", [True, False], ids=["current-server", "older-server"])
+async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit(
+    scoped_archives: bool,
+) -> None:
     """A huge account gets a cursor after the scan limit, and continuing finds the rest."""
-    scan_limit = tool_dispatch._CREATED_SESSIONS_SCAN_LIMIT
+    scan_limit = tool_dispatch._FILTERED_SESSIONS_SCAN_LIMIT
     rows = _worker_rows(scan_limit + 10, {scan_limit + 5})
     requests: list[tuple[str, dict[str, str]]] = []
-    handler = _archive_scope_server(rows, requests, scoped_archives=True)
+    handler = _archive_scope_server(rows, requests, scoped_archives=scoped_archives)
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://server"
     ) as client:
         arguments: dict[str, object] = {"include_archived": True, "created_by_this_session": True}
         first = await _call_session(client, arguments)
+        first_paths = [path for path, _ in requests]
         second = await _call_session(client, {**arguments, "cursor": first["page"]["next_cursor"]})
 
     assert first["sessions"] == []
@@ -881,6 +919,44 @@ async def test_sys_session_list_created_by_this_session_stops_at_the_scan_limit(
         scan_limit // tool_dispatch._AGENT_LIST_PAGE_LIMIT + 1
     )
     assert [row["session_id"] for row in second["sessions"]] == [f"conv_{scan_limit + 5:04d}"]
+    assert {path: first_paths.count(path) for path in ("/v1/info", "/v1/me")} == {
+        "/v1/info": 1,
+        "/v1/me": int(not scoped_archives),
+    }
+    assert sum(path == "/v1/info" for path, _ in requests) == 2
+    assert sum(path == "/v1/me" for path, _ in requests) == 2 * int(not scoped_archives)
+
+
+@pytest.mark.asyncio
+async def test_sys_session_list_reuses_archive_scope_when_fitting_output() -> None:
+    """Output trimming and continuation preserve every row with one scope read per call."""
+    rows = _worker_rows(12, set())
+    for row in rows:
+        row["title"] = "x" * 10_000
+    requests: list[tuple[str, dict[str, str]]] = []
+    handler = _archive_scope_server(rows, requests, scoped_archives=True)
+    arguments: dict[str, object] = {"include_archived": True, "limit": len(rows)}
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        first = await _call_session(client, arguments)
+        first_paths = [path for path, _ in requests]
+        second = await _call_session(client, {**arguments, "cursor": first["page"]["next_cursor"]})
+
+    assert 0 < len(first["sessions"]) < len(rows)
+    assert len(json.dumps(first)) <= tool_dispatch._DISCOVERY_LIST_OUTPUT_MAX_CHARS
+    assert [row["session_id"] for row in first["sessions"] + second["sessions"]] == [
+        row["id"] for row in rows
+    ]
+    assert second["page"]["has_more"] == {"sessions": False}
+    assert {path: first_paths.count(path) for path in ("/v1/info", "/v1/me", "/v1/sessions")} == {
+        "/v1/info": 1,
+        "/v1/me": 0,
+        "/v1/sessions": 2,
+    }
+    assert sum(path == "/v1/info" for path, _ in requests) == 2
+    assert all(path != "/v1/me" for path, _ in requests)
 
 
 @pytest.mark.asyncio
@@ -934,13 +1010,14 @@ async def test_sys_session_list_archive_fallback_continues_past_a_page_with_no_o
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("filtered", [False, True], ids=["unfiltered", "filtered"])
 @pytest.mark.parametrize(
     ("me_status", "me_body"),
     [(503, {"user_id": _VIEWER, "is_admin": True}), (200, {"is_admin": True})],
     ids=["identity-unavailable", "identity-missing"],
 )
 async def test_sys_session_list_archive_fallback_fails_closed_without_identity(
-    me_status: int, me_body: dict[str, object]
+    me_status: int, me_body: dict[str, object], filtered: bool
 ) -> None:
     """Without the caller's identity, the older-server fallback lists nothing, not everything.
 
@@ -953,22 +1030,28 @@ async def test_sys_session_list_archive_fallback_fails_closed_without_identity(
     requests: list[tuple[str, dict[str, str]]] = []
     me: dict[str, Any] = {"status": me_status, "body": me_body}
     handler = _archive_scope_server(rows, requests, scoped_archives=False, me=me)
+    arguments: dict[str, object] = {
+        "limit": 100,
+        "include_archived": True,
+        "created_by_this_session": filtered,
+    }
 
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(handler), base_url="http://server"
     ) as client:
-        result = await _call_session(client, {"limit": 100, "include_archived": True})
+        result = await _call_session(client, arguments)
         failed_paths = [path for path, _ in requests]
         me.update(status=200, body={"user_id": _VIEWER, "is_admin": True})
         recovered = await _call_session(
             client,
-            {"limit": 100, "include_archived": True, "cursor": result["page"]["next_cursor"]},
+            {**arguments, "cursor": result["page"]["next_cursor"]},
         )
 
     assert result["sessions"] == []
     # A failed read keeps its position, so the continuation retries it.
     assert result["page"]["has_more"] == {"sessions": True}
     assert "/v1/sessions" not in failed_paths
+    assert failed_paths.count("/v1/info") == failed_paths.count("/v1/me") == 1
     owned_ids = [row["id"] for row in rows if row["owner"] == _VIEWER]
     assert [row["session_id"] for row in recovered["sessions"]] == owned_ids[:100]
 
@@ -1443,3 +1526,357 @@ async def test_session_project_filter_is_forwarded_and_bound_to_cursor(project):
     assert first["sessions"][0] != second["sessions"][0]
     assert all(query["project"] == project for query in queries)
     assert mismatch == {"error": "sys_session_list: cursor uses different filter arguments"}
+
+
+def _opaque_created_by_server(
+    rows: list[dict[str, object]], requests: list[dict[str, str]]
+) -> Callable[[httpx.Request], httpx.Response]:
+    """A ``/v1/sessions`` fake whose cursors are opaque tokens, like a token-based store.
+
+    A token names the last row of the page it follows. Any ``after`` that isn't
+    a token (such as a session id) is rejected with 400, and so is a token whose
+    row no longer exists.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/info":
+            return httpx.Response(200, json={"session_list_scoped_archives": True})
+        if path != "/v1/sessions":
+            raise AssertionError(f"unexpected path {path}")
+        requests.append(dict(request.url.params))
+        include_archived = request.url.params.get("include_archived") == "true"
+        visible = [row for row in rows if include_archived or not row["archived"]]
+        after = request.url.params.get("after")
+        start = 0
+        if after is not None:
+            ids = [row["id"] for row in visible]
+            if not after.startswith("token-") or after.removeprefix("token-") not in ids:
+                return httpx.Response(
+                    400, json={"detail": {"code": "SESSION_LIST_CURSOR_INVALID"}}
+                )
+            start = ids.index(after.removeprefix("token-")) + 1
+        end = start + int(request.url.params["limit"])
+        page = visible[start:end]
+        return httpx.Response(
+            200,
+            json={
+                "data": page,
+                "has_more": end < len(visible),
+                "last_id": f"token-{page[-1]['id']}" if end < len(visible) else None,
+            },
+        )
+
+    return handler
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,listing",
+    [
+        ("stale", "agents"),
+        ("stale", "sessions"),
+        ("stale", "created_sessions"),
+        ("unmarked_stale", "sessions"),
+        ("unmarked_private", "agents"),
+        ("unmarked_private", "sessions"),
+        ("unavailable", "sessions"),
+    ],
+    ids=[
+        "stale-agents",
+        "stale-sessions",
+        "stale-created_sessions",
+        "unmarked_stale-sessions",
+        "unmarked_private-agents",
+        "unmarked_private-sessions",
+        "unavailable-sessions",
+    ],
+)
+async def test_session_discovery_rejected_continuation(
+    tmp_path: Path, listing: str, failure: str
+) -> None:
+    """Expired positions require a restart; transient failures retain their position."""
+    import hashlib
+
+    prefix = "00" + "1" * 18
+    private_cursor = prefix + hashlib.sha256(prefix.encode()).hexdigest()[:12]
+    rows = _worker_rows(1_500, {1_001, 1_003})
+    for row in rows:
+        row["archived"] = False
+    requests: list[dict[str, str]] = []
+    serve_sessions = _opaque_created_by_server(rows, requests)
+    reject = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/agents":
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/v1/sessions/conv_caller/child_sessions":
+            return httpx.Response(200, json={"data": []})
+        if request.url.path == "/v1/sessions/conv_caller":
+            return httpx.Response(404)
+        if reject and request.url.path == "/v1/sessions":
+            after = request.url.params.get("after")
+            if failure == "unmarked_private":
+                assert after == private_cursor
+            else:
+                assert after is not None and after.startswith("token-")
+            # Recorded session-list response, with the private cursor redacted.
+            error: dict[str, object] = {
+                "code": "stale_cursor",
+                "message": (
+                    "pagination cursor '[redacted]' no longer exists; "
+                    "restart the enumeration without it"
+                ),
+            }
+            if failure not in {"unmarked_stale", "unmarked_private"}:
+                error["details"] = {"private_cursor": True}
+            return httpx.Response(503 if failure == "unavailable" else 400, json={"error": error})
+        response = serve_sessions(request)
+        if failure == "unmarked_private" and request.url.path == "/v1/sessions":
+            return httpx.Response(200, json={**response.json(), "last_id": private_cursor})
+        return response
+
+    arguments = {"limit": 1}
+    if listing == "created_sessions":
+        arguments["created_by_this_session"] = True
+    section = "session_agents" if listing == "agents" else "sessions"
+    tool = "sys_agent_list" if listing == "agents" else "sys_session_list"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://example.com"
+    ) as client:
+
+        async def call(arguments):
+            if listing == "agents":
+                return await _call_agent(client, tmp_path, arguments)
+            return await _call_session(client, arguments)
+
+        first = await call(arguments)
+        cursor = first["page"]["next_cursor"]
+        reject = True
+        rejected = await call({**arguments, "cursor": cursor})
+        if failure in {"stale", "unmarked_private"}:
+            assert rejected == {
+                "error": f"{tool}: this listing's position expired; list again without a cursor.",
+                "code": "stale_cursor",
+            }
+            reject = False
+            restarted = await call(arguments)
+            assert restarted[section] == first[section]
+        else:
+            assert rejected["page"]["has_more"][section] is True
+            assert rejected["page"]["next_cursor"] == cursor
+            reject = False
+            retried = await call({**arguments, "cursor": rejected["page"]["next_cursor"]})
+            assert retried[section][0]["session_id"] != first[section][0]["session_id"]
+
+
+async def _list_created_sessions(
+    client: httpx.AsyncClient, arguments: dict[str, object]
+) -> list[str]:
+    """Follow ``next_cursor`` until the listing ends, failing if it stops advancing."""
+    listed: list[str] = []
+    seen_cursors: set[str] = set()
+    while True:
+        payload = await _call_session(client, {**arguments, "created_by_this_session": True})
+        assert "error" not in payload
+        listed += [row["session_id"] for row in payload["sessions"]]
+        if not payload["page"]["has_more"]["sessions"]:
+            return listed
+        cursor = payload["page"]["next_cursor"]
+        assert cursor not in seen_cursors, "the continuation cursor did not advance"
+        seen_cursors.add(cursor)
+        arguments = {**arguments, "cursor": cursor}
+
+
+# Workers straddle the 1000-row source pages: the last and first rows of
+# adjacent pages, a source page with no workers, and the final row.
+_OPAQUE_WORKERS = {5, 999, 1000, 1999, 3500, 3999}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [1, 2, 3])
+@pytest.mark.parametrize("include_archived", [False, True], ids=["live-only", "archived"])
+async def test_sys_session_list_created_by_this_session_resumes_from_opaque_server_tokens(
+    limit: int, include_archived: bool
+) -> None:
+    """A trimmed created-by page resumes from a server-issued token, never a session id."""
+    rows = _worker_rows(4_000, _OPAQUE_WORKERS)
+    requests: list[dict[str, str]] = []
+    handler = _opaque_created_by_server(rows, requests)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        listed = await _list_created_sessions(
+            client, {"limit": limit, "include_archived": include_archived}
+        )
+
+    expected = [
+        row["id"]
+        for index, row in enumerate(rows)
+        if index in _OPAQUE_WORKERS and (include_archived or not row["archived"])
+    ]
+    assert listed == expected
+    assert all(
+        params.get("after") is None or params["after"].startswith("token-") for params in requests
+    )
+
+
+@pytest.mark.asyncio
+async def test_sys_session_list_created_by_this_session_survives_a_removed_boundary_row() -> None:
+    """If the last returned row disappears, the listing still advances and loses nothing."""
+    rows = _worker_rows(1_500, {3, 5, 7, 1_201})
+    handler = _opaque_created_by_server(rows, [])
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        first = await _call_session(client, {"limit": 1, "created_by_this_session": True})
+        assert [row["session_id"] for row in first["sessions"]] == ["conv_0003"]
+        rows[:] = [row for row in rows if row["id"] != "conv_0003"]
+        rest = await _list_created_sessions(
+            client, {"limit": 1, "cursor": first["page"]["next_cursor"]}
+        )
+
+    assert rest == ["conv_0005", "conv_0007", "conv_1201"]
+
+
+@pytest.mark.asyncio
+async def test_sys_session_list_created_by_this_session_accepts_a_legacy_plain_cursor() -> None:
+    """A cursor minted with a plain server cursor as its position still continues the scan."""
+    rows = _worker_rows(1_500, {3, 5, 7, 1_201})
+    requests: list[dict[str, str]] = []
+    handler = _opaque_created_by_server(rows, requests)
+    filters = tool_dispatch._session_list_filters(None, False, "mine", None, True)
+    legacy_cursor = tool_dispatch._encode_discovery_cursor(
+        "sys_session_list", filters, {"sessions": ("at", "token-conv_0999")}
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        listed = await _list_created_sessions(client, {"limit": 1, "cursor": legacy_cursor})
+
+    assert listed == ["conv_1201"]
+    assert requests[0]["after"] == "token-conv_0999"
+
+
+def _prompt_server(
+    rows: list[dict[str, object]], prompts: dict[str, list[dict[str, object]] | None]
+) -> tuple[Callable[[httpx.Request], httpx.Response], list[str]]:
+    """Serve *rows* and each session's waiting *prompts*; ``None`` fails that snapshot."""
+    snapshots: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/sessions":
+            return _server_page(request, rows)
+        session_id = path.removeprefix("/v1/sessions/")
+        if session_id in prompts:
+            snapshots.append(session_id)
+            pending = prompts[session_id]
+            if pending is None:
+                return httpx.Response(503)
+            events = [{"elicitation_id": "e1", "params": params} for params in pending]
+            return httpx.Response(200, json={"pending_elicitations": events})
+        if path == "/v1/sessions/conv_caller/child_sessions":
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(200, json={"id": "conv_caller", "parent_session_id": None})
+
+    return handler, snapshots
+
+
+@pytest.mark.asyncio
+async def test_sys_session_list_needs_user_finds_who_waits_on_the_user_and_for_what() -> None:
+    """One call finds every session that needs the user, past the first source page too."""
+    now = time.time()
+    rows = _worker_rows(1_200, {1})
+    for index, fields in {
+        0: {"status": "running", "pending_elicitations_count": 1},
+        1: {"status": "idle", "pending_elicitations_count": 1},
+        2: {"status": "running", "blocked_on": "permission prompt"},
+        3: {"status": "failed", "updated_at": now - 60},
+        4: {"status": "failed", "updated_at": now - 8 * 86_400},
+        5: {"status": "running"},
+        # Its turn works on, so nobody is asked anything.
+        6: {"status": "running", "blocked_on": "Retrying (attempt 2)"},
+        # The longest wait is the oldest session; its age must not hide it.
+        1_199: {"status": "idle", "pending_elicitations_count": 1, "updated_at": 1},
+    }.items():
+        rows[index].update(fields)
+    ids = [str(row["id"]) for row in rows]
+    question = {"question": "Which database?", "options": [{"label": "A"}, {"label": "B"}]}
+    handler, snapshots = _prompt_server(
+        rows,
+        {
+            ids[0]: [{"message": "Allow Bash?", "content_preview": "git push --force"}],
+            ids[1]: None,
+            ids[1_199]: [{"message": "m" * 900, "ask_user_question": {"questions": [question]}}],
+        },
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        await _call_session(client, {"limit": 100})
+        assert snapshots == [], "a plain listing reads no prompts"
+        result = await _call_session(client, {"needs_user": True})
+        mine = await _call_session(client, {"needs_user": True, "created_by_this_session": True})
+        cursor = (await _call_session(client, {"needs_user": True, "limit": 1}))["page"][
+            "next_cursor"
+        ]
+        mismatched = await _call_session(client, {"cursor": cursor})
+
+    listed = {row["session_id"]: row for row in result["sessions"]}
+    assert list(listed) == [ids[0], ids[1], ids[2], ids[3], ids[1_199]]
+    assert result["sub_agents"] == []
+    assert listed[ids[0]]["waiting_for"] == [
+        {"elicitation_id": "e1", "prompt": "Allow Bash?", "preview": "git push --force"}
+    ]
+    assert listed[ids[1_199]]["waiting_for"] == [
+        {
+            "elicitation_id": "e1",
+            "prompt": "m" * 500,
+            "questions": [{"question": "Which database?", "options": ["A", "B"]}],
+        }
+    ]
+    assert listed[ids[1]]["waiting_for"] == [], "an unreadable prompt keeps the session listed"
+    assert listed[ids[2]]["blocked_on"] == "permission prompt"
+    assert "waiting_for" not in listed[ids[2]] and "waiting_for" not in listed[ids[3]]
+    assert [row["session_id"] for row in mine["sessions"]] == [ids[1]]
+    assert mismatched == {"error": "sys_session_list: cursor uses different filter arguments"}
+
+
+@pytest.mark.asyncio
+async def test_sys_session_list_needs_user_bounds_prompt_reads_and_output() -> None:
+    """Many long prompts cost at most 25 reads, and what doesn't fit continues by cursor."""
+    rows = _worker_rows(40, set())
+    for row in rows:
+        row.update(status="running", pending_elicitations_count=5)
+    question = {"question": "q" * 900, "options": [{"label": "o" * 900}] * 20}
+    prompt: dict[str, object] = {"ask_user_question": {"questions": [question] * 9}}
+    handler, snapshots = _prompt_server(rows, {str(row["id"]): [prompt] * 5 for row in rows})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        first = await _call_session(client, {"needs_user": True})
+        assert len(snapshots) == 25
+        rest = await _call_session(
+            client, {"needs_user": True, "cursor": first["page"]["next_cursor"]}
+        )
+
+    assert len(json.dumps(first)) <= tool_dispatch._DISCOVERY_LIST_OUTPUT_MAX_CHARS
+    assert first["sessions"] and all(len(row["waiting_for"]) == 3 for row in first["sessions"])
+    assert rest["sessions"][0]["session_id"] == rows[len(first["sessions"])]["id"]
+
+
+@pytest.mark.asyncio
+async def test_sys_session_list_needs_user_never_reads_a_failure_as_nobody_waiting() -> None:
+    """When the listing can't be read, the empty result says there is more to read."""
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(503)), base_url="http://server"
+    ) as client:
+        result = await _call_session(client, {"needs_user": True})
+
+    assert result["sessions"] == [] and result["page"]["has_more"] == {"sessions": True}

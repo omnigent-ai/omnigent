@@ -7,11 +7,12 @@ import { Badge } from "@/components/ui/badge";
 import { GraphZoomControls } from "@/components/GraphZoomControls";
 import {
   MAX_TREE_DEPTH,
-  treePollArgs,
+  treePollMs,
   useChildSessions,
   type ChildSessionInfo,
 } from "@/hooks/useChildSessions";
 import type { AgentCosts } from "@/hooks/useAgentCosts";
+import type { SubAgentParents } from "@/hooks/useSessionDescendants";
 import { useSession } from "@/hooks/useSession";
 import { cn } from "@/lib/utils";
 import { nativeCodingAgentForWrapper, WRAPPER_LABEL_KEY } from "@/lib/nativeCodingAgents";
@@ -104,16 +105,20 @@ const nodeTypes: NodeTypes = { agent: AgentNodeComponent };
 function ChildCollector({
   parentId,
   depth,
+  subAgentParents,
   onCollected,
 }: {
   parentId: string;
   depth: number;
+  /** The rows the tree listing shows with sub-agents of their own. */
+  subAgentParents: SubAgentParents;
   onCollected: (parentId: string, children: ChildSessionInfo[]) => void;
 }) {
-  const { children } = useChildSessions(
-    depth < MAX_TREE_DEPTH ? parentId : null,
-    ...treePollArgs(),
-  );
+  // Requested only for a node the tree listing shows with sub-agents, not once per node.
+  // An incomplete listing can't say, so every node asks, as there is no viewport to follow.
+  const { children } = useChildSessions(depth < MAX_TREE_DEPTH ? parentId : null, treePollMs(), {
+    fetchWhenEmpty: subAgentParents.incomplete || subAgentParents.ids.has(parentId),
+  });
 
   useEffect(() => {
     onCollected(parentId, children);
@@ -127,6 +132,7 @@ function ChildCollector({
           key={child.id}
           parentId={child.id}
           depth={depth + 1}
+          subAgentParents={subAgentParents}
           onCollected={onCollected}
         />
       ))}
@@ -137,6 +143,8 @@ function ChildCollector({
 interface SubagentsGraphViewProps {
   conversationId: string;
   rootSessionId: string;
+  /** The rows the tree listing shows with sub-agents of their own. */
+  subAgentParents: SubAgentParents;
   /** Display costs by session id, when loaded. */
   costs?: AgentCosts;
 }
@@ -144,6 +152,7 @@ interface SubagentsGraphViewProps {
 export function SubagentsGraphView({
   conversationId,
   rootSessionId,
+  subAgentParents,
   costs,
 }: SubagentsGraphViewProps) {
   const { session } = useSession(rootSessionId);
@@ -253,6 +262,7 @@ export function SubagentsGraphView({
           key={child.id}
           parentId={child.id}
           depth={1}
+          subAgentParents={subAgentParents}
           onCollected={handleCollected}
         />
       ))}

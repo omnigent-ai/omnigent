@@ -20,6 +20,9 @@ reattach when the session moves to another host.
   can use Claude inference automatically while parent credentials stay hidden.
 - `scrollback`: scroll back with the mouse wheel (including programs that track
   the mouse), by touch on phones, and by keyboard.
+- `touch-keys`: on a touch device, a key bar under a terminal sends the keys a
+  phone's keyboard lacks: Esc, Tab, the arrows, and a one-shot Ctrl that turns
+  the next typed letter into its chord (Ctrl, then B, sends Ctrl+B).
 - `find`: on macOS, ⌘F with focus in a terminal opens a find bar over it (⌘K
   **Find…** opens it on every platform; elsewhere Ctrl+F stays the shell's). It
   searches the scrollback newest match first, with case, whole-word and regular
@@ -33,6 +36,12 @@ reattach when the session moves to another host.
   directly, and falls back to the relay when the direct route is unreachable.
 - `tmux-outage`: terminals stay usable through temporary tmux health-check
   failures and still notice a real exit afterwards.
+- `file-path-links`: in the agent terminal and user shells, a printed path to a
+  workspace file (`src/app.ts:12:5`, a grep hit, a traceback's `"lib/run.py",
+  line 7`) becomes a link on hover once the workspace listing confirms the file.
+  Clicking it opens the Files viewer at the cited line. Relative paths are read
+  against the workspace root, not the shell's cwd. Missing files and paths
+  outside the workspace stay plain text.
 - `hidden-terminal`: in chat view, the background terminal never draws over the
   chat or composer.
 - `dialog-routing`: when the harness is waiting on a dialog in its terminal, chat
@@ -75,12 +84,13 @@ Native subagents that share a parent's terminal show their work in chat and have
 no Chat/Terminal switcher. Open the parent session to use its terminal. Children
 with their own terminal retain the switcher.
 
-- Use the Chat/Terminal switcher in the session header. With `floating_panes` on, a
-  terminal-first session's chat card shows it in the card's top row instead. While a
-  split floats beside the chat as separate cards, it sits in the agent pane's row.
+- Use the Chat/Terminal switcher in the session header. While a split shows beside the
+  chat, it sits in the agent pane's row.
 - Press ⌘/Ctrl+Alt+\ to toggle between Chat and Terminal view. The chord is
   off while a rail-opened shell owns the main view.
 - On a phone, use the view mode choice in the header menu.
+- On a touch device, the terminal key bar (Esc, Tab, Ctrl, arrows) sits under
+  the agent terminal. It isn't shown with a mouse or to a read-only viewer.
 - Choose Resume when the terminal shows as stopped.
 - With Terminal selected, open a side chat (**+ → Start a new side chat**); its
   Workspace tab shows its terminal once the side chat starts. Switch to Chat and
@@ -110,15 +120,21 @@ with their own terminal retain the switcher.
 - A split pane's title (its icon and name) is its drag grip: hovering it shows a pill with a
   move icon. A strip too narrow for its name keeps the icon as the grip; one too narrow for the
   icon too moves from anywhere. Move pane in the strip's menu and in ⌘K moves it from the keyboard.
-- With `floating_panes` on as well (off by default), a split's panes float as cards. With
-  workspace sidebar v2, in either Pane corners choice, only the title moves a pane, and a
-  double-click elsewhere on the strip maximizes it; without it the whole strip does both. There
-  too, a pane whose shell exits closes at once, and the pane beside it takes the keyboard.
+- With workspace sidebar v2 only the title moves a pane, and a double-click elsewhere on the
+  strip maximizes it; without it the whole strip does both. There too, a pane whose shell exits
+  closes at once, and the pane beside it takes the keyboard.
 
 **User shells:**
 
 - Open a new shell from the workspace rail on desktop, or from the header menu
-  on a phone.
+  on a phone. The Shells panel and the phone's Shells drawer offer **New shell**
+  only to the session owner, and not in a read-only sub-agent session (a Claude
+  Code sub-agent, or a closed sub-agent other than a Codex side chat); its shells
+  stay read-only there. The workspace rail's **+** menu offers a shell to editors
+  as well, but leaves it out below edit access and in a read-only sub-agent
+  session, where **Browser** stays.
+- On a touch device, the same key bar sits under each shell. The `touch-keys`
+  e2e test opens a shell from the phone's header menu (**Shells → New shell**).
 - In a sandboxed Claude SDK session, use that shell or an agent-launched
   terminal to run the Claude CLI; model access is available without entering a
   credential in the shell.
@@ -128,10 +144,16 @@ with their own terminal retain the switcher.
 - In the desktop app, Control+` or File → New Terminal does the same, also
   while an embedded browser tab has focus. The menu item is disabled whenever
   the chord would be inert.
+- In any terminal, hover a printed workspace file path (`grep -Hn` hits, compiler
+  diagnostics, tracebacks) and click it to open the Files viewer at the cited line.
 - Select an open shell from the rail's shell list; close it from its tab.
   In the Electron desktop app, Cmd/Ctrl+W also closes the selected visible
   workspace tab, using the same terminal confirmation. A read-only viewer's
   terminal stays open. Cmd/Ctrl+Shift+W closes the window.
+  Below edit access, and in a read-only sub-agent session even for its owner,
+  the workspace rail closes no shell: a shell's tab has no close button,
+  Cmd/Ctrl+W leaves it open, and Close other tabs or Close all tabs leave
+  shells open.
 - Closing a shell, from any of these places, first asks its runner what it runs. A shell
   idle at its prompt closes without asking; a busy one asks and names its job, such as "vim is
   running in zsh". When the runner can't answer within half a second, the server is too old to
@@ -241,8 +263,7 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   and closes the split's strip entry whole; it checks the entry leaves the strip, not
   that the runner deleted both shells.
   `tests/e2e_ui/shells/test_sidebar_tab_as_pane.py` opens a sidebar shell as a pane from its
-  tab menu, and drags a shell's tab over a split and over a lone chat, where it previews and
-  opens beside them.
+  tab menu, and drags a shell's tab over a split, where it previews and opens beside it.
 - **`file-input`:** `tests/e2e_ui/shells/test_terminal_file_input.py` pastes a
   file with its name as text, pastes cells beside an image, and drops a file on a
   real shell with the flag on and off, and reads what the shell received: with
@@ -275,6 +296,8 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   `tests/e2e_ui/shells/test_new_shell.py::test_shell_wheel_scroll_reaches_mouse_tracking_program`
 - **`scrollback`, touch:**
   `tests/e2e_ui/mobile/test_terminal_touch_scroll.py::test_terminal_touch_swipe_scrolls_back`
+- **`touch-keys`:**
+  `tests/e2e_ui/mobile/test_terminal_touch_keys.py::test_phone_sends_control_keys_to_terminal_program`
 - **`scrollback`, keyboard:** no e2e coverage. In a Codex terminal with more
   output than fits, press Page Up and expect older output; then check that the
   Codex terminal's other keys still behave as before.
@@ -308,6 +331,8 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
   `tests/runner/test_native_terminal_start_error_payload.py::test_host_setup_error_surfaces_its_remedy`
   (plain `uv run pytest`) checks that a host without a usable tmux shows how
   to fix it, not a runner-log pointer.
+- **`file-path-links`:**
+  `tests/e2e_ui/shells/test_terminal_session_links.py::test_printed_workspace_file_path_opens_in_files_viewer`
 - **`hidden-terminal`:**
   `tests/e2e_ui/chat/test_hidden_terminal_scrollbar.py::test_hidden_terminal_scrollbar_never_paints_over_foreground`
 - **`dialog-routing`:**

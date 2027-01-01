@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   type Space,
@@ -23,6 +23,10 @@ import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceView } from "./SpaceView";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+
+beforeAll(async () => {
+  await import("@/shell/CommentsPanel");
+});
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
@@ -318,7 +322,7 @@ describe("a space beside a session", () => {
     renderView();
     const commentsButton = screen.getByRole("button", { name: "Comments" });
     fireEvent.click(commentsButton);
-    expect(screen.getByText("No open comments.")).toBeInTheDocument();
+    expect(await screen.findByText("No open comments.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
     expect(screen.queryByText("No open comments.")).toBeNull();
     expect(screen.queryByRole("button", { name: "Close comments" })).toBeNull();
@@ -843,6 +847,61 @@ describe("a space beside a session", () => {
 
 describe("a space with nothing published", () => {
   const draft = spaceFixture({ id: "draft", published_revision: null });
+
+  it.each([
+    ["running", 3_000],
+    ["idle", 10_000],
+  ] as const)("pauses both build polls while hidden (session: %s)", async (status, interval) => {
+    vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: "conv_1", status });
+    const published = { ...draft, published_revision: "rev-2" };
+    let finishPoll!: (space: Space) => void;
+    const inFlight = new Promise<Space>((resolve) => {
+      finishPoll = resolve;
+    });
+    vi.mocked(getSpace)
+      .mockResolvedValueOnce(draft)
+      .mockReturnValueOnce(inFlight)
+      .mockResolvedValue(published);
+    const onReload = vi.fn();
+    const panel = (shown: boolean) => (
+      <SpaceView
+        space={draft}
+        sessionId="conv_1"
+        ticketsActive={shown}
+        onReloadSpace={onReload}
+        toolbarTarget={null}
+        renderToolbar={(button) => button}
+      />
+    );
+
+    vi.useFakeTimers();
+    try {
+      const { rerender } = renderWithSpaces(panel(false));
+      expect(getSpaceSessionStatus).not.toHaveBeenCalled();
+      expect(getSpace).not.toHaveBeenCalled();
+
+      rerender(panel(true));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      await act(() => vi.advanceTimersByTimeAsync(interval));
+      expect(getSpaceSessionStatus).toHaveBeenCalledTimes(2);
+      expect(getSpace).toHaveBeenCalledTimes(2);
+
+      rerender(panel(false));
+      finishPoll(published);
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(getSpaceSessionStatus).toHaveBeenCalledTimes(2);
+      expect(getSpace).toHaveBeenCalledTimes(2);
+      expect(onReload).not.toHaveBeenCalled();
+
+      rerender(panel(true));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(getSpaceSessionStatus).toHaveBeenCalledTimes(3);
+      expect(getSpace).toHaveBeenCalledTimes(3);
+      expect(onReload).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it.each([
     ["running", "Building your space…"],

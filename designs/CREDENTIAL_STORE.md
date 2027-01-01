@@ -4,7 +4,7 @@
 
 The GitHub App integration needs to persist a per-user OAuth token set and vend
 it to managed sandboxes on demand (see the credential broker below). That secret
-material must be encrypted at rest, per user, with the key never sitting in the
+material must be encrypted at rest, per user, with the master key never sitting in the
 app process.
 
 Two forces shape the design:
@@ -13,11 +13,9 @@ Two forces shape the design:
    GitHub MCP, …) needs the same shape: a per-user secret + some non-secret
    metadata, connected once and re-vended to sandboxes. We do not want one
    bespoke table per provider.
-2. **Managed key material.** The secret material is encrypted with **AWS KMS** —
-   the key lives in KMS, the server only holds an IAM permission to call
-   `Encrypt`/`Decrypt`, and each ciphertext is bound to its row's identity as the
-   KMS *encryption context*. This gives per-user encryption, rotation, audit, and
-   "the app process never holds the raw key" without us managing key material.
+2. **Managed key material.** The master key lives in **AWS KMS**. The server
+   uses IAM permissions, and each ciphertext is bound to its row's identity
+   through the KMS *encryption context*.
 
 Getting the schema generic now is cheap; reshaping a provider-specific table
 after users have connected means migrating encrypted rows. Hence this store
@@ -77,11 +75,31 @@ path. The store depends on this port, not on a concrete backend, so the KMS
 implementation can be swapped for GCP/Azure KMS or Vault Transit without a
 schema change.
 
-`KmsSecretCipher` is the implementation: `encrypt` is one `kms:Encrypt` call
-under the configured key with `context` as the KMS encryption context; the
-returned ciphertext blob is stored base64. Blobs are small (a token JSON
-object), well under the 4 KB `Encrypt` limit, so no envelope/data-key layer is
-needed. `decrypt` is `kms:Decrypt` with the same context.
+`KmsSecretCipher` is the implementation. A secret up to 4096 serialized bytes
+is one `kms:Encrypt` call under the configured key with `context` as the KMS
+encryption context, and the returned ciphertext blob is stored base64. A larger
+secret, such as an OAuth access and refresh token pair from some providers,
+exceeds the `Encrypt` limit and is envelope-encrypted instead:
+`kms:GenerateDataKey` (AES-256) under the same master key returns a fresh data
+key, the secret is sealed locally with AES-256-GCM using the canonical context
+as associated data, and the row stores
+`kms-envelope-v1:<b64 encrypted data key>:<b64 nonce>:<b64 ciphertext>`.
+`decrypt` recognises the prefix: envelopes are opened with `kms:Decrypt` of the
+data key under the same context, and anything else is a direct blob decrypted
+as before, so rows written before envelopes existed keep working. The data
+key's KMS encryption context carries one extra reserved entry,
+`omnigent_kms_purpose=envelope-data-key-v1`, that direct secrets never carry,
+so KMS refuses to release a directly encrypted secret of the same row as a data
+key and a known stored credential cannot be used to forge an envelope.
+
+Envelope writes are behind the `kms_envelope_writes` feature, off by default.
+While it is off a large secret is rejected before any KMS request, exactly as
+before envelopes existed. While it is on, each oversized write makes one
+`kms:GenerateDataKey` request in place of the `kms:Encrypt` request a small
+secret makes, so only deployments that turn it on need that extra permission.
+The cipher checks the serving flag on every oversized write. Reads are never
+gated. Follow the [reader-first rollout](FEATURE_FLAGS.md#kms-envelope-writes)
+before enabling writes, including for OAuth refreshes.
 
 `build_secret_cipher()` is the single seam where a deployment selects the
 backend; it reads the **store-level** key `OMNIGENT_CREDENTIAL_KMS_KEY_ID` (id,
@@ -103,11 +121,9 @@ The *tenancy boundary* is the primary key and the `workspace_id`-scoped queries
 cipher. The KMS encryption context is not an access-control boundary; it is
 cryptographic binding. What it buys:
 
-- **The master key never enters the process.** KMS does the crypto inside its
-  HSM; the server holds only an IAM permission (via IRSA). A stolen DB dump *and*
-  a compromised server yield no exportable key — an attacker can only call
-  `Decrypt` while the pod's credentials are valid, which is logged in CloudTrail
-  and revocable.
+- **The master key never enters the process.** For envelopes, the server holds
+  the plaintext data key in memory for one operation. It never caches or stores
+  that key in plaintext. Each read requires `kms:Decrypt`.
 - **Per-row binding.** A ciphertext can only be decrypted by presenting the same
   `{workspace, user, provider, account}` context, so a blob can't be replayed
   under a different identity, and a leak is scoped to one row.
@@ -255,10 +271,6 @@ stamp instead of the MCP proxy.
 
 ### Open questions
 
-- **Envelope vs direct:** direct `Encrypt`/`Decrypt` is fine while blobs stay
-  under 4 KB. If a provider's secret grows, switch that cipher to envelope
-  (`GenerateDataKey` + local AES, wrapped key stored alongside) behind the same
-  port — a per-`(context, process)` KMS call instead of per vend.
 - **Encryption-context IAM condition:** whether to constrain the server's key
   policy with a `kms:EncryptionContext:*` condition (tighter, but couples the
   policy to the identity shape) or keep it key-scoped (simpler).

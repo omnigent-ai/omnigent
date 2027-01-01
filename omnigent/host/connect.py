@@ -21,6 +21,7 @@ import logging
 import os
 import random
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -75,6 +76,7 @@ from omnigent.harness_aliases import (
 from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
+from omnigent.host.extension import HostExtension, load_host_extension
 from omnigent.host.frames import (
     DISK_STATUS_MAX_VOLUMES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
@@ -126,8 +128,11 @@ from omnigent.host.frames import (
     HostHelloFrame,
     HostImportedLocalSession,
     HostImportLocalByIdFrame,
+    HostImportLocalCancelFrame,
     HostImportLocalDoneFrame,
     HostImportLocalFrame,
+    HostImportLocalProgressFrame,
+    HostImportLocalProgressStopFrame,
     HostInstallHarnessFrame,
     HostInstallHarnessResultFrame,
     HostLaunchRunnerFrame,
@@ -155,6 +160,8 @@ from omnigent.host.frames import (
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
+    HostSessionStopStatusFrame,
+    HostSessionStopStatusResultFrame,
     HostSetMcpServerEnabledFrame,
     HostSetMcpServerEnabledResultFrame,
     HostSkillContentFrame,
@@ -188,6 +195,7 @@ from omnigent.host.identity import HostIdentity, load_or_create_host_identity
 from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
+from omnigent.host.session_stop_tracking import SessionStopTracking
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
@@ -200,9 +208,11 @@ from omnigent.onboarding.harness_auth import (
 )
 from omnigent.onboarding.harness_install import (
     harness_cli_installed,
+    harness_cli_unusable_reason,
     harness_cli_version,
     harness_setup_hint,
     invalidate_harness_probe_caches,
+    launch_probe_scope,
     try_install_harness_cli,
     ui_install_key,
 )
@@ -277,6 +287,14 @@ from omnigent.runtime.websocket_metrics import (
     websocket_rate_limit_hint,
 )
 from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
+from omnigent.session_import.errors import (
+    MISSING_SQLITE_MESSAGE,
+    SESSION_READ_FAILURE_REASONS,
+    ImportErrorCode,
+    SessionReadFailure,
+    mentions_missing_sqlite,
+)
+from omnigent.session_import.models import IMPORT_SOURCE_LABELS
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 from omnigent.util.suspend_watch import watch_for_resume
 from omnigent.util.tls import client_ssl_context
@@ -286,9 +304,15 @@ from omnigent.util.tunnel_limits import (
     TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
     tunnel_auth_retry_delay_s,
 )
+from omnigent.util.ws_proxy import (
+    open_proxy_connect_socket,
+    redact_proxy_url,
+    ws_env_proxy_url,
+)
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
+    from omnigent.harnesses.cursor_native.main import CursorModelOption
     from omnigent.host.chrome_browser_host import ChromeBrowserHost
     from omnigent.host.chrome_profile_setup import ChromeProfileSetup, SetupOutcome
     from omnigent.host.chrome_sign_in_copy import SignInCopier
@@ -305,6 +329,9 @@ _FS_READER_CACHE_SIZE = 8
 _LEGACY_SERVER_CREATE_BUDGET_S = 140.0
 
 _logger = logging.getLogger(__name__)
+
+# How long one ``cursor-agent models`` listing serves New Chat pickers on this host.
+_CURSOR_MODEL_CATALOG_TTL_S = 60.0
 _T = TypeVar("_T")
 
 
@@ -433,6 +460,10 @@ _RUNNER_WATCH_INTERVAL_S = 0.5
 # The server's 30s send wait handles user feedback; this host check also covers
 # create-time launches and outlasts the runner's 150s pending-sign-in wait.
 _RUNNER_CONNECT_DEADLINE_S = 180.0
+
+# How often a local import that asked for progress tells the server how far it got, when
+# nothing else has: the heartbeat covers enumeration and slow reads between sessions.
+_IMPORT_PROGRESS_INTERVAL_S = 10.0
 
 # After the server rejects this host's credentials, the tunnel stays up until no
 # launch has been starting for the settle window, so a waiting send gets the cause.
@@ -667,6 +698,10 @@ _SILENT_CONNECT_ESCALATE_ATTEMPTS = 10
 
 # Capability discovery is advisory and must not delay the host channel forever.
 _HOST_CAPABILITY_INIT_TIMEOUT_S = 15.0
+# An optional in-process extension must not hold up the host channel or keep a
+# replacement daemon waiting for the lifecycle lock during shutdown.
+_HOST_EXTENSION_START_TIMEOUT_S = 1.0
+_HOST_EXTENSION_STOP_TIMEOUT_S = 5.0
 
 # Host-environment variables a spawned runner is allowed to inherit.
 # Deliberately an allowlist (not ``{**os.environ}``): the host runs as the
@@ -686,6 +721,10 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "LOGNAME",
         "SHELL",
         "TMPDIR",
+        # Windows' temp dirs: a runner keeps its terminal dirs where its host's
+        # orphan sweep looks for them.
+        "TEMP",
+        "TMP",
         # The daemon and runner resolve OS-keyring credentials in the user's session.
         "DBUS_SESSION_BUS_ADDRESS",
         "XDG_RUNTIME_DIR",
@@ -759,6 +798,7 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # cli._ensure_host_daemon), never to a (possibly hosted) runner.
         "OMNIGENT_CONFIG_HOME",
         "OMNIGENT_DATA_DIR",
+        "OMNIGENT_HARNESS_TMP_PARENT",
         # Path to the MCP sign-in status file; the executor must read the
         # same file the host lists in /mcp to reconnect after sign-in.
         "OMNIGENT_MCP_AUTH_STATUS_FILE",
@@ -814,6 +854,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # ``OMNIGENT_RUNNER_ENV_PASSTHROUGH=OMNIGENT_CLAUDE_SDK_NO_SANDBOX``).
         # Safe to propagate: not a secret.
         "OMNIGENT_CLAUDE_SDK_NO_SANDBOX",
+        # Opt-in routing of policy-gated claude-sdk shell through sys_os_shell, read in
+        # the runner. A plain boolean switch, not a secret.
+        "OMNIGENT_CLAUDE_SDK_GATED_SHELL_VIA_OS_TOOL_ENABLED",
         # Native-Claude launcher plugin selector: the entry-point NAME of a
         # launcher registered in the ``omnigent.claude_launcher`` group (e.g.
         # ``isaac``). Read by omnigent.claude_launcher.resolve_claude_launch in
@@ -823,6 +866,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # runner on the default launch. Safe to propagate: not a secret, just a
         # plugin name.
         "OMNIGENT_CLAUDE_LAUNCHER",
+        # Claude native project .mcp.json consent switch (decline); not a secret.
+        "OMNIGENT_CLAUDE_PROJECT_MCP_SERVERS",
         # claude-sdk executor reads this and forwards it as CLAUDE_CODE_ENTRYPOINT;
         # the daemon→runner strip would otherwise drop it. Not a secret.
         "OMNIGENT_CLAUDE_CODE_ENTRYPOINT",
@@ -856,6 +901,8 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # which turns off MCP tool search and loads every tool schema eagerly.
         "CLAUDE_CODE_USE_GATEWAY",
         "ENABLE_TOOL_SEARCH",
+        # Claude Code's subagent model selector (a model name, not a secret).
+        "CLAUDE_CODE_SUBAGENT_MODEL",
         # Kubernetes config path. A filesystem path (typically
         # ``~/.kube/config``), not a bearer secret — the file *contains*
         # cluster certs/tokens but the env var is just a path string,
@@ -909,6 +956,12 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_HARNESS_IDLE_TIMEOUT_S",
         "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
         "OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S",
+        # Preserve the Claude config-edit guard switch in spawned runners.
+        "OMNIGENT_CLAUDE_CONFIG_EDIT_GUARD_ENABLED",
+        # The runner's tunnel connect reads this non-secret listener-owner kill switch, so it
+        # must survive both hops.
+        "OMNIGENT_LOCAL_SERVER_REUSE_OWNER_CHECK",
+        "OMNIGENT_GOOSE_APPROVAL_GUARD",
         # Policy-server outage fallback the native policy hook reads in the
         # runner (``deny`` fails closed). Governance knob, not a secret.
         "OMNIGENT_POLICY_UNAVAILABLE_ACTION",
@@ -938,6 +991,29 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_PROXY_BEARER_SERVER_URL",
         # The outer sandbox hint must survive both daemon and runner filtering.
         "OMNIGENT_HOST_SANDBOX_BACKEND",
+        # linux_bwrap's relative-grant kill switch; the runner that resolves the
+        # sandbox policy must see a host-set value.
+        "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED",
+        # The non-secret switch that gives sandboxed goose, qwen and kimi a private copy of
+        # their CLI state. The runner that spawns those harnesses reads it, so it must
+        # survive the host filter.
+        "OMNIGENT_PRIVATE_HARNESS_HOME",
+        # Deferred-wake actor switch: a host-set value must reach the runners that read it.
+        "OMNIGENT_DEFERRED_WAKE_ACTOR",
+        # The workspace git reads' no-fetch opt-out, read by spawned runners.
+        "OMNIGENT_GIT_READS_ALLOW_FETCH",
+        # The local-Ollama listener owner-check mode; the runner prewarms provider detection.
+        "OMNIGENT_OLLAMA_LISTENER_CHECK",
+        # Opt-in that puts Git's own message back into workspace git failure
+        # details; the runner-side reads honor it too.
+        "OMNIGENT_GIT_READS_VERBOSE_ERRORS",
+        # Antigravity's hidepid refusal switch; the runner runs the agy
+        # launch check, so a host-set value must reach it.
+        "OMNIGENT_ANTIGRAVITY_REQUIRE_HIDEPID",
+        # The opencode-native relay-only policy switch, a non-secret boolean. The
+        # runner reads it at launch, so a host that set it must reach the runner or
+        # the fallback bearer is still provisioned.
+        "OMNIGENT_OPENCODE_POLICY_RELAY_ONLY",
         # Executable selection must survive CLI -> daemon -> runner. The
         # passthrough list is only applied at the second boundary.
         "OMNIGENT_CLAUDE_PATH",
@@ -954,12 +1030,24 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Keep the native-terminal idle-poll backoff kill switch (a non-secret
         # boolean) readable by spawned runners, where the watcher reads it.
         "OMNIGENT_TERMINAL_IDLE_POLL_BACKOFF",
+        # Non-secret switches for runner downloads, read by the runner: "0"
+        # turns off the policy mask check, "1" restores path-based opens.
+        "OMNIGENT_DOWNLOAD_MASK_CHECK",
+        "OMNIGENT_DOWNLOAD_PATH_OPEN",
+        # Non-secret boolean kill switch read by the runner's sys_terminal tools,
+        # so it must survive both hops.
+        "OMNIGENT_SYS_TERMINAL_ALLOW_RUNNER_TERMINALS",
+        # Kill switch for the uncontained Git read hardening; spawned runners and their
+        # helpers read it, so a host-set value must reach them.
+        "OMNIGENT_UNCONTAINED_GIT_READ_HARDENING",
         # Loopback DevTools address (not a secret) of the Chrome the Chrome
         # browser tab shows; runners need it to attach.
         "OMNIGENT_CHROME_BROWSER_CDP_URL",
         # Path of the host-owned Chrome's state file, where runners record
         # which session owns which tab.
         "OMNIGENT_CHROME_BROWSER_STATE_FILE",
+        # "1" when the host holds its Chrome's loopback grant, so runners give none.
+        "OMNIGENT_CHROME_BROWSER_LOOPBACK_HELD",
         # Which pages mean the Chrome profile needs a managed sign-in (JSON, no
         # secrets); a self-hosted fallback when the server sends no setting.
         "OMNIGENT_CHROME_BROWSER_PROFILE_SETUP",
@@ -1376,6 +1464,9 @@ class _RunnerHandle:
     session_id: str | None = None
     connect_marker: Path | None = None
     stop_requested: bool = False
+    stop_in_progress: bool = False
+    stop_evidence: bool = False
+    exit_observed_during_stop: bool = False
     create_time: float | None = None
     launch_order: int = dataclass_field(default_factory=lambda: next(_RUNNER_LAUNCH_ORDER))
 
@@ -1429,6 +1520,38 @@ def _host_frame_failure_context(raw: str) -> _HostFrameFailureContext:
     )
 
 
+def _session_read_failure(exc: BaseException) -> str:
+    """The :class:`SessionReadFailure` for an exception reading one transcript."""
+    # Decode and JSON errors are ValueErrors, so they're checked first.
+    if isinstance(exc, UnicodeDecodeError):
+        return SessionReadFailure.INVALID_ENCODING
+    if isinstance(exc, json.JSONDecodeError):
+        return SessionReadFailure.MALFORMED_RECORD
+    if isinstance(exc, FileNotFoundError):
+        return SessionReadFailure.FILE_MISSING
+    if isinstance(exc, PermissionError):
+        return SessionReadFailure.PERMISSION_DENIED
+    if isinstance(exc, OSError):
+        return SessionReadFailure.READ_ERROR
+    return SessionReadFailure.UNSUPPORTED_FORMAT
+
+
+def _unreadable_session_failure(exc: BaseException) -> dict[str, object]:
+    """The failure entry for a session the host could not read.
+
+    A missing SQLite module gets its own code (and the fix) so the server can say what
+    to do. Anything else sends only a :class:`SessionReadFailure` and its fixed reason,
+    since the exception text may hold local paths.
+    """
+    if isinstance(exc, ImportError) and mentions_missing_sqlite(str(exc)):
+        return {
+            "reason": MISSING_SQLITE_MESSAGE,
+            "code": ImportErrorCode.HOST_PYTHON_MISSING_SQLITE,
+        }
+    read_failure = _session_read_failure(exc)
+    return {"reason": SESSION_READ_FAILURE_REASONS[read_failure], "read_failure": read_failure}
+
+
 class HostRetryableConnectionError(Exception):
     """Server-reported channel failure that should use reconnect backoff."""
 
@@ -1458,6 +1581,7 @@ class HostProcess:
         server_url: str,
         lifecycle_lock: DaemonLifecycleLock | None = None,
         interactive_shells: list[str] | None = None,
+        host_extension: HostExtension | None = None,
         server_still_ours: Callable[[], bool] | None = None,
         chrome_browser: ChromeBrowserHost | None = None,
         chrome_browser_requested: bool = False,
@@ -1473,6 +1597,7 @@ class HostProcess:
             and self-terminates once the record is deleted or reassigned.
         :param interactive_shells: Optional shell inventory override for tests.
             By default the host discovers its installed shells once at startup.
+        :param host_extension: Optional host-local background service.
         :param server_still_ours: For a local-mode host, reports whether the
             local server it started is still the one on ``server_url``; while
             it is ``False`` each attempt is treated as refused instead of dialing.
@@ -1494,6 +1619,18 @@ class HostProcess:
         # One switch at a time, so Chrome's state and config.yaml always agree.
         self._chrome_browser_switch_lock = asyncio.Lock()
         self._identity = identity
+        self._host_extension = host_extension
+        self._host_extension_start_task: asyncio.Task[None] | None = None
+        self._host_extension_stop_task: asyncio.Task[None] | None = None
+        self._host_extension_cleanup_task: asyncio.Task[None] | None = None
+        self._host_extension_stop_called = False
+        self._host_extension_stop_timed_out = False
+        from omnigent.runner import pull_request_metadata
+
+        # Every pull request metadata stamp names the host that read it. Whether this gh can
+        # name a saved account's token is checked once, on a thread of its own.
+        pull_request_metadata.set_host_id(identity.host_id)
+        pull_request_metadata.start_capability_check()
         self._server_url = server_url.rstrip("/")
         self._server_still_ours = server_still_ours
         # One reader per workspace, so its registry keeps state between
@@ -1510,6 +1647,7 @@ class HostProcess:
             self._interactive_shells = ["bash"]
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
+        self._session_stops = SessionStopTracking()
         self._disk_paths: set[Path] = set()
         # The server's Chrome browser profile setup (JSON) for this connection;
         # it replaces the host's own values for new runners.
@@ -1631,6 +1769,7 @@ class HostProcess:
         # Strong refs to detached runner stops (supersede / abandoned spawn),
         # for the same GC reason.
         self._runner_stop_tasks: set[asyncio.Task[None]] = set()
+        self._pending_runner_stops: dict[str, set[asyncio.Future[None]]] = {}
         # Strong ref to the orphan-reaper task (see :meth:`_orphan_reaper_loop`).
         self._reaper_task: asyncio.Task[None] | None = None
         # Host-owned machine-global cleanup. Runner exits trigger background
@@ -1669,6 +1808,10 @@ class HostProcess:
         # lifetime. A tunnel reconnect retains successful or in-flight work;
         # a completed failed attempt may be retried.
         self._model_options_prewarm_task: asyncio.Task[bool] | None = None
+        # One ``cursor-agent models`` run serves every picker open at once, and a
+        # good listing is reused briefly; failures are never kept.
+        self._cursor_model_catalog_task: asyncio.Task[list[CursorModelOption]] | None = None
+        self._cursor_model_catalog: tuple[float, list[CursorModelOption]] | None = None
         # Discovery belongs to the daemon so connection retries share one
         # in-flight probe and registration waits for bounded discovery.
         self._capability_init_task: asyncio.Task[None] | None = None
@@ -1688,6 +1831,10 @@ class HostProcess:
         # Strong refs to in-flight frame tasks (create_task results are
         # otherwise GC-able); each discards itself on completion.
         self._frame_tasks: set[asyncio.Task[None]] = set()
+        # In-flight import handlers by request id, so a server cancel frame can stop the
+        # one it names, and the heartbeat task of each import still sending progress.
+        self._import_tasks: dict[str, asyncio.Task[object]] = {}
+        self._import_heartbeats: dict[str, asyncio.Task[None]] = {}
         # Workspace calls in progress, by tunnel connection and request id, so the server can
         # stop a streaming read whose caller left.
         self._workspace_calls: dict[tuple[int, str], tuple[str, asyncio.Task[object]]] = {}
@@ -1717,6 +1864,113 @@ class HostProcess:
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._lifecycle_lost = asyncio.Event()
 
+    async def _start_host_extension(self) -> None:
+        extension = self._host_extension
+        if extension is None:
+            return
+        task = asyncio.create_task(extension.start(), name="host-extension-start")
+        self._host_extension_start_task = task
+        try:
+            done, _ = await asyncio.wait({task}, timeout=_HOST_EXTENSION_START_TIMEOUT_S)
+        except asyncio.CancelledError:
+            task.add_done_callback(self._finish_host_extension_start)
+            task.cancel()
+            raise
+        if not done:
+            _logger.warning(
+                "Optional host extension start exceeded %.1fs; continuing host connection",
+                _HOST_EXTENSION_START_TIMEOUT_S,
+            )
+            task.add_done_callback(self._finish_host_extension_start)
+            task.cancel()
+            return
+        self._host_extension_start_task = None
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            _logger.warning("Optional host extension cancelled its own start")
+            self._schedule_host_extension_cleanup()
+        except Exception:
+            _logger.exception("Optional host extension could not start")
+            self._schedule_host_extension_cleanup()
+
+    def _schedule_host_extension_cleanup(self) -> None:
+        if self._host_extension is None or self._host_extension_cleanup_task is not None:
+            return
+        cleanup = asyncio.create_task(self._stop_host_extension(), name="host-extension-cleanup")
+        self._host_extension_cleanup_task = cleanup
+        cleanup.add_done_callback(self._finish_host_extension_cleanup)
+
+    def _finish_host_extension_start(self, task: asyncio.Task[None]) -> None:
+        """Clean up a start that finished after its caller stopped waiting."""
+        if self._host_extension_start_task is not task:
+            return
+        self._host_extension_start_task = None
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            _logger.exception("Optional host extension failed after start timeout")
+        if self._host_extension is None:
+            return
+        if not self._host_extension_stop_called:
+            self._schedule_host_extension_cleanup()
+        elif self._host_extension_stop_task is None:
+            self._host_extension = None
+
+    def _finish_host_extension_cleanup(self, task: asyncio.Task[None]) -> None:
+        if self._host_extension_cleanup_task is task:
+            self._host_extension_cleanup_task = None
+        if not task.cancelled():
+            try:
+                task.result()
+            except Exception:
+                _logger.exception("Optional host extension cleanup failed")
+
+    def _finish_host_extension_stop(self, task: asyncio.Task[None]) -> None:
+        if self._host_extension_stop_task is not task:
+            return
+        self._host_extension_stop_task = None
+        try:
+            task.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            _logger.exception("Optional host extension could not stop cleanly")
+        finally:
+            # A timed-out start may still be running. Keep its PID ownership
+            # until that task actually settles, even after stop() completes.
+            if self._host_extension_start_task is None:
+                self._host_extension = None
+
+    async def _stop_host_extension(self) -> None:
+        extension = self._host_extension
+        if extension is None:
+            return
+        start_task = self._host_extension_start_task
+        if start_task is not None and not start_task.done():
+            start_task.cancel()
+        if not self._host_extension_stop_called:
+            self._host_extension_stop_called = True
+            task = asyncio.create_task(extension.stop(), name="host-extension-stop")
+            self._host_extension_stop_task = task
+            task.add_done_callback(self._finish_host_extension_stop)
+        else:
+            task = self._host_extension_stop_task
+            if task is None or self._host_extension_stop_timed_out:
+                return
+        done, _ = await asyncio.wait({task}, timeout=_HOST_EXTENSION_STOP_TIMEOUT_S)
+        if not done:
+            self._host_extension_stop_timed_out = True
+            _logger.warning(
+                "Optional host extension stop exceeded %.1fs; continuing host shutdown",
+                _HOST_EXTENSION_STOP_TIMEOUT_S,
+            )
+            task.cancel()
+        else:
+            self._finish_host_extension_stop(task)
+
     def _tracked_runner_pids(self) -> set[int]:
         """Return child PIDs whose exit status still belongs to a process handle.
 
@@ -1735,6 +1989,8 @@ class HostProcess:
         zygote_pid = self._zygote.unreaped_pid if self._zygote is not None else None
         if zygote_pid is not None:
             pids.add(zygote_pid)
+        if self._host_extension is not None:
+            pids.update(self._host_extension.owned_pids)
         # asyncio collects the host-owned Chrome's exit; the supervisor reads its code.
         chrome_pid = self._chrome_browser.child_pid if self._chrome_browser is not None else None
         if chrome_pid is not None:
@@ -1782,7 +2038,7 @@ class HostProcess:
     def _orphan_child_pids() -> list[int]:
         """Snapshot direct children without consuming any exit status."""
         try:
-            return [child.pid for child in psutil.Process().children()]
+            return _proc.direct_child_pids()
         except psutil.Error:
             _logger.debug("Could not enumerate host children", exc_info=True)
             return []
@@ -1821,7 +2077,13 @@ class HostProcess:
             return 0
         if child_pids is None:
             child_pids = self._orphan_child_pids()
-        tracked = self._tracked_runner_pids()
+        try:
+            tracked = self._tracked_runner_pids()
+        except Exception:
+            # An extension that cannot report its children must not let the
+            # orphan reaper consume exit statuses that it still owns.
+            _logger.exception("Could not identify host-owned child processes")
+            return 0
         reaped = 0
         for pid in child_pids:
             if pid in tracked:
@@ -2262,9 +2524,11 @@ class HostProcess:
         log_runner_id = (
             token_bound_runner_id(frame.binding_token) if frame.binding_token.strip() else None
         )
+        # The probe scope lets a refusal name this launch's own CLI probe outcome.
         with (
             runner_log_scope(frame.session_id, log_runner_id),
             scheduled_run_scope(frame.scheduled_run, session_id=frame.session_id),
+            launch_probe_scope(),
         ):
             _logger.info(
                 "Runner launch requested",
@@ -2350,11 +2614,19 @@ class HostProcess:
                     )
         if not harness_ready:
             setup_hint = await asyncio.to_thread(harness_setup_hint, frame.harness)
+            # Say whether the CLI is missing or outdated; None when the CLI isn't
+            # the cause (e.g. missing credentials), so the message stays as before.
+            unusable_reason = (
+                await asyncio.to_thread(harness_cli_unusable_reason, frame.harness)
+                if frame.harness is not None
+                else None
+            )
+            reason = f" ({unusable_reason})" if unusable_reason else ""
             return self._launch_failed(
                 frame,
                 (
                     f"harness {frame.harness!r} is not configured on host "
-                    f"{self._identity.name!r} — {setup_hint}"
+                    f"{self._identity.name!r}{reason} — {setup_hint}"
                 ),
                 error_code=HARNESS_NOT_CONFIGURED_ERROR_CODE,
             )
@@ -2497,21 +2769,32 @@ class HostProcess:
         # the spawn land and then tear that runner down.
         with self._host_subprocess_op():
             spawn = asyncio.ensure_future(
-                asyncio.to_thread(self._spawn_runner_proc, env, _session_slug, workspace)
+                asyncio.to_thread(
+                    self._spawn_runner_with_extension,
+                    env,
+                    _session_slug,
+                    workspace,
+                    session_id=frame.session_id,
+                    harness=frame.harness,
+                    runner_id=runner_id,
+                )
             )
             try:
                 proc, log_path = await asyncio.shield(spawn)
+                if frame.stop_evidence:
+                    self._session_stops.started(frame.session_id or "", runner_id)
                 # A runner now exists and may connect on its own.
                 self._spawned_launch_requests.add(frame.request_id)
                 # Forkserver polls block on control IPC, just like spawning.
                 returncode = await asyncio.to_thread(proc.poll)
             except asyncio.CancelledError:
                 task = asyncio.create_task(
-                    self._stop_abandoned_spawn(spawn),
+                    self._stop_abandoned_spawn(
+                        spawn, frame.session_id or "", runner_id, stop_evidence=frame.stop_evidence
+                    ),
                     name="host-stop-abandoned-runner-spawn",
                 )
-                self._runner_stop_tasks.add(task)
-                task.add_done_callback(self._runner_stop_tasks.discard)
+                self._retain_runner_stop(runner_id, task)
                 raise
             except OSError as exc:
                 if frame.request_id in self._spawned_launch_requests:
@@ -2521,6 +2804,8 @@ class HostProcess:
                     f"failed to spawn runner: {exc}",
                 )
         if returncode is not None:
+            if frame.stop_evidence:
+                self._session_stops.completed(frame.session_id or "", runner_id)
             # The runner exited before launch acknowledgement — its actual error
             # is in the captured log, so ship the tail with the result
             # instead of making the user go find the file on the host.
@@ -2536,34 +2821,44 @@ class HostProcess:
         # spawn must not trade a working runner for nothing). Left alive
         # it would idle forever: tunnel still authenticating, transcript
         # forwarder still posting — one leaked generation per relaunch.
-        # The pops run under the _runner_lifecycle_lock the frame
-        # dispatcher holds (mirroring _handle_stop, so the watcher reads
-        # the exit as intentional); the SIGTERM/SIGKILL round itself is
+        # Mark stops under the lifecycle lock; termination itself is
         # detached so a stop that waits out its 5s grace cannot
         # head-of-line block other sessions' launches on this host.
         # A server that names the superseded runners is authoritative: after
         # /clear or /switch the session's old runner serves another session.
         if frame.superseded_runner_ids is not None:
             named = set(frame.superseded_runner_ids)
-            superseded = [(rid, handle) for rid, handle in self._runners.items() if rid in named]
+            superseded = [
+                (rid, handle)
+                for rid, handle in self._runners.items()
+                if rid in named and (not frame.stop_evidence or not handle.stop_in_progress)
+            ]
         elif frame.session_id:
             superseded = [
                 (rid, handle)
                 for rid, handle in self._runners.items()
                 if handle.session_id == frame.session_id
+                and (not frame.stop_evidence or not handle.stop_in_progress)
             ]
         else:
             superseded = []
         for rid, handle in superseded:
             self._runners.pop(rid, None)
             handle.stop_requested = True
-            self._spawn_superseded_stop(rid, handle, frame.session_id or "")
+            if frame.stop_evidence:
+                handle.stop_in_progress = True
+                self._session_stops.started(handle.session_id or "", rid)
+                self._session_stops.stopping(handle.session_id or "", rid)
+            self._spawn_superseded_stop(
+                rid, handle, frame.session_id or "", stop_evidence=frame.stop_evidence
+            )
         self._runners[runner_id] = _RunnerHandle(
             proc=proc,
             log_path=log_path,
             session_id=frame.session_id or None,
             connect_marker=_connect_marker_path(log_path),
             create_time=_proc.process_create_time(proc.pid),
+            stop_evidence=frame.stop_evidence,
         )
         launch_context = current_scheduled_run()
         with scheduled_run_scope(None, session_id=frame.session_id):
@@ -2637,6 +2932,31 @@ class HostProcess:
             self._zygote_disabled = True
             return None
         return zygote
+
+    def _spawn_runner_with_extension(
+        self,
+        env: dict[str, str],
+        session_slug: str,
+        workspace: Path,
+        *,
+        session_id: str | None,
+        harness: str | None,
+        runner_id: str,
+    ) -> tuple[subprocess.Popen[bytes] | ZygoteRunnerProc, Path]:
+        """Prepare optional host-local state without delaying the event loop."""
+        extension = self._host_extension
+        if extension is not None:
+            try:
+                extension.before_runner_spawn(
+                    session_id=session_id,
+                    harness=harness,
+                    workspace=workspace,
+                    runner_id=runner_id,
+                    server_url=self._server_url,
+                )
+            except Exception:
+                _logger.exception("Optional host extension could not prepare runner launch")
+        return self._spawn_runner_proc(env, session_slug, workspace)
 
     def _spawn_runner_proc(
         self,
@@ -2743,6 +3063,10 @@ class HostProcess:
     async def _stop_abandoned_spawn(
         self,
         spawn: asyncio.Future[tuple[subprocess.Popen[bytes] | ZygoteRunnerProc, Path]],
+        session_id: str,
+        runner_id: str,
+        *,
+        stop_evidence: bool = False,
     ) -> None:
         """Tear down a runner whose launch was cancelled before registration.
 
@@ -2753,6 +3077,9 @@ class HostProcess:
         the terminate/wait round-trips are blocking control-socket exchanges.
 
         :param spawn: The retained spawn future.
+        :param session_id: Session whose cancelled launch spawned the runner.
+        :param runner_id: Exact generation being terminated.
+        :param stop_evidence: Retain completion only for an opted-in launch.
         """
         try:
             proc, _log_path = await asyncio.shield(spawn)
@@ -2765,7 +3092,17 @@ class HostProcess:
             proc.pid,
         )
         try:
-            await self._stop_runner_and_trigger(proc, "runner_spawn_abandoned")
+            if stop_evidence:
+                self._session_stops.started(session_id, runner_id)
+                self._session_stops.stopping(session_id, runner_id)
+                await self._session_stops.finish(
+                    session_id,
+                    runner_id,
+                    self._stop_runner_and_trigger(proc, "runner_spawn_abandoned"),
+                    confirmed=bool,
+                )
+            else:
+                await self._stop_runner_and_trigger(proc, "runner_spawn_abandoned")
             if isinstance(proc, ZygoteRunnerProc):
                 # No watcher owns an abandoned spawn's retained exit status.
                 await asyncio.to_thread(proc.wait, timeout=5.0)
@@ -2824,11 +3161,38 @@ class HostProcess:
                 status="failed",
                 error=f"unknown runner: {frame.runner_id}",
             )
+        if not (frame.stop_evidence or handle.stop_evidence):
+            result, _ = await self._finish_claimed_stop(frame, handle)
+            return result
+        handle.stop_in_progress = True
+        # A stop can opt in after launch; its watcher must retain a later witnessed exit.
+        handle.stop_evidence = True
+        self._session_stops.started(handle.session_id or "", frame.runner_id)
+        self._session_stops.stopping(handle.session_id or "", frame.runner_id)
+        completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._track_pending_runner_stop(frame.runner_id, completion)
+        try:
+            result, _ = await self._session_stops.finish(
+                handle.session_id or "",
+                frame.runner_id,
+                self._finish_claimed_stop(frame, handle),
+                confirmed=lambda result: result[1],
+            )
+            return result
+        finally:
+            completion.set_result(None)
+            if handle.exit_observed_during_stop and frame.runner_id not in self._runners:
+                self._complete_runner_stop(frame.runner_id, handle)
+            handle.stop_in_progress = False
+
+    async def _finish_claimed_stop(
+        self, frame: HostStopRunnerFrame, handle: _RunnerHandle
+    ) -> tuple[HostStopRunnerResultFrame, bool]:
         # The poll/terminate/wait round-trips are lock-free waitpid calls for a
         # direct-Popen runner, but blocking control-socket exchanges for a
         # zygote-forked one — run them off the loop so a wedged zygote can't
         # freeze the daemon's control handler.
-        await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
+        confirmed = await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
         _logger.info("Stopped runner %s", frame.runner_id)
         if self._chrome_browser is not None:
             # Sessions whose current runner this was end; their tabs go with them. A
@@ -2851,32 +3215,50 @@ class HostProcess:
             runner_id=frame.runner_id,
             session_id=handle.session_id,
         )
-        return HostStopRunnerResultFrame(
-            request_id=frame.request_id,
-            status="stopped",
+        if (
+            frame.stop_evidence
+            and handle.exit_observed_during_stop
+            and frame.runner_id not in self._runners
+        ):
+            confirmed = True
+        return (
+            HostStopRunnerResultFrame(
+                request_id=frame.request_id,
+                status="stopped",
+                exit_confirmed=confirmed if frame.stop_evidence else None,
+            ),
+            confirmed,
         )
 
     def _spawn_superseded_stop(
-        self, runner_id: str, handle: _RunnerHandle, session_id: str
+        self,
+        runner_id: str,
+        handle: _RunnerHandle,
+        session_id: str,
+        *,
+        stop_evidence: bool = False,
     ) -> None:
         """
         Terminate a superseded runner as a retained background task.
 
-        The handle is already popped from ``self._runners`` (so its watcher
-        reads the exit as intentional); only the SIGTERM/SIGKILL round runs
-        detached, keeping the frame dispatcher's lifecycle lock free while
-        a stubborn runner waits out its termination grace. A failure here
-        is logged loudly — the process would otherwise linger untracked
-        until the orphan reaper collects it post-exit.
-
-        :param runner_id: The superseded runner's id (for logging).
-        :param handle: Its popped :class:`_RunnerHandle`.
-        :param session_id: The session being relaunched (for logging).
+        Untrack the handle before scheduling termination under the lifecycle lock.
         """
+        if stop_evidence:
+            handle.stop_evidence = True
+            if self._runners.get(runner_id) is handle:
+                self._runners.pop(runner_id)
 
         async def _stop_and_log() -> None:
             try:
-                await self._stop_runner_and_trigger(handle.proc, "runner_superseded")
+                if stop_evidence:
+                    await self._session_stops.finish(
+                        handle.session_id or "",
+                        runner_id,
+                        self._stop_runner_and_trigger(handle.proc, "runner_superseded"),
+                        confirmed=bool,
+                    )
+                else:
+                    await self._stop_runner_and_trigger(handle.proc, "runner_superseded")
                 _logger.info(
                     "Stopped superseded runner %s for session %s",
                     runner_id,
@@ -2890,20 +3272,49 @@ class HostProcess:
                     session_id,
                     exc_info=True,
                 )
+            finally:
+                if stop_evidence:
+                    if handle.exit_observed_during_stop and runner_id not in self._runners:
+                        self._complete_runner_stop(runner_id, handle)
+                    handle.stop_in_progress = False
 
         task = asyncio.create_task(_stop_and_log())
+        self._retain_runner_stop(runner_id, task)
+
+    def _track_pending_runner_stop(self, runner_id: str, completion: asyncio.Future[None]) -> None:
+        pending = getattr(self, "_pending_runner_stops", None)
+        if pending is None:
+            pending = self._pending_runner_stops = {}
+        stops = pending.setdefault(runner_id, set())
+        stops.add(completion)
+
+        def finished(done: asyncio.Future[None]) -> None:
+            stops.discard(done)
+            if not stops:
+                pending.pop(runner_id, None)
+
+        completion.add_done_callback(finished)
+
+    def _retain_runner_stop(self, runner_id: str, task: asyncio.Task[None]) -> None:
         self._runner_stop_tasks.add(task)
         task.add_done_callback(self._runner_stop_tasks.discard)
+        self._track_pending_runner_stop(runner_id, task)
+
+    def _complete_runner_stop(self, runner_id: str, handle: _RunnerHandle) -> None:
+        if handle.stop_evidence:
+            self._session_stops.completed(handle.session_id or "", runner_id)
+        if self._runners.get(runner_id) is handle:
+            self._runners.pop(runner_id)
 
     async def _stop_runner_and_trigger(
         self,
         proc: subprocess.Popen[bytes] | ZygoteRunnerProc,
         reason: str,
-    ) -> None:
-        """Finish runner termination before triggering host maintenance."""
+    ) -> bool:
+        """Attempt runner termination and report whether its exit was confirmed."""
         stop_task = asyncio.create_task(asyncio.to_thread(self._stop_runner_proc, proc))
         try:
-            await asyncio.shield(stop_task)
+            return await asyncio.shield(stop_task)
         except asyncio.CancelledError:
             with contextlib.suppress(Exception):
                 await stop_task
@@ -2913,7 +3324,7 @@ class HostProcess:
                 self._trigger_maintenance(reason)
 
     @staticmethod
-    def _stop_runner_proc(proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> None:
+    def _stop_runner_proc(proc: subprocess.Popen[bytes] | ZygoteRunnerProc) -> bool:
         """Terminate a runner: SIGTERM, brief wait, then SIGKILL. Blocking.
 
         Runs on a worker thread (see :meth:`_handle_stop`). Forked runners
@@ -2922,10 +3333,9 @@ class HostProcess:
         :param proc: The runner process handle (Popen or zygote shim).
         """
         if isinstance(proc, ZygoteRunnerProc):
-            proc.stop()
-            return
+            return proc.stop()
         if proc.poll() is not None:
-            return
+            return True
         proc.terminate()
         try:
             proc.wait(timeout=5.0)
@@ -2937,6 +3347,9 @@ class HostProcess:
             # window, then move on.
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=5.0)
+                return True
+            return False
+        return True
 
     def _track_pending_runner_launch(
         self, runner_id: str, completion: asyncio.Future[None]
@@ -2951,6 +3364,25 @@ class HostProcess:
                 self._pending_runner_launches.pop(runner_id, None)
 
         completion.add_done_callback(_finished)
+
+    async def _session_stop_status(self, session_id: str, runner_id: str) -> str:
+        """Report exact-generation exit evidence this host process witnessed."""
+        if any(
+            not stop.done()
+            for stop in getattr(self, "_pending_runner_stops", {}).get(runner_id, ())
+        ):
+            return "teardown_in_progress"
+        status = self._session_stops.status(session_id, runner_id)
+        # Tracking may outlive a claimed handle; require exit proof below.
+        if status != "unknown" and (status != "running" or runner_id in self._runners):
+            return status
+        if runner_id in self._runners or runner_id in self._pending_runner_launches:
+            return "unknown"
+        if self._session_stops.has_confirmed_exit(
+            session_id, runner_id
+        ) and not self._session_stops.runner_may_be_running(runner_id):
+            return "stopped"
+        return "unknown"
 
     async def _handle_runner_status(
         self,
@@ -3006,8 +3438,7 @@ class HostProcess:
         """Watch a spawned runner and report an unexpected exit.
 
         Polls the runner subprocess until it exits. An exit while the
-        runner is still tracked in ``self._runners`` is unexpected (a
-        ``host.stop_runner`` pops the entry *before* terminating), so
+        runner has no intentional stop pending is unexpected, so
         the watcher composes the exit error — code plus log tail — and
         reports it to the server via ``host.runner_exited``. Without
         this, a runner that crashes before connecting its tunnel
@@ -3031,10 +3462,18 @@ class HostProcess:
         while await asyncio.to_thread(handle.proc.poll) is None:
             await asyncio.sleep(_RUNNER_WATCH_INTERVAL_S)
         if self._runners.get(runner_id) is not handle:
-            # _handle_stop (or _cleanup_runners) removed it first —
+            if handle.stop_evidence and runner_id not in self._runners:
+                if handle.stop_in_progress:
+                    # Retain this handle's exit; publish only after teardown finishes.
+                    handle.exit_observed_during_stop = True
+                else:
+                    self._session_stops.completed(handle.session_id or "", runner_id)
+            # A stop or shutdown removed it first —
             # an intentional termination, not a crash to report.
             return
-        self._runners.pop(runner_id)
+        if handle.stop_evidence and handle.stop_requested:
+            return
+        self._complete_runner_stop(runner_id, handle)
         self._trigger_maintenance("runner_exited")
         had_connected = None
         if handle.connect_marker is not None:
@@ -3365,9 +3804,16 @@ class HostProcess:
         send is skipped and counted so the rest of the batch still uploads; only
         a dead tunnel (ConnectionClosed) or a single-harness enumeration failure
         fails the whole request.
+
+        A request with ``progress`` set gets a heartbeat every
+        :data:`_IMPORT_PROGRESS_INTERVAL_S` and a progress frame before each session, until
+        the server stops them. A request that lists ``skip_external_session_ids`` gets
+        those sessions counted as skipped rather than read. A ``host.import_local_cancel``
+        from the server ends the read.
         """
 
-        def _targets() -> tuple[list[tuple[str, str]], str | None]:
+        def _targets() -> tuple[list[tuple[str, str]], tuple[str, str] | None]:
+            """The sessions to import, or ``(message, import_code)`` when listing failed."""
             from omnigent.session_import.local import (
                 list_recent_local_session_ids,
                 list_recent_sessions_across_harnesses,
@@ -3377,37 +3823,60 @@ class HostProcess:
             if isinstance(frame, HostImportLocalByIdFrame):
                 return [(frame.source, frame.session_id)], None
             if frame.source == "all":
-                return list(list_recent_sessions_across_harnesses(limit=frame.limit)), None
+                # Each harness is listed independently, so one broken reader skips only
+                # its own sessions; say which were skipped.
+                recent = list_recent_sessions_across_harnesses(limit=frame.limit)
+                for skipped_source, error_type in getattr(recent, "skipped_harnesses", ()):
+                    _logger.warning(
+                        "import_local: skipped %s sessions, listing them failed (%s)",
+                        skipped_source,
+                        error_type,
+                    )
+                return list(recent), None
             source = cast(ImportSource, frame.source)
             try:
                 ids = list_recent_local_session_ids(source, limit=frame.limit)
             except SessionImportNotFoundError:
                 return [], None
-            except (OSError, ValueError, TypeError) as exc:
-                return [], str(exc)
+            except Exception as exc:
+                _logger.exception("import_local: listing sessions failed source=%r", source)
+                # The raw text may hold local paths; only a missing SQLite module is named,
+                # so the server can say how to fix it.
+                if mentions_missing_sqlite(str(exc)):
+                    return [], (MISSING_SQLITE_MESSAGE, ImportErrorCode.HOST_PYTHON_MISSING_SQLITE)
+                label = IMPORT_SOURCE_LABELS.get(source, source)
+                return [], (
+                    f"{label} sessions could not be listed on this machine.",
+                    ImportErrorCode.HOST_READ_FAILED,
+                )
             return [(source, sid) for sid in ids], None
 
         def _load(
             source: str, session_id: str
-        ) -> tuple[HostImportedLocalSession | None, str | None]:
+        ) -> tuple[HostImportedLocalSession | None, dict[str, object] | None]:
             from omnigent.session_import.local import load_local_session
             from omnigent.session_import.models import (
                 ImportSource,
+                SessionImportEmptyError,
                 SessionImportNotFoundError,
                 import_item_payload,
             )
 
             try:
                 local = load_local_session(cast(ImportSource, source), session_id)
+            except SessionImportEmptyError as exc:
+                # Nothing to import, not a failure: the code lets the server report it as
+                # skipped (an older server still counts it as failed).
+                return None, {"reason": str(exc), "code": ImportErrorCode.SESSION_EMPTY}
             except SessionImportNotFoundError as exc:
-                # Designed to be surfaced (e.g. "…has no importable history"),
-                # so pass it through as the per-session failure reason.
-                return None, str(exc)
-            except (OSError, ValueError, TypeError):
+                # Designed to be surfaced (e.g. "…was not found"), so pass it through as
+                # the per-session failure reason.
+                return None, {"reason": str(exc)}
+            except (ImportError, OSError, ValueError, TypeError) as exc:
                 _logger.exception(
                     "import_local: could not read session source=%r id=%r", source, session_id
                 )
-                return None, "This session's transcript could not be read."
+                return None, _unreadable_session_failure(exc)
             return (
                 HostImportedLocalSession(
                     external_session_id=local.external_session_id,
@@ -3420,14 +3889,68 @@ class HostProcess:
                 None,
             )
 
+        # Read by the heartbeat and progress closures, so always the latest counts.
+        progress_done = 0
+        progress_total: int | None = None
+        progress_skipped = 0
+        # Sessions the server already has (a re-run of an interrupted batch): counted as
+        # skipped without reading, so the re-run spends its time on the rest. An exact-id
+        # import always reads its one session.
+        skip_ids = (
+            frozenset(frame.skip_external_session_ids)
+            if isinstance(frame, HostImportLocalFrame)
+            else frozenset()
+        )
+        failures: list[dict[str, object]] = []
+
+        async def _send_progress() -> None:
+            # Only an import whose request asked for progress sends it, and only until the
+            # server asks the frames to stop.
+            if frame.request_id in self._import_heartbeats:
+                await self._send_text(
+                    ws,
+                    self._encode_frame(
+                        HostImportLocalProgressFrame(
+                            request_id=frame.request_id,
+                            done=progress_done,
+                            total=progress_total,
+                            skipped=progress_skipped,
+                        )
+                    ),
+                )
+
+        async def _heartbeat() -> None:
+            # Covers the gaps no session frame fills: enumeration and slow reads.
+            while True:
+                await asyncio.sleep(_IMPORT_PROGRESS_INTERVAL_S)
+                try:
+                    await _send_progress()
+                except ConnectionClosed:
+                    return  # dead tunnel: the import handler owns recovery
+                except Exception:  # a heartbeat must not end the import
+                    _logger.debug("import heartbeat send failed", exc_info=True)
+
+        current = asyncio.current_task()
+        if current is not None:
+            self._import_tasks[frame.request_id] = current
+        if frame.progress:
+            self._import_heartbeats[frame.request_id] = asyncio.create_task(_heartbeat())
+        # How the import ended, for the import_local_finished event.
+        outcome = "failed"
+        started_at = time.monotonic()
         try:
+            await _send_progress()
             targets, enum_error = await asyncio.to_thread(_targets)
             if enum_error is not None:
+                message, import_code = enum_error
                 await self._send_text(
                     ws,
                     self._encode_frame(
                         HostImportLocalDoneFrame(
-                            request_id=frame.request_id, status="failed", error=enum_error
+                            request_id=frame.request_id,
+                            status="failed",
+                            error=message,
+                            import_code=import_code,
                         )
                     ),
                 )
@@ -3436,19 +3959,24 @@ class HostProcess:
             # Oldest first so the server imports newest last → newest sits atop the sidebar.
             ordered = list(reversed(targets))
             total = len(ordered)
-            failures: list[dict[str, object]] = []
+            progress_total = total
             for source, session_id in ordered:
+                # Before each session, so a failed or skipped one advances the count too.
+                await _send_progress()
                 try:
-                    session, reason = await asyncio.to_thread(_load, source, session_id)
+                    if session_id in skip_ids:
+                        progress_skipped += 1
+                        continue
+                    session, failure = await asyncio.to_thread(_load, source, session_id)
                     if session is None:
-                        # Unreadable/corrupt transcript: no frame to send, but
-                        # report it (with a reason) on the done frame so the
-                        # server's counts stay honest and the UI can explain it.
+                        # Unreadable or empty transcript: no frame to send, but report it on
+                        # the done frame, with its reason and code, so the server's counts
+                        # stay honest and the UI can explain it.
                         failures.append(
                             {
                                 "external_session_id": session_id,
                                 "source": source,
-                                "reason": reason or "This session could not be read.",
+                                **(failure or {"reason": "This session could not be read."}),
                             }
                         )
                         continue
@@ -3493,6 +4021,8 @@ class HostProcess:
                         }
                     )
                     continue
+                finally:
+                    progress_done += 1
             await self._send_text(
                 ws,
                 self._encode_frame(
@@ -3501,11 +4031,17 @@ class HostProcess:
                         status="ok",
                         failed=len(failures),
                         failures=failures,
+                        skipped=progress_skipped,
                     )
                 ),
             )
+            outcome = "ok"
         except ConnectionClosed:
+            outcome = "connection_closed"
             raise  # tunnel died mid-stream; _run_frame_handler owns recovery
+        except asyncio.CancelledError:
+            outcome = "cancelled"  # the server sent host.import_local_cancel
+            raise
         except Exception as exc:
             # Send a terminal failure so the server fails fast instead of waiting
             # out its per-frame timeout on an unanswered request.
@@ -3519,6 +4055,26 @@ class HostProcess:
                         )
                     ),
                 )
+        finally:
+            heartbeat = self._import_heartbeats.pop(frame.request_id, None)
+            if heartbeat is not None:
+                heartbeat.cancel()
+            if self._import_tasks.get(frame.request_id) is current:
+                self._import_tasks.pop(frame.request_id, None)
+            _logger.info(
+                "import_local finished (%s)",
+                outcome,
+                extra=debug_event(
+                    "import_local_finished",
+                    request_id=frame.request_id,
+                    source=frame.source,
+                    status=outcome,
+                    failed=len(failures),
+                    skipped=progress_skipped,
+                    total=progress_total,
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                ),
+            )
 
     def _handle_list_dir(self, frame: HostListDirFrame) -> HostListDirResultFrame:
         """Handle a ``host.list_dir`` request from the server.
@@ -4419,7 +4975,9 @@ class HostProcess:
                 ),
             )
         result = await (
-            copier.preview() if frame.preview else copier.copy(frame.session_id, frame.domains)
+            copier.preview()
+            if frame.preview
+            else copier.copy(frame.session_id, frame.domains, all_sites=frame.all_sites)
         )
         return HostChromeCopySignInsResultFrame(
             request_id=frame.request_id,
@@ -4433,6 +4991,8 @@ class HostProcess:
             domains_rejected=list(result.domains_rejected),
             skipped=result.skipped,
             source_profile=result.source_profile,
+            sites_total=result.sites_total,
+            sites_copied_total=result.sites_copied_total,
         )
 
     async def _cancel_all_harness_logins(self) -> None:
@@ -4717,7 +5277,9 @@ class HostProcess:
                     pr_resource.server_tracking(
                         params.get("server_tracked"), params.get("default_pr_url")
                     ),
-                    pr_resource.github_read_budget_scope(params.get("github_read_budget")),
+                    pr_resource.github_read_budget_scope(
+                        params.get("github_read_budget"), params.get("github_etag_reads")
+                    ),
                 ):
                     payload = self._dispatch_fs_op(reader, frame.op, frame.session_id, params)
         except WorkspaceReaderError as exc:
@@ -5085,6 +5647,69 @@ class HostProcess:
         routable = list(config.routable_models) if config is not None else []
         return ModelOptionsResult(models=rows, routable_models=routable)
 
+    async def _cursor_cli_model_catalog(
+        self, list_models: Callable[[], list[CursorModelOption]]
+    ) -> list[CursorModelOption]:
+        """Return this host's Cursor catalog, sharing one ``cursor-agent models`` run.
+
+        Concurrent requests wait on the same run, and a successful listing is reused for
+        :data:`_CURSOR_MODEL_CATALOG_TTL_S`. A failed run raises to every waiter and isn't kept,
+        so the next open tries again, e.g. right after ``cursor-agent login``.
+
+        :param list_models: Runs the CLI and returns its model options.
+        :returns: The model options, e.g. ``[{"id": "composer-2.5", ...}]``.
+        """
+        cached = self._cursor_model_catalog
+        if cached is not None and time.monotonic() < cached[0]:
+            return cached[1]
+        task = self._cursor_model_catalog_task
+        if task is None or task.done():
+            task = asyncio.ensure_future(asyncio.to_thread(list_models))
+            self._cursor_model_catalog_task = task
+        # Shielded: one caller giving up must not cancel the run the others wait on.
+        options = await asyncio.shield(task)
+        if self._cursor_model_catalog_task is task:
+            self._cursor_model_catalog = (time.monotonic() + _CURSOR_MODEL_CATALOG_TTL_S, options)
+        return options
+
+    async def _cursor_model_options_result(
+        self,
+        request_id: str,
+        with_source: Callable[[list[dict[str, object]]], list[dict[str, object]]],
+    ) -> HostModelOptionsResultFrame:
+        """Preview the Cursor picker by running ``cursor-agent models`` on this host.
+
+        Same discovery and base ids as the in-session picker; a pick is a valid ``--model``."""
+        from omnigent.harnesses.cursor_native.main import list_cursor_cli_model_options
+
+        def failed(error: str) -> HostModelOptionsResultFrame:
+            return HostModelOptionsResultFrame(request_id=request_id, status="failed", error=error)
+
+        try:
+            options = await self._cursor_cli_model_catalog(list_cursor_cli_model_options)
+        except click.ClickException as exc:
+            # A missing optional CLI is an expected picker result, not a host fault.
+            return failed(str(exc))
+        except subprocess.TimeoutExpired:
+            _logger.warning("Cursor model catalog timed out", exc_info=True)
+            return failed("cursor-agent models timed out on this host")
+        except subprocess.CalledProcessError as exc:
+            _logger.warning("Cursor model catalog unavailable", exc_info=True)
+            return failed(
+                f"cursor-agent models exited with status {exc.returncode}; "
+                "if Cursor is signed out on this host, run 'cursor-agent login'"
+            )
+        except Exception:
+            _logger.warning("Cursor model catalog unavailable", exc_info=True)
+            return failed("failed to resolve Cursor model options")
+        models: list[dict[str, object]] = [dict(option) for option in options]
+        return HostModelOptionsResultFrame(
+            request_id=request_id,
+            status="ok",
+            models=with_source(models),
+            routable_models=[option["id"] for option in options],
+        )
+
     async def _handle_model_options(
         self,
         frame: HostModelOptionsFrame,
@@ -5168,6 +5793,9 @@ class HostProcess:
                 status="ok",
                 models=with_source(devin_models),
             )
+
+        if harness == "cursor-native":
+            return await self._cursor_model_options_result(frame.request_id, with_source)
 
         if is_claude_sdk_harness_name(harness):
             # SDK-mode Claude is a pass-through client with no model catalog
@@ -5393,14 +6021,18 @@ class HostProcess:
                 error="workspace directory does not exist on host",
             )
         params = {**(frame.params or {}), "session_id": frame.session_id}
-        from omnigent.runner import pr_resource
+        from omnigent.runner import github_etag_reads, pr_resource
 
         try:
             with (
                 pr_resource.server_tracking(
                     params.get("server_tracked"), params.get("default_pr_url")
                 ),
-                pr_resource.github_read_budget_scope(params.get("github_read_budget")),
+                pr_resource.github_read_budget_scope(
+                    params.get("github_read_budget"), params.get("github_etag_reads")
+                ),
+                # A write may change a pull request in ways no ETag probe sees.
+                github_etag_reads.forgetting_after(),
             ):
                 payload = self._dispatch_fs_write_op(expanded, frame.op, params)
         except ValueError as exc:
@@ -5916,8 +6548,9 @@ class HostProcess:
 
         Connects to the server, sends hello, and enters the
         receive loop. Reconnects with exponential backoff on
-        disconnect. Ctrl-C exits cleanly; SIGTERM/SIGHUP are logged and end
-        the process (see :mod:`omnigent.host.crash_reporting`).
+        disconnect. Ctrl-C and task cancellation enter the graceful cleanup
+        path; SIGTERM/SIGHUP are logged and end the process without running
+        that path (see :mod:`omnigent.host.crash_reporting`).
 
         :returns: None. Runs until the process is terminated.
         :raises HostConnectError: On a permanent failure — auth /
@@ -5978,6 +6611,7 @@ class HostProcess:
         backoff = _RECONNECT_BASE_S
         rate_limit_backoff = 0.0
         try:
+            await self._start_host_extension()
             self._deferred_warmup_task = asyncio.create_task(
                 self._warm_up_after_first_dial(), name="host-deferred-warmup"
             )
@@ -6298,6 +6932,7 @@ class HostProcess:
             # runners via Popen, so any of their still-orphaned tool
             # grandchildren are now reapable and no tracked pid can be stolen.
             self._reap_orphans_once()
+            await self._stop_host_extension()
             # Stop the runner zygote last: its forked children were just
             # terminated above, and closing its control socket lets it exit.
             if self._zygote is not None:
@@ -6372,11 +7007,17 @@ class HostProcess:
         # Fresh per-connection markers for the silent-connect streak.
         self._conn_upgrade_accepted = False
         self._conn_frame_received = False
-        if self._server_still_ours is not None and not self._server_still_ours():
-            # Our local server exited; another data dir's server may now own the
-            # port, and registering there steals that host's same-name row.
+        # The listener check reads /proc or runs psutil, so keep it off the event loop.
+        if self._server_still_ours is not None and not await asyncio.to_thread(
+            self._server_still_ours
+        ):
+            # Our local server exited, or its listener is not ours; another data dir's or
+            # user's server may now own the port, and registering there steals that host's
+            # same-name row or hands it the token.
             raise ConnectionRefusedError(
-                errno.ECONNREFUSED, f"the local server at {self._server_url} is no longer running"
+                errno.ECONNREFUSED,
+                f"the local server at {self._server_url} is no longer running or its listener "
+                "is not verifiably ours",
             )
         url = self._tunnel_url()
         # Credential discovery may invoke the Databricks CLI. Keep it off the
@@ -6384,7 +7025,6 @@ class HostProcess:
         # same time instead of starting only after authentication completes.
         headers = await self._run_host_subprocess_in_thread(self._build_connect_headers)
 
-        _logger.info("Connecting to %s", url)
         # Build a verifying SSL context from a real CA bundle for wss:// — a bare
         # default context loads zero roots on uv / python-build-standalone Pythons
         # (no OpenSSL default cert path), which fails handshake verification.
@@ -6396,6 +7036,25 @@ class HostProcess:
 
         user_agent = pop_client_user_agent(ws_headers)
         open_timeout = self._open_timeout_s
+        # Open the CONNECT tunnel (see omnigent.util.ws_proxy) immediately before
+        # handing its socket to websockets, so nothing in between can leak it.
+        proxy_url = ws_env_proxy_url(url)
+        proxy_sock: socket.socket | None = None
+        if proxy_url is None:
+            _logger.info("Connecting to %s", url)
+        else:
+            _logger.info("Connecting to %s via CONNECT proxy %s", url, redact_proxy_url(proxy_url))
+            # The CONNECT phase and the upgrade each get a full open_timeout on
+            # purpose: deducting dial time would starve TLS + upgrade behind a
+            # slow proxy and turn one slow attempt into a guaranteed retry.
+            try:
+                proxy_sock = await open_proxy_connect_socket(proxy_url, url, timeout=open_timeout)
+            except OSError as exc:
+                if isinstance(exc, TimeoutError):
+                    # A slow proxy gets a longer budget on the next attempt.
+                    self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
+                # Fall back to a direct dial when the proxy cannot reach the server.
+                _logger.warning("CONNECT proxy failed (%s); connecting to %s directly", exc, url)
         try:
             ws_cm = websockets.asyncio.client.connect(
                 url,
@@ -6403,6 +7062,9 @@ class HostProcess:
                 user_agent_header=user_agent,
                 max_size=100 * 1024 * 1024,
                 ssl=ssl_ctx,
+                # Pre-connected through the mandatory egress proxy (None dials
+                # direct); TLS for wss:// is layered on top by connect().
+                sock=proxy_sock,
                 open_timeout=open_timeout,
                 # Align the host->server tunnel's protocol keepalive to the same
                 # 90 s app-level budget as the runner tunnel (not the 20 s library
@@ -6412,20 +7074,25 @@ class HostProcess:
                 ping_timeout=TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
             )
             ws = await ws_cm.__aenter__()
-        except TimeoutError:
-            self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
-            raise
-        except (InvalidURI, InvalidStatus) as exc:
-            if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
-                # Rediscover repaired credentials instead of reusing a rejected SDK cache.
-                self._auth_token_factory = None
-                self._auth_token_factory_resolved = False
-            # The upgrade itself was rejected. Fail loud on permanent
-            # failures (auth / authorization / outdated server); let the
-            # reconnect loop retry transient ones.
-            fatal = self._fatal_upgrade_error(exc)
-            if fatal is not None:
-                raise fatal from exc
+        except BaseException as exc:
+            # Close the proxied socket on any connect failure; closing it again
+            # after the event loop has adopted it is harmless.
+            if proxy_sock is not None:
+                with contextlib.suppress(OSError):
+                    proxy_sock.close()
+            if isinstance(exc, TimeoutError):
+                self._open_timeout_s = min(open_timeout * 2, _OPEN_TIMEOUT_CAP_S)
+            elif isinstance(exc, InvalidURI | InvalidStatus):
+                if isinstance(exc, InvalidURI) or exc.response.status_code in (401, 403):
+                    # Rediscover repaired credentials instead of reusing a rejected SDK cache.
+                    self._auth_token_factory = None
+                    self._auth_token_factory_resolved = False
+                # The upgrade itself was rejected. Fail loud on permanent
+                # failures (auth / authorization / outdated server); let the
+                # reconnect loop retry transient ones.
+                fatal = self._fatal_upgrade_error(exc)
+                if fatal is not None:
+                    raise fatal from exc
             raise
         upgrade_response = getattr(ws, "response", None)
         self._server_capabilities = parse_server_capabilities(
@@ -7204,6 +7871,14 @@ class HostProcess:
                 stopping_handle = self._claim_runner_for_stop(frame)
             stop_result = await self._finish_stop(frame, stopping_handle)
             await self._send_text(ws, self._encode_frame(stop_result))
+        elif isinstance(frame, HostSessionStopStatusFrame):
+            result = HostSessionStopStatusResultFrame(
+                request_id=frame.request_id,
+                session_id=frame.session_id,
+                runner_id=frame.runner_id,
+                status=await self._session_stop_status(frame.session_id, frame.runner_id),
+            )
+            await self._send_text(ws, self._encode_frame(result))
         elif isinstance(frame, HostRunnerStatusFrame):
             await self._send_text(ws, self._encode_frame(await self._handle_runner_status(frame)))
         elif isinstance(frame, HostStatFrame):
@@ -7370,6 +8045,15 @@ class HostProcess:
             # Streams one host.import_local_session per session (reads run off the
             # event loop inside), then a terminal host.import_local_done.
             await self._handle_import_local(ws, frame)
+        elif isinstance(frame, HostImportLocalCancelFrame):
+            import_task = self._import_tasks.get(frame.request_id)
+            if import_task is not None:
+                import_task.cancel()
+        elif isinstance(frame, HostImportLocalProgressStopFrame):
+            # The import keeps reading; only its heartbeat and progress frames stop.
+            heartbeat = self._import_heartbeats.pop(frame.request_id, None)
+            if heartbeat is not None:
+                heartbeat.cancel()
 
 
 def _generate_ucode_configs() -> None:
@@ -7707,6 +8391,7 @@ def _serve_host_until_exit(
         server_url,
         lifecycle_lock=lifecycle_lock,
         interactive_shells=interactive_shells,
+        host_extension=load_host_extension(),
         server_still_ours=server_still_ours,
         chrome_browser=chrome_browser_host,
         chrome_browser_requested=chrome_browser,

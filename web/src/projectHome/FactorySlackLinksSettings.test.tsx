@@ -45,13 +45,15 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-function renderSettings() {
+function renderSettings(owner = true, canManage = true) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { factory: true } }}>
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
+      >
         <MemoryRouter>
-          <FactorySlackLinksSettings projectId="project-1" canManage />
+          <FactorySlackLinksSettings projectId="project-1" owner={owner} canManage={canManage} />
         </MemoryRouter>
       </CapabilitiesProvider>
     </QueryClientProvider>,
@@ -59,8 +61,68 @@ function renderSettings() {
 }
 
 describe("FactorySlackLinksSettings", () => {
-  // Guards the conflict's project link; missed because the server message alone reads fine.
+  it.each([true, false])(
+    "uses the Slack management capability for a non-owner, canManage=%s",
+    async (canManage) => {
+      const initial = await factoryApi.listSlackLinks("project-1", null);
+      vi.mocked(factoryApi.listSlackLinks).mockResolvedValueOnce({
+        ...initial,
+        data: initial.data.map((link) => ({
+          ...link,
+          desired_state: "active",
+          manager_state: "needs_repair",
+          manager_task_id: "private-watcher",
+          allow_lead_reply: true,
+          ask_ticket_link: false,
+          post_as_bot: false,
+          post_as_bot_available: false,
+        })),
+      });
+      renderSettings(false, canManage);
+      await screen.findByText("#starting");
+      for (const action of ["Pause", "Repair", "Disconnect"]) {
+        expect(Boolean(screen.queryByRole("button", { name: `${action} #starting` }))).toBe(
+          canManage,
+        );
+      }
+      expect(screen.queryByRole("button", { name: "Link channel" })).toBeNull();
+      fireEvent.click(screen.getByText("Connection details", { exact: true }));
+      expect(Boolean(screen.queryByRole("link", { name: "Open watcher" }))).toBe(canManage);
+      expect(Boolean(screen.queryByText(/Starting the Slack manager/))).toBe(canManage);
+      expect(Boolean(screen.queryByText(/Not a full recovery/))).toBe(canManage);
+      const checkboxes = screen.getAllByRole("checkbox");
+      expect(checkboxes.length).toBeGreaterThan(0);
+      for (const checkbox of checkboxes) expect(checkbox).toHaveProperty("disabled", !canManage);
+    },
+  );
+
+  it.each([false, true])(
+    "keeps Disconnect and Pause but hides Link outside the pilot, linked=%s",
+    async (linked) => {
+      vi.mocked(factoryApi.getFactoryOptInSettings).mockResolvedValueOnce({
+        enabled: true,
+        beta_available: true,
+        slack_connection_available: false,
+      } as factoryApi.FactorySettings);
+      const initial = await factoryApi.listSlackLinks("project-1", null);
+      vi.mocked(factoryApi.listSlackLinks).mockResolvedValueOnce({
+        ...initial,
+        data: linked ? initial.data.map((link) => ({ ...link, desired_state: "active" })) : [],
+      });
+      renderSettings(false, true);
+      await screen.findByText(linked ? "#starting" : "No connections configured.");
+      expect(screen.queryByRole("textbox", { name: "Channel link or ID" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Link channel" })).toBeNull();
+      expect(Boolean(screen.queryByRole("button", { name: "Disconnect #starting" }))).toBe(linked);
+      expect(Boolean(screen.queryByRole("button", { name: "Pause #starting" }))).toBe(linked);
+      expect(screen.queryByText("Disconnect this channel to connect a different one.")).toBeNull();
+    },
+  );
+
+  // Guards the privacy notice above Link and the conflict's project link; the link is
+  // missed because the server message alone reads fine.
   it("links the holding project's name in a link conflict", async () => {
+    vi.mocked(factoryApi.listSlackLinks).mockResolvedValueOnce({ data: [], next_cursor: null });
     const message =
       "That Slack channel is linked to Launch plan, owned by Alice. Ask Alice to unlink it first.";
     vi.mocked(factoryApi.linkSlackChannel).mockRejectedValueOnce(
@@ -72,6 +134,13 @@ describe("FactorySlackLinksSettings", () => {
     fireEvent.change(await screen.findByLabelText("Channel link or ID"), {
       target: { value: "C0EXAMPLE" },
     });
+    const privacy =
+      "Anyone who can see this project’s board can open its Lead session and read the Slack messages it receives from this channel, including who sent them. The bot forwards messages that @mention it, and replies in those threads.";
+    const linkButton = screen.getByRole("button", { name: "Link channel" });
+    expect(screen.getByText(privacy).closest("[role=note]")?.nextElementSibling).toContainElement(
+      linkButton,
+    );
+    expect(linkButton).toHaveAccessibleDescription(privacy);
     fireEvent.click(screen.getByRole("button", { name: "Link channel" }));
     const alert = await screen.findByRole("alert");
     expect(alert).toHaveTextContent(`Not saved: ${message}`);
@@ -86,6 +155,7 @@ describe("FactorySlackLinksSettings", () => {
   it("labels a starting watcher and lists what Repair couldn't carry, apart", async () => {
     renderSettings();
     expect(await screen.findByText("Starting")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Connection details", { exact: true }));
     expect(screen.getByText(/Starting the Slack manager/)).toBeInTheDocument();
     expect(screen.getByText(/Not a full recovery/)).toBeInTheDocument();
     expect(screen.getByText(/started from 2026-12-12T10:00:00Z/)).toBeInTheDocument();
@@ -123,6 +193,12 @@ describe("FactorySlackLinksSettings", () => {
     expect(Boolean(screen.queryByRole("button", { name: "Repair #starting" }))).toBe(
       state === "needs_repair",
     );
+    if (state === "needs_repair") {
+      expect(screen.getByRole("button", { name: "Repair #starting" })).toHaveAttribute(
+        "data-variant",
+        "default",
+      );
+    }
     const calls = list.mock.calls.length;
     await act(async () => {
       await vi.advanceTimersByTimeAsync(30000);
