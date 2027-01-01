@@ -17762,7 +17762,9 @@ async def _create_session_from_existing_agent(
 
         initial_labels[WORKTREE_ROOT_LABEL_KEY] = worktree_root_fingerprint(created_worktree_path)
     if native_agent is not None:
-        if body.sub_agent_name or wrapper is not None:
+        # Pi's live model catalog is published and read by wrapper label, even
+        # when a user-defined agent selects Pi under a different display name.
+        if body.sub_agent_name or wrapper is not None or selected_harness == "pi-native":
             initial_labels.update(native_agent.presentation_labels)
         else:
             initial_labels[_CLAUDE_NATIVE_UI_LABEL_KEY] = _CLAUDE_NATIVE_UI_LABEL_VALUE

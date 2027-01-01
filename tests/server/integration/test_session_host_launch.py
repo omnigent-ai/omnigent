@@ -673,6 +673,10 @@ async def test_inline_launch_stamps_terminal_view_label_for_custom_native_harnes
     assert resp.status_code == 201, f"expected 201, got {resp.status_code}: {resp.text}"
     body = resp.json()
     expected_labels = {"env": "test", "omnigent.ui": "terminal", "omnigent.client_surface": "cli"}
+    if harness in ("pi-native", "native-pi"):
+        from omnigent.harness_plugins import PI_NATIVE_CODING_AGENT
+
+        expected_labels.update(PI_NATIVE_CODING_AGENT.presentation_labels)
     assert body["labels"] == expected_labels
     store = SqlAlchemyConversationStore(db_uri)
     conv = store.get_conversation(body["id"])
@@ -689,6 +693,26 @@ async def test_inline_launch_stamps_terminal_view_label_for_custom_native_harnes
     snapshot = await client.get(f"/v1/sessions/{body['id']}")
     assert snapshot.status_code == 200
     assert snapshot.json()["labels"] == expected_labels
+
+    if harness == "pi-native":
+        from omnigent.server.routes import sessions
+        from omnigent.server.schemas import SessionEventInput
+
+        models = [{"id": "example/one"}, {"id": "example/two"}]
+        try:
+            sessions._persist_external_model_options(
+                conv.id,
+                conv,
+                SessionEventInput(type="external_model_options", data={"models": models}),
+            )
+            refreshed = await client.get(f"/v1/sessions/{conv.id}")
+            assert refreshed.status_code == 200
+            assert [row["id"] for row in refreshed.json()["model_options"]] == [
+                "example/one",
+                "example/two",
+            ]
+        finally:
+            sessions._pushed_model_options_cache.pop(conv.id, None)
 
 
 @pytest.mark.parametrize(
@@ -717,7 +741,12 @@ async def test_custom_native_terminal_view_uses_harness_override(
     assert response.status_code == 201, response.text
     body = response.json()
     assert (body["labels"].get("omnigent.ui") == "terminal") is terminal_view
-    assert "omnigent.wrapper" not in body["labels"]
+    if harness_override == "pi-native":
+        from omnigent.harness_plugins import PI_NATIVE_CODING_AGENT
+
+        assert body["labels"]["omnigent.wrapper"] == PI_NATIVE_CODING_AGENT.wrapper_label
+    else:
+        assert "omnigent.wrapper" not in body["labels"]
     snapshot = await client.get(f"/v1/sessions/{body['id']}")
     assert snapshot.status_code == 200
     assert (snapshot.json()["labels"].get("omnigent.ui") == "terminal") is terminal_view
