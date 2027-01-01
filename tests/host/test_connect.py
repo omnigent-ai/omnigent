@@ -98,6 +98,7 @@ from omnigent.host.frames import (
     HostProbeAccountsResultFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
+    HostRemoveWorktreeFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
@@ -1489,6 +1490,88 @@ async def test_handle_launch_refuses_when_workspace_parent_missing(
     assert result.workspace_recreated is False
     assert not workspace.exists(), "the host must not create a workspace under a missing parent"
 
+    _cleanup_host(host)
+
+
+async def test_if_unused_remove_keeps_a_worktree_a_runner_uses(tmp_path: Path) -> None:
+    host = _make_host_process()
+    root = tmp_path / "myrepo-worktrees" / "feature-x"
+    (root / "pkg").mkdir(parents=True)
+    spawn = subprocess.Popen
+    with patch(
+        "omnigent.host.connect.subprocess.Popen",
+        side_effect=lambda *_args, **_kwargs: spawn(["sleep", "10"]),
+    ):
+        launched = await host._handle_launch(
+            HostLaunchRunnerFrame(
+                request_id="launch", binding_token="token", workspace=str(root / "pkg")
+            )
+        )
+    assert launched.status == "launched", launched.error
+
+    with patch("omnigent.host.connect.remove_worktree", side_effect=AssertionError):
+        result = await host._handle_remove_worktree(
+            HostRemoveWorktreeFrame(
+                request_id="rm",
+                worktree_path=str(root),
+                branch="feature/x",
+                delete_branch=True,
+                if_unused=True,
+            )
+        )
+
+    assert result.status == "failed"
+    assert "in use by a runner" in (result.error or "")
+    assert root.is_dir()
+    _cleanup_host(host)
+
+
+@pytest.mark.parametrize("launch_during_removal", [True, False])
+async def test_launch_into_a_worktree_removed_if_unused_is_refused(
+    tmp_path: Path, launch_during_removal: bool
+) -> None:
+    """A launch racing the removal must not recreate an empty directory and run there."""
+    host = _make_host_process()
+    root = tmp_path / "myrepo-worktrees" / "feature-x"
+    root.mkdir(parents=True)
+    removal_started = threading.Event()
+    release_removal = threading.Event()
+    removals: list[dict[str, Any]] = []
+
+    def _remove(**kwargs: Any) -> None:
+        removals.append(kwargs)
+        removal_started.set()
+        release_removal.wait(timeout=10)
+        shutil.rmtree(kwargs["worktree_path"])
+
+    async def _launch() -> HostLaunchRunnerResultFrame:
+        return await host._handle_launch(
+            HostLaunchRunnerFrame(request_id="launch", binding_token="token", workspace=str(root))
+        )
+
+    with (
+        patch("omnigent.host.connect.remove_worktree", side_effect=_remove),
+        patch("omnigent.host.connect.subprocess.Popen", side_effect=AssertionError),
+    ):
+        removal = asyncio.create_task(
+            host._handle_remove_worktree(
+                HostRemoveWorktreeFrame(
+                    request_id="rm", worktree_path=str(root), branch="feature/x", if_unused=True
+                )
+            )
+        )
+        await asyncio.to_thread(removal_started.wait, 10)
+        launched = await _launch() if launch_during_removal else None
+        release_removal.set()
+        removed = await removal
+        if launched is None:
+            launched = await _launch()
+
+    assert removed.status == "ok", removed.error
+    assert removals[0]["force"] is False
+    assert launched.status == "failed"
+    assert launched.error_code == WORKSPACE_MISSING_ERROR_CODE
+    assert not root.exists()
     _cleanup_host(host)
 
 

@@ -2319,7 +2319,7 @@ def register_core_routes(
         workspace: str | None,
         harness: str | None,
         conversation: Conversation | None = None,
-    ) -> tuple[str, bool] | None:
+    ) -> tuple[str, bool, bool] | None:
         """
         Bind a just-created session to a caller-supplied host and launch.
 
@@ -2355,9 +2355,11 @@ def register_core_routes(
         :param conversation: Optional authoritative row already returned by
             session creation, used to avoid re-reading it during launch
             authorization. Its id must match ``session_id``.
-        :returns: ``(runner_id, launch_failed)`` after the bind, or
-            ``None`` when the server has no host registry/store wired
-            (minimal test wirings — nothing was attempted).
+        :returns: ``(runner_id, launch_failed, host_refused)`` after the
+            bind, or ``None`` when the server has no host registry/store
+            wired (minimal test wirings — nothing was attempted).
+            ``host_refused`` means the host answered that the launch failed;
+            after a timeout or an unsent frame the host may still start it.
         :raises OmnigentError: ``CONFLICT`` when a runner is already
             bound; ``INTERNAL_ERROR`` on a NULL workspace.
         :raises HTTPException: 403/404 from ``resolve_host_launch``.
@@ -2466,9 +2468,11 @@ def register_core_routes(
         )
         launch_timeout_s = resolve_launch_timeout_s()
         launch_result: HostLaunchResult
+        host_answered = False
         try:
             host_registry.send_text(conn, launch_frame)
             launch_result = await asyncio.wait_for(future, timeout=launch_timeout_s)
+            host_answered = True
         except ConnectionError as exc:
             launch_result = {"status": "failed", "error": str(exc)}
         except TimeoutError:
@@ -2505,7 +2509,92 @@ def register_core_routes(
                     error_phase=ErrorPhase.RUNNER_LAUNCH.value,
                 ),
             )
-        return runner_id, launch_failed
+        return runner_id, launch_failed, launch_failed and host_answered
+
+    async def _remove_worktree_of_refused_launch(
+        request: Request,
+        *,
+        session_id: str,
+        host_id: str,
+        runner_id: str,
+        worktree_path: str,
+        branch: str,
+        delete_branch: bool,
+    ) -> bool:
+        """
+        Remove the worktree a create made once its host refused to start the runner.
+
+        The host keeps a worktree another runner uses or that has uncommitted work,
+        and a branch with commits of its own. The session is unbound only after the
+        directory is removed, so delete or archive can still clean up a kept one.
+
+        :param request: The create request (for ``app.state`` lookups).
+        :param session_id: The just-created session.
+        :param host_id: Host that refused the launch.
+        :param runner_id: The refused runner, still bound to the session.
+        :param worktree_path: Root of the worktree the create made, e.g.
+            ``"/Users/alice/myrepo-worktrees/feature-login"``.
+        :param branch: The worktree's branch, e.g. ``"feature/login"``.
+        :param delete_branch: Whether the create made the branch too.
+        :returns: Whether the worktree was removed and the session unbound.
+        """
+        from omnigent.server.routes._host_worktree import (
+            WORKTREE_ROOT_LABEL_KEY,
+            WorktreeProxyError,
+            remove_worktree_on_host,
+        )
+
+        host_registry = getattr(request.app.state, "host_registry", None)
+        host_store_inst = getattr(request.app.state, "host_store", None)
+        if host_registry is None:
+            return False
+        host_conn = host_registry.get(host_id)
+        if host_conn is None:
+            return False
+        try:
+            if host_store_inst is not None:
+                host = await asyncio.to_thread(
+                    host_store_inst.get_host, host_id, include_deleted=True
+                )
+                # Sandbox files are shared until the sandbox's last binding is torn down.
+                if host is not None and host.sandbox_provider is not None:
+                    return False
+            await remove_worktree_on_host(
+                host_registry=host_registry,
+                host_conn=host_conn,
+                worktree_path=worktree_path,
+                branch=branch,
+                delete_branch=delete_branch,
+                if_unused=True,
+            )
+        except WorktreeProxyError as exc:
+            _logger.warning(
+                "Keeping worktree %s of session %s after its launch failed: %s",
+                worktree_path,
+                session_id,
+                exc,
+            )
+            return False
+        try:
+            unbound = await asyncio.to_thread(
+                conversation_store.clear_host_binding,
+                session_id,
+                expected_host_id=host_id,
+                expected_runner_id=runner_id,
+            )
+            if unbound is None or unbound.host_id is not None:
+                return False
+            await asyncio.to_thread(
+                conversation_store.delete_label, session_id, WORKTREE_ROOT_LABEL_KEY
+            )
+        except Exception:  # the create already succeeded
+            _logger.warning(
+                "Could not unbind session %s after removing its worktree",
+                session_id,
+                exc_info=True,
+            )
+            return False
+        return True
 
     def _side_chat_allowed_sync(user_id: str | None, conversation: Conversation) -> bool:
         """Synchronous :func:`side_chat_allowed` for an already-read *conversation*."""
@@ -3264,19 +3353,54 @@ def register_core_routes(
                         conversation=conv,
                     )
                 if launched is not None:
-                    runner_id, launch_failed = launched
+                    runner_id, launch_failed, host_refused = launched
                     if launch_failed and _terminal_first_create:
                         # The runner never booted, so its pending=False clear
                         # will never fire. Clear the spin-up flag here so a
                         # failed launch doesn't strand the Terminal-pill
                         # spinner. No-op when we never set it.
                         _publish_terminal_pending(resp.id, False)
-                    resp.runner_id = runner_id
-                    resp.host_id = launch_host_id
-                    if role_session is not None and conv is not None:
-                        unreturned.runner_routing = dataclasses.replace(
-                            conv, runner_id=runner_id, host_id=launch_host_id
+                    from omnigent.server.routes._host_worktree import (
+                        WORKTREE_ROOT_LABEL_KEY,
+                        recorded_worktree_root,
+                    )
+
+                    git = resolved_body.git
+                    # Only the create that made the worktree records its root.
+                    root_fingerprint = (
+                        conv.labels.get(WORKTREE_ROOT_LABEL_KEY) if conv is not None else None
+                    )
+                    worktree_root = (
+                        recorded_worktree_root(resp.workspace, root_fingerprint)
+                        if resp.workspace is not None and root_fingerprint is not None
+                        else None
+                    )
+                    if (
+                        host_refused
+                        and git is not None
+                        and worktree_root is not None
+                        and resp.git_branch is not None
+                        and await await_joined(
+                            _remove_worktree_of_refused_launch(
+                                request,
+                                session_id=resp.id,
+                                host_id=launch_host_id,
+                                runner_id=runner_id,
+                                worktree_path=worktree_root,
+                                branch=resp.git_branch,
+                                delete_branch=not git.existing_branch,
+                            )
                         )
+                    ):
+                        resp.host_id = resp.workspace = resp.git_branch = None
+                        resp.labels.pop(WORKTREE_ROOT_LABEL_KEY, None)
+                    else:
+                        resp.runner_id = runner_id
+                        resp.host_id = launch_host_id
+                        if role_session is not None and conv is not None:
+                            unreturned.runner_routing = dataclasses.replace(
+                                conv, runner_id=runner_id, host_id=launch_host_id
+                            )
 
             # Default-public grant only once every launch step has been accepted, so a
             # rejected request never leaves a public session behind. Sub-agent
@@ -3918,13 +4042,30 @@ def register_core_routes(
 
                 raw_harness = spec_harness(spec)
                 with creation_stage("create_host_launch_ms"):
-                    await _bind_and_launch_on_caller_host(
+                    launched = await _bind_and_launch_on_caller_host(
                         request,
                         user_id=user_id,
                         session_id=result.session_id,
                         host_id=parsed_metadata.host_id,
                         workspace=parsed_metadata.workspace,
                         harness=canonicalize_harness(raw_harness) or raw_harness,
+                    )
+                if (
+                    launched is not None
+                    and launched[2]
+                    and created_worktree_path is not None
+                    and git_branch is not None
+                ):
+                    await await_joined(
+                        _remove_worktree_of_refused_launch(
+                            request,
+                            session_id=result.session_id,
+                            host_id=parsed_metadata.host_id,
+                            runner_id=launched[0],
+                            worktree_path=created_worktree_path,
+                            branch=git_branch,
+                            delete_branch=git_options is None or not git_options.existing_branch,
+                        )
                     )
             # Default-public grant only after the launch steps were accepted (see the
             # JSON path). Sub-agent children follow their parent's grants, whether or

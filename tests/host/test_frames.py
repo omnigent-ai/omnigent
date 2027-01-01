@@ -2270,6 +2270,26 @@ def test_remove_worktree_frame_non_bool_delete_branch_raises() -> None:
         decode_host_frame(bad)
 
 
+def test_remove_worktree_frame_if_unused_round_trip_and_default() -> None:
+    """``if_unused`` survives a round trip and is omitted when unset, as older peers send."""
+    original = HostRemoveWorktreeFrame(
+        request_id="req_rm_2",
+        worktree_path="/Users/alice/myrepo-worktrees/feature-login",
+        branch="feature/login",
+        delete_branch=True,
+        if_unused=True,
+    )
+    assert decode_host_frame(encode_host_frame(original)) == original
+    assert "if_unused" not in encode_host_frame(
+        HostRemoveWorktreeFrame(request_id="r", worktree_path="/x")
+    )
+    with pytest.raises(ValueError, match="if_unused"):
+        decode_host_frame(
+            '{"kind": "host.remove_worktree", "request_id": "r", '
+            '"worktree_path": "/x", "if_unused": "yes"}'
+        )
+
+
 def test_remove_worktree_result_frame_round_trip() -> None:
     """Verify HostRemoveWorktreeResultFrame survives encode → decode."""
     original = HostRemoveWorktreeResultFrame(request_id="req_rm_1", status="ok")

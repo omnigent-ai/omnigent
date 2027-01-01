@@ -18,6 +18,7 @@ from pathlib import PurePosixPath, PureWindowsPath
 
 from omnigent.host.frames import (
     CAP_WORKTREE_CREATE_BUDGET,
+    CAP_WORKTREE_REMOVE_IF_UNUSED,
     HostCreateWorktreeFrame,
     HostListWorktreesFrame,
     HostRemoveWorktreeFrame,
@@ -264,6 +265,7 @@ async def remove_worktree_on_host(
     worktree_path: str,
     branch: str | None,
     delete_branch: bool,
+    if_unused: bool = False,
 ) -> None:
     """
     Send a ``host.remove_worktree`` frame and await the result.
@@ -278,10 +280,15 @@ async def remove_worktree_on_host(
         deletion.
     :param delete_branch: When ``True``, delete ``branch`` after
         removing the worktree directory.
+    :param if_unused: Keep a worktree that is in use or has uncommitted work,
+        and a branch with commits of its own (see ``HostRemoveWorktreeFrame``).
     :raises WorktreeHostUnavailableError: If the host connection drops
         or doesn't respond within :data:`_WORKTREE_TIMEOUT_S`.
-    :raises WorktreeProxyError: If the host reports a removal failure.
+    :raises WorktreeProxyError: If the host reports a removal failure, or
+        ``if_unused`` is set for a host that would ignore it.
     """
+    if if_unused and CAP_WORKTREE_REMOVE_IF_UNUSED not in host_conn.hello.capabilities:
+        raise WorktreeProxyError("host cannot remove a worktree only if it is unused")
     request_id = secrets.token_hex(8)
     frame = encode_host_frame(
         HostRemoveWorktreeFrame(
@@ -289,6 +296,7 @@ async def remove_worktree_on_host(
             worktree_path=worktree_path,
             branch=branch,
             delete_branch=delete_branch,
+            if_unused=if_unused,
         )
     )
     result = await _await_host_worktree_result(

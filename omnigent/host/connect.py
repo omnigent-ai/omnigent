@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -1457,6 +1457,8 @@ class _RunnerHandle:
         alive, used to reject a reused PID before signalling a forked runner.
     :param launch_order: Increases with each handle, so the latest launch for
         a session can be told from an older runner that still names it.
+    :param workspace: Resolved directory the runner was launched in, or ``None``
+        when unknown.
     """
 
     proc: subprocess.Popen[bytes] | ZygoteRunnerProc
@@ -1469,6 +1471,7 @@ class _RunnerHandle:
     exit_observed_during_stop: bool = False
     create_time: float | None = None
     launch_order: int = dataclass_field(default_factory=lambda: next(_RUNNER_LAUNCH_ORDER))
+    workspace: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -1647,6 +1650,10 @@ class HostProcess:
             self._interactive_shells = ["bash"]
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
+        # Worktree roots an if_unused removal is deleting, or has deleted; a launch
+        # into one fails instead of running in a recreated empty directory.
+        self._removing_worktree_roots: set[Path] = set()
+        self._removed_worktree_roots: deque[Path] = deque(maxlen=256)
         self._session_stops = SessionStopTracking()
         self._disk_paths: set[Path] = set()
         # The server's Chrome browser profile setup (JSON) for this connection;
@@ -2634,6 +2641,12 @@ class HostProcess:
         workspace = Path(frame.workspace).expanduser()
         self._remember_disk_path(workspace)
         workspace_recreated = False
+        if self._in_removed_worktree(workspace):
+            return self._launch_failed(
+                frame,
+                workspace_missing_message(workspace),
+                error_code=WORKSPACE_MISSING_ERROR_CODE,
+            )
         if frame.recovery and not workspace.is_dir():
             return self._launch_failed(
                 frame,
@@ -2859,6 +2872,7 @@ class HostProcess:
             connect_marker=_connect_marker_path(log_path),
             create_time=_proc.process_create_time(proc.pid),
             stop_evidence=frame.stop_evidence,
+            workspace=Path(os.path.realpath(workspace)),
         )
         launch_context = current_scheduled_run()
         with scheduled_run_scope(None, session_id=frame.session_id):
@@ -6239,18 +6253,52 @@ class HostProcess:
             workspace=created.workspace,
         )
 
+    def _in_removed_worktree(self, workspace: Path) -> bool:
+        """Whether *workspace* lies in a worktree an ``if_unused`` removal deletes.
+
+        :param workspace: The launch's workspace, e.g.
+            ``Path("/Users/alice/myrepo-worktrees/feature-login")``.
+        :returns: ``True`` while the removal runs, and afterwards while the
+            directory is still missing.
+        """
+        if not self._removing_worktree_roots and not self._removed_worktree_roots:
+            return False
+        resolved = Path(os.path.realpath(workspace))
+        if any(resolved.is_relative_to(root) for root in self._removing_worktree_roots):
+            return True
+        return not workspace.is_dir() and any(
+            resolved.is_relative_to(root) for root in self._removed_worktree_roots
+        )
+
     async def _handle_remove_worktree(
         self,
         frame: HostRemoveWorktreeFrame,
     ) -> HostRemoveWorktreeResultFrame:
         """Handle a ``host.remove_worktree`` request from the server.
 
-        Runs the blocking git work in a worker thread.
+        Runs the blocking git work in a worker thread. An ``if_unused`` removal
+        is ordered against launches by the runner lifecycle lock, which must stay
+        its first await, as for launches in :meth:`_dispatch_host_frame`.
 
         :param frame: The remove-worktree request frame.
         :returns: Result frame with ``status: "ok"`` on success, or
             ``status: "failed"`` with an error message.
         """
+        root = Path(os.path.realpath(frame.worktree_path)) if frame.if_unused else None
+        if root is not None:
+            async with self._runner_lifecycle_lock:
+                in_use = root in self._removing_worktree_roots or any(
+                    handle.workspace is not None and handle.workspace.is_relative_to(root)
+                    for handle in self._runners.values()
+                )
+                if not in_use:
+                    self._removing_worktree_roots.add(root)
+            if in_use:
+                return HostRemoveWorktreeResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error=f"worktree is in use by a runner: {frame.worktree_path}",
+                )
         try:
             # Pause the orphan reaper while remove_worktree runs git — see
             # _handle_create_worktree above and _reap_orphans_once (#1782).
@@ -6260,6 +6308,7 @@ class HostProcess:
                     worktree_path=frame.worktree_path,
                     branch=frame.branch,
                     delete_branch=frame.delete_branch,
+                    force=not frame.if_unused,
                 )
         except WorktreeError as exc:
             return HostRemoveWorktreeResultFrame(
@@ -6267,6 +6316,11 @@ class HostProcess:
                 status="failed",
                 error=exc.message,
             )
+        finally:
+            if root is not None:
+                self._removing_worktree_roots.discard(root)
+                if not Path(frame.worktree_path).exists():
+                    self._removed_worktree_roots.append(root)
         _logger.info(
             "Removed worktree %s (delete_branch=%s, branch=%s)",
             frame.worktree_path,
