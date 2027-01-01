@@ -18,7 +18,10 @@ import pytest
 from omnigent.db.utils import generate_agent_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, RESERVED_USER_LOCAL
-from omnigent.server.routes._session_create_validation import validate_session_agent
+from omnigent.server.routes._session_create_validation import (
+    permission_mode_skips_approval,
+    validate_session_agent,
+)
 from omnigent.spec import ExtractionError
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -402,3 +405,36 @@ async def test_sandbox_preview_authorizes_a_shared_agent_like_binding(
     # Clients read the missing-agent reason from ``detail``.
     assert unknown.status_code == 404, unknown.text
     assert unknown.json() == {"detail": "Agent not found"}
+
+
+@pytest.mark.parametrize(
+    ("harness", "mode", "skips"),
+    [
+        ("cursor", None, True),
+        ("cursor", " auto ", True),
+        ("cursor", "   ", True),
+        ("cursor", " bypassPermissions ", True),
+        ("cursor", " default ", False),
+        ("cursor", " ask ", False),
+        ("claude-sdk", "auto", False),
+        ("claude-sdk", " auto ", True),
+        ("claude-sdk", " default ", True),
+        ("claude-sdk", "   ", True),
+        ("claude-native", " default ", True),
+        ("codex-native", " read-only ", True),
+        ("genie", " full-access ", True),
+        ("genie", "   ", True),
+        ("genie", " ask-for-approval ", False),
+        ("acp:example", " bypassPermissions ", True),
+        ("acp:example", " default ", False),
+        ("acp:example", "   ", False),
+        ("grok", " default ", False),
+        ("opencode-native", " default ", True),
+        (None, " default ", True),
+    ],
+)
+def test_permission_modes_follow_launch_normalization(
+    harness: str | None, mode: str | None, skips: bool
+) -> None:
+    """Approval checks follow whitespace defaults without relaxing exact-value launchers."""
+    assert permission_mode_skips_approval(mode, harness=harness) is skips
