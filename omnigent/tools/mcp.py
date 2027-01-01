@@ -545,6 +545,7 @@ class McpServerConnection:
     # session is established — so the signal is scoped to the
     # attempt whose classification consumes it.
     _transport_error: BaseException | None = field(default=None, init=False, repr=False)
+    _lifecycle_error: BaseException | None = field(default=None, init=False, repr=False)
     # Monotonic id of the current tool-call attempt, bumped under
     # ``_call_lock`` at the start of every request the session
     # sends. The SDK never cancels the POST task of a timed-out
@@ -697,10 +698,13 @@ class McpServerConnection:
             )
             if call_task in done:
                 return call_task.result()
+            conn_exc = _extract_connection_error(self._lifecycle_error)
+            if conn_exc is not None:
+                raise conn_exc
             raise RuntimeError(
                 f"MCP server {self.config.name!r} transport closed while calling "
                 f"tool {tool_name!r}; the server may have already executed it"
-            )
+            ) from self._lifecycle_error
         finally:
             if not call_task.done():
                 call_task.cancel()
@@ -937,6 +941,7 @@ class McpServerConnection:
                 # Fresh transport — drop any unhealthy-transport
                 # signal recorded on the previous connection.
                 self._transport_error = None
+                self._lifecycle_error = None
                 discovered = await self._discover_or_use_cache()
                 ready.set_result(discovered)
                 # Hold transport + session open until close() signals.
@@ -956,6 +961,7 @@ class McpServerConnection:
             if not ready.done():
                 ready.set_exception(exc)
                 return
+            self._lifecycle_error = exc
             _logger.exception(
                 "MCP server %r lifecycle task failed during steady state",
                 self.config.name,
@@ -1034,6 +1040,7 @@ class McpServerConnection:
         self._close_event = None
         self._ready_future = None
         self._session = None
+        self._lifecycle_error = None
 
     def _check_cache(self) -> list[McpToolDef] | None:
         """
@@ -1610,6 +1617,8 @@ def _is_connection_error(exc: BaseException) -> bool:
     """
     if isinstance(exc, _CONNECTION_ERROR_TYPES):
         return True
+    if isinstance(exc, BaseExceptionGroup):
+        return any(_is_connection_error(sub) for sub in exc.exceptions)
     if isinstance(exc, McpError):
         if exc.error.code == CONNECTION_CLOSED:
             return True
@@ -1626,6 +1635,21 @@ def _is_connection_error(exc: BaseException) -> bool:
 # dead connection surfaces as this timeout while the underlying
 # network error is swallowed by the lifecycle task.
 _REQUEST_TIMEOUT_CODE = int(httpx.codes.REQUEST_TIMEOUT)
+
+
+def _extract_connection_error(exc: BaseException | None) -> BaseException | None:
+    """Return the first connection error inside *exc* (unwrapping ExceptionGroups)."""
+    if exc is None:
+        return None
+    if isinstance(exc, BaseExceptionGroup):
+        for sub in exc.exceptions:
+            found = _extract_connection_error(sub)
+            if found is not None:
+                return found
+        return None
+    if _is_connection_error(exc):
+        return exc
+    return None
 
 
 def _is_dead_session_timeout(exc: BaseException, conn: McpServerConnection) -> bool:
