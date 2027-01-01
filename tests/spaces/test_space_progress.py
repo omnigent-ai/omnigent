@@ -1075,6 +1075,46 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
     )
     assert progress_of(failed_turn.id).status == "running"
 
+    # The child's own runner is what counts there: fresh evidence from it still reads running.
+    store.touch_runner_liveness(["runner_dead"], restart_now)
+    restart_states = reader.read([failed_restart.id, failed_turn.id])
+    assert restart_states[stale_mirror.id].runner_online
+    assert progress_of(failed_restart.id).status == "running"
+
+    # Ownership follows every native hop up to the live root, not just the immediate parent.
+    hops_now = int(time.time())
+    hops_root = store.create_conversation(title="Multi-hop space", runner_id="runner_hops_live")
+    native_hop = store.create_conversation(
+        title="Native hop",
+        kind="sub_agent",
+        parent_conversation_id=hops_root.id,
+        runner_id="runner_hops_old",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    native_grandchild = store.create_conversation(
+        title="Native grandchild",
+        kind="sub_agent",
+        parent_conversation_id=native_hop.id,
+        runner_id="runner_hops_old",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    store.touch_runner_liveness(["runner_hops_live"], hops_now)
+    store.touch_runner_liveness(["runner_hops_old"], hops_now - 3600)
+    store.set_session_live_status(native_grandchild.id, "running")
+    hops_states = reader.read([hops_root.id])
+    assert hops_states[native_hop.id].runner_owner_id == hops_root.id
+    assert hops_states[native_grandchild.id].runner_owner_id == hops_root.id
+    assert hops_states[native_grandchild.id].runner_online
+    hops_progress = derive_progress(
+        {"state": "queued"},
+        Delivery(hops_root.id, hops_states[hops_root.id].created_at),
+        sessions=hops_states,
+        earlier_open=False,
+        next_delivered_at=None,
+        now=hops_now,
+    )
+    assert hops_progress.status == "running"
+
 
 @pytest.mark.parametrize("many_sessions", [False, True], ids=["few", "many_sessions"])
 def test_a_space_session_that_fails_on_delivery_reports_its_failure_at_once(
