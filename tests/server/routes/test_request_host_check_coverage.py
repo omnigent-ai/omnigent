@@ -140,6 +140,20 @@ CHECK_SITES = set(ENTRIES) | {
     (ROUTES + "_session_create_validation.py", "validate_uploaded_bundle_host_workspace"),
 }
 
+HELPER_CALLERS = {
+    "_validate_launch_inputs": {
+        (ROUTES + "scheduled_tasks.py", "create_scheduled_tasks_router._create_task"),
+        (ROUTES + "scheduled_tasks.py", "create_scheduled_tasks_router._update_task"),
+    },
+    "validate_uploaded_bundle_host_workspace": {
+        (
+            ROUTES + "sessions/routes_core.py",
+            "register_core_routes._create_bundled_session_from_multipart",
+        ),
+    },
+}
+CALL_TARGETS = RESOLVERS | {"check_request_host"} | HELPER_CALLERS.keys()
+
 
 def _name(node: ast.AST) -> str:
     if isinstance(node, ast.Name):
@@ -174,7 +188,7 @@ def _calls(tree: ast.Module) -> list[tuple[str, str, bool]]:
         for node in ast.walk(tree):
             if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
                 value = resolve(node.value)
-                if value not in RESOLVERS | {"check_request_host", "to_thread"}:
+                if value not in CALL_TARGETS | {"to_thread"}:
                     continue
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
@@ -195,7 +209,7 @@ def _calls(tree: ast.Module) -> list[tuple[str, str, bool]]:
             if name == "to_thread" and node.args:
                 name = resolve(node.args[0])
                 awaited = False
-            if name in RESOLVERS | {"check_request_host"}:
+            if name in CALL_TARGETS:
                 calls.append((".".join(qualified), name, awaited))
         for child in ast.iter_child_nodes(node):
             walk(child, qualified, isinstance(node, ast.Await))
@@ -212,11 +226,14 @@ def test_request_host_check_coverage() -> None:
         expected.update(group)
     actual: Counter[tuple[str, str, str]] = Counter()
     checks: Counter[tuple[str, str]] = Counter()
+    helper_callers: Counter[tuple[str, str, str]] = Counter()
     for path in sorted((ROOT / "omnigent").rglob("*.py")):
         relative = path.relative_to(ROOT).as_posix()
         for function, name, awaited in _calls(ast.parse(path.read_text())):
             if name in RESOLVERS:
                 actual[relative, function, name] += 1
+            elif name in HELPER_CALLERS:
+                helper_callers[relative, function, name] += 1
             elif relative != ROUTES + "_request_host_check.py":
                 key = (relative, function)
                 assert key in CHECK_SITES, ("unexpected request host check", key)
@@ -224,6 +241,17 @@ def test_request_host_check_coverage() -> None:
                 checks[key] += 1
     assert actual == expected, {"new_or_extra": actual - expected, "stale": expected - actual}
     assert checks == Counter(dict.fromkeys(CHECK_SITES, 1))
+    expected_callers = Counter(
+        {
+            (path, function, helper): 1
+            for helper, callers in HELPER_CALLERS.items()
+            for path, function in callers
+        }
+    )
+    assert helper_callers == expected_callers, {
+        "new_or_extra": helper_callers - expected_callers,
+        "stale": expected_callers - helper_callers,
+    }
     assert set(ENTRIES.values()) == set(range(1, 9))
 
 

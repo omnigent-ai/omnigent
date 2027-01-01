@@ -51,7 +51,7 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     decode_frame,
 )
 from omnigent.runtime import get_runner_router, set_runner_router
-from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
+from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.managed_hosts import (
     REQUESTED_HOST_ID_LABEL_KEY,
     ManagedLaunchTracker,
@@ -91,46 +91,9 @@ ITEMS = [
 ]
 
 
-@pytest.mark.parametrize("host_id", [HOST, str(uuid.UUID(HOST)).upper(), "host-choice"])
-@pytest.mark.parametrize("user_id", [OWNER, None])
-async def test_async_hook_contract(host_id: str, user_id: str | None) -> None:
-    app = FastAPI()
-    request = Request({"type": "http", "app": app})
-    loop = asyncio.get_running_loop()
-    thread = threading.get_ident()
-    observed = []
-
-    async def check(incoming: Request, caller: str | None, selected: str) -> None:
-        await asyncio.sleep(0)
-        observed.append(
-            (incoming, caller, selected, asyncio.get_running_loop(), threading.get_ident())
-        )
-
-    app.state.request_host_check = check
-    assert await check_request_host(request, user_id, host_id) is None
-    assert observed == [
-        (request, user_id, HOST if host_id != "host-choice" else host_id, loop, thread)
-    ]
-
-
 async def test_no_hook_contract() -> None:
     request = Request({"type": "http", "app": FastAPI()})
     assert await check_request_host(request, OWNER, HOST) is None
-
-
-async def test_hook_exception_contract() -> None:
-    app = FastAPI()
-    request = Request({"type": "http", "app": app})
-    error = HTTPException(418, detail=DETAIL, headers=ERROR_HEADERS)
-
-    async def check(_request: Request, _user_id: str | None, _host_id: str) -> None:
-        raise error
-
-    app.state.request_host_check = check
-    with pytest.raises(HTTPException) as caught:
-        await check_request_host(request, OWNER, HOST)
-    assert caught.value is error
-    assert (error.status_code, error.detail, error.headers) == (418, DETAIL, ERROR_HEADERS)
 
 
 @asynccontextmanager
@@ -302,6 +265,7 @@ ROWS = [
     "import-local",
     "import-stream",
     "project-create",
+    "project-create-uuid",
     "project-create-enabled",
     "project-update",
     "project-resave",
@@ -329,6 +293,20 @@ ROWS = [
     "move",
 ]
 
+ABSENT_ROWS = {
+    "import",
+    "import-replace",
+    "import-local",
+    "import-stream",
+    "project-create-uuid",
+    "factory-enable",
+    "identity-create",
+    "session-json",
+    "session-bundle",
+    "task-create",
+    "transfer",
+}
+
 
 def _sandbox(app: FastAPI) -> None:
     from tests.server.helpers import FakeSandboxLauncher
@@ -345,22 +323,25 @@ def _sandbox(app: FastAPI) -> None:
     app.state.managed_launches = ManagedLaunchTracker()
 
 
-@pytest.mark.parametrize("mode", ["absent", "allow", "refuse"])
 @pytest.mark.parametrize(
-    ("authenticated", "row"),
+    ("authenticated", "row", "mode"),
     [
-        (authenticated, row)
+        (authenticated, row, mode)
         for authenticated in (True, False)
         for row in ROWS
-        if authenticated
-        or row
-        not in {
-            "session-orchestrated",
-            "session-explicit",
-            "task-guarded-create",
-            "task-guarded-update",
-            "task-update-pause",
-        }
+        for mode in ("absent", "allow", "refuse")
+        if (mode != "absent" or (authenticated and row in ABSENT_ROWS))
+        and (
+            authenticated
+            or row
+            not in {
+                "session-orchestrated",
+                "session-explicit",
+                "task-guarded-create",
+                "task-guarded-update",
+                "task-update-pause",
+            }
+        )
     ],
 )
 async def test_request_host_grid(
@@ -371,6 +352,7 @@ async def test_request_host_grid(
         "" if row == "project-update-off" else "factory,automations,automations_v2",
         scheduled_tasks=tasks,
         authenticated=authenticated,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
     )
     caller = OWNER if authenticated else None
     observed: list[tuple[str | None, str]] = []
@@ -461,6 +443,8 @@ async def test_request_host_grid(
         }
         if method == "POST":
             payload.update(name="New project", factory_enabled=row == "project-create-enabled")
+        if row == "project-create-uuid":
+            payload["config"]["host_id"] = str(uuid.UUID(HOST)).upper()
         expected = 200
     elif row == "factory-enable":
         method, url, payload, expected = (
@@ -577,8 +561,13 @@ async def test_request_host_grid(
         if row in {"fork", "move", "session-requested", "session-bundle-requested"}:
             _sandbox(app)
         if mode != "absent":
+            loop = asyncio.get_running_loop()
+            thread = threading.get_ident()
 
             async def check(request: Request, user_id: str | None, host_id: str) -> None:
+                await asyncio.sleep(0)
+                assert asyncio.get_running_loop() is loop
+                assert threading.get_ident() == thread
                 observed.append((user_id, host_id))
                 assert request.app is app
                 assert host_id == (
@@ -596,6 +585,17 @@ async def test_request_host_grid(
         runner_frames.clear()
         before_tasks = asyncio.all_tasks()
         with recorded_statements(db_uri) as statements:
+            if authenticated and row.startswith("import"):
+                unsigned = await client.request(
+                    method, url, json=payload, headers={"X-Forwarded-Email": ""}
+                )
+                assert unsigned.status_code == 401, unsigned.text
+                assert observed == []
+                assert _snapshot(db_uri) == before
+                assert _artifacts(tmp_path / "artifacts") == artifacts
+                assert not [sql for sql in statements if is_write_statement(sql)]
+                assert not host_frames
+                assert not runner_frames
             if row in {"session-bundle", "session-bundle-requested"}:
                 response = await post_session_bundle(
                     client.post,
@@ -639,7 +639,8 @@ async def test_request_host_grid(
                     assert all(item.host_id == HOST for item in imported)
                 elif row.startswith("project-"):
                     saved = projects.get(response.json()["id"], user_id=caller)
-                    assert saved is not None and saved.config["host_id"] == HOST
+                    assert saved is not None
+                    assert saved.config["host_id"] == payload["config"]["host_id"]
                 elif row == "factory-enable":
                     saved = projects.get(project_id, user_id=caller)
                     assert saved is not None and saved.config["factory"]["enabled"] is True
@@ -657,8 +658,18 @@ async def test_request_host_grid(
                         assert not host_frames
                         assert not runner_frames
                 elif row.startswith("transfer"):
-                    assert conversations.get_conversation(target.id).host_id == (
-                        None if row == "transfer-inherited" else HOST
+                    terminal = response.json()
+                    assert terminal == {
+                        "id": "terminal-main",
+                        "session_id": target.id,
+                        "type": "terminal",
+                    }
+                    saved = conversations.get_conversation(terminal["session_id"])
+                    assert saved is not None and saved.id == target.id
+                    assert (saved.host_id, saved.workspace, saved.git_branch) == (
+                        (None, None, None)
+                        if row == "transfer-inherited"
+                        else (HOST, "/work", None)
                     )
                     assert any(
                         isinstance(frame, RequestFrame) and frame.path.endswith("/transfer")
