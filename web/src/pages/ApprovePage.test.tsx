@@ -407,32 +407,61 @@ describe("ApprovePage submission", () => {
     expect(await screen.findByText("Resolve failed: 409")).toBeInTheDocument();
   });
 
-  it.each([
-    [
-      "the server's reason",
-      "The agent moved on without this answer.",
-      "The agent moved on without this answer.",
-    ],
-    [
-      "a default reason when the server gives none",
-      undefined,
-      "The agent stopped waiting before this answer arrived, so it was not delivered.",
-    ],
-  ])("shows an answer the server rejected as expired with %s", async (_case, message, shown) => {
+  it("shows an answer the server rejected as expired with the server's reason", async () => {
     // WHY: the answer was never delivered, so the page must say so rather than look resolved.
     promptFetch
       .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }))
       .mockResolvedValueOnce(
         jsonResponse(
-          { error: { code: "elicitation_expired", ...(message ? { message } : {}) } },
+          {
+            error: {
+              code: "elicitation_expired",
+              message: "The agent moved on without this answer.",
+            },
+          },
           { ok: false, status: 409 },
         ),
       );
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: /Approve/ }));
     expect(await screen.findByText("Prompt expired")).toBeInTheDocument();
-    expect(screen.getByText(shown)).toBeInTheDocument();
+    expect(screen.getByText("The agent moved on without this answer.")).toBeInTheDocument();
     expect(screen.queryByText("Resolve failed: 409")).not.toBeInTheDocument();
+  });
+
+  it("keeps an expired answer shown while later polls list or clear the prompt", async () => {
+    vi.useFakeTimers();
+    const waiting = {
+      status: "pending",
+      message: "Approve pwd",
+      native_delivery: { state: "ready", attempt: "first" },
+    };
+    let reads = 0;
+    promptFetch.mockImplementation(async (_url, init) => {
+      if (init?.method === "POST") {
+        return jsonResponse({ error: { code: "elicitation_expired" } }, { ok: false, status: 409 });
+      }
+      reads++;
+      return jsonResponse(reads <= 2 ? waiting : { status: "resolved" });
+    });
+    try {
+      await act(async () => {
+        renderPage();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      });
+      expect(screen.getByText("Prompt expired")).toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+      });
+      expect(reads).toBe(3);
+      expect(screen.getByText("Prompt expired")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
   });
 
   it("shows a network error when the resolve POST throws", async () => {

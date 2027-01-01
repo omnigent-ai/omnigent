@@ -2217,7 +2217,10 @@ async def test_permission_request_hook_timeout_clears_pending_index(
     pending_elicitations.reset_for_tests()
     agent = await create_test_agent(client, "test-permission-timeout-index")
     session_id = await _create_session(client, agent["id"])
-    payload = await _claude_permission_payload()
+    payload = {
+        **(await _claude_permission_payload()),
+        "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
+    }
 
     resolved_events: list[dict[str, object]] = []
 
@@ -2266,68 +2269,29 @@ async def test_permission_request_hook_timeout_clears_pending_index(
         f"is in the hook wait's deferred-clear path: it must publish "
         f"response.elicitation_resolved when no re-park arrives."
     )
-    pending_elicitations.reset_for_tests()
 
-
-async def test_answer_after_hook_expiry_is_rejected_for_clients_that_show_it(
-    client: httpx.AsyncClient,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    Once a hook stops waiting and no retry re-asks within the grace, an
-    accept from a client that can show the outcome is rejected as
-    ``elicitation_expired`` on both answer routes.
-
-    Claude has already moved the question to its terminal, so the answer
-    can't be delivered; accepting it showed "Submitted" while the session
-    stayed blocked. Older clients keep the 202, and a re-ask still adopts
-    the verdict saved for it.
-    """
-    from omnigent.runtime import pending_elicitations
-
-    monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 0.1)
-    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.05)
-    agent = await create_test_agent(client, "test-permission-expired-answer")
-    session_id = await _create_session(client, agent["id"])
-    payload = {
-        **(await _claude_permission_payload()),
-        "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
-    }
+    # Claude has moved the question to its terminal, so a later accept can't be
+    # delivered: clients that can show that get 409 on both answer routes.
     resolve_url = f"/v1/sessions/{session_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve"
-
-    collector = await start_session_stream_collector(session_id)
-    try:
-        timed_out = await client.post(
-            f"/v1/sessions/{session_id}/hooks/permission-request", json=payload
-        )
-        assert timed_out.status_code == 200, timed_out.text
-        assert timed_out.content == b""
-        assert (await collector.next_event())["type"] == "response.elicitation_request"
-        cleared = await collector.next_event()
-        assert cleared["type"] == "response.elicitation_resolved"
-        assert cleared.get("reason") == "unanswered"
-
-        resolve = await client.post(
-            resolve_url, json={"action": "accept"}, headers=_SHOWS_EXPIRED_ANSWERS
-        )
-        assert resolve.status_code == 409, resolve.text
-        assert resolve.json()["error"]["code"] == "elicitation_expired"
-        approval = await _post_approval(
-            client, session_id, _REATTACH_ELICITATION_ID, "accept", headers=_SHOWS_EXPIRED_ANSWERS
-        )
-        assert approval.status_code == 409, approval.text
-        assert approval.json()["error"]["code"] == "elicitation_expired"
-
-        legacy = await client.post(resolve_url, json={"action": "accept"})
-        assert legacy.status_code == 202, legacy.text
-        monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 5.0)
-        reasked = await client.post(
-            f"/v1/sessions/{session_id}/hooks/permission-request", json=payload
-        )
-        assert reasked.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
-    finally:
-        await collector.stop()
-        pending_elicitations.reset_for_tests()
+    resolve = await client.post(
+        resolve_url, json={"action": "accept"}, headers=_SHOWS_EXPIRED_ANSWERS
+    )
+    assert resolve.status_code == 409, resolve.text
+    assert resolve.json()["error"]["code"] == "elicitation_expired"
+    approval = await _post_approval(
+        client, session_id, _REATTACH_ELICITATION_ID, "accept", headers=_SHOWS_EXPIRED_ANSWERS
+    )
+    assert approval.status_code == 409, approval.text
+    assert approval.json()["error"]["code"] == "elicitation_expired"
+    # Older clients keep the 202, and a re-ask still adopts the verdict saved for it.
+    legacy = await client.post(resolve_url, json={"action": "accept"})
+    assert legacy.status_code == 202, legacy.text
+    monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 5.0)
+    reasked = await client.post(
+        f"/v1/sessions/{session_id}/hooks/permission-request", json=payload
+    )
+    assert reasked.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+    pending_elicitations.reset_for_tests()
 
 
 async def test_overlapping_answers_after_hook_expiry_are_both_rejected(

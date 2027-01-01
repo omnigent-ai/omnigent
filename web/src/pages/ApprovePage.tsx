@@ -127,6 +127,9 @@ export function ApprovePage() {
     let nativeDeliverySeen = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopRecovery: (() => void) | null = null;
+    // No later read can deliver an answer that arrived after its prompt expired.
+    const showRead = (next: PageState) =>
+      setState((current) => (current.kind === "expired" ? current : next));
     const load = async () => {
       const revision = submission.current.revision;
       try {
@@ -167,7 +170,7 @@ export function ApprovePage() {
           (data.status !== "resolved" && revision !== submission.current.revision);
         if (data.status === "resolved") {
           submission.current = { revision: submission.current.revision + 1, pending: false };
-          setState({ kind: polling ? "recovering" : "resolved" });
+          showRead({ kind: polling ? "recovering" : "resolved" });
         } else if (revision === submission.current.revision) {
           // A new server attempt supersedes the POST still waiting on its response.
           if (
@@ -177,7 +180,7 @@ export function ApprovePage() {
           ) {
             submission.current = { revision: revision + 1, pending: false };
           }
-          if (!submission.current.pending) setState({ kind: "pending", data });
+          if (!submission.current.pending) showRead({ kind: "pending", data });
         }
       } catch (err) {
         if (!cancelled && !polling && revision === submission.current.revision) {

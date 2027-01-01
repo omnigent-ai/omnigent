@@ -9,7 +9,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { useEffect, type ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -94,6 +94,62 @@ function deferred() {
   return { promise, reject };
 }
 
+const regionQuestions = [{ question: "Pick a region", options: [], multiSelect: false }];
+const regionPrompt = {
+  elicitation_id: "eli_question",
+  params: {
+    mode: "form",
+    message: "Choose a region",
+    ask_user_question: { questions: regionQuestions },
+  },
+};
+
+/** The Inbox's cards and sidebar count, for the rows `readList` returns as the conversation list. */
+function renderInbox(readList: () => Promise<Conversation[]>): QueryClient {
+  function Inbox() {
+    const held = useLocalElicitationResolutions();
+    const { data: rows = [] } = useQuery({ queryKey: ["conversations"], queryFn: readList });
+    useEffect(() => observeSessionPendingCounts(rows), [rows]);
+    const { items, snapshotQueries } = usePendingApprovalItems(rows);
+    const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(
+      items,
+      snapshotQueries.map((query) => query.dataUpdatedAt).join(":"),
+    );
+    const sidebarRows = applyLocalElicitationResolutions(rows, held);
+    return (
+      <>
+        <output aria-label="Sidebar pending count">
+          {sidebarRows[0]?.pending_elicitations_count}
+        </output>
+        <ul aria-label="Pending inbox">
+          {items.map((item) => (
+            <li key={item.elicitation.elicitationId}>
+              <PendingApprovalCard
+                item={item}
+                verdict={verdictFor(item)}
+                sendFailure={failureFor(item)}
+                onSubmit={makeSubmit(item)}
+              />
+            </li>
+          ))}
+        </ul>
+      </>
+    );
+  }
+
+  const queryClient = new QueryClient();
+  render(
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>
+        <TooltipProvider>
+          <Inbox />
+        </TooltipProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  return queryClient;
+}
+
 afterEach(() => {
   cleanup();
   resetLocalElicitationResolutionsForTests();
@@ -160,19 +216,7 @@ describe("usePendingApprovalItems — unsettled snapshot re-reads", () => {
 
 describe("useApprovalVerdicts — send failures belong to their request", () => {
   it("keeps the inbox row, sidebar count and question draft pending after a competing 409", async () => {
-    const rows = [conversation()];
-    const questions = [{ question: "Pick a region", options: [], multiSelect: false }];
-    const signature = askUserQuestionSignature(questions);
-    const pending = [
-      {
-        elicitation_id: "eli_question",
-        params: {
-          mode: "form",
-          message: "Choose a region",
-          ask_user_question: { questions },
-        },
-      },
-    ];
+    const signature = askUserQuestionSignature(regionQuestions);
     let finish!: (response: Response) => void;
     let reads = 0;
     network.mockImplementation(async (input, init) => {
@@ -185,49 +229,10 @@ describe("useApprovalVerdicts — send failures belong to their request", () => 
       }
       expect(path).toBe("/v1/sessions/sess_1");
       reads++;
-      return sessionResponse(pending);
+      return sessionResponse([regionPrompt]);
     });
 
-    function Inbox() {
-      const held = useLocalElicitationResolutions();
-      useEffect(() => observeSessionPendingCounts(rows), []);
-      const { items, snapshotQueries } = usePendingApprovalItems(rows);
-      const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(
-        items,
-        snapshotQueries.map((query) => query.dataUpdatedAt).join(":"),
-      );
-      const sidebarRows = applyLocalElicitationResolutions(rows, held);
-      return (
-        <>
-          <output aria-label="Sidebar pending count">
-            {sidebarRows[0]!.pending_elicitations_count}
-          </output>
-          <ul aria-label="Pending inbox">
-            {items.map((item) => (
-              <li key={item.elicitation.elicitationId}>
-                <PendingApprovalCard
-                  item={item}
-                  verdict={verdictFor(item)}
-                  sendFailure={failureFor(item)}
-                  onSubmit={makeSubmit(item)}
-                />
-              </li>
-            ))}
-          </ul>
-        </>
-      );
-    }
-
-    const queryClient = new QueryClient();
-    render(
-      <QueryClientProvider client={queryClient}>
-        <MemoryRouter>
-          <TooltipProvider>
-            <Inbox />
-          </TooltipProvider>
-        </MemoryRouter>
-      </QueryClientProvider>,
-    );
+    const queryClient = renderInbox(async () => [conversation()]);
     fireEvent.change(await screen.findByTestId("ask-user-question-custom-input"), {
       target: { value: "eu-west" },
     });
@@ -257,6 +262,80 @@ describe("useApprovalVerdicts — send failures belong to their request", () => 
     expect(getAskUserQuestionDraft("eli_question", signature)).toEqual(draft);
     await waitFor(() => expect(reads).toBeGreaterThanOrEqual(2));
     queryClient.clear();
+  });
+
+  describe("an answer the server refused because the prompt expired", () => {
+    /**
+     * Answers the region question and has the server refuse it as expired while the list still
+     * counts the prompt. Resolve `snapshotAgain` with what the session's next read lists.
+     */
+    async function answerAfterExpiry() {
+      let posts = 0;
+      let reads = 0;
+      let listReads = 0;
+      let outcomesShown: string | null = null;
+      let snapshotAgain!: (pending: unknown[]) => void;
+      network.mockImplementation(async (_input, init) => {
+        if (init?.method === "POST") {
+          posts++;
+          // Without it the server acknowledges the answer as sent.
+          outcomesShown = new Headers(init.headers).get("X-Omnigent-Elicitation-Outcomes");
+          return new Response(JSON.stringify({ error: { code: "elicitation_expired" } }), {
+            status: 409,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        reads++;
+        if (reads === 1) return sessionResponse([regionPrompt]);
+        return new Promise<Response>((resolve) => {
+          snapshotAgain = (pending) => resolve(sessionResponse(pending));
+        });
+      });
+      const queryClient = renderInbox(async () => {
+        listReads++;
+        return [conversation()];
+      });
+      fireEvent.change(await screen.findByTestId("ask-user-question-custom-input"), {
+        target: { value: "eu-west" },
+      });
+      await waitFor(() => expect(listReads).toBe(1));
+      fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+
+      expect(await screen.findByText("Prompt expired")).toBeInTheDocument();
+      expect(outcomesShown).toBe("expired");
+      expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+      expect(screen.queryByTestId("approval-send-failure")).not.toBeInTheDocument();
+      expect(
+        getAskUserQuestionDraft("eli_question", askUserQuestionSignature(regionQuestions)),
+      ).toBeUndefined();
+      await waitFor(() => expect(listReads).toBe(2));
+      await waitFor(() => expect(reads).toBe(2));
+      // The list still counts the prompt, and the refused answer no longer holds it down.
+      expect(screen.getByLabelText("Sidebar pending count")).toHaveTextContent("1");
+      return { queryClient, snapshotAgain, posts: () => posts };
+    }
+
+    it("leaves the inbox once the session's prompts are read again", async () => {
+      const { queryClient, snapshotAgain } = await answerAfterExpiry();
+      snapshotAgain([]);
+      await waitFor(() =>
+        expect(screen.getByRole("list", { name: "Pending inbox" })).toBeEmptyDOMElement(),
+      );
+      queryClient.clear();
+    });
+
+    it("offers an identical re-ask under the same prompt id with no failure", async () => {
+      const { queryClient, snapshotAgain, posts } = await answerAfterExpiry();
+      snapshotAgain([regionPrompt]);
+      await waitFor(() => expect(screen.queryByText("Prompt expired")).not.toBeInTheDocument());
+      expect(screen.queryByTestId("approval-send-failure")).not.toBeInTheDocument();
+      const input = screen.getByTestId("ask-user-question-custom-input");
+      expect(input).toHaveValue("");
+      fireEvent.change(input, { target: { value: "us-east" } });
+      fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+      expect(posts()).toBe(2);
+      queryClient.clear();
+    });
   });
 
   it("shows a failed send for its own request and not for a request that reuses its prompt id", async () => {

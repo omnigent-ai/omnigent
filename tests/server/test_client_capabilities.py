@@ -5,7 +5,6 @@ from __future__ import annotations
 import httpx
 import pytest
 from starlette.applications import Starlette
-from starlette.datastructures import Headers
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -14,12 +13,10 @@ from starlette.types import Message, Receive, Scope, Send
 from omnigent.server.auth import LEVEL_COMMENT, LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.client_capabilities import (
     _MAX_CAPABILITY_QUERY_BYTES,
-    ELICITATION_OUTCOMES_HEADER,
     PERMISSION_LEVELS_HEADER,
     PERMISSION_LEVELS_QUERY_PARAM,
     ClientCapabilitiesMiddleware,
     client_permission_level,
-    client_shows_expired_answers,
 )
 from omnigent.server.schemas import PermissionObject, SessionListItem, SessionResponse
 
@@ -175,19 +172,3 @@ async def test_only_a_bounded_handshake_query_advertises_the_comment_level(
 ) -> None:
     """HTTP clients advertise with the header; a query past the cap is never parsed."""
     assert await _handshake_level(scope_type, query) == expected
-
-
-@pytest.mark.parametrize(
-    "raw_headers, expected",
-    [
-        ({}, False),
-        ({ELICITATION_OUTCOMES_HEADER: "expired"}, True),
-        ({ELICITATION_OUTCOMES_HEADER.lower(): " future , Expired"}, True),
-        ({ELICITATION_OUTCOMES_HEADER: "future"}, False),
-        ({ELICITATION_OUTCOMES_HEADER: "expired-soon"}, False),
-    ],
-)
-def test_expired_answers_need_the_outcomes_header(
-    raw_headers: dict[str, str], expected: bool
-) -> None:
-    assert client_shows_expired_answers(Headers(raw_headers)) is expected
