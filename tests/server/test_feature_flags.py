@@ -86,6 +86,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "main_session": False,
         "default_system_prompt": False,
         "floating_composer": False,
+        "factory_config_templates": False,
         "factory_home_ideas": False,
         "chrome_browser": False,
         "chrome_browser_agent_tools": False,

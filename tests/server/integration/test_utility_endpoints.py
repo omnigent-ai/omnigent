@@ -124,6 +124,7 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "main_session": False,
         "default_system_prompt": False,
         "floating_composer": False,
+        "factory_config_templates": False,
         "factory_home_ideas": False,
         "chrome_browser": False,
         "chrome_browser_agent_tools": False,
