@@ -4471,6 +4471,30 @@ def _diagnose_external_error(data: ErrorData) -> ErrorData:
     )
 
 
+# Startup options only the server sets on a saved input; a posted value is dropped.
+_SERVER_ONLY_STARTUP_OPTIONS = frozenset(
+    {
+        "user_authored",
+        "factory_level_cap",
+        "factory_source_session_id",
+        "factory_delivery",
+        "factory_connection_delivery",
+        "notice_token",
+    }
+)
+
+
+def _without_server_startup_options(item_data: dict[str, Any]) -> dict[str, Any]:
+    """Drop server-only keys from posted item data's ``startup_options``."""
+    options = item_data.get("startup_options")
+    if not isinstance(options, dict):
+        return item_data
+    kept = {
+        key: value for key, value in options.items() if key not in _SERVER_ONLY_STARTUP_OPTIONS
+    }
+    return {**item_data, "startup_options": kept}
+
+
 def _parse_external_conversation_item(
     body: SessionEventInput,
 ) -> NewConversationItem:
@@ -4528,7 +4552,9 @@ def _parse_external_conversation_item(
         # Only the pending-input drain can establish submission ownership.
         item_data = {key: value for key, value in item_data.items() if key != "submission"}
     try:
-        data = parse_item_data(item_type, {"type": item_type, **item_data})
+        data = parse_item_data(
+            item_type, _without_server_startup_options({"type": item_type, **item_data})
+        )
     except (ValueError, TypeError) as exc:
         raise OmnigentError(
             f"Invalid data payload for external item type {item_type!r}: {exc}",
@@ -10011,20 +10037,7 @@ def _build_new_item(
     :raises OmnigentError: When ``body.data`` does not satisfy the
         payload schema for ``body.type``.
     """
-    item_data = {"type": body.type, **body.data}
-    if isinstance(item_data.get("startup_options"), dict):
-        item_data["startup_options"] = {
-            key: value
-            for key, value in item_data["startup_options"].items()
-            if key
-            not in {
-                "user_authored",
-                "factory_level_cap",
-                "factory_source_session_id",
-                "factory_delivery",
-                "factory_connection_delivery",
-            }
-        }
+    item_data = _without_server_startup_options({"type": body.type, **body.data})
 
     if body.type == "terminal_command":
         # Direct events do not drain a web submission, regardless of producer claims.
@@ -10099,6 +10112,8 @@ def _stable_id_reuse_is_exact_retry(
     for payload in (persisted_payload, request_payload):
         if isinstance(options := payload.get("startup_options"), dict):
             options.pop("user_authored", None)
+            # Each save mints its own echo token, so a retry must not differ by it alone.
+            options.pop("notice_token", None)
     # A server stamps the runtime origin and an older or newer one may not, so a
     # retry must not read as a different body over that stamp alone.
     if {persisted_payload.get("origin"), request_payload.get("origin")} <= {

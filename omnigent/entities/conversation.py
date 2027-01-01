@@ -366,6 +366,8 @@ class StartupInputOptions(BaseModel):
     factory_delivery: SkipJsonSchema[bool] = False
     #: Server-only: the connection delivery a validated forward's notice names.
     factory_connection_delivery: SkipJsonSchema[dict[str, str] | None] = None
+    #: Server-only echo token the input's project-instructions block names, kept across restarts.
+    notice_token: SkipJsonSchema[str | None] = None
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.

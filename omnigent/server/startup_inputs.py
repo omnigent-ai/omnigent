@@ -262,6 +262,9 @@ async def restore_pending_inputs(
                 origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
                 state_at_submit="startup",
+                # The original echo names the token issued before the restart.
+                notice_token=options.notice_token if options else None,
+                text_neutralized=None,
             )
             # A receipt can settle this input after the list read and clear its
             # cache entry before record recreates it. Recheck after recording.
@@ -294,6 +297,8 @@ class StartupInputContext:
     factory_source_session_id: str | None = None
     #: The connection delivery a saved forward's notice names.
     factory_connection_delivery: dict[str, str] | None = None
+    #: The echo token saved with the input, so its queued entry names it after a restart.
+    notice_token: str | None = None
     #: Set when a native continuation had closed the session's queue at the claim.
     deferred: bool = False
     # Automation can record a sender without being a person's input.
@@ -900,6 +905,7 @@ class ManagedStartupInputs:
                     factory_source_session_id=factory_source_session_id,
                     factory_delivery=factory_delivery,
                     factory_connection_delivery=factory_connection_delivery,
+                    notice_token=pending_inputs.new_notice_token(),
                 )
             }
         )
@@ -1820,6 +1826,7 @@ class ManagedStartupInputs:
                         options.factory_delivery or options.automatic or options.scheduled_run
                     )
                 ),
+                notice_token=options.notice_token if options else None,
             )
             event = SessionEventInput(
                 type=item.type,

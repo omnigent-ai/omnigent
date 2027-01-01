@@ -54,6 +54,7 @@ from omnigent.harnesses.kiro_native import bridge as kiro_native_bridge
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.terminal import TerminalInstance
 from omnigent.runner import create_runner_app, subagent_work
+from omnigent.runner import session_instructions as saved_instructions
 from omnigent.runner.app import (
     ResolvedSpec,
     _agent_os_env_from_spec,
@@ -84,6 +85,10 @@ from omnigent.runner.session_init_protocol import RunnerSessionInitEnvelope
 from omnigent.runner.session_instructions import (
     forget_session_instructions,
     remember_session_skills,
+)
+from omnigent.runtime.project_instructions_notice import (
+    FACTORY_PROJECT_NOTICE_HEADING,
+    with_update_channel_note,
 )
 from omnigent.runtime.prompt import SIDE_REFERENCE_ONLY_INSTRUCTIONS, WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
@@ -1659,7 +1664,9 @@ def _stub_kiro_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("omnigent.runner.app._kiro_native_launch_config", _fake_launch_config)
 
 
-def _init_body(session_id: str, agent_id: str, instructions: str | None) -> dict[str, Any]:
+def _init_body(
+    session_id: str, agent_id: str, instructions: str | None, *, notice: bool = False
+) -> dict[str, Any]:
     """A create-session body whose envelope carries *instructions*, or leaves the field out."""
     envelope: dict[str, Any] = {
         "protocol_version": 2,
@@ -1670,6 +1677,8 @@ def _init_body(session_id: str, agent_id: str, instructions: str | None) -> dict
     }
     if instructions is not None:
         envelope["session_instructions"] = instructions
+    if notice:
+        envelope["accepts_project_instruction_notice"] = True
     return {"session_id": session_id, "agent_id": agent_id, "session_init": envelope}
 
 
@@ -2109,6 +2118,10 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
         return None
 
     monkeypatch.setattr(orchestration, "memory_startup_guidance", _no_memory)
+    for state in ("_given", "_pending", "_launch_nonce"):
+        monkeypatch.setattr(saved_instructions, state, {})
+    for state in ("_prompt_channel", "_notice_servers"):
+        monkeypatch.setattr(saved_instructions, state, set())
     native_spec = AgentSpec(
         spec_version=1,
         name="pi_code",
@@ -2153,9 +2166,9 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
         terminal_registry=TerminalRegistry(),
     )
 
-    async def init(instructions: str | None) -> None:
+    async def init(instructions: str | None, *, notice: bool = False) -> None:
         response = await client.post(
-            "/v1/sessions", json=_init_body(session_id, agent_id, instructions)
+            "/v1/sessions", json=_init_body(session_id, agent_id, instructions, notice=notice)
         )
         assert response.status_code == 201, response.text
 
@@ -2206,6 +2219,15 @@ async def test_first_launch_and_relaunch_read_the_latest_session_instructions(
         assert composed == [f"{plain}\n\n{text}" if text else plain]
         assert await relaunch() == composed[0]
         if registered:
+            # Each init says if its server strips notice echoes; an init without it drops the note.
+            factory = FACTORY_PROJECT_NOTICE_HEADING + "\nShip weekly."
+            await init(factory, notice=True)
+            noted = await relaunch()
+            nonce = saved_instructions.session_instructions_nonce(session_id)
+            assert nonce and noted == f"{plain}\n\n{with_update_channel_note(factory, nonce)}"
+            await init(factory)
+            assert await relaunch() == f"{plain}\n\n{factory}"
+            await init(text)
             await init(None)
             assert await relaunch() == composed[0]
             await init("")
