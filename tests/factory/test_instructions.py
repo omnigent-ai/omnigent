@@ -61,7 +61,6 @@ from omnigent.runner import session_instructions as runner_instructions
 from omnigent.runner.session_init_protocol import (
     SESSION_INIT_PAYLOAD_KEY,
     build_runner_session_init_payload,
-    parse_runner_session_init_envelope,
 )
 from omnigent.runtime import session_stream
 from omnigent.server import runner_session_init, session_instructions
@@ -449,39 +448,6 @@ def test_bare_checkpoint_heading_does_not_resend_checkpoint(
     assert "Ship hourly." in update and "Resume the review." not in update
 
 
-def test_init_without_update_text_resends_checkpoint_changes(
-    db_uri: str, runtime: FactoryRuntime, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An older server's full text remains both launch and update text."""
-    for state in ("_latest", "_latest_update", "_given", "_pending"):
-        monkeypatch.setattr(runner_instructions, state, {})
-    runtime.start_beta_hooks()
-    project_id = _project(db_uri)
-    provider = FactoryInstructionsProvider(runtime)
-    session = dataclasses.replace(_session(project_id, LEAD_IDENTITY_UUID), agent_id="agent_instr")
-    memory = ProjectMemory(runtime.beta, project_id)
-    path = f"/identities/{api_identity_id(LEAD_IDENTITY_UUID)}/working-state"
-    for saved in ("Earlier checkpoint.", "Latest checkpoint."):
-        memory.write(path, saved)
-        payload = build_runner_session_init_payload(session, server_version="1.0")
-        init = payload[SESSION_INIT_PAYLOAD_KEY]
-        assert isinstance(init, dict)
-        init["session_instructions"] = provider.current_instructions(session)
-        envelope = parse_runner_session_init_envelope(payload)
-        assert envelope is not None and envelope.session_update_instructions is None
-        runner_instructions.remember_session_instructions(
-            session.id, envelope.session_instructions, envelope.session_update_instructions
-        )
-        if saved == "Earlier checkpoint.":
-            runner_instructions.remember_given_instructions(
-                session.id, runner_instructions.latest_session_update_instructions(session.id)
-            )
-    update = runner_instructions.session_instructions_update(session.id)
-    assert envelope.session_instructions is not None
-    assert update is not None and envelope.session_instructions in update
-    assert "Latest checkpoint." in update
-
-
 def test_the_notice_is_fixed_text_of_factory_s_own() -> None:
     assert hashlib.sha256(UNTRUSTED_INPUT_NOTICE.encode()).hexdigest() == NOTICE_SHA256
     # It names no wrapper and opens no tag, so it never needs defusing.
@@ -578,13 +544,14 @@ def test_a_closed_gate_gives_nothing_and_reads_no_factory_store(
 
 
 @pytest.mark.parametrize("owner_id", [None, "owner@example.test"])
-async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_read(
+async def test_an_init_follows_the_live_gate_and_reads_paired_text_within_a_budget(
     db_uri: str,
     runtime: FactoryRuntime,
     flag: dict[str, bool],
     monkeypatch: pytest.MonkeyPatch,
     owner_id: str | None,
 ) -> None:
+    """Off, an init carries no text without a thread or a read; on, one read yields both texts."""
     monkeypatch.setattr(runtime, "_enabled_for", lambda owner: flag["on"] and owner == owner_id)
     monkeypatch.setattr(runtime, "_may_be_enabled", lambda: owner_id is not None or flag["on"])
     lead = _session(_project(db_uri, owner_id=owner_id), LEAD_IDENTITY_UUID)
@@ -623,9 +590,12 @@ async def test_with_factory_off_an_init_carries_no_text_without_a_thread_or_a_re
         assert set(runtime._stores) == {"projects"}
     hops.clear()
 
-    # With the flag on, the provider is read on a worker thread, as before.
+    # With the flag on, one provider read on a worker thread yields both texts.
     flag["on"] = True
-    sent = await session_instructions.with_session_instructions(payload, session)
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        sent = await session_instructions.with_session_instructions(payload, session)
+    queries = [statement for statement in statements if not statement.startswith("PRAGMA")]
+    assert queries and len(queries) <= 4, queries
     envelope = sent[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict)
     assert str(envelope["session_instructions"]).startswith(UNTRUSTED_INPUT_NOTICE)

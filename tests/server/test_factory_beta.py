@@ -342,6 +342,29 @@ async def test_memory_routes_round_trip_and_share_levels(make: Any, db_uri: str)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["write", "edit"])
+async def test_memory_routes_stored_payload_size_conflict(make: Any, operation: str) -> None:
+    """A stored payload over the cap returns 409 with the stored-payload message.
+
+    The entry is left unchanged.
+    """
+    from tests.factory._beta_helpers import stored_payload_overflow_text
+
+    _, client, project, _ = await make("factory", opted_in=True)
+    endpoint = f"/v1/projects/{project}/memory/entry"
+    entry = {"path": "/project/limit", "text": "Saved knowledge."}
+    assert (await client.put(endpoint, json=entry)).status_code == 200
+    text = stored_payload_overflow_text()
+    if operation == "write":
+        response = await client.put(endpoint, json={**entry, "text": text})
+    else:
+        response = await client.patch(endpoint, json={"path": entry["path"], "append_text": text})
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["message"] == "Memory stored payload is at most 16,383 bytes"
+    assert (await client.get(endpoint, params={"path": entry["path"]})).json() == entry
+
+
+@pytest.mark.asyncio
 async def test_memory_edit_route_atomicity_limits_and_access(make: Any, db_uri: str) -> None:
     """PATCH preserves entries on refusal and admits the same project editors as PUT."""
     app, client, project, _ = await make("factory", opted_in=True, people=True)
@@ -417,6 +440,34 @@ async def test_memory_edit_route_atomicity_limits_and_access(make: Any, db_uri: 
     ] == expected + "\nEditor."
     app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     assert (await client.patch(endpoint, json=body)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_memory_tool_stored_payload_size_refusal(make: Any) -> None:
+    """The tool names the stored-payload cap for envelope overflow and keeps the entry."""
+    from omnigent.factory.beta.memory import ProjectMemory
+    from omnigent.factory.beta.tools import BetaToolProvider
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests.factory._beta_helpers import stored_payload_overflow_text
+
+    app, _, project, session_id = await make("factory", opted_in=True)
+    runtime = app.state.factory
+    sessions = runtime.conversation_store
+    sessions.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    assert runtime.identities.set_active_session(
+        project, LEAD_IDENTITY_UUID, session_id, expected=None
+    )
+    session = sessions.get_conversation(session_id)
+    provider = BetaToolProvider(runtime)
+    memory = ProjectMemory(runtime.beta, project)
+    path, original = "/project/limit", "Saved knowledge."
+    memory.write(path, original)
+    text = stored_payload_overflow_text()
+    result = await provider.call(session, "memory_write", {"path": path, "text": text}, None)
+    assert result.get("isError"), result
+    assert result["result"]["output"] == "Refused: Memory stored payload is at most 16,383 bytes"
+    assert memory.read(path) == {"path": path, "text": original}
 
 
 @pytest.mark.asyncio
