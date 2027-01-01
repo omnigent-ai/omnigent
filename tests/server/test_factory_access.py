@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import re
 import threading
 from collections.abc import Callable, Iterator
@@ -49,6 +50,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store import factory_config_enabled
+from omnigent.stores.project_store import sqlalchemy_store as project_store_module
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.factory_team import team_hook
 from tests._helpers.polling import poll_until_async
@@ -1528,11 +1530,14 @@ async def test_a_team_projects_manager_edits_its_settings_within_the_owners_choi
 
 @pytest.mark.asyncio
 async def test_an_owners_patch_reads_its_project_once_more_and_no_hook_reads_no_team(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """With Factory on, an owner's rename reads the project once before the update it makes
     with Factory off. With no team hook installed, a Manager's GET, list and PATCH run a
     Viewer's queries, so no team read path runs."""
+    # Give each rename a distinct second so both UPDATEs include updated_at.
+    timestamps = itertools.count(1_000_000_000)
+    monkeypatch.setattr(project_store_module, "now_epoch", lambda: next(timestamps))
     app, _ = _app(db_uri, tmp_path, _factory_for({ALICE, BOB}))
 
     def queries(statements: list[str]) -> list[str]:
