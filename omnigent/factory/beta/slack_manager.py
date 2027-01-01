@@ -165,7 +165,7 @@ def watcher_configuration(
             or provider.rule_refusal(events, filters) is not None
             # A save checks only names; this server must also read each event and filter.
             or not all(provider.events[event].poll for event in events)
-            or not filters.keys() <= provider.filter_instructions.keys()
+            or not filters.keys() <= provider.filters.keys()
         ):
             return None
         configuration = rule_watcher_configuration(

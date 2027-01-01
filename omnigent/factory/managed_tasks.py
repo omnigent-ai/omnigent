@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from importlib import resources
 from typing import Any, Literal
 
+from omnigent.factory.connection_ids import NUMBER, browse_url
 from omnigent.factory.ticket_store import parse_id
 
 MAX_MANAGED_LOOKUPS = 500
@@ -40,12 +41,11 @@ class FirstLine:
 
 @dataclass(frozen=True)
 class RuleEvent:
-    """One event a provider's rules can watch, which a rule's save is checked against."""
+    """One event a provider's rules can watch, which a rule's save is checked against. Its
+    id rule is :data:`omnigent.factory.connection_ids.EVENT_IDS`' entry of the same name."""
 
     #: What watching it reads, as its capability's label.
     label: str
-    #: The key of its id rule in :data:`omnigent.factory.connection_ids.EVENT_IDS`.
-    ids: str
     #: The filters that may narrow it, whose meaning is fixed when it occurs. Creation events
     #: take no status, assignee or label, which can change after the item opens.
     filters: frozenset[str] = frozenset()
@@ -55,10 +55,18 @@ class RuleEvent:
     history_available: bool = True
 
 
+@dataclass(frozen=True)
+class RuleFilter:
+    """A filter a provider's watcher reads, narrowing its events to one account's items."""
+
+    #: What its watcher is told, with the filter's value at {value}.
+    text: str
+    #: The whole value's pattern: the provider's stable id for that account.
+    value: str
+
+
 #: Filter values that name whoever reads them rather than one account.
 _ACCOUNT_RELATIVE = frozenset({"me", "@me", "currentuser()"})
-#: A filter value: one provider's stable id for a user or other account.
-_FILTER_VALUE = r"[A-Za-z0-9][A-Za-z0-9:._-]{0,127}"
 
 
 @dataclass(frozen=True)
@@ -95,8 +103,8 @@ class ConnectionProvider:
     account_instructions: str = ""
     #: The events its rules can watch, by name.
     events: Mapping[str, RuleEvent] = field(default_factory=dict, hash=False)
-    #: What its watcher is told for each filter it reads, with the filter's value at {value}.
-    filter_instructions: Mapping[str, str] = field(default_factory=dict, hash=False)
+    #: The filters its watcher reads, by name.
+    filters: Mapping[str, RuleFilter] = field(default_factory=dict, hash=False)
     #: Whether this server runs its rules' watchers. Start, Repair and the fire refuse any
     #: other provider's, and Resume leaves its watcher paused; stop and retire still run.
     live: bool = False
@@ -115,7 +123,11 @@ class ConnectionProvider:
                 return f"{self.name} {unsupported[0]} events can't be narrowed by {name}"
             if isinstance(value, str) and value.casefold() in _ACCOUNT_RELATIVE:
                 return f"Give the {name} filter an account's stable id, not {value}"
-            if not isinstance(value, str) or not re.fullmatch(_FILTER_VALUE, value):
+            read = self.filters.get(name)
+            if not isinstance(value, str) or (
+                # A filter its watcher doesn't read can't be saved, so no pattern is needed.
+                read is not None and not re.fullmatch(read.value, value)
+            ):
                 return f"Give the {name} filter an account's stable id"
         return None
 
@@ -159,19 +171,13 @@ _GITHUB = FirstLine(
         f"https://github.com/{scope['repository']}/issues/{number}"
     ),
 )
-
-
-def _jira_url(
-    scope: Mapping[str, Any], _instance: str, item: str, _number: str, _token: str | None
-) -> str | None:
-    # The parsers' capabilities read this module's table, so it imports the parser late.
-    from omnigent.factory.connectors.jira import browse_url
-
-    site = scope.get("site_url")
-    return browse_url(site, item) if isinstance(site, str) else None
-
-
-_JIRA = FirstLine("-", r"[A-Z][A-Z0-9_]{1,9}", _jira_url)
+_JIRA = FirstLine(
+    "-",
+    r"[A-Z][A-Z0-9_]{1,9}",
+    lambda scope, _instance, item, _number, _token: (
+        browse_url(scope["site_url"], item) if isinstance(scope.get("site_url"), str) else None
+    ),
+)
 # A service's name may hold spaces, so a forward names the service by its id.
 _PAGERDUTY = FirstLine(
     "#",
@@ -204,12 +210,10 @@ PROVIDERS = {
             events={
                 "issue_created": RuleEvent(
                     "Visible issue creation",
-                    "issue_created",
                     poll=_READS["jira"]["rule_issue_created"],
                 ),
                 "assignee_changed": RuleEvent(
                     "Complete issue changelog required",
-                    "assignee_changed",
                     frozenset({"assignee_id"}),
                 ),
             },
@@ -219,7 +223,7 @@ PROVIDERS = {
             "Linear",
             "team",
             url_scope_fields={"url_key": r"[a-z0-9-]{1,64}"},
-            events={"issue_created": RuleEvent("Visible team issue creation", "issue_created")},
+            events={"issue_created": RuleEvent("Visible team issue creation")},
         ),
         _rule(
             "github",
@@ -230,7 +234,6 @@ PROVIDERS = {
             events={
                 "issue_opened": RuleEvent(
                     "Visible issue creation",
-                    "issue_opened",
                     frozenset({"author_id"}),
                     poll=(
                         "Read the repository only by its id, {repository_id}: its name {source} "
@@ -241,16 +244,13 @@ PROVIDERS = {
                         "them out."
                     ),
                 ),
-                "pr_opened": RuleEvent(
-                    "Visible pull request creation", "pr_opened", frozenset({"author_id"})
-                ),
+                "pr_opened": RuleEvent("Visible pull request creation", frozenset({"author_id"})),
                 "review_requested": RuleEvent(
                     "Review request event history required",
-                    "review_requested",
                     frozenset({"reviewer_id"}),
                 ),
             },
-            filter_instructions={"author_id": _READS["github"]["filter_author_id"]},
+            filters={"author_id": RuleFilter(_READS["github"]["filter_author_id"], NUMBER)},
             live=True,
         ),
         _rule(
@@ -258,11 +258,7 @@ PROVIDERS = {
             "PagerDuty",
             "service",
             first_line=_PAGERDUTY,
-            events={
-                "incident_created": RuleEvent(
-                    "Incident creation, all statuses", "incident_created"
-                )
-            },
+            events={"incident_created": RuleEvent("Incident creation, all statuses")},
         ),
     )
 }

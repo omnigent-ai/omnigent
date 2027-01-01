@@ -107,7 +107,6 @@ def rule_watcher_configuration(
     text reads its stored *source_scope* and tells it each of *filters*. Its body doesn't open
     like a trigger template's, so the scheduler staggers it and its overlap mode applies."""
     name = provider.name
-    entries = [provider.events[event] for event in events]
     line_source = first_line_source(provider, source_scope)
     if line_source is None:
         raise ValueError(f"{name} first lines can't name this source")
@@ -118,19 +117,20 @@ def rule_watcher_configuration(
             "<number>",
             event,
             "<url>",
-            "<id>" if EVENT_IDS[provider.source][entry.ids].token else None,
+            "<id>" if EVENT_IDS[provider.source][event].token else None,
         )
-        for event, entry in zip(events, entries, strict=True)
+        for event in events
     )
     account = f"{provider.account_instructions}\n\n" if provider.account_instructions else ""
     reads = []
-    for event, entry in zip(events, entries, strict=True):
-        if entry.poll is None:
+    for event in events:
+        poll = provider.events[event].poll
+        if poll is None:
             raise ValueError(f"{name} watchers don't read {event} yet")
-        reads.append(entry.poll.format(**source_scope, source=source))
+        reads.append(poll.format(**source_scope, source=source))
     # A rule saved without filters keeps the text it always had.
     reads.extend(
-        provider.filter_instructions[filter_name].format(value=value)
+        provider.filters[filter_name].text.format(value=value)
         for filter_name, value in sorted((filters or {}).items())
     )
     polls = "\n\n".join(reads)

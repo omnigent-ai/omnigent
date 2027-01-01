@@ -13,7 +13,8 @@ from typing import NamedTuple
 #: Providers whose item numbers are unique only within their source, as GitHub's per repository.
 SOURCE_SCOPED_ITEM_IDS: frozenset[str] = frozenset({"github"})
 
-_NUMBER = r"[1-9][0-9]{0,19}"
+#: A provider's numeric id, such as a Jira history id or a GitHub user id.
+NUMBER = r"[1-9][0-9]{0,19}"
 _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 
@@ -53,18 +54,23 @@ class EventIds:
 #: Each rule provider's events, by the names CAPABILITIES gives them.
 EVENT_IDS: dict[str, dict[str, EventIds]] = {
     "jira": {
-        "issue_created": EventIds(_NUMBER, token_names_item=True),
-        "assignee_changed": EventIds(_NUMBER),
+        "issue_created": EventIds(NUMBER, token_names_item=True),
+        "assignee_changed": EventIds(NUMBER),
     },
     "linear": {"issue_created": EventIds(_UUID, token_names_item=True)},
     "github": {
         "issue_opened": EventIds(),
         # The issues feed lists pull requests too, so one opens once whichever event names it.
         "pr_opened": EventIds(identity_event="issue_opened"),
-        "review_requested": EventIds(_NUMBER),
+        "review_requested": EventIds(NUMBER),
     },
     "pagerduty": {"incident_created": EventIds(r"[A-Z0-9]{1,32}", token_names_item=True)},
 }
+
+
+def browse_url(browse_base_url: str, key: str) -> str:
+    """The browse page of the issue *key* on the Jira site *browse_base_url*."""
+    return f"{browse_base_url.rstrip('/')}/browse/{key}"
 
 
 def identity_event(provider: str, event: str) -> str:

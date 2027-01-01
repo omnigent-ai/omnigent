@@ -362,28 +362,47 @@ async def test_a_save_without_its_sources_stable_id_stores_nothing(
 
 
 ASSIGNEE = {"assignee_id": "5b10ac8d82e05b22cc7d4ef5"}
-#: A Jira rule's events and filters, and the refusal that names what it can't take, if any.
+#: A rule's provider, events and filters, and the refusal that names what it can't take, if any.
 _NARROWED = {
     "other_filter": (
+        "jira",
         ["assignee_changed"],
         {"status": "Done"},
         "Jira assignee_changed events can't be narrowed by status",
     ),
-    "its_filter": (["assignee_changed"], ASSIGNEE, None),
+    "its_filter": ("jira", ["assignee_changed"], ASSIGNEE, None),
     "an_event_without_it": (
+        "jira",
         ["issue_created", "assignee_changed"],
         ASSIGNEE,
         "Jira issue_created events can't be narrowed by assignee_id",
     ),
     **{
         f"account_relative_{value}": (
+            "jira",
             ["assignee_changed"],
             {"assignee_id": value},
             f"Give the assignee_id filter an account's stable id, not {value}",
         )
         for value in ("me", "currentUser()", "@me")
     },
-    "unknown_event": (["issue_closed"], {}, "Jira rules can't watch issue_closed"),
+    "unknown_event": ("jira", ["issue_closed"], {}, "Jira rules can't watch issue_closed"),
+    "numeric_author": ("github", ["issue_opened"], {"author_id": "583231"}, None),
+    # The watcher is told the value, so it must be the whole id and nothing more.
+    **{
+        f"malformed_author_{name}": (
+            "github",
+            ["issue_opened"],
+            {"author_id": value},
+            "Give the author_id filter an account's stable id",
+        )
+        for name, value in {
+            "newline": "583231\nx",
+            "space": "x y",
+            "zero": "0",
+            "40_digits": "1" * 40,
+        }.items()
+    },
 }
 
 
@@ -391,8 +410,8 @@ _NARROWED = {
 def test_a_rule_takes_only_filters_that_narrow_each_of_its_events_by_an_id(case: str) -> None:
     """Each filter must narrow every event, by one account's id, as the watcher can't tell
     whose "me" a save meant. A refusal names what the rule can't take."""
-    events, filters, refusal = _NARROWED[case]
-    body = json.dumps({**_source_body("jira"), "events": events, "filters": filters})
+    provider, events, filters, refusal = _NARROWED[case]
+    body = json.dumps({**_source_body(provider), "events": events, "filters": filters})
     if refusal is None:
         assert connection_rule_reads.RuleBody.model_validate_json(body).filters == filters
         return
@@ -414,7 +433,7 @@ async def test_a_rules_filter_is_stored_and_its_watcher_reads_it(make: Any) -> N
     rule = rules.get(project, response.json()["id"])
     assert rule is not None and rule.filters == author
     [task] = watchers(app)
-    narrowing = PROVIDERS["github"].filter_instructions["author_id"].format(value="583231")
+    narrowing = PROVIDERS["github"].filters["author_id"].text.format(value="583231")
     assert f"leave them out.\n\n{narrowing}\n\n" in task.prompt
     other = {"repository_id": REPOSITORY_ID + 1, "repository": "example/tools"}
     body = _body("save-2", source_scope=other, filters={"assignee_id": "583231"})
