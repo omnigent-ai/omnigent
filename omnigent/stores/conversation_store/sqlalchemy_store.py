@@ -11247,6 +11247,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             # Resolve the live flag once so source locking and paged reads share one decision.
             bounded_p1 = bounded_store_reads_p1_enabled()
+            # SQLite ignores FOR UPDATE and does not emit BEGIN on SELECT under default
+            # isolation_level="", so explicitly start a physical read snapshot before paging.
+            if bounded_p1 and self._conv_engine.dialect.name == "sqlite":
+                raw_conn = session.connection().connection.dbapi_connection
+                if raw_conn is not None and not getattr(raw_conn, "in_transaction", False):
+                    raw_conn.execute("BEGIN")
             # Lock the source conversation when paging history so concurrent append()
             # pending-input replacements cannot split across pages on READ COMMITTED engines.
             source = session.get(
