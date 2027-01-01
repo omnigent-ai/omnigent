@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
+import { notifyServerAnswer } from "@/lib/serverRestart";
 import type * as IdentityApi from "@/lib/identity";
 import type * as CapabilitiesApi from "@/lib/capabilities";
 import type * as AccountsApi from "@/lib/accountsApi";
@@ -55,6 +56,26 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+it.each(["ios", "android", "browser"])("clears the native header only on iOS (%s)", (kind) => {
+  vi.stubGlobal("omnigentNative", kind === "browser" ? undefined : { kind });
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ServerRestartBanner />
+    </QueryClientProvider>,
+  );
+  act(() => {
+    for (let failure = 0; failure < 3; failure++) notifyServerAnswer(true);
+  });
+  const notice = screen.getByRole("status");
+  expect(notice).toHaveClass("fixed", "pointer-events-none", "z-50");
+  if (kind === "ios") {
+    expect(notice).toHaveClass(/^top-.*--omnigent-inset-top/, /^top-.*--omnigent-header-height/);
+    expect(notice).not.toHaveClass("top-3");
+  } else {
+    expect(notice).toHaveClass("top-3");
+  }
 });
 
 // A real cache journey catches missed refreshes, double-counted failures and rewritten errors.

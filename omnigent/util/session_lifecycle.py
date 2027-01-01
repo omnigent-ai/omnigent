@@ -142,3 +142,24 @@ def is_session_closed(
     return (labels or {}).get(CLOSED_LABEL_KEY) == CLOSED_LABEL_VALUE or has_closed_title_marker(
         title, conversation_id=conversation_id
     )
+
+
+# How a provider retry starts its ``blocked_on`` label (``_post_retry_status`` in
+# the OpenCode forwarder): the turn is still working, and no person is asked anything.
+PROVIDER_RETRY_BLOCKED_ON_PREFIX = "Retrying"
+
+
+def blocked_on_asks_person(blocked_on: object) -> bool:
+    """
+    Return whether a session's ``blocked_on`` reason asks a person something.
+
+    A native runner reports why an agent is parked on a terminal prompt as
+    ``blocked_on``. A provider retry also sets ``blocked_on`` while its turn
+    works on, so it doesn't count.
+
+    :param blocked_on: The reason, e.g. ``"permission prompt"``, or ``None``.
+    :returns: ``True`` when the reason means a person is asked something.
+    """
+    if not isinstance(blocked_on, str) or not blocked_on:
+        return False
+    return not blocked_on.startswith(PROVIDER_RETRY_BLOCKED_ON_PREFIX)

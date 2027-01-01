@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from typing import Any
@@ -309,11 +310,13 @@ async def _withhold_then_replace(
 async def test_three_failed_first_starts_end_in_needs_repair_with_no_live_sandbox(
     make: Any,  # noqa: F811
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     third: str,
 ) -> None:
     from omnigent.server.routes import sessions
     from omnigent.server.startup_inputs import session_inputs
 
+    caplog.set_level(logging.INFO, logger="omnigent.factory.slack_manager_fire")
     app, client, project, binding, task, fake = await _first_start(make)
     tasks = app.state.scheduled_task_store
     startup = session_inputs(app)
@@ -356,6 +359,21 @@ async def test_three_failed_first_starts_end_in_needs_repair_with_no_live_sandbo
     assert link["manager_state"] == "needs_repair"
     assert link["manager_reason"].startswith("The Slack manager's sandbox didn't start: ")
     assert link["manager_reason"].endswith("Use Repair to try again.")
+    # The give-up names its Factory and watcher once, by ids and enums only.
+    failures = [
+        record.attributes
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "factory_watcher_start_failed"
+    ]
+    assert failures == [
+        {
+            "project_id": project,
+            "connection_kind": "slack_binding",
+            "connection_id": binding["id"],
+            "provider": "slack",
+            "task_id": task.id,
+        }
+    ]
 
 
 # A first start can stall before or after its session exists; Repair must reset its clock.

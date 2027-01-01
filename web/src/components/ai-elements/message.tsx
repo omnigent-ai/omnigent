@@ -70,7 +70,7 @@ import {
   FILE_LINK_STREAMDOWN_REHYPE_PLUGINS,
   GITHUB_ATTACHMENT_STREAMDOWN_REHYPE_PLUGINS,
   SECURE_STREAMDOWN_REHYPE_PLUGINS,
-  STREAMDOWN_PLUGINS,
+  useStreamdownPlugins,
   WORKSPACE_IMAGE_STREAMDOWN_REHYPE_PLUGINS,
 } from "./streamdown-security";
 
@@ -802,6 +802,7 @@ export const MessageResponse = memo(
     ...props
   }: MessageResponseProps) => {
     const themeMode = useResolvedThemeMode();
+    const streamdownPlugins = useStreamdownPlugins(props.children);
     const serverInfo = useServerInfo();
     const renderCharts = allowCharts && isFeatureEnabled(serverInfo, "vega_lite_charts");
     const shellCommands = useContext(ShellCommandContext);
@@ -871,7 +872,7 @@ export const MessageResponse = memo(
                     isStreaming && "message-markdown-streaming",
                     className,
                   )}
-                  plugins={STREAMDOWN_PLUGINS}
+                  plugins={streamdownPlugins}
                   // Let links open on a plain click (and cmd/ctrl-click in a new tab)
                   // instead of Streamdown's default "Open external link?" modal.
                   linkSafety={CHAT_LINK_SAFETY}
