@@ -2415,6 +2415,46 @@ async def test_expired_prompt_keeps_a_verdict_saved_for_its_re_park(
         _harness_pre_resolved_elicitations.pop(elicitation_id, None)
 
 
+async def test_expired_prompt_check_yields_to_a_re_ask_during_its_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A hook that asks again while the expiry check reads the pending index
+    reopens the window: the answer is not rejected and the new card stays.
+    """
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.0)
+    elicitation_id = "elicit_codex_reasked"
+    read_identity = pending_elicitations.identity_for
+
+    def identity_read_racing_a_re_ask(session_id: str, pending_id: str) -> dict[str, Any] | None:
+        opening = read_identity(session_id, pending_id)
+        _harness_unanswered_elicitations.pop(pending_id, None)
+        return opening
+
+    monkeypatch.setattr(pending_elicitations, "identity_for", identity_read_racing_a_re_ask)
+    try:
+        pending_elicitations.record_publish(
+            "conv_123",
+            {
+                "type": "response.elicitation_request",
+                "elicitation_id": elicitation_id,
+                "params": {"message": "Run it?"},
+            },
+        )
+        _harness_unanswered_elicitations[elicitation_id] = _UnansweredHarnessElicitation(
+            session_id="conv_123", ended_at=sessions_route.time.monotonic()
+        )
+        await orchestration._reject_expired_harness_elicitation("conv_123", elicitation_id, None)
+
+        assert read_identity("conv_123", elicitation_id) is not None
+    finally:
+        _harness_unanswered_elicitations.pop(elicitation_id, None)
+        pending_elicitations.reset_for_tests()
+
+
 async def test_publish_elicitation_resolved_keeps_verdict_and_reason_exclusive(
     client: httpx.AsyncClient,
 ) -> None:

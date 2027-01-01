@@ -404,21 +404,31 @@ describe("ApprovePage submission", () => {
     expect(await screen.findByText("Resolve failed: 409")).toBeInTheDocument();
   });
 
-  it("shows an answer the server rejected as expired with the server's reason", async () => {
+  it.each([
+    [
+      "the server's reason",
+      "The agent moved on without this answer.",
+      "The agent moved on without this answer.",
+    ],
+    [
+      "a default reason when the server gives none",
+      undefined,
+      "The agent stopped waiting before this answer arrived, so it was not delivered.",
+    ],
+  ])("shows an answer the server rejected as expired with %s", async (_case, message, shown) => {
     // WHY: the answer was never delivered, so the page must say so rather than look resolved.
-    const reason = "The agent stopped waiting before this answer arrived, so it was not delivered.";
     promptFetch
       .mockResolvedValueOnce(jsonResponse({ status: "pending", message: "Run the migration?" }))
       .mockResolvedValueOnce(
         jsonResponse(
-          { error: { code: "elicitation_expired", message: reason } },
+          { error: { code: "elicitation_expired", ...(message ? { message } : {}) } },
           { ok: false, status: 409 },
         ),
       );
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: /Approve/ }));
     expect(await screen.findByText("Prompt expired")).toBeInTheDocument();
-    expect(screen.getByText(reason)).toBeInTheDocument();
+    expect(screen.getByText(shown)).toBeInTheDocument();
     expect(screen.queryByText("Resolve failed: 409")).not.toBeInTheDocument();
   });
 

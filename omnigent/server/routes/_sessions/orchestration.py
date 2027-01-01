@@ -3531,8 +3531,16 @@ async def _reject_expired_harness_elicitation(
     saved = _harness_pre_resolved_elicitations.get(elicitation_id)
     if saved is not None and saved.session_id == session_id:
         return
-    if pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is not None:
-        _publish_elicitation_resolved(session_id, elicitation_id, reason="unanswered")
+    opening = await to_thread_joined(pending_elicitations.identity_for, session_id, elicitation_id)
+    if _harness_unanswered_elicitations.get(elicitation_id) is not unanswered:
+        return  # The hook asked again during the read, so the answer can still land.
+    if opening is not None:
+        _publish_elicitation_resolved(
+            session_id,
+            elicitation_id,
+            reason="unanswered",
+            pending_condition=lambda current: current is opening,
+        )
         if conversation_store is not None:
             await asyncio.to_thread(
                 _publish_elicitation_resolved_to_ancestors,

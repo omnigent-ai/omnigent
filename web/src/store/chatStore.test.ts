@@ -5075,6 +5075,10 @@ describe("chatStore — submitApproval", () => {
   });
 
   it("shows an answer the server rejected as expired as an expired prompt, not a retry", async () => {
+    const refresh = vi
+      .spyOn(answeredSessionRefresh, "refreshAnsweredSessions")
+      .mockResolvedValue(undefined);
+    onTestFinished(() => refresh.mockRestore());
     useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_gone")] });
     saveRegionDraft("elic_gone");
 
@@ -5091,6 +5095,8 @@ describe("chatStore — submitApproval", () => {
       sendFailure: null,
     });
     expect(getAskUserQuestionDraft("elic_gone", regionSignature)).toBeUndefined();
+    expect(getLocalElicitationResolutions().answeredElicitationIds.has("elic_gone")).toBe(false);
+    expect(refresh).toHaveBeenCalledWith(client, ["conv_abc"]);
   });
 
   it("keeps an AskUserQuestion draft until the server accepts the verdict", async () => {

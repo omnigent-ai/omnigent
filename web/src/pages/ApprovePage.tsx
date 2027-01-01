@@ -251,7 +251,13 @@ export function ApprovePage() {
             setAnswerInFlight(true);
             setRefreshAttempt((attempt) => attempt + 1);
           } else if (res.status === 409 && reply?.error?.code === "elicitation_expired") {
-            setState({ kind: "expired", message: String(reply.error.message ?? "") });
+            setState({
+              kind: "expired",
+              message:
+                typeof reply.error.message === "string" && reply.error.message
+                  ? reply.error.message
+                  : "The agent stopped waiting before this answer arrived, so it was not delivered.",
+            });
           } else if (!res.ok) setState({ kind: "error", message: `Resolve failed: ${res.status}` });
           else
             setState((current) =>
