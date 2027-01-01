@@ -375,18 +375,39 @@ def test_builder_relay_carries_the_agent_filter(
     assert seen == [("/allowed/layer", "Bearer example-secret")] * 2
 
 
-@pytest.mark.parametrize("case", ["upstream-resets", "upstream-finishes"])
-def test_relay_ends_both_directions_when_upstream_ends(case: str, tmp_path: Path) -> None:
+@pytest.mark.parametrize("case", ["upstream-resets", "upstream-finishes", "upload-denied"])
+def test_relay_ends_both_directions_when_upstream_ends(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Once the upstream is done, the relay must not keep waiting on an open build client."""
     endpoint = tmp_path / "endpoint.sock"
     upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     upstream.bind(str(endpoint))
     upstream.listen(1)
     reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"
+    denied = threading.Event()
+    finished = threading.Event()
+
+    if case == "upload-denied":
+        connect = socket.socket.connect
+
+        def connect_after_denial(connection: socket.socket, address) -> None:
+            connect(connection, address)
+            if address == str(endpoint):
+                assert denied.wait(5)
+
+        monkeypatch.setattr(socket.socket, "connect", connect_after_denial)
 
     def end_upstream() -> None:
         connection, _ = upstream.accept()
         with connection:
+            if case == "upload-denied":
+                connection.shutdown(socket.SHUT_RD)
+                connection.sendall(reply)
+                connection.shutdown(socket.SHUT_WR)
+                denied.set()
+                finished.wait(5)
+                return
             if case == "upstream-resets":
                 connection.recv(1)  # Closing with unread bytes resets the relay's side.
                 return
@@ -406,7 +427,7 @@ def test_relay_ends_both_directions_when_upstream_ends(case: str, tmp_path: Path
         relay.start()
         # The client keeps its write side open, so only the upstream's end can finish the relay.
         request = b"POST http://registry.example.com/blobs HTTP/1.1\r\n"
-        if case == "upstream-resets":
+        if case != "upstream-finishes":
             request += b"Content-Length: 1000000\r\n\r\n" + b"x" * 100
         else:
             request += b"Content-Length: 0\r\n\r\n"
@@ -415,9 +436,142 @@ def test_relay_ends_both_directions_when_upstream_ends(case: str, tmp_path: Path
         received = b""
         while chunk := client.recv(4096):
             received += chunk
-        assert received == (reply if case == "upstream-finishes" else b"")
+        assert received == (b"" if case == "upstream-resets" else reply)
         relay.join(10)
         assert not relay.is_alive()
+    finally:
+        finished.set()
+        client.close()
+        upstream.close()
+
+
+@pytest.mark.parametrize("failure", ["accept", "serve", "_forward"])
+def test_relay_thread_start_failure_releases_resources(
+    failure: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    start = threading.Thread.start
+    failed = threading.Event()
+
+    def fail_once(thread: threading.Thread) -> None:
+        if thread._target.__name__ == failure and not failed.is_set():
+            failed.set()
+            raise RuntimeError("thread allocation failed")
+        start(thread)
+
+    monkeypatch.setattr(threading.Thread, "start", fail_once)
+    monkeypatch.setattr(build_bootstrap, "_RELAY_CONNECTION_LIMIT", 1)
+    with socket.socket(socket.AF_UNIX) as upstream:
+        endpoint = str(tmp_path / "endpoint.sock")
+        upstream.bind(endpoint)
+        upstream.listen(2)
+        before = set(os.listdir("/proc/self/fd"))
+        if failure == "accept":
+            with pytest.raises(RuntimeError, match="thread allocation"):
+                start_egress_relay(0, endpoint, "example-token")
+            assert set(os.listdir("/proc/self/fd")) == before
+            return
+        listener = start_egress_relay(0, endpoint, "example-token")
+        try:
+            with socket.create_connection(listener.getsockname(), timeout=5) as first:
+                if failure == "_forward":
+                    first.sendall(b"GET http://example.com/ HTTP/1.1\r\n\r\n")
+                    discarded, _ = upstream.accept()
+                    discarded.close()
+                assert first.recv(1024) == b""
+            assert failed.is_set()
+            with socket.create_connection(listener.getsockname(), timeout=5) as second:
+                second.sendall(b"GET http://example.com/ HTTP/1.1\r\n\r\n")
+                upstream.settimeout(5)
+                connection, _ = upstream.accept()
+                with connection:
+                    connection.recv(4096)
+                    connection.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                    connection.shutdown(socket.SHUT_WR)
+                    assert second.recv(1024).startswith(b"HTTP/1.1 403")
+        finally:
+            listener.close()
+
+
+@pytest.mark.parametrize("case", ["header-deadline", "connect-timeout", "folded", "malformed"])
+def test_relay_refuses_unbounded_or_ambiguous_headers(
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, relay_side = socket.socketpair()
+    reads: list[int] = []
+    connections: list[float | None] = []
+    receive = socket.socket.recv
+
+    def trickle(connection: socket.socket, size: int) -> bytes:
+        reads.append(size)
+        return receive(connection, 1)
+
+    def connect(connection: socket.socket, address) -> None:
+        connections.append(connection.gettimeout())
+        raise TimeoutError("upstream unavailable")
+
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    if case == "header-deadline":
+        monkeypatch.setattr(socket.socket, "recv", trickle)
+        monkeypatch.setattr(
+            build_bootstrap, "time", SimpleNamespace(monotonic=lambda: len(reads) * 15)
+        )
+    header = b"GET http://example.com/ HTTP/1.1\r\n"
+    header += {
+        "folded": b"Proxy-Authorization: forged\r\n continued\r\n",
+        "malformed": b"Bad Header: value\r\n",
+    }.get(case, b"")
+    try:
+        client.sendall(header + b"\r\n")
+        build_bootstrap._relay_connection(relay_side, str(tmp_path / "proxy"), b"Basic trusted")
+        if case == "connect-timeout":
+            assert connections == [build_bootstrap._RELAY_CONNECT_SECONDS]
+        else:
+            assert not connections
+        if case == "header-deadline":
+            assert len(reads) == 2
+    finally:
+        client.close()
+
+
+def test_relay_idle_deadline_resets_on_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(build_bootstrap, "_RELAY_IDLE_SECONDS", 0.2)
+    endpoint = str(tmp_path / "endpoint.sock")
+    upstream = socket.socket(socket.AF_UNIX)
+    upstream.bind(endpoint)
+    upstream.listen(1)
+
+    def echo() -> None:
+        connection, _ = upstream.accept()
+        with connection:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                head += connection.recv(4096)
+            while data := connection.recv(4096):
+                connection.sendall(data)
+
+    server = threading.Thread(target=echo, daemon=True)
+    server.start()
+    client, relay_side = socket.socketpair()
+    relay = threading.Thread(
+        target=build_bootstrap._relay_connection,
+        args=(relay_side, endpoint, b"Basic trusted"),
+        daemon=True,
+    )
+    relay.start()
+    try:
+        client.settimeout(5)
+        client.sendall(b"POST http://example.com/ HTTP/1.1\r\nContent-Length: 100\r\n\r\n")
+        # Traffic in either direction keeps a stream alive beyond one idle interval.
+        for _ in range(6):
+            threading.Event().wait(0.05)
+            client.sendall(b"x")
+            assert client.recv(1) == b"x"
+        assert client.recv(1) == b""
+        relay.join(5)
+        server.join(5)
+        assert not relay.is_alive() and not server.is_alive()
     finally:
         client.close()
         upstream.close()
@@ -497,10 +651,11 @@ def copied_interpreter(monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         "hardlink-write-file",
         "pyvenv-config",
         "pth-config",
+        "mapped-library",
     ],
 )
 def test_preparation_refuses_runtime_inputs(
-    case: str, copied_interpreter: Path, tmp_path: Path
+    case: str, copied_interpreter: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     executable = copied_interpreter
     venv = executable.parent.parent
@@ -529,6 +684,26 @@ def test_preparation_refuses_runtime_inputs(
         error, message = OSError, "hard-link alias"
     elif case == "pyvenv-config":
         files = [venv / "pyvenv.cfg"]
+    elif case == "mapped-library":
+        mapped = workspace / "libalternate.so"
+        mapped.touch()
+        alias = workspace / "libalias.so"
+        alias.symlink_to(mapped)
+        read = Path.read_text
+        monkeypatch.setattr(
+            Path,
+            "read_text",
+            lambda path, *args, **kwargs: (
+                f"1-2 r-xp 0 00:01 123 {alias}\n"
+                if str(path) == "/proc/self/maps"
+                else read(path, *args, **kwargs)
+            ),
+        )
+        assert {str(alias), str(mapped)} <= interpreter_locations()
+        assert str(mapped) != str(
+            Path(sysconfig.get_config_var("LIBDIR")) / sysconfig.get_config_var("INSTSONAME")
+        )
+        files = [alias]
     else:
         (executable.parent / "python._pth").write_text("\n")
         files = [executable.parent / "python._pth"]
@@ -656,7 +831,9 @@ def test_bootstrap_input_files(case: str, tmp_path: Path) -> None:
             _configuration(path, os.getuid())
 
 
-@pytest.mark.parametrize("case", ["socket-allocation", "removal-failure", "template-modes"])
+@pytest.mark.parametrize(
+    "case", ["socket-allocation", "removal-failure", "egress-stop-failure", "template-modes"]
+)
 def test_preparation_cleans_partial_resources(
     case: str,
     tmp_path: Path,
@@ -668,7 +845,8 @@ def test_preparation_cleans_partial_resources(
     (cache / ".lock").touch(mode=0o600)
     monkeypatch.setattr(build_launch, "interpreter_locations", set)
     monkeypatch.setattr(build_launch, "_interpreter_files", set)
-    monkeypatch.setattr(build_launch, "trusted_path", lambda path, grants: path)
+    if case != "template-modes":
+        monkeypatch.setattr(build_launch, "trusted_path", lambda path, grants: path)
     monkeypatch.setattr(build_launch, "mapping_helper", lambda *args: None)
     monkeypatch.setattr(build_launch, "prepare_tool_cache", lambda *args, **kwargs: cache)
     original = OSError("preparation fault")
@@ -687,36 +865,49 @@ def test_preparation_cleans_partial_resources(
     def fail_preparation(root: Path) -> None:
         raise original
 
-    def fail_after_templates(*args, **kwargs) -> None:
-        launch = PreparedBuilder(*args, **kwargs)
-        prepared.append(launch)
-        modes.update(
-            (entry.name, entry.stat().st_mode & 0o777)
-            for entry in (launch.root / "templates").iterdir()
-        )
-        assert launch.egress is not None and launch.egress._thread.is_alive()
-        raise original
-
     remove = shutil.rmtree
     attempts: list[Path] = []
+    swept: list[bool] = []
 
     def remove_state(path: Path) -> None:
         attempts.append(path)
         if case == "removal-failure" and not path.name.endswith("-rootless"):
             raise PermissionError("removal fault")
+        if case == "socket-allocation" and path.name.endswith("-rootless") and not swept:
+            swept.append(True)
+            (path / "session.lock").unlink()
+            sweep_stale_builders(cache, (cache / "rootlesskit", Path(sys.executable)))
+            assert path.exists()
         remove(path)
 
     monkeypatch.setattr(build_launch.socket, "socketpair", allocate)
-    if case == "template-modes":
-        prepare_isolated_egress_ca(tmp_path / "ca", monkeypatch)
+    if case in {"template-modes", "egress-stop-failure"}:
+        from omnigent.inner.egress import ca
+
+        monkeypatch.setattr(ca, "_DEFAULT_CACHE_DIR", str(tmp_path / "ca"))
         monkeypatch.setattr(build_launch, "PINNED_RELEASES", (SimpleNamespace(files=()),))
-        monkeypatch.setattr(build_launch, "PreparedBuilder", fail_after_templates)
+        if case == "egress-stop-failure":
+            chmod, join = Path.chmod, threading.Thread.join
+
+            def fail_chmod(path: Path, *args, **kwargs) -> None:
+                if path.name == "bootstrap.json":
+                    raise original
+                chmod(path, *args, **kwargs)
+
+            def fail_stop(thread: threading.Thread, *args, **kwargs) -> None:
+                join(thread, *args, **kwargs)
+                raise OSError("egress stop fault")
+
+            monkeypatch.setattr(Path, "chmod", fail_chmod)
+            monkeypatch.setattr(threading.Thread, "join", fail_stop)
     else:
         monkeypatch.setattr(build_launch, "builder_directories", fail_preparation)
     monkeypatch.setattr(build_launch.shutil, "rmtree", remove_state)
     policy = SandboxPolicy("linux_bwrap", True, None, [], [], False)
-    with pytest.raises(OSError, match="preparation fault") as failure:
-        prepare_builder(
+    with contextlib.ExitStack() as stack:
+        if case != "template-modes":
+            failure = stack.enter_context(pytest.raises(OSError, match="preparation fault"))
+        launch = prepare_builder(
             cache,
             FilteredReleaseSource(tmp_path / "proxy", tmp_path / "ca", "release-token"),
             policy,
@@ -724,10 +915,45 @@ def test_preparation_cleans_partial_resources(
             egress=BuildEgressGrant(("GET registry.example.com/**",)),
             snapshotter="native",
         )
-    assert failure.value is original
+        prepared.append(launch)
+        try:
+            templates = launch.root / "templates"
+            modes.update(
+                (entry.name, entry.stat().st_mode & 0o777) for entry in templates.iterdir()
+            )
+            guard = templates / "guard.py"
+            interpreter = trusted_path(Path(sys.executable), ())
+            assert guard.read_text().splitlines()[0] == f"#!/usr/bin/env -S {interpreter} -I -S"
+            hostile = tmp_path / "hostile"
+            hostile.mkdir()
+            for name in ("python", "python3", "sitecustomize.py", "json.py"):
+                (hostile / name).write_text("raise RuntimeError('hostile startup ran')\n")
+                (hostile / name).chmod(0o700)
+            result = subprocess.run(
+                [str(guard), "unsupported"],
+                env={
+                    "PATH": str(hostile),
+                    "PYTHONPATH": str(hostile),
+                    "PYTHONHOME": str(hostile),
+                    "PYTHONSTARTUP": str(hostile / "sitecustomize.py"),
+                },
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            assert result.returncode == 1 and "Unsupported OCI runtime command" in result.stderr
+            assert "hostile startup ran" not in result.stderr
+            assert b"PRIVATE KEY" not in (templates / "ca.pem").read_bytes()
+        finally:
+            launch.close()
+    if case != "template-modes":
+        assert failure.value is original
     assert all(control.fileno() == -1 for control in sockets)
     if case == "socket-allocation":
-        assert [entry.name for entry in cache.iterdir()] == [".lock"]
+        assert swept and [entry.name for entry in cache.iterdir()] == [".lock"]
+    elif case == "egress-stop-failure":
+        assert len(attempts) == 3 and all(not path.exists() for path in attempts)
+        assert any("egress stop fault" in note for note in original.__notes__)
     elif case == "template-modes":
         assert len(attempts) == 3 and all(not path.exists() for path in attempts)
         endpoint = prepared[0].egress
@@ -794,6 +1020,189 @@ def test_launcher_imports_without_fcntl() -> None:
     """Windows has no fcntl; importing the launcher must still work so test collection skips."""
     probe = "import sys; sys.modules['fcntl'] = None; import omnigent.sandbox.build_launch"
     subprocess.run([sys.executable, "-c", probe], check=True, timeout=60)
+
+
+@pytest.mark.parametrize("replacement", ["safe", "symlink", "before-chmod", "during-chmod"])
+def test_socket_publication_pins_the_filesystem_inode(
+    replacement: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    builder_directories(tmp_path)
+    endpoint = tmp_path / "ipc" / "buildkitd.sock"
+    target = tmp_path / "untouched"
+    target.write_text("kept")
+    target.chmod(0o640)
+    original_stat, original_chmod = os.stat, os.chmod
+    replaced = False
+
+    def replace() -> None:
+        endpoint.rename(endpoint.with_suffix(".original"))
+        endpoint.symlink_to(target)
+
+    def stat_then_replace(path, *args, **kwargs):
+        nonlocal replaced
+        info = original_stat(path, *args, **kwargs)
+        if (
+            Path(path) == endpoint
+            and not kwargs.get("follow_symlinks", True)
+            and replacement == "before-chmod"
+            and not replaced
+        ):
+            replaced = True
+            replace()
+        return info
+
+    def chmod_then_replace(path, mode, *args, **kwargs) -> None:
+        if replacement == "during-chmod":
+            replace()
+        original_chmod(path, mode, *args, **kwargs)
+
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(endpoint))
+        if replacement == "symlink":
+            replace()
+        monkeypatch.setattr(os, "stat", stat_then_replace)
+        monkeypatch.setattr(os, "chmod", chmod_then_replace)
+        before = set(os.listdir("/proc/self/fd"))
+        if replacement == "safe":
+            publish_endpoint(tmp_path)
+            assert endpoint.stat().st_mode & 0o777 == 0o600
+        else:
+            with pytest.raises((OSError, ValueError)):
+                publish_endpoint(tmp_path)
+        assert set(os.listdir("/proc/self/fd")) == before
+        assert target.read_text() == "kept" and target.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize("fault", ["directory-lock", "symlink", "reap", "egress-stop"])
+def test_teardown_attempts_every_resource_after_a_failure(
+    fault: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import fcntl
+
+    from omnigent.inner.egress import ca
+    from omnigent.sandbox import build_tools
+
+    monkeypatch.setattr(ca, "_DEFAULT_CACHE_DIR", str(tmp_path / "ca"))
+    monkeypatch.setattr(build_tools, "_LOCK_WAIT_SECONDS", 0.01)
+    root, state, endpoint = (
+        tmp_path / name
+        for name in (".builder-example", ".builder-example-rootless", ".builder-example-egress")
+    )
+    root.mkdir()
+    endpoint.mkdir()
+    marker = create_state_directory(state)
+    control, child = socket.socketpair()
+    handle = start_build_egress(BuildEgressGrant(("GET example.com/**",)), endpoint)
+    builder = PreparedBuilder(root, state, (), control, child, egress=handle, state_lock=marker)
+    original = OSError("cleanup fault")
+    directory = None
+    if fault == "symlink":
+        saved = tmp_path / "saved"
+        state.rename(saved)
+        (saved / "canary").write_text("kept")
+        state.symlink_to(saved)
+    elif fault == "directory-lock":
+        directory = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        flock = fcntl.flock
+
+        def require_nonblocking(descriptor: int, operation: int) -> None:
+            assert operation & fcntl.LOCK_NB, "cleanup attempted a blocking lock"
+            flock(descriptor, operation)
+
+        monkeypatch.setattr(fcntl, "flock", require_nonblocking)
+    elif fault == "reap":
+        builder._process = subprocess.Popen(["/bin/true"])
+        wait = subprocess.Popen.wait
+
+        def fail_wait(process: subprocess.Popen, *args, **kwargs):
+            result = wait(process, *args, **kwargs)
+            if process is builder._process:
+                raise original
+            return result
+
+        monkeypatch.setattr(subprocess.Popen, "wait", fail_wait)
+    else:
+        join = threading.Thread.join
+
+        def fail_join(thread: threading.Thread, *args, **kwargs) -> None:
+            join(thread, *args, **kwargs)
+            if thread is handle._thread:
+                raise original
+
+        monkeypatch.setattr(threading.Thread, "join", fail_join)
+    try:
+        with pytest.raises(OSError) as failure:
+            builder.close()
+        if fault in {"reap", "egress-stop"}:
+            assert failure.value is original
+        if fault == "directory-lock":
+            assert isinstance(failure.value, TimeoutError) and state.is_dir()
+        elif fault == "symlink":
+            assert state.is_symlink() and (state / "canary").read_text() == "kept"
+        else:
+            assert not state.exists()
+        assert "Builder cleanup failed" in caplog.text
+        assert not root.exists() and not endpoint.exists() and not handle._thread.is_alive()
+        assert control.fileno() == child.fileno() == -1 and builder.state_lock is None
+        with pytest.raises(OSError):
+            os.fstat(marker)
+    finally:
+        if directory is not None:
+            os.close(directory)
+    if fault in {"directory-lock", "symlink"}:
+        sweep_stale_builders(tmp_path, (tmp_path / "rootlesskit", Path(sys.executable)))
+        if fault == "directory-lock":
+            assert not state.exists()
+        else:
+            assert state.is_symlink() and (state / "canary").read_text() == "kept"
+            assert "Could not remove stale builder" in caplog.text
+
+
+def test_cache_lock_and_recovery_work_are_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+
+    from omnigent.sandbox import build_tools
+
+    monkeypatch.setattr(build_tools, "_LOCK_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(build_launch, "_SWEEP_ENTRY_LIMIT", 4)
+    monkeypatch.setattr(build_launch, "_SWEEP_BUILDER_LIMIT", 2)
+    lock = tmp_path / ".lock"
+    lock.touch()
+    with lock.open() as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        flock = fcntl.flock
+
+        def nonblocking(descriptor: int, operation: int) -> None:
+            assert operation & fcntl.LOCK_NB
+            flock(descriptor, operation)
+
+        monkeypatch.setattr(fcntl, "flock", nonblocking)
+        before = set(os.listdir("/proc/self/fd"))
+        with pytest.raises(TimeoutError), build_launch._cache_lock(tmp_path):
+            pytest.fail("must not acquire a held lock")
+        assert set(os.listdir("/proc/self/fd")) == before
+    roots = [tmp_path / f".builder-{index}" for index in range(8)]
+    for root in roots:
+        root.mkdir()
+    sweep_stale_builders(tmp_path, (tmp_path / "rootlesskit", Path(sys.executable)))
+    assert sum(not root.exists() for root in roots) == 2
+    target = next(root for root in roots if root.exists())
+    for index in range(10):
+        (target / str(index)).touch()
+    monkeypatch.setattr(build_launch, "_SWEEP_ENTRY_LIMIT", 128)
+    monkeypatch.setattr(build_launch, "_SWEEP_BUILDER_LIMIT", 8)
+    monkeypatch.setattr(build_launch, "_SWEEP_REMOVAL_LIMIT", 2)
+    sweep_stale_builders(tmp_path, (tmp_path / "rootlesskit", Path(sys.executable)))
+    assert len(list(target.iterdir())) == 8
+    canary = tmp_path / "canary"
+    canary.write_text("kept")
+    (target / "link").symlink_to(canary)
+    monkeypatch.setattr(build_launch, "_SWEEP_REMOVAL_LIMIT", 16)
+    sweep_stale_builders(tmp_path, (tmp_path / "rootlesskit", Path(sys.executable)))
+    assert not target.exists() and canary.read_text() == "kept"
 
 
 # Pinned release hosts the tool cache downloads from, through a filtered egress proxy.
