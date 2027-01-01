@@ -15717,6 +15717,7 @@ async def test_named_send_reuses_tracked_in_flight_entry_without_restamp(
     assert len(event_posts) == 1
     assert event_posts[0]["created_by"] == "alice@example.com"
     assert event_posts[0]["data"]["content"][0]["text"] == "stop and report where the merge stands"
+    assert event_posts[0]["data"]["origin"] == f"session:{parent_id}"
 
 
 @pytest.mark.asyncio

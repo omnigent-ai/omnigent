@@ -14,6 +14,8 @@ import {
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
+  type MouseEventHandler,
+  type ReactNode,
 } from "react";
 import {
   ArrowUpIcon,
@@ -233,12 +235,16 @@ function CollapsedSessionMessage({
   text,
   currentSessionId,
   onExpand,
+  deliveryState,
+  onClick,
 }: {
   bubble: Extract<Bubble, { kind: "user" }>;
   origin: SessionMessageOrigin;
   text: string;
   currentSessionId: string | null;
   onExpand: () => void;
+  deliveryState?: ReactNode;
+  onClick?: MouseEventHandler<HTMLDivElement>;
 }) {
   const preview = text.split("\n").find((line) => line.trim().length > 0) ?? "";
   return (
@@ -249,6 +255,7 @@ function CollapsedSessionMessage({
       data-user-message-id={bubble.itemId}
       data-message-id={bubble.itemId}
       className="max-w-[640px]"
+      onClick={onClick}
     >
       {/* The sender keeps its width while it fits; the preview gives way first, down to the chevron. */}
       <div
@@ -273,6 +280,7 @@ function CollapsedSessionMessage({
           <ChevronRightIcon className="size-3 shrink-0" />
         </button>
       </div>
+      {deliveryState && <div className="flex max-w-full flex-col items-end">{deliveryState}</div>}
     </Message>
   );
 }
@@ -1587,6 +1595,8 @@ function UserBubble({
         text={text}
         currentSessionId={sessionId ?? null}
         onExpand={() => setOriginExpanded(true)}
+        deliveryState={bubble.pending ? messageState : undefined}
+        onClick={bubble.pending ? toggleActions : undefined}
       />
     );
   }

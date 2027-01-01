@@ -28,6 +28,8 @@ MCP independent creation.
   the prefix. The title comes from sessions the sidebar, the viewed session's
   subagents or the session cache already hold, else one lookup; an unreadable
   sender reads "From another session". The prefix is a label, not proof of origin.
+  A parent's `sys_session_create` task and `sys_session_send` follow-ups carry no
+  prefix; their `origin` of `session:<parent id>` shows the same label.
 - `recipient-attribution`: the sender's Chat shows each `sys_session_message`, and the first
   task of a same-host, host or managed `sys_session_create`, as a collapsed "To @<destination>"
   row in place of its tool row. The row never folds into the turn's steps; it expands to the
