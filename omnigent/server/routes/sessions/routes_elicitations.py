@@ -30,6 +30,7 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     AuthProvider,
 )
+from omnigent.server.client_capabilities import client_shows_expired_answers
 from omnigent.server.preference_requests import read_preference_payload
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
@@ -130,8 +131,9 @@ def register_elicitations_routes(
         :returns: ``{"queued": False}`` — resolution is synchronous
             and persists no conversation item.
         :raises OmnigentError: 404 if no session exists; 409
-            ``elicitation_expired`` if an accept arrives after the prompt
-            stopped waiting unanswered and was not asked again.
+            ``elicitation_expired`` if a client that advertises that outcome
+            sends an accept after the prompt stopped waiting unanswered and
+            was not asked again.
         """
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
@@ -149,6 +151,7 @@ def register_elicitations_routes(
             runner_router,
             conversation_store,
             resolved_by=_attribution_user(user_id),
+            reject_expired=client_shows_expired_answers(request.headers),
         )
         if resolution == "in_flight":
             return {"queued": False, "already_answered": True}

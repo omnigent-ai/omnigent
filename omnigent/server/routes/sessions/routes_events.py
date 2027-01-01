@@ -129,6 +129,7 @@ from omnigent.server.background_session_titles import (
     prepare_background_session_title,
     schedule_background_child_task_summary,
 )
+from omnigent.server.client_capabilities import client_shows_expired_answers
 from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
@@ -3567,6 +3568,7 @@ def register_events_routes(
                 runner_router,
                 conversation_store,
                 resolved_by=created_by,
+                reject_expired=client_shows_expired_answers(request.headers),
             )
             if resolution == "in_flight":
                 return {"queued": False, "already_answered": True}

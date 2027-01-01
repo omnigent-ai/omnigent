@@ -3535,7 +3535,8 @@ async def _reject_expired_harness_elicitation(
     if _harness_unanswered_elicitations.get(elicitation_id) is not unanswered:
         return  # The hook asked again during the read, so the answer can still land.
     if opening is not None:
-        _publish_elicitation_resolved(
+        await to_thread_joined(
+            _publish_elicitation_resolved,
             session_id,
             elicitation_id,
             reason="unanswered",
@@ -3549,6 +3550,8 @@ async def _reject_expired_harness_elicitation(
                 elicitation_id,
                 reason="unanswered",
             )
+        if _harness_unanswered_elicitations.get(elicitation_id) is not unanswered:
+            return  # The clear kept the new opening, which can still take this answer.
     raise OmnigentError(
         "The agent stopped waiting before this answer arrived, so it was not delivered.",
         code=ErrorCode.ELICITATION_EXPIRED,
@@ -3709,6 +3712,11 @@ async def _resolve_elicitation(
                     pending_elicitations.identity_for, session_id, elicitation_id
                 )
                 if current_event is None:
+                    if kwargs.get("reject_expired") and data.get("action") == "accept":
+                        # An accept that waited behind another one can find the prompt expired too.
+                        await _reject_expired_harness_elicitation(
+                            session_id, elicitation_id, conversation_store
+                        )
                     # Deferred writes belong to the verdict that cleared this prompt.
                     return "stale"
                 if contended and current_event is not waiting_event:
@@ -3887,6 +3895,7 @@ async def _resolve_elicitation_impl(
     expected_hook_event: dict[str, Any] | None = None,
     pending_condition: Callable[[dict[str, Any] | None], bool] | None = None,
     forward_parent_answer: Callable[[], Awaitable[bool]] | None = None,
+    reject_expired: bool = False,
 ) -> Literal["stale", "not_delivered"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3934,6 +3943,8 @@ async def _resolve_elicitation_impl(
     :param conversation_store: Optional store used to mirror the
         resolved signal into ancestor streams when ``session_id`` is
         a child session. ``None`` keeps the signal scoped locally.
+    :param reject_expired: Raise ``ELICITATION_EXPIRED`` for an accept whose
+        harness prompt expired, for a client that can show that outcome.
     """
     # Empty-string default is intentional, NOT a fail-loud miss: the
     # resolve-URL caller always supplies the id (it comes from the URL
@@ -4053,6 +4064,7 @@ async def _resolve_elicitation_impl(
         # unanswered clear settles their prompt, so only an accept is rejected.
         if (
             isinstance(elicitation_id, str)
+            and reject_expired
             and data.get("action") == "accept"
             and question_claim is None
             and not runner_forwarded

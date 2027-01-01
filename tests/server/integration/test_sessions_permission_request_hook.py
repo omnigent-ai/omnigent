@@ -54,6 +54,7 @@ from omnigent.server._elicitation_registry import (
     _UnansweredHarnessElicitation,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.server.client_capabilities import ELICITATION_OUTCOMES_HEADER
 from omnigent.server.routes import sessions as sessions_route
 from omnigent.server.schemas import ElicitationResult
 from tests.budgets import budget
@@ -61,6 +62,8 @@ from tests.server.helpers import create_session_for_agent as _create_session
 from tests.server.helpers import create_test_agent, start_session_stream_collector
 
 pytestmark = pytest.mark.asyncio
+
+_SHOWS_EXPIRED_ANSWERS = {ELICITATION_OUTCOMES_HEADER: "expired"}
 
 
 @pytest.fixture
@@ -130,6 +133,7 @@ async def _post_approval(
     action: str,
     content: dict[str, Any] | None = None,
     meta: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> httpx.Response:
     """
     Resolve a published elicitation through the session event API.
@@ -143,6 +147,8 @@ async def _post_approval(
     :param content: Optional MCP ``ElicitResult.content`` payload.
     :param meta: Optional MCP ``_meta`` payload, e.g. a persistence
         choice ``{"persist": "always"}``.
+    :param headers: Optional request headers, e.g.
+        :data:`_SHOWS_EXPIRED_ANSWERS`.
     :returns: The HTTP response from the session event route.
     """
     data: dict[str, Any] = {"elicitation_id": elicitation_id, "action": action}
@@ -156,6 +162,7 @@ async def _post_approval(
             "type": "approval",
             "data": data,
         },
+        headers=headers,
     )
 
 
@@ -2262,17 +2269,19 @@ async def test_permission_request_hook_timeout_clears_pending_index(
     pending_elicitations.reset_for_tests()
 
 
-async def test_answer_after_hook_expiry_is_rejected_until_the_hook_asks_again(
+async def test_answer_after_hook_expiry_is_rejected_for_clients_that_show_it(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     Once a hook stops waiting and no retry re-asks within the grace, an
-    accept is rejected as ``elicitation_expired`` on both answer routes.
+    accept from a client that can show the outcome is rejected as
+    ``elicitation_expired`` on both answer routes.
 
     Claude has already moved the question to its terminal, so the answer
     can't be delivered; accepting it showed "Submitted" while the session
-    stayed blocked. A later re-ask takes answers again.
+    stayed blocked. Older clients keep the 202, and a re-ask still adopts
+    the verdict saved for it.
     """
     from omnigent.runtime import pending_elicitations
 
@@ -2284,6 +2293,7 @@ async def test_answer_after_hook_expiry_is_rejected_until_the_hook_asks_again(
         **(await _claude_permission_payload()),
         "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
     }
+    resolve_url = f"/v1/sessions/{session_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve"
 
     collector = await start_session_stream_collector(session_id)
     try:
@@ -2298,24 +2308,92 @@ async def test_answer_after_hook_expiry_is_rejected_until_the_hook_asks_again(
         assert cleared.get("reason") == "unanswered"
 
         resolve = await client.post(
-            f"/v1/sessions/{session_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve",
-            json={"action": "accept"},
+            resolve_url, json={"action": "accept"}, headers=_SHOWS_EXPIRED_ANSWERS
         )
         assert resolve.status_code == 409, resolve.text
         assert resolve.json()["error"]["code"] == "elicitation_expired"
-        approval = await _post_approval(client, session_id, _REATTACH_ELICITATION_ID, "accept")
+        approval = await _post_approval(
+            client, session_id, _REATTACH_ELICITATION_ID, "accept", headers=_SHOWS_EXPIRED_ANSWERS
+        )
         assert approval.status_code == 409, approval.text
         assert approval.json()["error"]["code"] == "elicitation_expired"
 
+        legacy = await client.post(resolve_url, json={"action": "accept"})
+        assert legacy.status_code == 202, legacy.text
         monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 5.0)
-        reasked = asyncio.create_task(
-            client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+        reasked = await client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request", json=payload
         )
+        assert reasked.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+    finally:
+        await collector.stop()
+        pending_elicitations.reset_for_tests()
+
+
+async def test_overlapping_answers_after_hook_expiry_are_both_rejected(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    An accept that waits behind another for the answer claim is rejected
+    too, instead of being acknowledged once the first rejection frees it.
+    """
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.0)
+    agent = await create_test_agent(client, "test-permission-expired-overlap")
+    session_id = await _create_session(client, agent["id"])
+    payload = {
+        **(await _claude_permission_payload()),
+        "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
+    }
+
+    collector = await start_session_stream_collector(session_id)
+    try:
+        timed_out = await client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request", json=payload
+        )
+        assert timed_out.status_code == 200, timed_out.text
         assert (await collector.next_event())["type"] == "response.elicitation_request"
-        verdict = await _post_approval(client, session_id, _REATTACH_ELICITATION_ID, "accept")
-        assert verdict.status_code == 202, verdict.text
-        delivered = await asyncio.wait_for(reasked, timeout=budget(5.0))
-        assert delivered.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+        assert (await collector.next_event()).get("reason") == "unanswered"
+
+        other_answer_waits = threading.Event()
+        claim_release = pending_elicitations.answer_claim_release
+
+        def claim_release_read_by_a_waiter(*args: str) -> Any:
+            other_answer_waits.set()
+            return claim_release(*args)
+
+        reject_expired = orchestration._reject_expired_harness_elicitation
+
+        async def reject_once_the_other_answer_waits(*args: Any) -> None:
+            assert await asyncio.to_thread(other_answer_waits.wait, budget(5.0))
+            await reject_expired(*args)
+
+        monkeypatch.setattr(
+            pending_elicitations, "answer_claim_release", claim_release_read_by_a_waiter
+        )
+        monkeypatch.setattr(
+            orchestration,
+            "_reject_expired_harness_elicitation",
+            reject_once_the_other_answer_waits,
+        )
+        answers = await asyncio.gather(
+            *(
+                client.post(
+                    f"/v1/sessions/{session_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve",
+                    json={"action": "accept"},
+                    headers=_SHOWS_EXPIRED_ANSWERS,
+                )
+                for _ in range(2)
+            )
+        )
+        assert [answer.status_code for answer in answers] == [409, 409], [
+            answer.text for answer in answers
+        ]
+        assert {answer.json()["error"]["code"] for answer in answers} == {"elicitation_expired"}
     finally:
         await collector.stop()
         pending_elicitations.reset_for_tests()
@@ -2335,13 +2413,9 @@ async def test_answer_after_hook_expiry_clears_a_card_the_deferred_clear_missed(
     gets 202.
     """
     from omnigent.runtime import pending_elicitations
-    from omnigent.server.routes._sessions import orchestration
 
     monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 0.1)
-    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.0)
-    monkeypatch.setattr(
-        orchestration, "_schedule_deferred_elicitation_clear", lambda *_args, **_kwargs: None
-    )
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 60.0)
     agent = await create_test_agent(client, "test-permission-expired-no-clear")
     session_id = await _create_session(client, agent["id"])
     payload = {
@@ -2356,11 +2430,15 @@ async def test_answer_after_hook_expiry_clears_a_card_the_deferred_clear_missed(
         )
         assert timed_out.status_code == 200, timed_out.text
         assert (await collector.next_event())["type"] == "response.elicitation_request"
+        for deferred_clear in list(sessions_route._deferred_elicitation_clear_tasks):
+            deferred_clear.cancel()
+        monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.0)
         assert pending_elicitations.count_for(session_id) == 1
 
         resolve = await client.post(
             f"/v1/sessions/{session_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve",
             json={"action": "accept"},
+            headers=_SHOWS_EXPIRED_ANSWERS,
         )
         assert resolve.status_code == 409, resolve.text
         assert resolve.json()["error"]["code"] == "elicitation_expired"
@@ -2372,9 +2450,86 @@ async def test_answer_after_hook_expiry_clears_a_card_the_deferred_clear_missed(
         declined = await client.post(
             f"/v1/sessions/{session_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve",
             json={"action": "decline"},
+            headers=_SHOWS_EXPIRED_ANSWERS,
         )
         assert declined.status_code == 202, declined.text
     finally:
+        await collector.stop()
+        pending_elicitations.reset_for_tests()
+
+
+@pytest.mark.parametrize("held_read", ["identity_for", "_publish_elicitation_resolved"])
+async def test_answer_racing_a_re_ask_after_hook_expiry_reaches_the_new_wait(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    held_read: str,
+) -> None:
+    """
+    A hook that asks again while an expired prompt's accept is on a worker
+    thread reopens the window: the accept reaches the new wait, and the
+    re-asked card is not cleared as expired.
+    """
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 60.0)
+    agent = await create_test_agent(client, "test-permission-expired-re-ask")
+    session_id = await _create_session(client, agent["id"])
+    payload = {
+        **(await _claude_permission_payload()),
+        "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
+    }
+    held = threading.Event()
+    resume = threading.Event()
+
+    collector = await start_session_stream_collector(session_id)
+    try:
+        timed_out = await client.post(
+            f"/v1/sessions/{session_id}/hooks/permission-request", json=payload
+        )
+        assert timed_out.status_code == 200, timed_out.text
+        assert (await collector.next_event())["type"] == "response.elicitation_request"
+        # Keep the card listed, so the accept reaches the clear as well as the read.
+        for deferred_clear in list(sessions_route._deferred_elicitation_clear_tasks):
+            deferred_clear.cancel()
+        monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.0)
+
+        owner = pending_elicitations if held_read == "identity_for" else orchestration
+        worker_call = getattr(owner, held_read)
+        loop_thread = threading.get_ident()
+
+        def held_until_the_hook_asks_again(*args: Any, **kwargs: Any) -> Any:
+            if threading.get_ident() != loop_thread and not held.is_set():
+                held.set()
+                resume.wait(budget(5.0))
+            return worker_call(*args, **kwargs)
+
+        monkeypatch.setattr(owner, held_read, held_until_the_hook_asks_again)
+        answer = asyncio.create_task(
+            client.post(
+                f"/v1/sessions/{session_id}/elicitations/{_REATTACH_ELICITATION_ID}/resolve",
+                json={"action": "accept"},
+                headers=_SHOWS_EXPIRED_ANSWERS,
+            )
+        )
+        assert await asyncio.to_thread(held.wait, budget(5.0))
+        monkeypatch.setattr(sessions_route, "_CLAUDE_NATIVE_PERMISSION_HOOK_TIMEOUT_S", 5.0)
+        reasked = asyncio.create_task(
+            client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+        )
+        assert (await collector.next_event())["type"] == "response.elicitation_request"
+        resume.set()
+
+        answered = await asyncio.wait_for(answer, timeout=budget(5.0))
+        assert answered.status_code == 202, answered.text
+        delivered = await asyncio.wait_for(reasked, timeout=budget(5.0))
+        assert delivered.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+        resolved = await collector.next_event()
+        assert resolved["type"] == "response.elicitation_resolved"
+        assert resolved.get("action") == "accept", resolved
+    finally:
+        resume.set()
         await collector.stop()
         pending_elicitations.reset_for_tests()
 
@@ -2413,46 +2568,6 @@ async def test_expired_prompt_keeps_a_verdict_saved_for_its_re_park(
     finally:
         _harness_unanswered_elicitations.pop(elicitation_id, None)
         _harness_pre_resolved_elicitations.pop(elicitation_id, None)
-
-
-async def test_expired_prompt_check_yields_to_a_re_ask_during_its_read(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """
-    A hook that asks again while the expiry check reads the pending index
-    reopens the window: the answer is not rejected and the new card stays.
-    """
-    from omnigent.runtime import pending_elicitations
-    from omnigent.server.routes._sessions import orchestration
-
-    monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.0)
-    elicitation_id = "elicit_codex_reasked"
-    read_identity = pending_elicitations.identity_for
-
-    def identity_read_racing_a_re_ask(session_id: str, pending_id: str) -> dict[str, Any] | None:
-        opening = read_identity(session_id, pending_id)
-        _harness_unanswered_elicitations.pop(pending_id, None)
-        return opening
-
-    monkeypatch.setattr(pending_elicitations, "identity_for", identity_read_racing_a_re_ask)
-    try:
-        pending_elicitations.record_publish(
-            "conv_123",
-            {
-                "type": "response.elicitation_request",
-                "elicitation_id": elicitation_id,
-                "params": {"message": "Run it?"},
-            },
-        )
-        _harness_unanswered_elicitations[elicitation_id] = _UnansweredHarnessElicitation(
-            session_id="conv_123", ended_at=sessions_route.time.monotonic()
-        )
-        await orchestration._reject_expired_harness_elicitation("conv_123", elicitation_id, None)
-
-        assert read_identity("conv_123", elicitation_id) is not None
-    finally:
-        _harness_unanswered_elicitations.pop(elicitation_id, None)
-        pending_elicitations.reset_for_tests()
 
 
 async def test_publish_elicitation_resolved_keeps_verdict_and_reason_exclusive(
@@ -2864,7 +2979,9 @@ async def test_permission_hook_verdict_during_gap_honored_on_repark(
     assert pending_elicitations.count_for(session_id) == 0
     # A repeat after the grace keeps the saved verdict instead of reporting it expired.
     monkeypatch.setattr(sessions_route, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.0)
-    repeated = await _post_approval(client, session_id, _REATTACH_ELICITATION_ID, "accept")
+    repeated = await _post_approval(
+        client, session_id, _REATTACH_ELICITATION_ID, "accept", headers=_SHOWS_EXPIRED_ANSWERS
+    )
     assert repeated.status_code == 202, repeated.text
 
     # The retry consumes the tombstone and returns the verdict without
