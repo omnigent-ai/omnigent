@@ -438,19 +438,23 @@ def require_project_for_filing(
     *,
     fence_project: bool | Callable[[str | None], bool] = True,
     inherited: bool = False,
-) -> None:
-    """Refuse new membership after deletion starts, holding its fence until commit."""
+) -> SqlProject | None:
+    """Refuse new membership after deletion starts, holding its fence until commit.
+
+    :returns: The locked project row, or ``None`` when there's none.
+    """
     if project_id is None:
-        return
+        return None
     row = lock_project(session, project_id)
     if row is None:
         # Inherited placement permits missing projects; existing rows still take the fence.
         if inherited:
-            return
+            return None
         raise ProjectAdmissionError("Project not found", code=ErrorCode.NOT_FOUND)
     if callable(fence_project) and not fence_project(row.user_id):
-        return
+        return row
     require_project_admission(decode_config(row.config))
+    return row
 
 
 _FACTORY_KEYS = (FACTORY_CONFIG_KEY, APPROVAL_MEMBERSHIP)

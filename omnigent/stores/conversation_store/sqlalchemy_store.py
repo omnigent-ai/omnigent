@@ -157,6 +157,7 @@ from omnigent.stores.conversation_store import (
     MUTED_LABEL_KEY,
     PENDING_INPUT_RESPONSE_ID,
     PINNED_LABEL_KEY,
+    PROJECT_CLEANUP_CLEARED_LABEL_KEY,
     PROJECT_CLEANUP_COMPLETED_LABEL_KEY,
     PROJECT_CLEANUP_MEMBER_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -206,8 +207,10 @@ from omnigent.stores.conversation_store import (
     SessionTodosUpdate,
     SpawnTreeUsage,
     StartupAttemptSuperseded,
+    cleared_runner_receipt_value,
     family_head_key,
     family_pinned_label_key,
+    is_live_cleared_runner_receipt,
     pending_input_is_waiting,
     pinned_label_key,
     project_cleanup_certificate_project,
@@ -905,6 +908,22 @@ def _prepare_label_updates(updates: dict[str, str]) -> dict[str, str]:
     return {key: value[:LABEL_VALUE_MAX_LEN] for key, value in updates.items()}
 
 
+def _session_project_reader(
+    session: Session, locked: SqlProject | None = None
+) -> Callable[[str], Project | None]:
+    """Read a project row on the caller's own *session*, reusing a row it already *locked*."""
+
+    def read_project(project_id: str) -> Project | None:
+        row = (
+            locked
+            if locked is not None and locked.id == project_id
+            else session.get(SqlProject, (current_workspace_id(), project_id))
+        )
+        return project_entity(row) if row is not None else None
+
+    return read_project
+
+
 # Why a Factory bind is refused: cleanup archived the session, or its binding changed.
 _BIND_CLEANUP_ARCHIVED = "cleanup_archived"
 _BIND_CHANGED = "changed"
@@ -1445,6 +1464,7 @@ def _fetch_labels_bulk(
     conversation_ids: list[str],
     *,
     keys: tuple[str, ...] | None = None,
+    for_update: bool = False,
 ) -> dict[str, dict[str, str]]:
     """
     Load labels for many conversations in a single query.
@@ -1459,6 +1479,7 @@ def _fetch_labels_bulk(
         tolerated but yield the same map entries.
     :param keys: Optional exact label keys to load, e.g.
         ``PROFILE_LABEL_KEYS``. ``None`` loads every label.
+    :param for_update: Lock the selected labels in primary-key order until commit.
     :returns: Mapping ``{conversation_id: {key: value}}``.
         Conversations with no label rows are absent from the
         outer map (callers should default to ``{}``).
@@ -1472,6 +1493,10 @@ def _fetch_labels_bulk(
     statement = _SELECT_BULK_LABELS_WITH_KEYS if keys is not None else _SELECT_BULK_LABELS
     if keys is not None:
         params["keys"] = list(keys)
+    if for_update:
+        statement = statement.order_by(
+            SqlConversationLabel.conversation_id, SqlConversationLabel.key
+        ).with_for_update()
     rows = session.execute(statement, params).all()
     by_raw_id: dict[bytes, dict[str, str]] = {}
     for raw_id, key, value in rows:
@@ -2634,8 +2659,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
             def insert_metadata(meta_sess: Session) -> SqlConversationMetadata:
-                if fence_project:
+                locked = (
                     require_project_for_filing(meta_sess, project_id, fence_project=fence_project)
+                    if fence_project
+                    else None
+                )
                 lock_host_for_binding(meta_sess, host_id)
                 previous = (
                     meta_sess.get(SqlConversationMetadata, (current_workspace_id(), new_id))
@@ -2665,6 +2693,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                     side_chat_parent_id=side_chat_parent_id,
                 )
                 meta_sess.add(meta)
+                receipt = self._record_cleared_runner_receipt(meta_sess, meta, project=locked)
+                if receipt is not None:
+                    creation_labels[PROJECT_CLEANUP_CLEARED_LABEL_KEY] = receipt
                 return meta
 
             try:
@@ -4896,6 +4927,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             conversation has no metadata row.
         """
 
+        def withdraw_unfiled_receipts(session: Session, ids: list[str]) -> None:
+            may_be_enabled = self.cleared_runner_receipts_may_be_enabled
+            if not project_id and may_be_enabled is not None and may_be_enabled():
+                self._withdraw_cleared_runner_receipts(session, ids)
+
         source = self.get_conversation(conversation_id)
         if source is None:
             return False
@@ -4922,6 +4958,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ):
                         return False
                     raise OmnigentError("Session family changed", code=ErrorCode.CONFLICT)
+                withdraw_unfiled_receipts(session, [conversation_id])
                 return True
 
             return run_write_transaction(self._session_immediate, "move_session", move_standalone)
@@ -4967,7 +5004,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .values(project_id=project_id)
             )
-            return cast(_RowCountResult, result).rowcount > 0
+            changed = cast(_RowCountResult, result).rowcount > 0
+            if changed:
+                withdraw_unfiled_receipts(session, ids)
+            return changed
 
         changed = run_write_transaction(self._session_immediate, "move_session_family", write)
         if changed and self._conv_engine is not self._engine:
@@ -9153,12 +9193,99 @@ class SqlAlchemyConversationStore(ConversationStore):
         resolve = self.runner_binding_project
         if conversation is None or resolve is None:
             return None
+        return resolve(conversation, _session_project_reader(session))
 
-        def read_project(project_id: str) -> Project | None:
-            row = session.get(SqlProject, (current_workspace_id(), project_id))
-            return project_entity(row) if row is not None else None
+    def _record_cleared_runner_receipt(
+        self,
+        metadata: Session,
+        meta: SqlConversationMetadata,
+        *,
+        explicit_clear: bool = False,
+        project: SqlProject | None = None,
+    ) -> str | None:
+        """Record explicit clears in the caller's transaction; other calls skip receipt reads."""
+        if not explicit_clear:
+            return None
+        may_be_enabled = self.cleared_runner_receipts_may_be_enabled
+        if (
+            meta.host_id is None
+            or meta.runner_id is not None
+            or meta.project_id is None
+            or may_be_enabled is None
+            or not may_be_enabled()
+        ):
+            return None
+        # Refresh membership under lock before a split store can commit a receipt.
+        with metadata.no_autoflush:
+            metadata.refresh(meta, attribute_names=["project_id"], with_for_update=True)
+        if not self._keeps_cleared_runner_receipts(metadata, meta, project):
+            return None
+        with self._profile_label_session(
+            metadata, operation="record_cleared_runner_receipt"
+        ) as labels:
+            # Keep a current receipt read after the project read fixes a MySQL snapshot.
+            _fetch_labels(
+                labels,
+                meta.id,
+                keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,),
+                for_update=True,
+            )
+            value = cleared_runner_receipt_value(
+                meta.id, meta.host_id, meta.workspace, meta.git_branch
+            )
+            _upsert_labels(
+                labels, meta.id, {PROJECT_CLEANUP_CLEARED_LABEL_KEY: value}, now_epoch()
+            )
+            return value
 
-        return resolve(conversation, read_project)
+    def _keeps_cleared_runner_receipts(
+        self, metadata: Session, meta: SqlConversationMetadata, project: SqlProject | None
+    ) -> bool:
+        """Whether the session's project keeps receipts; an unfiled session skips the read."""
+        enabled = self.cleared_runner_receipts_enabled
+        return (
+            enabled is not None
+            and meta.project_id is not None
+            and enabled(meta.project_id, _session_project_reader(metadata, project))
+        )
+
+    def _withdraw_cleared_runner_receipt(
+        self, metadata: Session, meta: SqlConversationMetadata
+    ) -> None:
+        """Withdraw a live receipt as a write drops a runner that may still be live.
+
+        A filed session may hold one from while its owner and project kept receipts, so only
+        the deployment gate skips the locked read; it writes only over a live receipt. Split
+        stores commit the withdraw first, so a failed unbind leaves the runner bound.
+        """
+        may_be_enabled = self.cleared_runner_receipts_may_be_enabled
+        if meta.project_id is None or may_be_enabled is None or not may_be_enabled():
+            return
+        self._withdraw_cleared_runner_receipts(metadata, [meta.id])
+
+    def _withdraw_cleared_runner_receipts(
+        self, metadata: Session, conversation_ids: list[str]
+    ) -> None:
+        """Withdraw live proof with one locked key read for the bounded set of sessions."""
+        with self._profile_label_session(
+            metadata, operation="withdraw_cleared_runner_receipt"
+        ) as labels:
+            stored = _fetch_labels_bulk(
+                labels,
+                conversation_ids,
+                keys=(PROJECT_CLEANUP_CLEARED_LABEL_KEY,),
+                for_update=True,
+            )
+            for conversation_id, values in stored.items():
+                if is_live_cleared_runner_receipt(values.get(PROJECT_CLEANUP_CLEARED_LABEL_KEY)):
+                    # The locked read checked the key, so MySQL needn't re-read a snapshot.
+                    _upsert_prepared_labels(
+                        labels,
+                        conversation_id,
+                        {PROJECT_CLEANUP_CLEARED_LABEL_KEY: ""},
+                        now_epoch(),
+                        skip_pre_read=True,
+                    )
 
     @contextmanager
     def _runner_binding_scope(
@@ -9637,6 +9764,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         expected_binding: Conversation | None = None,
         expected_runner: Conversation | None = None,
+        withdraw_receipt: bool = False,
     ) -> Conversation:
         """
         Null out ``conversations.runner_id``. Atomic last-write-wins.
@@ -9668,7 +9796,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise ValueError("The session binding changed; retry the request")
             if expected_runner is not None and meta.runner_id != expected_runner.runner_id:
                 raise ValueError("The session binding changed; retry the request")
+            from omnigent.server.managed_hosts import is_move_claim
+
+            # Only clearing a real runner, not a move's claim, overrides a withdrawn receipt
+            # or a pending start.
+            cleared = meta.runner_id is not None and not is_move_claim(meta.runner_id)
             _bind_runner(meta, None)
+            if withdraw_receipt:
+                self._withdraw_cleared_runner_receipt(session, meta)
+            else:
+                self._record_cleared_runner_receipt(session, meta, explicit_clear=cleared)
             return meta
 
         meta = run_write_transaction(self._session_immediate, "clear_runner_id", write)
@@ -9824,8 +9961,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                             skip_pre_read=True,
                         )
                 # Deferred archive skips the host runner stop only once no live runner remains.
+                dropped = source.runner_id is not None
                 source.host_id = source.workspace = source.git_branch = None
                 _bind_runner(source, None)
+                if dropped:
+                    # The stale runner may still be live; one database, so this transaction.
+                    self._withdraw_cleared_runner_receipt(session, source)
                 return True
 
         return run_write_transaction(self._session_immediate, "handoff_archived_host", write)
@@ -9899,11 +10040,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                 host = session.get(SqlHost, (current_workspace_id(), meta.host_id))
                 if profiled and host is not None and host.deleted_at is None:
                     return meta
+            dropped = not keep_runner and meta.runner_id is not None
             meta.host_id = None
             meta.workspace = None
             meta.git_branch = None
             if not keep_runner:
                 _bind_runner(meta, None)
+            if dropped:
+                # The runner it drops may still be live, so no later placement records one.
+                self._withdraw_cleared_runner_receipt(session, meta)
             return meta
 
         meta = run_write_transaction(self._session_immediate, "clear_host_binding", write)
@@ -10137,6 +10282,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                         source.git_branch,
                     )
                 _bind_runner(meta, runner_id)
+                if runner_id is None:
+                    from omnigent.server.managed_hosts import is_move_claim
+
+                    # Only detaching a real runner proves a stop, as clear_runner_id does.
+                    self._record_cleared_runner_receipt(
+                        session,
+                        meta,
+                        explicit_clear=expected_runner_id is not None
+                        and not is_move_claim(expected_runner_id),
+                    )
 
         run_write_transaction(self._session_immediate, "rotate_profiled_runner", write)
 
@@ -10294,6 +10449,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     previous.git_branch,
                 )
                 _bind_runner(meta, previous.runner_id)
+            if meta.runner_id is None:
+                self._withdraw_cleared_runner_receipt(session, meta)
             # Split databases retain the accepted reference if metadata rolls back;
             # deleting it first could leave a live binding without its profile.
             if previous.profile_snapshot is None and self._conv_engine is self._engine:
@@ -10350,6 +10507,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta.workspace = previous.workspace
                 meta.git_branch = previous.git_branch
             _bind_runner(meta, previous.runner_id)
+            if previous.runner_id is None:
+                self._withdraw_cleared_runner_receipt(session, meta)
             return True
 
         return run_write_transaction(self._session_immediate, "rollback_profiled_runner", write)
@@ -10598,6 +10757,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta.workspace = workspace
             if git_branch is not None or binding_changed:
                 meta.git_branch = git_branch
+            self._record_cleared_runner_receipt(session, meta)
             return meta
 
         meta = run_write_transaction(self._session_immediate, "set_host_id", write)

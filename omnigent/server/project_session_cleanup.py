@@ -6,7 +6,11 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from omnigent.entities import Conversation, Project
-from omnigent.stores.conversation_store import ProjectFenceOptions, RunnerBindingOptions
+from omnigent.stores.conversation_store import (
+    ProjectFenceOptions,
+    RunnerBindingOptions,
+    RunnerRollbackOptions,
+)
 from omnigent.stores.project_store import (
     FACTORY_CONFIG_KEY,
     PROJECT_SESSION_CLEANUP_STARTED,
@@ -38,16 +42,29 @@ def runner_binding_project(
     :param read_project: Reads the project row on the caller's session; ``None`` uses
         the Factory runtime's own read.
     """
-    if member.project_id is None or factory is None or not factory.may_be_enabled():
+    return cleanup_project_id(
+        factory, member.project_id, refuse_missing=refuse_missing, read_project=read_project
+    )
+
+
+def cleanup_project_id(
+    factory: FactoryRuntime | None,
+    project_id: str | None,
+    *,
+    refuse_missing: bool = False,
+    read_project: Callable[[str], Project | None] | None = None,
+) -> str | None:
+    """*project_id* when its project needs session cleanup's guards, without a read while off."""
+    if project_id is None or factory is None or not factory.may_be_enabled():
         return None
     project = (
-        read_project(member.project_id)
+        read_project(project_id)
         if read_project is not None
-        else factory.project(member.project_id, refresh_gate=False)
+        else factory.project(project_id, refresh_gate=False)
     )
     if project is None:
-        return member.project_id if refuse_missing else None
-    return member.project_id if project_requires_session_cleanup(project, factory) else None
+        return project_id if refuse_missing else None
+    return project_id if project_requires_session_cleanup(project, factory) else None
 
 
 def guarded_launch_read(
@@ -57,6 +74,13 @@ def guarded_launch_read(
     if factory is None or not factory.may_be_enabled() or read is None or read.project_id is None:
         return None
     return read
+
+
+def runner_rollback_options(factory: FactoryRuntime | None) -> RunnerRollbackOptions:
+    """Options for a rollback clear: its runner may be live, so no receipt may claim it."""
+    if factory is None or not factory.may_be_enabled():
+        return {}
+    return {"withdraw_receipt": True}
 
 
 async def runner_binding_options(

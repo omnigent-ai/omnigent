@@ -91,7 +91,10 @@ from omnigent.server.host_registry import (
     update_harness_accounts,
 )
 from omnigent.server.managed_hosts import parse_project_repository
-from omnigent.server.project_session_cleanup import runner_binding_options
+from omnigent.server.project_session_cleanup import (
+    runner_binding_options,
+    runner_rollback_options,
+)
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._host_access import (
     HOST_LIST_SCOPE_MAX_IDS,
@@ -1479,6 +1482,9 @@ def create_hosts_router(
                                 conversation_store.clear_runner_id,
                                 body.session_id,
                                 expected_binding=current,
+                                **runner_rollback_options(
+                                    getattr(request.app.state, "factory", None)
+                                ),
                             )
                             restored = True
                 if not restored:
