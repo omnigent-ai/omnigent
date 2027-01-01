@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import tickets
-from omnigent.factory.access import FactoryCaller
+from omnigent.factory.access import FactoryCaller, creator_controls
 from omnigent.factory.asks import ASK_EVENT
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
@@ -43,15 +43,18 @@ class _Grants:
     decisions: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
-def _eligible(caller: FactoryCaller, choices: Approvers) -> bool:
+def _eligible(caller: FactoryCaller, choices: Approvers, creator: bool) -> bool:
     if (
         caller.source_session_id is not None
         or caller.level_cap is not None
         or caller.level < LEVEL_EDIT
     ):
         return False
+    # A team's Managers meet the owner role, as they have the creator's other controls.
+    if "owner" in choices.roles and creator:
+        return True
     if caller.is_owner:
-        return "owner" in choices.roles
+        return False
     role = "manager" if caller.level == LEVEL_MANAGE else "editor"
     return role in choices.roles or caller.principal_id in choices.members
 
@@ -125,11 +128,15 @@ def _grants(
 
 
 def _view(
-    caller: FactoryCaller, ticket: Ticket, rules: WorkRules, grants: _Grants
+    caller: FactoryCaller,
+    ticket: Ticket,
+    rules: WorkRules,
+    grants: _Grants,
+    creator: bool,
 ) -> dict[str, Any]:
     values = label_values(ticket.labels)
     rows = []
-    owner = caller.is_owner and caller.source_session_id is None and caller.level >= LEVEL_EDIT
+    owner = creator
     for rule in rules.approval_rules():
         key = rule.id
         matches = applies(
@@ -155,15 +162,18 @@ def _view(
             if decision:
                 details["approved_by"] = decision["by"]
                 if owner or (
-                    _eligible(caller, rule.approvers) and caller.user_id == decision["by"]
+                    _eligible(caller, rule.approvers, creator) and caller.user_id == decision["by"]
                 ):
                     action = "withdraw"
                 else:
-                    reason = "Only the signer or project owner can withdraw"
+                    reason = (
+                        "Only the signer, the project owner or on a team project a Manager "
+                        "can withdraw"
+                    )
                 if commit:
                     values[key] = decision["sha"]
             else:
-                if _eligible(caller, rule.approvers):
+                if _eligible(caller, rule.approvers, creator):
                     action = "approve"
                 else:
                     reason = "Only a selected approver with edit access can approve"
@@ -176,11 +186,11 @@ def _view(
             if owner:
                 action = "approve"
             else:
-                reason = "Only the project owner can decide this approval"
+                reason = "Only the project owner, or on a team project a Manager, can decide"
         else:
             try:
                 tickets.require_level(caller, LEVEL_EDIT)
-                given_sign_offs(caller, (), [{"key": key, "value": ""}])
+                given_sign_offs(caller, (), [{"key": key, "value": ""}], creator=creator)
                 action = "approve"
             except OmnigentError as exc:
                 reason = exc.message
@@ -230,7 +240,8 @@ def get_sign_offs(
     tickets.require_level(caller, LEVEL_READ)
     ticket = tickets._found(factory, caller, ticket_id)
     rules = _rules(factory, caller.project)
-    return _view(caller, ticket, rules, _grants(factory, caller.project, ticket.id, rules))
+    grants = _grants(factory, caller.project, ticket.id, rules)
+    return _view(caller, ticket, rules, grants, creator_controls(factory, caller, needed=True))
 
 
 def approve_sign_off(
@@ -259,21 +270,29 @@ def approve_sign_off(
             "Supply a full commit SHA only for commit approvals", code=ErrorCode.INVALID_INPUT
         )
     current = caller
+    # Read before the transaction; check_project rechecks who is acting under the lock.
+    creator = creator_controls(factory, caller, needed=True)
     rules: WorkRules | None = None
     grants = _Grants()
 
     def check_project(session: Session, project: Project) -> None:
-        nonlocal current, rules, grants
-        current, _ = tickets._approval_context(factory, caller, project, session, ())
+        nonlocal current, rules, grants, creator
+        current, reads = tickets._approval_context(
+            factory, caller, project, session, (), creator=creator
+        )
+        creator = reads.creator
         rules = _rules(factory, project)
         selected = next((rule for rule in rules.approvals if rule.id == key), None)
-        if not (selected and selected.approvers) and (custom or withdraw) and not current.is_owner:
-            raise OmnigentError("Only the project owner can decide", code=ErrorCode.FORBIDDEN)
+        if not (selected and selected.approvers) and (custom or withdraw) and not creator:
+            raise OmnigentError(
+                "Only the project owner, or on a team project a Manager, can decide",
+                code=ErrorCode.FORBIDDEN,
+            )
         grants = _grants(factory, project, ticket_id, rules, session)
 
     def edit(_project: Project | None, ticket: Ticket, latest: TicketEvent | None) -> TicketChange:
         assert rules is not None
-        view = _view(current, ticket, rules, grants)
+        view = _view(current, ticket, rules, grants, creator)
         row = next((r for r in view["approvals"] if r["id"] == key), None)
         if not row or snapshot != view["snapshot"]:
             raise OmnigentError(
@@ -325,7 +344,7 @@ def approve_sign_off(
         else:
             settled = tickets._settle(
                 current,
-                tickets._Reads(),
+                tickets._Reads(creator=creator),
                 before=ticket.labels,
                 after=labels,
                 requested_by=ticket.requested_by,
@@ -362,6 +381,7 @@ def approve_sign_off(
         project_id=caller.project.id,
         user_id=None if caller.source_session_id else caller.user_id,
         session_id=caller.source_session_id,
+        author=caller.author_kind,
         subject_id=result[0].id,
         props={
             "action": "withdraw" if withdraw else "approve",
@@ -369,4 +389,4 @@ def approve_sign_off(
         },
     )
     assert rules is not None
-    return _view(current, result[0], rules, grants)
+    return _view(current, result[0], rules, grants, creator)

@@ -76,6 +76,7 @@ const mocks = vi.hoisted(() => ({
   adminViewSupported: true as boolean | undefined,
   bootFallback: false,
   sessionTitleInstructions: false,
+  defaultSystemPrompt: false,
   projectKanban: false,
   floatingComposer: false,
   workspaceSidebarV2: false,
@@ -124,6 +125,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
       : {
           accounts_enabled: mocks.accountsEnabled,
           login_url: mocks.loginUrl,
+          user_directory_available: true,
           single_user: mocks.singleUser,
           admin_view: mocks.adminViewSupported,
           sibling_sessions: mocks.nestedAgents,
@@ -133,6 +135,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
           proactive_agent_available: mocks.advisorAvailable,
           features: {
             project_kanban: mocks.projectKanban,
+            default_system_prompt: mocks.defaultSystemPrompt,
             floating_composer: mocks.floatingComposer,
             workspace_sidebar_v2: mocks.workspaceSidebarV2,
             chrome_browser: mocks.chromeBrowser,
@@ -157,6 +160,7 @@ vi.mock("@/lib/databricksIntegration", () => ({
 }));
 vi.mock("@/components/SessionTitleInstructionsControl", () => ({
   SessionTitleInstructionsControl: () => <div data-testid="mock-session-title-instructions" />,
+  DefaultSystemPromptControl: () => <div data-testid="mock-default-system-prompt" />,
 }));
 vi.mock("@/shell/ImportSessionsPanel", () => ({
   ImportSessionsPanel: mocks.importSessionsPanel,
@@ -386,6 +390,7 @@ beforeEach(() => {
   mocks.adminViewSupported = true;
   mocks.bootFallback = false;
   mocks.sessionTitleInstructions = false;
+  mocks.defaultSystemPrompt = false;
   mocks.projectKanban = false;
   mocks.chromeBrowser = false;
   mocks.githubReadBudget = false;
@@ -798,6 +803,14 @@ describe("SettingsPage", () => {
     const sessions = await screen.findByTestId("settings-group-sessions");
 
     expect(within(sessions).queryByTestId("mock-session-title-instructions") !== null).toBe(shown);
+  });
+
+  it.each([true, false])("shows the default system prompt only while it is on (%s)", async (on) => {
+    mocks.defaultSystemPrompt = on;
+    renderPage("/settings/general");
+    const sessions = await screen.findByTestId("settings-group-sessions");
+
+    expect(within(sessions).queryByTestId("mock-default-system-prompt") !== null).toBe(on);
   });
 
   it("persists session auto-rename changes", async () => {

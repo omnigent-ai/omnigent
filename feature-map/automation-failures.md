@@ -2,20 +2,28 @@
 
 Automations show a red warning beside the name when their latest run failed,
 including paused automations. Inbox surfaces the latest failed run without a
-session. A failure that started a session shows on that session's sidebar row
-and Kanban card instead.
+session, and a failure the run's agent reported with `sys_scheduled_run_report`.
+Another failure that started a session shows on that session's sidebar row and
+Kanban card instead.
 
 ## Sub-features
 
 - `card-warning`: latest failed runs show a red warning with “Last run failed”.
 - `paused-warning`: pausing a failed automation preserves its warning.
+- `host-offline-label`: a repeating automation whose latest run was skipped because its
+  host was offline shows a neutral “Host offline” label, not the warning.
 - `source-session-missing`: an automation created from a session whose copy is gone fails
   its run with `source_session_missing` and pauses itself.
 - `workflow-missing`: an automation that runs a saved workflow its owner can no longer run
   fails its run with `workflow_missing` and pauses itself.
 - `inbox-failure`: Inbox All shows the automation name, time and failure reason.
 - `session-deduplication`: a failure linked to a session creates no automation Inbox item,
-  even when the session is already read or outside the loaded session pages.
+  even when the session is already read or outside the loaded session pages, unless the
+  run's agent reported it blocked or failed with `sys_scheduled_run_report`; that item shows
+  the agent's one-line reason.
+- `continued-session-limit`: a run that continues an existing session ends when its prompt
+  is delivered, so its agent can't report it; the tool returns
+  `continued_session_not_supported`.
 - `read-state`: Mark as read dismisses that occurrence in this browser, including after reload;
   a new failed run can surface again. Reading does not clear the automation's warning.
 - `pagination`: Check more automations examines another page, including after an empty page.
@@ -110,6 +118,11 @@ no connected host so Run now fails naturally without touching a real host.
   startup again by itself. While a retry waits it is the latest run, so the
   warning and Inbox item appear once the retries run out, or when a waiting
   retry is dropped because the automation was paused or its retries turned off.
+- A repeating automation's scheduled run whose host is offline, or that finds none
+  of its owner's hosts online, is skipped, not failed: the card shows a neutral
+  “Host offline” label instead of the warning, and Inbox lists nothing. The next slot
+  after the host reconnects runs as usual. A one-time automation and Run now still
+  fail.
 - An occurrence skipped because the previous run was still going is the latest
   run. If that previous run fails afterwards, the list shows the skip, with no
   warning or Inbox item; the failure is in the run history.

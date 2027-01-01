@@ -124,15 +124,14 @@ describe("ErrorBanner", () => {
     expect(screen.queryByText("Expand for details")).toBeNull();
   });
 
-  it("offers to resume a session whose terminal the host's process limit killed", () => {
-    render(
-      <ErrorBanner
-        message="The host ran out of processes"
-        source="execution"
-        code="host_process_limit"
-        onRetry={vi.fn()}
-      />,
-    );
+  it.each([
+    ["host_process_limit", "The host ran out of processes"],
+    [
+      "gateway_cli_version_check_failed",
+      "The gateway launcher couldn't read the Databricks CLI version",
+    ],
+  ])("offers to resume a session whose terminal exited with %s", (code, message) => {
+    render(<ErrorBanner message={message} source="execution" code={code} onRetry={vi.fn()} />);
     expect(screen.getByRole("button", { name: "Resume session" })).toBeInTheDocument();
   });
 
@@ -329,6 +328,10 @@ describe("ErrorBanner", () => {
     [
       "host_process_limit",
       "The agent stopped because the host ran out of processes, so this turn never ran.",
+    ],
+    [
+      "gateway_cli_version_check_failed",
+      "The gateway launcher couldn't read the Databricks CLI version, so the agent never started.",
     ],
     [
       "transient_upstream_error",

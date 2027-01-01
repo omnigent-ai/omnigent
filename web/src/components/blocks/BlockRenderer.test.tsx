@@ -14,20 +14,14 @@ import type { RenderItem, ToolState } from "@/lib/renderItems";
 import * as toolValue from "@/lib/toolValue";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
-import { ConversationScrollLockContext } from "@/components/ai-elements/conversation";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { TraceExpansionContext } from "@/components/ai-elements/TraceDisclosureTrigger";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
 import { BlockRenderer, mayDefineReferenceLink, rendersOnlyWorkedFold } from "./BlockRenderer";
 import { FilePathAwareMessageResponse, linkDestinationParser } from "./ChatMarkdown";
 
 afterEach(cleanup);
-
-// Stick-to-bottom lock fixture for the fold's expand snap. Module scope so
-// the provider value is a constant (jsx-no-constructed-context-values);
-// reset inside the test that uses it.
-const lockState = { isAtBottom: true, escapedFromLock: false };
-const lockStopScroll = vi.fn();
-const lockValue = { stopScroll: lockStopScroll, state: lockState };
 
 const FILE_VIEWER_NOOP = {
   openFile: () => {},
@@ -688,53 +682,118 @@ describe("BlockRenderer dispatch", () => {
   });
 
   it.each([false, true])(
-    "labels the fold with only the hidden count while the tail streams (notice after = %s)",
+    "shows only the live tool heading until opened, including for burst arrivals (notice after = %s)",
     (noticeAfter) => {
-      // The most-recent tools render as a visible tail OUTSIDE the fold, so
-      // the fold line describes only what's hidden ("Called 2 tools") — a
-      // whole-run count would double-count the tool cards visible below.
-      // A sub-agent notice landing after the run doesn't end that live edge.
-      const tool = (n: number): RenderItem => ({
+      const tool = (n: number, name = "Bash"): Extract<RenderItem, { kind: "tool" }> => ({
         kind: "tool",
         itemId: `fc_${n}`,
         execution: {
-          name: `tool_${n}`,
-          arguments: {},
+          name,
+          arguments: { command: `echo ${n}` },
           argsSummary: "",
           callId: `c_${n}`,
           agentName: "nessie",
           executedBy: "server",
-          output: "ok",
+          output: String(n),
         },
-        output: "ok",
+        output: String(n),
         state: "output-available",
         startedAt: null,
-        duration: undefined,
+        duration: 0.017,
       });
-      const items: RenderItem[] = [
-        { kind: "text", itemId: "m0", text: "Dispatching.", final: true },
-        tool(1),
-        tool(2),
-        tool(3),
-        tool(4),
-        tool(5),
-        ...(noticeAfter
-          ? [{ kind: "subagent_activity", itemId: "n1", data: {} } satisfies RenderItem]
-          : []),
-      ];
-      render(
+      const view = (calls: RenderItem[]) => (
         <MemoryRouter>
-          <BlockRenderer items={items} sessionStatus="running" />
-        </MemoryRouter>,
+          <BlockRenderer
+            items={[
+              { kind: "text", itemId: "m0", text: "Dispatching.", final: true },
+              ...calls,
+              ...(noticeAfter
+                ? [{ kind: "subagent_activity", itemId: "n1", data: {} } satisfies RenderItem]
+                : []),
+            ]}
+            sessionStatus="running"
+          />
+        </MemoryRouter>
       );
-      expect(screen.getByText("Called 2 tools")).toBeDefined();
-      expect(screen.queryByText("Called 5 tools")).toBeNull();
-      // The recent tools must be visible as a tail OUTSIDE the collapsed
-      // group — the most-recent tool renders (the collapsed group's content
-      // is unmounted), while an older one stays folded. Guards against a
-      // regression that folds everything.
-      expect(screen.getByText("Tool 5")).toBeDefined();
-      expect(screen.queryByText("Tool 1")).toBeNull();
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "performance"] });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const calls = Array.from({ length: 6 }, (_, i) => tool(i + 1));
+      const first = { ...calls[0]!, startedAt: performance.now() / 1000 };
+      const { container, rerender } = render(
+        view([{ ...first, state: "input-available", output: null, duration: undefined }]),
+        { wrapper: TooltipProvider },
+      );
+      const heading = screen.getByRole("button");
+      expect(heading).toHaveAttribute("aria-expanded", "false");
+      expect(screen.queryByTitle("echo 1")).toBeNull();
+      expect(screen.queryByTestId("running-dot")).toBeNull();
+      fireEvent.click(heading);
+      const firstRow = screen.getByTitle("echo 1");
+      expect(within(firstRow).getByTestId("running-dot")).toBeVisible();
+      rerender(view([first]));
+      expect(screen.getByRole("button", { name: "Ran 1 shell command" })).toBe(heading);
+      expect(within(firstRow).queryByTestId("running-dot")).toBeNull();
+      act(() => vi.advanceTimersByTime(5_000));
+      expect(firstRow).toHaveTextContent("17ms");
+      fireEvent.click(heading);
+
+      rerender(view(calls));
+      expect(screen.getByRole("button", { name: "Ran 6 shell commands" })).toBe(heading);
+      expect(screen.getByText("Ran 6 shell commands")).toHaveClass("motion-safe:shimmer");
+      expect(screen.getAllByRole("button")).toEqual([heading]);
+
+      fireEvent.click(heading);
+      const rows = calls.map((_, i) => screen.getByTitle(`echo ${i + 1}`));
+      expect(screen.getAllByRole("button")).toEqual([heading, ...rows]);
+      expect(container.querySelector(".animate-spin")).toBeNull();
+      fireEvent.click(rows[2]!);
+
+      const nativeSearch: RenderItem = {
+        kind: "native_tool",
+        itemId: "native_search",
+        toolType: "web_search",
+        label: "Web search",
+        data: {},
+      };
+      rerender(view([...calls, nativeSearch]));
+      const mixedHeading = screen.getByRole("button", {
+        name: "Ran 6 shell commands, ran 1 search",
+      });
+      expect(mixedHeading).toBe(heading);
+      expect(mixedHeading).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByTitle("echo 3")).toBe(rows[2]);
+      expect(rows[2]).toHaveAttribute("aria-expanded", "true");
+      expect(rows[2]).toHaveTextContent("17ms");
+      expect(screen.getByText("Web search")).toBeVisible();
+
+      const fileRead: RenderItem = {
+        ...tool(7),
+        execution: { ...tool(7).execution, name: "Read", arguments: { file_path: "notes.md" } },
+        output: null,
+        state: "input-available",
+        duration: undefined,
+      };
+      const laterRun = [tool(9, "sys_session_send"), fileRead];
+      const parallelCall = tool(8);
+      const pending = { ...parallelCall, state: "input-available", output: null } as const;
+      rerender(view([...calls, nativeSearch, pending, ...laterRun]));
+      expect(within(heading).getByText(/shell commands/)).toHaveClass("motion-safe:shimmer");
+      expect(screen.getByTitle("echo 3")).toBe(rows[2]);
+      expect(rows[2]).toHaveAttribute("aria-expanded", "true");
+
+      rerender(view([...calls, nativeSearch, parallelCall, ...laterRun]));
+      expect(within(heading).getByText(/shell commands/)).not.toHaveClass("motion-safe:shimmer");
+      expect(screen.getByTitle("echo 3")).toBe(rows[2]);
+      expect(rows[2]).toHaveAttribute("aria-expanded", "true");
+      expect(heading).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("button", { name: "Reading 1 file" })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+      expect(screen.getByText("Reading 1 file")).toHaveClass("motion-safe:shimmer");
+      expect(screen.queryByText("notes.md")).toBeNull();
     },
   );
 
@@ -788,8 +847,7 @@ describe("BlockRenderer dispatch", () => {
       expect(runTrigger).not.toHaveClass("text-sm");
       fireEvent.click(runTrigger!);
       const individualToolTrigger = screen.getByText("Tool 3").closest("button");
-      expect(individualToolTrigger).toHaveClass("text-ui");
-      expect(individualToolTrigger).not.toHaveClass("text-sm");
+      expect(individualToolTrigger).toHaveClass("text-sm");
       // The answer remains visible after expansion too.
       expect(screen.getByText("All done here.")).toBeDefined();
     });
@@ -908,7 +966,7 @@ describe("BlockRenderer dispatch", () => {
       const trigger = screen.getByRole("button", { name: "Worked" });
       expect(trigger).toHaveAttribute("type", "button");
       expect(trigger).toHaveAttribute("aria-expanded", "false");
-      expect(trigger).toHaveClass("gap-2", "py-1");
+      expect(trigger).toHaveClass("gap-1", "py-1");
       expect(trigger).toHaveClass("text-ui");
       expect(trigger).not.toHaveClass("text-sm");
       expect(trigger).not.toHaveClass("w-full");
@@ -953,6 +1011,173 @@ describe("BlockRenderer dispatch", () => {
       );
       expect(screen.getByTestId("turn-worked-fold-pin-line")).toBeDefined();
       expect(screen.getByText("Called 1 tool")).toBeDefined();
+    });
+
+    function recordAnswerFades() {
+      const previousAnimate = Object.getOwnPropertyDescriptor(Element.prototype, "animate");
+      const fades: { node: Element; delay: number }[] = [];
+      Object.defineProperty(Element.prototype, "animate", {
+        configurable: true,
+        value(this: Element, _frames: unknown, options: KeyframeAnimationOptions) {
+          fades.push({ node: this, delay: options.delay ?? 0 });
+          return { cancel: () => {} };
+        },
+      });
+      onTestFinished(() => {
+        if (previousAnimate) Object.defineProperty(Element.prototype, "animate", previousAnimate);
+        else Reflect.deleteProperty(Element.prototype, "animate");
+      });
+      return fades;
+    }
+
+    it("reveals a new final answer below Worked, then its actions, without replaying it", () => {
+      const fades = recordAnswerFades();
+      const commentary: RenderItem = {
+        kind: "text",
+        itemId: "intro",
+        final: true,
+        phase: "commentary",
+        text: "I'll check.",
+      };
+      const trace = [commentary, tool(1, "Bash")];
+      const answer: RenderItem = {
+        kind: "text",
+        itemId: "answer",
+        final: true,
+        phase: "final_answer",
+        text: "Summary with **emphasis**.\n\n- First\n- Second\n- Third",
+      };
+      const view = (items: RenderItem[], status: "running" | "idle") => (
+        <div data-role="assistant">
+          <div>
+            <BlockRenderer items={items} sessionStatus={status} workedForS={9} />
+          </div>
+          <div data-assistant-actions="">
+            <button type="button">Copy</button>
+          </div>
+        </div>
+      );
+      const { rerender, unmount } = render(view(trace, "running"));
+      expect(screen.getByText("I'll check.")).toBeVisible();
+      expect(fades).toHaveLength(0);
+      rerender(view([...trace, answer], "running"));
+      const heading = screen.getByRole("button", { name: "Worked for 9s" });
+      expect(fades.map(({ node }) => node.tagName)).toEqual([
+        "BUTTON",
+        "P",
+        "LI",
+        "LI",
+        "LI",
+        "BUTTON",
+      ]);
+      expect(fades[0]!.node).toBe(heading);
+      expect(fades[0]!.delay).toBe(0);
+      expect(fades[1]!.delay).toBeGreaterThan(0);
+      expect(fades[4]!.delay - fades[1]!.delay).toBeCloseTo(240);
+      expect(fades[5]!.node).toBe(screen.getByRole("button", { name: "Copy" }));
+      expect(fades[5]!.delay - fades[4]!.delay).toBeCloseTo(140);
+      const paragraph = screen.getByText("emphasis").closest("p");
+      rerender(view([...trace, answer], "idle"));
+      expect(screen.getByText("emphasis").closest("p")).toBe(paragraph);
+      expect(fades).toHaveLength(6);
+      unmount();
+      render(view([...trace, answer], "idle"));
+      expect(fades).toHaveLength(6);
+    });
+
+    it("fades only new paragraphs when the final label arrives mid-stream", async () => {
+      const fades = recordAnswerFades();
+      const answer: Extract<RenderItem, { kind: "text" }> = {
+        kind: "text",
+        itemId: "answer",
+        streamKey: "text#1",
+        final: false,
+        text: "First.",
+      };
+      const view = (text: typeof answer) => (
+        <div data-role="assistant">
+          <div>
+            <BlockRenderer items={[tool(1), text]} sessionStatus="running" />
+          </div>
+          <div data-assistant-actions="">
+            <button type="button">Copy</button>
+          </div>
+        </div>
+      );
+      const { rerender } = render(view(answer));
+      const first = screen.getByText("First.");
+      const marked = { ...answer, phase: "final_answer" } as const;
+      rerender(view(marked));
+      expect(screen.getByRole("button", { name: "Worked" })).toBeVisible();
+      expect(fades.map(({ node }) => node.tagName)).toEqual(["BUTTON"]);
+      rerender(view({ ...marked, text: "First.\n\nSecond." }));
+      const second = await screen.findByText("Second.");
+      await waitFor(() => expect(fades.map(({ node }) => node)).toContain(second));
+      expect(fades.find(({ node }) => node === second)?.delay).toBe(0);
+      expect(fades.some(({ node }) => node === first)).toBe(false);
+      const actions = screen.getByText("Copy");
+      expect(fades.some(({ node }) => node === actions)).toBe(false);
+      rerender(view({ ...marked, text: "First.\n\nSecond.", final: true }));
+      await waitFor(() => expect(fades.at(-1)?.node).toBe(actions));
+    });
+
+    it("shows the final answer immediately with reduced motion", () => {
+      const fades = recordAnswerFades();
+      const original = window.matchMedia.bind(window);
+      const preference = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+        ...original(query),
+        matches: query === "(prefers-reduced-motion: reduce)",
+      }));
+      onTestFinished(() => preference.mockRestore());
+      const trace = [tool(1)];
+      const { rerender } = render(<BlockRenderer items={trace} sessionStatus="running" />);
+      rerender(
+        <BlockRenderer
+          items={[
+            ...trace,
+            {
+              kind: "text",
+              itemId: "answer",
+              final: true,
+              phase: "final_answer",
+              text: "Found it.",
+            },
+          ]}
+          sessionStatus="idle"
+        />,
+      );
+      expect(screen.getByRole("button", { name: "Worked" })).toBeVisible();
+      expect(screen.getByText("Found it.")).toBeVisible();
+      expect(fades).toHaveLength(0);
+    });
+
+    it("stages a newly completed unlabelled answer but keeps already streamed text visible", async () => {
+      const calls = [tool(1, "Bash")];
+      const answer: RenderItem = {
+        kind: "text",
+        itemId: "answer",
+        final: true,
+        text: "Found it.",
+        streamKey: "text#1",
+      };
+      const view = (items: RenderItem[], status: "running" | "idle") => (
+        <BlockRenderer items={items} sessionStatus={status} />
+      );
+      const { rerender, unmount } = render(view(calls, "running"));
+      rerender(view([...calls, answer], "idle"));
+      const section = screen.getByTestId("assistant-text-section");
+      expect(section).toHaveAttribute("data-answer-waiting");
+      await screen.findByRole("button", { name: "Worked" });
+      expect(section).not.toHaveAttribute("data-answer-waiting");
+      unmount();
+
+      const streamed = render(view([...calls, { ...answer, final: false }], "running"));
+      const paragraph = screen.getByText("Found it.");
+      streamed.rerender(view([...calls, answer], "idle"));
+      expect(screen.getByText("Found it.")).toBe(paragraph);
+      expect(screen.getByTestId("assistant-text-section")).not.toHaveAttribute(
+        "data-answer-waiting",
+      );
     });
 
     it("folds Codex commentary into one row without the opt-in", () => {
@@ -1263,67 +1488,35 @@ describe("BlockRenderer dispatch", () => {
       });
     });
 
-    describe("expand scroll-into-view", () => {
-      // jsdom has no scrollIntoView — install a spy so the scroll path is
-      // observable (and its absence provable).
-      const scrollSpy = vi.fn();
-      beforeEach(() => {
-        (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView = scrollSpy;
-      });
-      afterEach(() => {
-        scrollSpy.mockReset();
-        delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
-      });
-
+    describe("expanding traces in place", () => {
       const settledItems = (): RenderItem[] => [
         tool(1),
         { kind: "text", itemId: "m1", text: "Done.", final: true },
       ];
 
-      it("snaps the row into view on a user expand", () => {
-        // Growing the trace never keeps the row put on its own: the
-        // stick-to-bottom scroller re-pins the bottom on the last turn,
-        // and native scroll anchoring pins the answer elsewhere. Every
-        // user expand snaps the row to the top so the trace reads from
-        // its beginning.
+      it("pauses follow on manual expansion at every level and keeps the clicked heading in place", () => {
+        const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+        onTestFinished(() => scroll.mockRestore());
+        const pauseFollow = vi.fn();
         render(
-          <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-            <BlockRenderer items={settledItems()} sessionStatus="idle" />
-          </FileViewerContext.Provider>,
-        );
-        fireEvent.click(screen.getByText("Worked"));
-        expect(screen.getByText("Called 1 tool")).toBeDefined();
-        expect(scrollSpy).toHaveBeenCalledTimes(1);
-        expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
-      });
-
-      it("releases the stick-to-bottom lock before snapping", () => {
-        // Viewing the last turn the view is pinned; without the release
-        // the library's resize-driven scrollToBottom overrides the snap
-        // (isAtBottom is still true from the pre-click view) and the
-        // click appears to do nothing.
-        lockState.isAtBottom = true;
-        lockState.escapedFromLock = false;
-        lockStopScroll.mockReset();
-        render(
-          <ConversationScrollLockContext.Provider value={lockValue}>
+          <TraceExpansionContext.Provider value={pauseFollow}>
             <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
               <BlockRenderer items={settledItems()} sessionStatus="idle" />
             </FileViewerContext.Provider>
-          </ConversationScrollLockContext.Provider>,
+          </TraceExpansionContext.Provider>,
         );
-        fireEvent.click(screen.getByText("Worked"));
-        expect(lockStopScroll).toHaveBeenCalledTimes(1);
-        expect(lockState.isAtBottom).toBe(false);
-        expect(lockState.escapedFromLock).toBe(true);
-        expect(scrollSpy).toHaveBeenCalledWith({ block: "start" });
+        for (const [i, name] of ["Worked", "Called 1 tool", "Tool 1"].entries()) {
+          const trigger = screen.getByRole("button", { name, expanded: false });
+          fireEvent.click(trigger);
+          expect(trigger).toHaveAttribute("aria-expanded", "true");
+          expect(pauseFollow).toHaveBeenCalledTimes(i + 1);
+        }
+        fireEvent.click(screen.getByRole("button", { name: "Tool 1", expanded: true }));
+        expect(pauseFollow).toHaveBeenCalledTimes(3);
+        expect(scroll).not.toHaveBeenCalled();
       });
 
-      it("parks the scroller's scroll anchoring for the expand animation", () => {
-        // Even a fits-on-screen expand grows the trace over the 200ms
-        // height animation; with anchoring live, the browser pins the
-        // answer below and glides the row off the top. The scroller
-        // must run with overflow-anchor: none for the hold window.
+      it("holds native scroll anchoring through overlapping expansions", () => {
         vi.useFakeTimers();
         try {
           render(
@@ -1335,20 +1528,21 @@ describe("BlockRenderer dispatch", () => {
           );
           const scroller = screen.getByTestId("scroller");
           fireEvent.click(screen.getByText("Worked"));
-          expect(scroller.style.overflowAnchor).toBe("none");
-          act(() => {
-            vi.advanceTimersByTime(400);
-          });
-          expect(scroller.style.overflowAnchor).toBe("");
+          expect(scroller).toHaveAttribute("data-expanding-trace");
+          act(() => vi.advanceTimersByTime(250));
+          fireEvent.click(screen.getByRole("button", { name: "Called 1 tool" }));
+          act(() => vi.advanceTimersByTime(200));
+          expect(scroller).toHaveAttribute("data-expanding-trace");
+          act(() => vi.advanceTimersByTime(200));
+          expect(scroller).not.toHaveAttribute("data-expanding-trace");
         } finally {
           vi.useRealTimers();
         }
       });
 
       it("never scrolls on the animateCollapse mount-close cycle", async () => {
-        // The fold appearing over a watched settle mounts OPEN and closes
-        // a frame later — programmatic, not a user expand; scrolling
-        // there would yank the reader away from the answer.
+        const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+        onTestFinished(() => scroll.mockRestore());
         const { rerender } = render(
           <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
             <BlockRenderer items={settledItems()} sessionStatus="idle" turnLifecycle="streaming" />
@@ -1361,7 +1555,7 @@ describe("BlockRenderer dispatch", () => {
         );
         await waitFor(() => expect(screen.getByTestId("turn-worked-fold")).toBeDefined());
         await waitFor(() => expect(screen.queryByText("Called 1 tool")).toBeNull());
-        expect(scrollSpy).not.toHaveBeenCalled();
+        expect(scroll).not.toHaveBeenCalled();
       });
     });
 
@@ -2587,35 +2781,51 @@ describe("BlockRenderer dispatch", () => {
       expect(screen.getByText("All done.")).toBeDefined();
     });
 
-    it("keeps the closing trace laid out as it was, and indents it once opened", async () => {
-      // Hold the mount-open frame: the fold closes in the next animation frame.
-      const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 0);
-      try {
-        const items: RenderItem[] = [
-          tool(1),
-          { kind: "text", itemId: "m1", text: "Done.", final: true },
-        ];
-        const view = (lifecycle: "streaming" | "completed") => (
-          <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-            <BlockRenderer items={items} sessionStatus="running" turnLifecycle={lifecycle} />
-          </FileViewerContext.Provider>
-        );
-        const { rerender } = render(view("streaming"));
-        rerender(view("completed"));
-        const trigger = await screen.findByRole("button", { name: "Worked" });
-        expect(trigger).toHaveAttribute("aria-expanded", "true");
-        expect(screen.queryByTestId("turn-worked-fold-pin-line")).toBeNull();
-        expect(trigger.closest(".turn-fold-row")).toHaveClass("turn-fold-row-enter");
+    it.each([true, false])(
+      "settles a compact row in place and animates a taller trace (compact: %s)",
+      async (compact) => {
+        // Hold the mount-open frame: the fold closes in the next animation frame.
+        const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 0);
+        const measure = vi
+          .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+          .mockImplementation(function (this: HTMLElement) {
+            return new DOMRect(
+              0,
+              0,
+              200,
+              this.parentElement?.classList.contains("turn-fold-content") && !compact ? 96 : 28,
+            );
+          });
+        try {
+          const items: RenderItem[] = [
+            tool(1),
+            { kind: "text", itemId: "m1", text: "Done.", final: true },
+          ];
+          const view = (lifecycle: "streaming" | "completed") => (
+            <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+              <BlockRenderer items={items} sessionStatus="running" turnLifecycle={lifecycle} />
+            </FileViewerContext.Provider>
+          );
+          const { rerender } = render(view("streaming"));
+          rerender(view("completed"));
+          const trigger = await screen.findByRole("button", { name: "Worked" });
+          expect(trigger).toHaveAttribute("aria-expanded", String(!compact));
+          expect(screen.queryByTestId("turn-worked-fold-pin-line")).toBeNull();
+          expect(trigger.closest(".turn-fold-row")?.classList.contains("turn-fold-row-enter")).toBe(
+            !compact,
+          );
 
-        fireEvent.click(trigger);
-        fireEvent.click(trigger);
-        expect(trigger).toHaveAttribute("aria-expanded", "true");
-        expect(screen.getByTestId("turn-worked-fold-pin-line")).toBeDefined();
-        expect(trigger.closest(".turn-fold-row")).not.toHaveClass("turn-fold-row-enter");
-      } finally {
-        raf.mockRestore();
-      }
-    });
+          if (!compact) fireEvent.click(trigger);
+          fireEvent.click(trigger);
+          expect(trigger).toHaveAttribute("aria-expanded", "true");
+          expect(screen.getByTestId("turn-worked-fold-pin-line")).toBeDefined();
+          expect(trigger.closest(".turn-fold-row")).not.toHaveClass("turn-fold-row-enter");
+        } finally {
+          raf.mockRestore();
+          measure.mockRestore();
+        }
+      },
+    );
 
     it("still closes a fold that re-renders before its closing frame", async () => {
       const frames: (FrameRequestCallback | null)[] = [];
@@ -3453,6 +3663,7 @@ describe("BlockRenderer pull request references", () => {
       "href",
       "https://github.com/acme/app/pull/4242",
     );
+    fireEvent.click(screen.getByRole("button", { name: "Read 1 file" }));
     fireEvent.click(screen.getByText("Read file"));
     const prose = await screen.findByTestId("tool-prose-value");
     expect(await within(prose).findByText("review")).toBeVisible();
