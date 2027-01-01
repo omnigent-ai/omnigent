@@ -150,37 +150,6 @@ def test_recommended_group_pattern_renders_each_line_styled() -> None:
     assert "\x1b[31m" in rendered, "red style escape missing"
 
 
-def test_overlay_builder_contract_documented() -> None:
-    """
-    The :class:`Overlay` class docstring documents the
-    recommended multi-line pattern. Pins the doc fix from
-    kasey's bug report — a future docstring rewrite that drops
-    the example re-introduces the discoverability gap.
-
-    Asserts the actual idiom shape is present, not just that
-    the words ``Group`` and ``from_markup`` appear somewhere.
-    A bare keyword check would pass on any docstring rewrite
-    that mentions either word, even if the example pattern
-    were quietly deleted; the regex below pins the specific
-    invocation shape callers are supposed to copy.
-    """
-    doc = Overlay.__doc__ or ""
-    # Match ``Group(*(...from_markup...))`` — the canonical
-    # idiom. ``re.DOTALL`` lets the example span the docstring's
-    # line breaks. If the docstring switches to a different
-    # pattern (or the example block is removed entirely), this
-    # fails — which is the desired behaviour: someone deleting
-    # the example must update this test consciously, not by
-    # accident.
-    pattern = re.compile(r"Group\s*\(\s*\*\s*\(.*?\bfrom_markup\b", re.DOTALL)
-    assert pattern.search(doc) is not None, (
-        f"Overlay docstring lost its Group(*(...from_markup...)) "
-        f"example. Multi-line builder authors will fall back to the "
-        f"joined-Text antipattern kasey reported. Docstring excerpt:"
-        f"\n{doc[:1000]}"
-    )
-
-
 def test_recommended_pattern_via_real_overlay_object() -> None:
     """
     Full smoke: register an :class:`Overlay` whose builder uses

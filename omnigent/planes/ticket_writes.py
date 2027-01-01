@@ -89,7 +89,17 @@ async def dispatch_ticket_write(
     ):
         return None
     try:
-        result = await invoke_ticket_writer(writer, await prepare())
+        request = await prepare()
+        if (
+            isinstance(request, (TicketUpdateRequest, TicketCommentRequest))
+            and request.expected_last_position is not None
+        ):
+            if getattr(writer, "supports_expected_last_position", False) is not True:
+                raise OmnigentError(
+                    "Guarded ticket writes are unavailable on this writer",
+                    code=ErrorCode.STORAGE_UNAVAILABLE,
+                )
+        result = await invoke_ticket_writer(writer, request)
     except TicketWriteNotSent:
         return None
     if isinstance(result, TicketWriteError):

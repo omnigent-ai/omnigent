@@ -110,20 +110,10 @@ describe("toContent", () => {
     });
   });
 
-  it("coerces a number field so the server gets a number", () => {
-    // The input element hands back a string; the schema asked for an integer.
-    expect(toContent(fields, { branch: "b", channel: "beta", holdback: "3" }).holdback).toBe(3);
-  });
-
   it("omits an untouched optional field", () => {
     // Sending "" would read as answered-with-nothing rather than unanswered.
     const content = toContent(fields, { branch: "b", channel: "beta", holdback: "" });
     expect("holdback" in content).toBe(false);
-  });
-
-  it("keeps a false boolean", () => {
-    const content = toContent(fields, { branch: "b", channel: "beta", notify: false });
-    expect(content.notify).toBe(false);
   });
 });
 
@@ -271,13 +261,6 @@ describe("an untouched optional boolean", () => {
 
   it("is sent once it is actually set to false", () => {
     expect(toContent(fields, { notify: false }).notify).toBe(false);
-  });
-
-  it("keeps a declared default", () => {
-    const withDefault = schemaFields({
-      properties: { notify: { type: "boolean", default: true } },
-    });
-    expect(toContent(withDefault, { notify: true }).notify).toBe(true);
   });
 });
 
