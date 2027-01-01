@@ -144,8 +144,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   project, for its owner only, behind `default_system_prompt`. Agents can't set it.
 - `project-factory-slack-links`: **Connections → Slack → Open** shows linked
   channels to project readers when Factory and beta storage are available.
-  **Connection details** starts collapsed. Only the owner gets **Link channel**,
-  **Pause**/**Resume**, **Repair** and immediate **Disconnect**. **Show more**
+  **Connection details** starts collapsed. The owner, or a Manager on a team project,
+  gets **Link channel**, **Pause**/**Resume**, **Repair** and immediate **Disconnect**
+  via the server’s `creator_controls`; `slack_connection_available` hides only new linking. **Show more**
   pages through links; failures show **Retry** and retain existing rows and the
   form draft. A direct connection link selects its row without granting access.
   Unavailable settings make no Slack-links request.
