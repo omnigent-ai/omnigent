@@ -1653,18 +1653,21 @@ def test_confirmation_does_not_need_live_provider_version(scenario):
     )
 
 
-def test_bounded_shorter_confirmation_stores_actual_expiry(scenario):
+@pytest.mark.parametrize("nominal_shortening_us", [1, 2])
+def test_bounded_shorter_confirmation_stores_actual_expiry(scenario, nominal_shortening_us):
     store, operations, _, host, _ = scenario
     reviewer, approval, _ = request_and_approve(scenario)
     binding = binding_for(store, host)
     approved = binding.intent.expires_at
     binding = replace(
-        binding, bound_expires_at=approved - timedelta(microseconds=1), host_clock_bound_us=1
+        binding,
+        bound_expires_at=approved - timedelta(microseconds=nominal_shortening_us),
+        host_clock_bound_us=1,
     )
     receipt = operations.apply_pending(
         authenticated(reviewer), store.key, approval.operation_id, "ack", binding, host
     )
-    actual = approved - timedelta(microseconds=2)
+    actual = approved - timedelta(microseconds=nominal_shortening_us + 1)
     assert receipt.actual_expires_at == store.record.actual_expires_at == actual
     assert store.record.intent.expires_at == approved
     observed = host.provider.inspect(binding.change.launch, binding.change.destination)
@@ -1771,10 +1774,12 @@ def test_withdrawal_without_utc_trust_keeps_pending_receipt(
     "host_bound,project_bound,earliest,latest,reason,actual_us",
     [
         (0, 0, 10_000_000, 10_000_000, None, 10_000_000),
-        (0, 0, 9_999_999, 9_999_999, "expiry_outside_tolerance", 9_999_999),
+        (0, 0, 9_999_999, 9_999_999, None, 9_999_999),
+        (0, 0, 9_999_998, 10_000_000, "expiry_outside_tolerance", 9_999_998),
         (1, 2, 9_999_995, 10_000_000, None, 9_999_995),
         (1, 2, 9_999_994, 10_000_000, None, 9_999_994),
-        (1, 2, 9_999_993, 10_000_000, "expiry_outside_tolerance", 9_999_993),
+        (1, 2, 9_999_993, 10_000_000, None, 9_999_993),
+        (1, 2, 9_999_992, 10_000_000, "expiry_outside_tolerance", 9_999_992),
         (1_000_000, 1_000_000, 8_000_000, 10_000_000, None, 8_000_000),
         (1_000_000, 1_000_000, 7_999_999, 10_000_000, "expiry_outside_tolerance", 7_999_999),
         (1, 0, Decimal("9999999.9"), 10_000_000, None, 9_999_999),
@@ -1807,6 +1812,36 @@ def test_pure_expiry_comparison(host_bound, project_bound, earliest, latest, rea
     )
 
 
+@pytest.mark.parametrize(
+    "host_bound,project_bound,shortening,upper_delta,refusal",
+    [
+        (250_000, 0, 500_001, 0, None),
+        (250_000, 0, 500_002, 0, "expiry_outside_tolerance"),
+        (125_000, 125_000, 500_001, 0, None),
+        (1_000_000, 0, 2_000_000, 0, None),
+        (1_000_000, 0, 2_000_001, 0, "expiry_outside_tolerance"),
+        (1_000_000, 500_000, 2_000_001, 0, "expiry_outside_tolerance"),
+        (250_000, 0, 500_001, 1, "expiry_overrun"),
+    ],
+)
+def test_shared_expiry_comparison_has_one_total_rounding_allowance(
+    host_bound, project_bound, shortening, upper_delta, refusal
+):
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    approved = epoch + timedelta(seconds=30.1)
+    approved_us = 30_100_000
+    compared = compare_grant_expiry(
+        approved,
+        approved_us - shortening,
+        approved_us + upper_delta,
+        epoch,
+        host_clock_bound_us=host_bound,
+        project_clock_bound_us=project_bound,
+    )
+    assert compared.refusal == refusal
+    assert compared.actual_expires_at == approved - timedelta(microseconds=shortening)
+
+
 @pytest.mark.parametrize("after_expiry", [False, True])
 def test_expiry_comparison_requires_still_live_conservative_expiry(after_expiry):
     epoch = datetime(1970, 1, 1, tzinfo=UTC)
@@ -1821,7 +1856,7 @@ def test_expiry_comparison_requires_still_live_conservative_expiry(after_expiry)
     assert result.refusal == "expired_grant"
 
 
-@pytest.mark.parametrize("shortening_us", [2, 3])
+@pytest.mark.parametrize("shortening_us", [2, 3, 4])
 def test_portable_reply_uses_one_lookup_and_conditional_receipt(scenario, shortening_us):
     store, operations, _, host, _ = scenario
     reviewer, approval, _ = request_and_approve(scenario)
@@ -1840,10 +1875,10 @@ def test_portable_reply_uses_one_lookup_and_conditional_receipt(scenario, shorte
     assert receipt.actual_expires_at == intent.expires_at - timedelta(microseconds=shortening_us)
     assert store.record.intent == intent and not host.calls
     result = operations.inspect(authenticated(reviewer), store.key, reply=reply)
-    assert result.effective == (shortening_us == 2)
+    assert result.effective == (shortening_us <= 3)
     assert result.actual_expires_at == receipt.actual_expires_at
-    assert receipt.confirmation == ("confirmed" if shortening_us == 2 else "pending")
-    if shortening_us == 3:
+    assert receipt.confirmation == ("confirmed" if shortening_us <= 3 else "pending")
+    if shortening_us == 4:
         assert receipt.refusal == "expiry_outside_tolerance" and result.requires_withdrawal
         assert store.record.last_acknowledged_version == 0
         assert result.confirmation == "pending"
@@ -1958,7 +1993,7 @@ def test_local_clock_refusals_precede_mutation(scenario, fault, reason):
         binding = replace(
             binding,
             host_clock_bound_us=1,
-            bound_expires_at=binding.intent.expires_at - timedelta(microseconds=2),
+            bound_expires_at=binding.intent.expires_at - timedelta(microseconds=3),
         )
     else:
         binding = replace(binding, bound_expires_at=binding.intent.expires_at.replace(tzinfo=None))

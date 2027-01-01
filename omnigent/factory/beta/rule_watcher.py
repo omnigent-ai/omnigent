@@ -94,6 +94,7 @@ def save_rule(
         rule_target(rule),
         agent_id,
         placement=placement,
+        actor=project.user_id,
         mcp_services=mcp_services,
     )
 
