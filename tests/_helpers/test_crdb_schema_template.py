@@ -19,8 +19,10 @@ def test_start_schema_template_bootstrap_from_env_skips_xdist_workers(
     monkeypatch.setattr(
         template, "start_schema_template_bootstrap", lambda base_uri: started.append(base_uri)
     )
+    monkeypatch.delenv("OMNIGENT_CRDB_SCHEMA_TEMPLATE", raising=False)
     template.start_schema_template_bootstrap_from_env()
     assert started == []
+    assert template.template_bootstrap_is_active()
 
 
 def test_start_schema_template_bootstrap_from_env_starts_on_controller(
@@ -33,8 +35,10 @@ def test_start_schema_template_bootstrap_from_env_starts_on_controller(
     monkeypatch.setattr(
         template, "start_schema_template_bootstrap", lambda base_uri: started.append(base_uri)
     )
+    monkeypatch.delenv("OMNIGENT_CRDB_SCHEMA_TEMPLATE", raising=False)
     template.start_schema_template_bootstrap_from_env()
     assert started == [uri]
+    assert template.template_bootstrap_is_active()
 
 
 def test_split_create_table_unique_indexes_emits_separate_creates() -> None:

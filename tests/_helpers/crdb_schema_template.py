@@ -121,12 +121,8 @@ def _ensure_template_locked(base_uri: str) -> None:
 
 
 def template_bootstrap_is_active() -> bool:
-    """Whether this pytest run started, or must wait for, template bootstrap."""
-    return (
-        _bootstrap_thread is not None
-        or bool(os.environ.get("PYTEST_XDIST_WORKER"))
-        or _template_run_is_ready()
-    )
+    """Whether this pytest run is a CockroachDB run that bootstraps a template."""
+    return os.environ.get("OMNIGENT_CRDB_SCHEMA_TEMPLATE") == "1"
 
 
 def start_schema_template_bootstrap(base_uri: str) -> None:
@@ -249,7 +245,11 @@ def clone_schema_template(base_uri: str, database: str) -> None:
 
 def start_schema_template_bootstrap_from_env() -> None:
     """Start template bootstrap when the process is the pytest controller."""
+    base_uri = os.environ.get("OMNIGENT_TEST_DB_URI", "")
+    if not is_cockroach_test_uri(base_uri):
+        return
+    # Mark the run before workers start so later URI overrides cannot trigger bootstrap.
+    os.environ["OMNIGENT_CRDB_SCHEMA_TEMPLATE"] = "1"
     if os.environ.get("PYTEST_XDIST_WORKER"):
         return
-    base_uri = os.environ.get("OMNIGENT_TEST_DB_URI", "")
     start_schema_template_bootstrap(base_uri)
