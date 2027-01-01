@@ -11540,10 +11540,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # (e.g. a concurrent append() replacing a pending input and appending a reply).
                 max_d1_attempts = 3 if conv_dialect == "cloudflare_d1" else 1
                 source_items_list: list[SqlConversationItem] = []
+                expected_next_pos = (
+                    source.next_position if conv_dialect == "cloudflare_d1" else None
+                )
                 for attempt in range(max_d1_attempts):
-                    initial_next_pos = (
-                        source.next_position if conv_dialect == "cloudflare_d1" else None
-                    )
                     source_items_list = []
                     skipped_pending_positions: list[int] = []
                     after_pos: int | None = None
@@ -11599,16 +11599,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversation.id == source_conversation_id,
                         )
                     )
-                    if current_next_pos == initial_next_pos or not skipped_pending_positions:
+                    if current_next_pos == expected_next_pos or not skipped_pending_positions:
                         break
                     if attempt + 1 >= max_d1_attempts:
                         raise OmnigentError(
                             "Source conversation changed concurrently during fork",
                             code=ErrorCode.CONFLICT,
                         )
-                    source.next_position = (
-                        current_next_pos if current_next_pos is not None else source.next_position
-                    )
+                    if current_next_pos is not None:
+                        expected_next_pos = current_next_pos
                 source_items: Sequence[SqlConversationItem] = source_items_list
             else:
                 items_query = (
