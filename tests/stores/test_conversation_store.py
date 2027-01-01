@@ -15829,10 +15829,11 @@ def test_get_runner_ids_d1_raw_bind_budget(monkeypatch: pytest.MonkeyPatch) -> N
     ):
         backing.execute(
             "CREATE TABLE omnigent_conversation_metadata "
-            "(workspace_id INTEGER, id TEXT, runner_id TEXT, PRIMARY KEY (workspace_id, id))"
+            "(workspace_id INTEGER, id TEXT, runner_id TEXT, runner_last_seen INTEGER, "
+            "PRIMARY KEY (workspace_id, id))"
         )
         backing.executemany(
-            "INSERT INTO omnigent_conversation_metadata VALUES (7, ?, ?)",
+            "INSERT INTO omnigent_conversation_metadata VALUES (7, ?, ?, NULL)",
             [(encoded[cid], runner) for cid, runner in expected.items()],
         )
         router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)

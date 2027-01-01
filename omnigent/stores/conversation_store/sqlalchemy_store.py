@@ -3050,8 +3050,15 @@ class SqlAlchemyConversationStore(ConversationStore):
             for start in range(0, len(query_ids), chunk_size):
                 chunk = query_ids[start : start + chunk_size]
                 with session_maker("select_runner_ids") as session:
+                    # Selecting ``runner_last_seen`` prevents SQLite without ANALYZE from
+                    # preferring covering index ``ix_conversation_metadata_runner_id
+                    # (workspace_id=?)`` over primary-key IN seeks.
                     for row in session.execute(
-                        select(SqlConversationMetadata.id, SqlConversationMetadata.runner_id)
+                        select(
+                            SqlConversationMetadata.id,
+                            SqlConversationMetadata.runner_id,
+                            SqlConversationMetadata.runner_last_seen,
+                        )
                         .with_hint(
                             SqlConversationMetadata,
                             "FORCE INDEX (PRIMARY)",
