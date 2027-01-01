@@ -37,7 +37,7 @@ from omnigent.tools.builtins.session_message import (
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 if TYPE_CHECKING:
-    from omnigent.factory.session_messaging import ForwardingDestination
+    from omnigent.factory.session_messaging import ForwardingDestination, ResolvedForwards
 
 
 def _shared_with_editors(
@@ -414,12 +414,14 @@ def require_orchestration_source(
 
         if source.labels.get(MANAGER_TARGET_LABEL) and not manager_alias:
             raise OmnigentError(
-                "Associated Slack managers must message lead or orchestrator",
+                "Associated connection watchers must message lead or orchestrator",
                 code=ErrorCode.FORBIDDEN,
             )
         # Resolve the manager's live router before checking a stale destination,
         # so a stopped router produces the dedicated, retryable refusal.
-        peer_message_context(request.app.state, source, target_id)
+        peer_message_context(
+            request.app.state, source, target_id, resolved=resolved_forwards(request)
+        )
         target = destination_root()
         if source.id == normalize_uuid(target_id):
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
@@ -432,10 +434,11 @@ def require_orchestration_source(
     return source
 
 
-def orchestration_message(
-    source_id: str, message: object, *, context: str | None = None
-) -> SessionStartupInput:
-    """Build a text-only task with a display label, not proof of message origin."""
+def session_message_text(message: object) -> str:
+    """A session message's text, refused unless it has 1 to the limit's characters.
+
+    Checked before anything reads or rebuilds the message.
+    """
     if (
         not isinstance(message, str)
         or not message.strip()
@@ -445,6 +448,19 @@ def orchestration_message(
             f"Provide a message of 1–{SESSION_MESSAGE_MAX_CHARS} characters",
             code=ErrorCode.INVALID_INPUT,
         )
+    return message
+
+
+def session_message_from(source_id: str, text: str) -> str:
+    """A session message's text as its recipient reads it, after a display label."""
+    return f"[Message from session {source_id}]\n{text}"
+
+
+def orchestration_message(
+    source_id: str, message: object, *, context: str | None = None
+) -> SessionStartupInput:
+    """Build a text-only task with a display label, not proof of message origin."""
+    message = session_message_text(message)
     if context is not None:
         from omnigent.factory.session_messaging import forwarded_message
 
@@ -453,9 +469,7 @@ def orchestration_message(
         type="message",
         data={
             "role": "user",
-            "content": [
-                {"type": "input_text", "text": f"[Message from session {source_id}]\n{message}"}
-            ],
+            "content": [{"type": "input_text", "text": session_message_from(source_id, message)}],
         },
     )
 
@@ -467,8 +481,12 @@ def peer_message_context(
     *,
     input_available: bool = True,
     message: object = None,
+    resolved: "ResolvedForwards | None" = None,
 ) -> "ForwardingDestination | None":
-    """Apply the associated manager's restriction after ordinary source verification."""
+    """Apply the associated manager's restriction after ordinary source verification.
+
+    :param resolved: The request's resolved rule forwards, which its later checks reuse.
+    """
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_context
 
     if source.labels.get(MANAGER_TARGET_LABEL) and (
@@ -484,7 +502,16 @@ def peer_message_context(
         target_id,
         input_available=input_available,
         message=message,
+        resolved=resolved,
     )
+
+
+def resolved_forwards(request: Request) -> "ResolvedForwards":
+    """The rule forwards one request resolved, so its later checks don't resolve them again."""
+    resolved = getattr(request.state, "resolved_forwards", None)
+    if resolved is None:
+        resolved = request.state.resolved_forwards = {}
+    return resolved
 
 
 def resolve_manager_router_alias(
@@ -501,7 +528,10 @@ def resolve_manager_router_alias(
     source = require_orchestration_source(request, user_id, conversations, permissions)
     state = request.app.state
     destination = forwarding_destination(
-        getattr(state, "factory", None), getattr(state, "scheduled_task_store", None), source
+        getattr(state, "factory", None),
+        getattr(state, "scheduled_task_store", None),
+        source,
+        resolved=resolved_forwards(request),
     )
     if destination is None:
         raise OmnigentError(INVALID_SESSION_MESSAGE_TARGET, code=ErrorCode.INVALID_INPUT)
