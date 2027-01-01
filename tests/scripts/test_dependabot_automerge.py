@@ -1784,11 +1784,7 @@ def test_ordinary_pr_readiness_never_loads_dependency_policy_or_reviews(tmp_path
 def test_dependency_readiness_workflow_covers_evidence_and_authorization_events():
     workflow = yaml.safe_load((ROOT / ".github/workflows/merge-ready.yml").read_text())
     events = workflow[True]
-    assert events["pull_request_target"]["types"] == [
-        "labeled",
-        "unlabeled",
-        "ready_for_review",
-    ]
+    assert events["pull_request_target"]["types"] == ["labeled", "unlabeled"]
     subscribed = set(events["workflow_run"]["workflows"])
     policy = json.loads((ROOT / ".github/dependabot-automerge.json").read_text())
     for name in [*policy["workflow_test_jobs"], "security-scan.yml", "maintainer-approval.yml"]:
