@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Collection
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,18 +23,18 @@ from omnigent.factory.beta.connection_rule_reads import batch_session_permission
 from omnigent.factory.beta.connection_rules import RULE_CAP, ConnectionRule, ConnectionRuleStore
 from omnigent.factory.beta.kinds import CONNECTION_RULE_MAX_BYTES, DOC_KINDS
 from omnigent.factory.beta.reply_settings import REPLY_SETTINGS_MAX_BYTES
-from omnigent.factory.beta.slack_manager import _usable_manager_session
+from omnigent.factory.beta.slack_manager import watcher_configuration
 from omnigent.factory.beta.store import (
     BetaRevisionConflictError,
     BetaStoreError,
     SqlAlchemyBetaFactoryStore,
 )
 from omnigent.factory.beta.watcher_health import (
-    STARTUP_LABEL_KEYS,
     WatcherHealth,
+    watcher_session_label_keys,
     watcher_session_usable,
 )
-from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+from omnigent.factory.managed_tasks import WatcherTarget
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_MANAGE,
@@ -47,7 +47,6 @@ from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_wi
 from omnigent.server.scheduled.fire import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     check_continued_session,
-    continued_session_label_keys,
 )
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 from omnigent.stores.host_store import HostStore
@@ -93,7 +92,7 @@ OWNER_KEYS = READER_KEYS | {
     "revision",
     "account_user_id",
 }
-REPAIR = {"state": "needs_repair", "action": None, "reason": None}
+REPAIR = {"state": "needs_repair", "action": "repair_watcher", "reason": None}
 # Each chunk of sessions after the first reads its rows, labels and metadata again.
 LABEL_CHUNK_STATEMENTS = 3
 
@@ -169,7 +168,18 @@ async def rule_server(runtime_init: None, db_uri: str, tmp_path: Path) -> Any:
         factory.close()
 
 
-def _seed(server: Any, provider: str = "jira", *, state: str = "missing") -> ConnectionRule:
+def _watcher(rule: ConnectionRule) -> dict[str, Any]:
+    """*rule*'s canonical watcher, or for a provider this server can't run, a continuation
+    whose header names the rule."""
+    target = WatcherTarget(rule.project_id, rule.id, "connection_rule", rule.provider)
+    built = watcher_configuration(target, {**rule.extra, **asdict(rule)})
+    if built is None:
+        return {"prompt": watcher_prompt(rule), "session_mode": "continue"}
+    # Every test task is already an automation.
+    return {name: value for name, value in built[1].items() if name != "kind"}
+
+
+def _seed(server: Any, provider: str = "github", *, state: str = "missing") -> ConnectionRule:
     """Store a rule and, for live states, a private watcher continuing its own session."""
     app, _, project, tasks, permissions, agent_id = server
     task = _task(tasks, owner=OWNER)
@@ -188,18 +198,15 @@ def _seed(server: Any, provider: str = "jira", *, state: str = "missing") -> Con
             labels={SCHEDULED_TASK_ORIGIN_LABEL_KEY: task.id},
         )
         tasks.update(
-            task.id,
-            prompt=watcher_prompt(rule),
-            agent_id=agent_id,
-            session_mode="continue",
-            session_id=conv.id,
-            state=desired,
+            task.id, **_watcher(rule), agent_id=agent_id, session_id=conv.id, state=desired
         )
+        if state == "edited":
+            tasks.update(task.id, rrule="FREQ=DAILY")
         permissions.grant(OWNER, conv.id, LEVEL_OWNER)
         if state == "shared":
             permissions.grant(VIEWER, conv.id, LEVEL_READ)
     app.state.rule_read_clock.now += 1
-    assert ConnectionRuleStore(app.state.factory.beta).put(rule, expected_revision=None)
+    assert ConnectionRuleStore(app.state.factory.beta).put(rule)
     return rule
 
 
@@ -269,7 +276,9 @@ async def test_each_role_gets_its_exact_view(rule_server: Any, user: str) -> Non
     response = await _get(rule_server, _url(project), user)
     assert response.status_code == 200, response.text
     page = response.json()
-    assert set(page) == {"object", "data", "next_cursor"}
+    assert set(page) == {"object", "data", "next_cursor", "live_providers"}
+    # The web offers new rules only for the providers this server starts.
+    assert page["live_providers"] == ["github"]
     assert page["object"] == "list" and page["next_cursor"] is None
     assert [item["id"] for item in page["data"]] == sorted(rule.id for rule in rules)
     for item in page["data"]:
@@ -337,7 +346,9 @@ async def test_only_the_owner_saves_reply_settings(rule_server: Any, db_uri: str
     # Saving never touches the watcher, and one conflict reads the rule again before a 409.
     assert _snapshot(db_uri)[1] == tasks
     conflict = BetaRevisionConflictError("The connection rule changed; read it again")
-    with patch.object(ConnectionRuleStore, "put", side_effect=conflict) as conflicted:
+    with patch.object(
+        ConnectionRuleStore, "put_reply_settings", side_effect=conflict
+    ) as conflicted:
         assert (await put(off)).status_code == 409
     assert conflicted.call_count == 2
 
@@ -459,17 +470,17 @@ def test_rule_codec_keeps_unknown_keys(connections: Any) -> None:
     }
     rule = replace(_rule(project, _task(tasks), "github", "current"), extra=unknown)
     store = ConnectionRuleStore(beta)
-    assert store.put(rule, expected_revision=None)
+    assert store.put(rule)
     stored = beta.get_doc_after_gate(project, "connection_rule", rule.id).payload
     assert {key: stored[key] for key in unknown} == unknown
     read = store.get(project, rule.id)
     assert read is not None and read == rule and read.extra == unknown
-    # A valid next revision, so only the size limit refuses it.
-    oversized = replace(rule, revision=2, filters={"padding": "x" * CONNECTION_RULE_MAX_BYTES})
+    # A new rule, so only the size limit refuses it.
+    oversized = replace(rule, id=uuid4().hex, filters={"padding": "x" * CONNECTION_RULE_MAX_BYTES})
     with pytest.raises(BetaStoreError, match="at most"):
-        store.put(oversized, expected_revision=1)
+        store.put(oversized)
     with pytest.raises(ValueError, match="unexpected type"):
-        store.put(replace(rule, revision=2, filters=_nested(300)), expected_revision=1)
+        store.put(replace(rule, id=uuid4().hex, filters=_nested(300)))
     assert store.get(project, rule.id) == rule
 
 
@@ -478,7 +489,7 @@ def test_rule_put_drops_a_field_named_extra(connections: Any) -> None:
     rule = _rule(project, _task(tasks), "github", "current")
     unknown = {"future": 1, "extra": "dropped"}
     rule = replace(rule, extra=unknown, account_ref=replace(rule.account_ref, extra=unknown))
-    assert ConnectionRuleStore(beta).put(rule, expected_revision=None)
+    assert ConnectionRuleStore(beta).put(rule)
     stored = beta.get_doc_after_gate(project, "connection_rule", rule.id).payload
     assert stored["future"] == stored["account_ref"]["future"] == 1
     assert "extra" not in stored and "extra" not in stored["account_ref"]
@@ -609,19 +620,32 @@ def test_bounded_session_grants(connections: Any, db_uri: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("state", "expected"),
+    ("provider", "state", "expected"),
     [
-        ("missing", {**REPAIR, "state": "lead_not_started"}),
-        ("deleted", {**REPAIR, "state": "lead_not_started"}),
-        ("shared", REPAIR),
-        ("paused", {"state": "paused", "action": None, "reason": None}),
-        ("usable", {"state": "lead_not_started", "action": "delivery_recovery", "reason": None}),
+        ("github", "missing", {**REPAIR, "state": "lead_not_started"}),
+        ("github", "deleted", {**REPAIR, "state": "lead_not_started"}),
+        ("github", "shared", REPAIR),
+        ("github", "edited", REPAIR),
+        ("github", "paused", {"state": "paused", "action": None, "reason": None}),
+        (
+            "github",
+            "usable",
+            {"state": "lead_not_started", "action": "delivery_recovery", "reason": None},
+        ),
+        (
+            "jira",
+            "usable",
+            {**REPAIR, "action": None, "reason": "This server can't run this Jira watcher."},
+        ),
     ],
 )
-async def test_route_health_states(rule_server: Any, state: str, expected: dict[str, Any]) -> None:
-    """No Lead runs here, so a usable watcher reports Lead recovery rather than healthy."""
+async def test_route_health_states(
+    rule_server: Any, provider: str, state: str, expected: dict[str, Any]
+) -> None:
+    """No Lead runs here, so a usable watcher reports Lead recovery rather than healthy, and
+    one whose provider this server can't run needs Repair."""
     project = rule_server[2]
-    rule = _seed(rule_server, state=state)
+    rule = _seed(rule_server, provider, state=state)
     for user in (OWNER, MANAGER, VIEWER):
         for url in (_url(project), _url(project, rule)):
             response = await _get(rule_server, url, user)
@@ -684,7 +708,7 @@ async def test_sql_store_statement_budget(rule_server: Any, db_uri: str, user: s
             assert shared["health"]["state"] == "needs_repair"
     assert batch_session_permissions(rule_server[4])
     # Past 18 and 36 sessions the label read takes another chunk (the 500-key IN limit).
-    label_keys = (*continued_session_label_keys(), MANAGER_TARGET_LABEL, *STARTUP_LABEL_KEYS)
+    label_keys = watcher_session_label_keys()
     assert 500 // len(label_keys) == 18
     assert counts["list", 50] == counts["list", 1] + 2 * LABEL_CHUNK_STATEMENTS
     assert counts["item", 1] == counts["item", 50]
@@ -805,7 +829,14 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
             hosts_by_id=host_store.get_hosts({conv.host_id}) if host_store else {},
         )
     )
-    expected = _usable_manager_session(factory, task, source=source)
+    # Slack's inputs: per-session reads through the factory's own store and check.
+    expected = source is not None and watcher_session_usable(
+        task,
+        source,
+        target="",
+        grants=lambda: store.list_direct_for_session(conv.id, limit=2) if store else None,
+        problem=lambda: factory.slack_manager_session_problem(task, source),
+    )
     actual = watcher_session_usable(
         task, source, target="", grants=lambda: grants, problem=lambda: problem
     )
@@ -819,7 +850,9 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
 def test_source_labels_omit_account_data(label: str) -> None:
     rule = replace(_rule(uuid4().hex, None, "jira", "missing"), source_scope={}, scope_key=label)
     factory: Any = SimpleNamespace(slack_reply_instructions=None)
-    view = rule_view(rule, WatcherHealth("needs_repair"), can_manage=False, factory=factory)
+    view = rule_view(
+        rule, WatcherHealth("needs_repair"), can_manage=False, factory=factory, team=None
+    )
     assert view["source_label"] == "Jira"
     assert "account_ref" not in view and "account_user_id" not in view
 
@@ -828,5 +861,7 @@ def test_a_wired_bot_hook_never_offers_rules_post_as_bot() -> None:
     # No rule provider has a bot sender, so the deployment's hook alone doesn't offer it.
     factory: Any = SimpleNamespace(slack_reply_instructions=lambda *_: "Reply as the bot.")
     rule = _rule(uuid4().hex, None, "jira", "missing")
-    view = rule_view(rule, WatcherHealth("needs_repair"), can_manage=True, factory=factory)
+    view = rule_view(
+        rule, WatcherHealth("needs_repair"), can_manage=True, factory=factory, team=None
+    )
     assert view["post_as_bot"] is view["post_as_bot_available"] is False

@@ -62,6 +62,8 @@ import omnigent._platform as omni_platform
 if os.environ.get("SIMULATE_WINDOWS") == "1":
     omni_platform.IS_WINDOWS = True
     platform_mod.system = lambda: "Windows"
+# The host has loaded this before it probes; first loads in two probe threads can deadlock.
+import omnigent.spec
 import omnigent.onboarding.harness_readiness as readiness
 if os.environ.get("SIMULATE_WINDOWS") == "1" and hasattr(readiness, "IS_WINDOWS"):
     readiness.IS_WINDOWS = True

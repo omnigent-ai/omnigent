@@ -111,6 +111,7 @@ describe("New space", () => {
     expect(createSpace).toHaveBeenCalledWith(
       "An incident tracker for my team",
       "An incident tracker for my team",
+      { source: "new_dialog_custom" },
     );
     // The session starts with the build instructions as its first message, sent as it opens.
     const [request] = sessionStart.create.mock.calls[0] as [
@@ -498,7 +499,10 @@ describe("New space", () => {
       "data-state",
       JSON.stringify({ inApp: true }),
     );
-    expect(createSpace).toHaveBeenCalledWith("Where was I?");
+    expect(createSpace).toHaveBeenCalledWith("Where was I?", undefined, {
+      source: "new_dialog_builtin_template",
+      builtinTemplate: "where-was-i",
+    });
     expect(createSpaceRevision).toHaveBeenCalledWith(
       "where-1",
       expect.objectContaining({ html: expect.any(String) }),
@@ -564,7 +568,10 @@ describe("New space", () => {
 
     await waitFor(() => expect(location().searchParams.get(SPACE_START_PARAM)).toBe("new-1"));
     expect(createSpace).toHaveBeenCalledTimes(1);
-    expect(createSpace).toHaveBeenCalledWith("Untitled space");
+    expect(createSpace).toHaveBeenCalledWith("Untitled space", undefined, {
+      source: "new_dialog_builtin_template",
+      builtinTemplate: "blank",
+    });
     expect(createSpaceRevision).not.toHaveBeenCalled();
     // The build asks the session to name it.
     expect(location().searchParams.get("prompt")).toMatch(/give it a short name/);

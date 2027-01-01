@@ -1130,6 +1130,33 @@ describe("Factory during project creation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Select test folder" }));
   }
 
+  // jsdom has no layout, so this checks the limits that keep Create on screen.
+  it("keeps Create reachable above the Android navigation bar", () => {
+    (window as unknown as Record<string, unknown>).omnigentNative = { kind: "android" };
+    try {
+      offerFactory();
+      const dialog = screen.getByRole("dialog", { name: "New project" });
+      const create = screen.getByTestId("new-project-confirm");
+      // The panel's height cap leaves out the navigation bar's inset.
+      expect
+        .soft(`${dialog.style.maxHeight} ${dialog.className}`)
+        .toContain("--omnigent-safe-bottom");
+      // Create sits inside something that scrolls when the form is taller than that cap.
+      const scrollers: string[] = [];
+      for (let node = create.parentElement; node; node = node.parentElement) {
+        if (
+          /\boverflow-(y-)?(auto|scroll)\b/.test(node.className) ||
+          /auto|scroll/.test(node.style.overflowY)
+        )
+          scrollers.push(node.getAttribute("data-slot") ?? node.tagName);
+        if (node === dialog) break;
+      }
+      expect.soft(scrollers).not.toEqual([]);
+    } finally {
+      delete (window as unknown as Record<string, unknown>).omnigentNative;
+    }
+  });
+
   it("offers the settings toggle and copy, defaulting to on while the flag is enabled", () => {
     offerFactory();
     expect(screen.getByRole("switch", { name: "Factory" })).toBeChecked();

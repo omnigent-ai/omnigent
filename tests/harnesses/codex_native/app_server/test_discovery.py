@@ -213,6 +213,7 @@ async def test_probe_codex_model_options_uses_launch_config_and_marks_default(
     """
     from omnigent.harnesses.codex_native import app_server as codex_native_app_server
 
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
     monkeypatch.setattr(
         codex_native_app_server,
@@ -322,8 +323,47 @@ async def test_probe_codex_model_options_uses_launch_config_and_marks_default(
     env = captured["env"]
     assert isinstance(env, dict)
     assert env["DATABRICKS_HOST"] == "https://ws.example"
-    assert str(tmp_path / ".omnigent" / "cache" / "codex-model-probe") in env["CODEX_HOME"]
+    assert Path(env["CODEX_HOME"]).parent == tmp_path / "data" / "cache" / "codex-model-probe"
     assert Path(env["CODEX_HOME"]).is_dir()
+
+
+@pytest.mark.asyncio
+async def test_probe_codex_model_options_starts_through_the_app_server_wrapper(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """``model/list`` may call the provider, so the probe runs the configured wrapper."""
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+
+    class _Started(Exception):
+        pass
+
+    started: list[tuple[str, list[str]]] = []
+
+    async def _fake_start(
+        *, codex_path: str, launch_args: tuple[str, ...] = (), **_: object
+    ) -> object:
+        started.append((codex_path, list(launch_args)))
+        raise _Started
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    monkeypatch.setattr(
+        codex_native_app_server,
+        "resolve_native_codex_launch",
+        lambda *, model: NativeCodexLaunch(config_overrides=[], model="gpt-5.4", profile=None),
+    )
+    monkeypatch.setattr(codex_native_app_server, "_clean_codex_env", lambda: {"PATH": "/bin"})
+    monkeypatch.setattr(
+        codex_native_app_server, "_configured_app_server_command", lambda: ("wrap", "--")
+    )
+    monkeypatch.setattr(
+        codex_native_app_server, "_start_codex_model_discovery_process", _fake_start
+    )
+
+    with pytest.raises(_Started):
+        await codex_native_app_server.probe_codex_model_options(codex_path="/test/codex")
+
+    assert started == [("wrap", ["--"])]
 
 
 @pytest.mark.parametrize("reader", ["probe", "catalog", "reprobe"])
@@ -737,7 +777,17 @@ def test_codex_probe_home_is_keyed_by_the_source_home(
 
 @pytest.mark.parametrize(
     "change",
-    ["catalog-content", "catalog-path", "default-model", "profile", "auth", "source-home"],
+    [
+        "catalog-content",
+        "catalog-path",
+        "default-model",
+        "profile",
+        "auth",
+        "wrapper",
+        "wrapper-args",
+        "no-wrapper",
+        "source-home",
+    ],
 )
 def test_codex_catalog_fingerprint_tracks_configured_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
@@ -749,6 +799,7 @@ def test_codex_catalog_fingerprint_tracks_configured_catalog(
     config = tmp_path / "config.toml"
     config.write_text('model = "first"\nmodel_catalog_json = "models.json"\n')
     monkeypatch.setattr(app_server, "_codex_home_config_source_from_env", lambda: tmp_path)
+    monkeypatch.setattr(app_server, "_configured_app_server_command", lambda: ("wrap-a", "--"))
     launch = NativeCodexLaunch([], None, None)
     before = app_server.codex_catalog_fingerprint(launch, codex_path=sys.executable)
 
@@ -764,6 +815,14 @@ def test_codex_catalog_fingerprint_tracks_configured_catalog(
         )
     elif change == "auth":
         (tmp_path / "auth.json").write_text("{}")
+    elif change == "wrapper":
+        monkeypatch.setattr(app_server, "_configured_app_server_command", lambda: ("wrap-b", "--"))
+    elif change == "wrapper-args":
+        monkeypatch.setattr(
+            app_server, "_configured_app_server_command", lambda: ("wrap-a", "--profile", "other")
+        )
+    elif change == "no-wrapper":
+        monkeypatch.setattr(app_server, "_configured_app_server_command", lambda: ())
     else:
         monkeypatch.setattr(
             app_server, "_codex_home_config_source_from_env", lambda: tmp_path / "other"
