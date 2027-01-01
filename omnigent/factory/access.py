@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 from fastapi import Request
 from sqlalchemy.orm import Session
@@ -16,7 +17,7 @@ from sqlalchemy.orm import Session
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.team import FactoryTeam
+from omnigent.factory.team import FactoryTeam, require_factory_team
 from omnigent.factory.ticket_store import EventActor
 from omnigent.planes.roles import is_lead_identity
 from omnigent.server.auth import (
@@ -59,6 +60,40 @@ class FactoryAuthority:
 def has_creator_controls(is_owner: bool, level: int, team: FactoryTeam | None) -> bool:
     """Owner on any project, or Manager and above on a verified team's project."""
     return is_owner or (team is not None and level >= LEVEL_MANAGE)
+
+
+def manager_in_person(caller: FactoryCaller) -> bool:
+    """Whether *caller* is a person, not an agent or a capped session, with Manager access,
+    which the owner holds too."""
+    return (
+        caller.source_session_id is None
+        and caller.level_cap is None
+        and caller.level >= LEVEL_MANAGE
+    )
+
+
+#: A team a request hasn't read, unlike None, a personal project's.
+TEAM_UNREAD: Any = object()
+
+
+def creator_controls(runtime: FactoryRuntime, caller: FactoryCaller, *, needed: bool) -> bool:
+    """Whether *caller* has the creator's controls in person: never an agent or a capped
+    session; the owner, or a Manager on a verified team's project. Only that Manager reads the
+    team, and only when the request *needed* the answer. Call it before any transaction or
+    lock: an unreadable team is a 503, never a no."""
+    return creator_controls_and_team(runtime, caller, needed=needed)[0]
+
+
+def creator_controls_and_team(
+    runtime: FactoryRuntime, caller: FactoryCaller, *, needed: bool
+) -> tuple[bool, FactoryTeam | None]:
+    """:func:`creator_controls`, with the team it read for reuse, or :data:`TEAM_UNREAD`."""
+    if not manager_in_person(caller):
+        return False, TEAM_UNREAD
+    if caller.is_owner or not needed:
+        return caller.is_owner, TEAM_UNREAD
+    team = require_factory_team(runtime, caller.project)
+    return caller.has_creator_controls(team), team
 
 
 @dataclass(frozen=True)

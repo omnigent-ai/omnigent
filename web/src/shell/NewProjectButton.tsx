@@ -1160,7 +1160,7 @@ export const NewProjectButton = memo(function NewProjectButton({
           )}
           {factoryAvailable && (
             <FactoryOptInControl
-              owner
+              creatorControls
               checked={factoryEnabled}
               disabled={isPending || configurationDisabled}
               onCheckedChange={(enabled) => {

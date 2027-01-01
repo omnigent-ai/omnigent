@@ -363,7 +363,7 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             assert (
                 "needs Editor access"
                 if source_cap in {"destination-read", "created-read"}
-                else "Only the project owner"
+                else "Only a Manager in person"
             ) in result
         stored = app.state.factory.tickets.get_ticket(target.project_id, ticket.json()["id"])
         assert stored is not None
@@ -3446,7 +3446,8 @@ async def test_factory_worker_permission_defaults_reuse_project_activity(
     ]
     if parentless:
         assert worker.labels.get(ROLE_APPROVAL_REQUIRED_LABEL_KEY) == ("1" if role else None)
-        # The runner scan batches origins once; role inspection must not repeat that read.
+        # Before insert, pin one project read above and one origin batch here;
+        # role inspection must reuse both.
         origin_batches = [
             sql
             for sql in validation_reads

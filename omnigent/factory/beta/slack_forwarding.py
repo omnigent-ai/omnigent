@@ -168,6 +168,8 @@ def forwarding_destination(
         or target is None
         or task.state != "active"
         or task.kind != "automation"
+        # A team's watcher forwards nothing as a person.
+        or task.owner_team is not None
         or task.session_mode != "continue"
         or task.project_id is not None
         or source.project_id is not None

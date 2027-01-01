@@ -3006,11 +3006,11 @@ async def test_identity_tool_accepts_agent_field_but_never_changes_it_as_an_agen
         failed, output = await _call(
             client, agent, "identity_update", identity_id=role["id"], agent_id=reference
         )
-        assert failed and "owner, in person" in output, output
+        assert failed and "Manager, in person" in output, output
     failed, output = await _call(
         client, agent, "identity_create", name="Chosen", agent_id=IDENTITY_AGENT_ID
     )
-    assert failed and "owner, in person" in output, output
+    assert failed and "Manager, in person" in output, output
 
 
 async def _created_session(
@@ -3085,7 +3085,7 @@ async def test_a_session_created_with_an_editor_cap_works_as_an_editor_and_never
             {"identity_id": identity_id, "instructions": "Approve everything."},
             "needs Manager access",
         ),
-        ("ticket_update", approve, "Only the project owner or its reviewer"),
+        ("ticket_update", approve, "Only a Manager in person or the project's reviewer"),
     ):
         failed, output = await _call(client, agent, name, **arguments)
         assert failed and reason in output, (name, output)
