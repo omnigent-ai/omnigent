@@ -9,11 +9,13 @@ from typing import Any, Literal
 from fastapi import (
     APIRouter,
     HTTPException,
+    Query,
     Request,
 )
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 
+from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import (
@@ -32,6 +34,7 @@ from omnigent.server.auth import (
     LEVEL_EDIT,
     AuthProvider,
 )
+from omnigent.server.feature_flags import Feature
 from omnigent.server.preference_requests import read_preference_payload
 from omnigent.server.routes._auth_helpers import (
     attribution_user as _attribution_user,
@@ -50,7 +53,7 @@ from omnigent.server.routes._sessions.common import (
 )
 from omnigent.server.routes._sessions.helpers import (
     _apply_pending_policy_ask_writes,
-    _pending_elicitation_snapshot_for_session,
+    _pending_descendant_session_ids,
 )
 from omnigent.server.routes._sessions.orchestration import (
     _resolve_elicitation,
@@ -75,8 +78,15 @@ CHILD_QUESTION_ANSWER_MAX_BYTES = 32 * 1024
 # Upper bound on one bulk answer, so a single request cannot hold a worker
 # for an unbounded number of sequential verdict deliveries.
 BULK_ANSWER_MAX_ITEMS = 100
+# Default and largest page of the pending-prompt feed.
+PENDING_FEED_DEFAULT_LIMIT = 100
+PENDING_FEED_MAX_LIMIT = 500
+# Most other pending sessions one feed request tests for descent, so the
+# ancestry reads stay bounded (and each batch's key list within 500) however
+# many sessions on the replica have prompts.
+PENDING_FEED_MAX_CANDIDATES = 500
 
-AnswerOutcome = Literal["answered", "already_answered", "resolved"]
+AnswerOutcome = Literal["answered", "already_answered", "resolved", "not_pending"]
 
 
 async def answer_pending_elicitation(
@@ -103,13 +113,17 @@ async def answer_pending_elicitation(
     :param answer: The MCP-shaped verdict.
     :param user_id: The answering user, checked for
         :data:`ELICITATION_RESOLVE_LEVEL` on *session_id*.
-    :param require_pending: Deliver only when this server's pending index still
-        holds the prompt for *session_id*, so the outcome is known. The
-        single-answer route leaves it off to keep forwarding verdicts for
-        prompts parked elsewhere.
-    :returns: ``"answered"`` when the verdict was delivered,
-        ``"already_answered"`` when another answer is in flight, and
-        ``"resolved"`` when the prompt is no longer pending.
+    :param require_pending: Only answer when this server's pending index holds
+        the prompt for *session_id*; otherwise return ``"not_pending"`` without
+        attempting delivery. The single-answer route leaves it off to keep
+        forwarding verdicts for prompts parked elsewhere.
+    :returns: ``"answered"`` when the verdict was accepted and handed to the
+        session's delivery path, the same acknowledgement the single-answer
+        route gives (it does not confirm that the runner applied it);
+        ``"already_answered"`` when another answer is in flight;
+        ``"resolved"`` when the resolver found the prompt already settled; and
+        ``"not_pending"`` when *require_pending* is set and this server holds
+        no such pending prompt.
     :raises OmnigentError: When the caller lacks access or the session is missing.
     """
     access = await _require_access_and_level(
@@ -120,11 +134,12 @@ async def answer_pending_elicitation(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
-    if (
-        require_pending
-        and pending_elicitations.lookup(elicitation_id, conversation_id=session_id) is None
+    # identity_for copies nothing, and the index lock is taken off the event loop.
+    if require_pending and (
+        await asyncio.to_thread(pending_elicitations.identity_for, session_id, elicitation_id)
+        is None
     ):
-        return "resolved"
+        return "not_pending"
     data = {"elicitation_id": elicitation_id, **answer.model_dump(exclude_none=True)}
     resolution = await _resolve_elicitation(
         session_id,
@@ -156,6 +171,66 @@ class PendingElicitationList(BaseModel):
     """Pending prompts for a session and, optionally, its sub-agent descendants."""
 
     data: list[PendingElicitationItem]
+    has_more: bool = False
+
+
+def _owned_prompt_items(session_id: str) -> list[PendingElicitationItem]:
+    """Return *session_id*'s own pending prompts, skipping copies mirrored from descendants."""
+    items = []
+    for event in pending_elicitations.snapshot_for(session_id):
+        elicitation_id = event.get("elicitation_id")
+        params = event.get("params")
+        target = params.get("target_session_id") if isinstance(params, dict) else None
+        if not isinstance(elicitation_id, str) or (target and target != session_id):
+            continue
+        items.append(
+            PendingElicitationItem(
+                session_id=session_id, elicitation_id=elicitation_id, payload=event
+            )
+        )
+    return items
+
+
+def _collect_pending_prompts(
+    conversation_store: ConversationStore,
+    conv: Conversation,
+    *,
+    descendants: bool,
+    limit: int,
+) -> tuple[list[PendingElicitationItem], bool]:
+    """
+    Collect one page of pending prompts; blocking, so run it in a worker thread.
+
+    Descent is tested for at most :data:`PENDING_FEED_MAX_CANDIDATES` other
+    pending sessions, and collection stops once the page is full, so neither
+    the ancestry reads nor the payload copies grow with the replica's load.
+
+    :returns: Up to *limit* items, and whether more were left out.
+    """
+    items = _owned_prompt_items(conv.id)
+    has_more = False
+    if descendants and len(items) <= limit:
+        others = [
+            session_id
+            for session_id in pending_elicitations.pending_session_ids()
+            if session_id != conv.id
+        ]
+        roots = pending_elicitations.roots_for(others)
+        others = sorted(
+            session_id
+            for session_id in others
+            if roots.get(session_id, conv.root_conversation_id) == conv.root_conversation_id
+        )
+        if len(others) > PENDING_FEED_MAX_CANDIDATES:
+            others = others[:PENDING_FEED_MAX_CANDIDATES]
+            has_more = True
+        for child_id in _pending_descendant_session_ids(conversation_store, conv, others):
+            items.extend(_owned_prompt_items(child_id))
+            if len(items) > limit:
+                break
+    if len(items) > limit:
+        return items[:limit], True
+    return items, has_more
 
 
 class BulkAnswerItem(ElicitationResult):
@@ -176,7 +251,7 @@ class BulkAnswerResult(BaseModel):
 
     session_id: str
     elicitation_id: str
-    status: Literal["answered", "already_answered", "resolved", "error"]
+    status: Literal["answered", "already_answered", "resolved", "not_pending", "error"]
     error_code: str | None = None
     message: str | None = None
 
@@ -407,27 +482,10 @@ def register_elicitations_routes(
             },
         }
 
-    @router.get(
-        "/sessions/{session_id}/pending-elicitations",
-        include_in_schema=False,
-        response_model=PendingElicitationList,
-    )
-    async def list_pending_elicitations(
-        request: Request,
-        session_id: str,
-        descendants: bool = False,
-    ) -> PendingElicitationList:
-        """
-        List a session's pending prompts without reading the whole session.
+    def _tree_feed_enabled(request: Request) -> bool:
+        return request.app.state.feature_flags.enabled(Feature.PENDING_PROMPT_TREE_FEED)
 
-        :param session_id: Session to list, e.g. ``"conv_abc123"``.
-        :param descendants: Also include prompts parked in the session's
-            sub-agent descendants, as the session snapshot's
-            ``pending_elicitations`` does.
-        :returns: One item per prompt, with ``session_id`` naming the session
-            that owns it (the one to answer it on).
-        :raises OmnigentError: 404 if the session does not exist.
-        """
+    async def _answerable_session(request: Request, session_id: str) -> Conversation:
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
@@ -437,50 +495,95 @@ def register_elicitations_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             if conv is None:
                 raise _session_not_found()
-        if descendants:
-            events = await asyncio.to_thread(
-                _pending_elicitation_snapshot_for_session, conversation_store, conv
+        return conv
+
+    @router.get(
+        "/sessions/{session_id}/pending-elicitations",
+        include_in_schema=False,
+        response_model=PendingElicitationList,
+    )
+    async def list_pending_elicitations(
+        request: Request,
+        session_id: str,
+        descendants: bool = False,
+        limit: int = Query(PENDING_FEED_DEFAULT_LIMIT, ge=1, le=PENDING_FEED_MAX_LIMIT),
+    ) -> PendingElicitationList:
+        """
+        List a session's pending prompts without reading the whole session.
+
+        :param session_id: Session to list, e.g. ``"conv_abc123"``.
+        :param descendants: Also include prompts parked in the session's
+            sub-agent descendants. Needs the ``pending_prompt_tree_feed``
+            feature.
+        :param limit: Most prompts to return; ``has_more`` says whether any
+            were left out.
+        :returns: One item per prompt, with ``session_id`` naming the session
+            that owns it (the one to answer it on).
+        :raises OmnigentError: 404 if the session does not exist or
+            *descendants* is asked for while the feature is off.
+        """
+        if descendants and not _tree_feed_enabled(request):
+            raise OmnigentError(
+                "The descendant prompt feed isn't enabled", code=ErrorCode.NOT_FOUND
             )
-        else:
-            events = pending_elicitations.snapshot_for(session_id)
-        items = []
-        for event in events:
-            elicitation_id = event.get("elicitation_id")
-            params = event.get("params")
-            target = params.get("target_session_id") if isinstance(params, dict) else None
-            owner = target if isinstance(target, str) and target else session_id
-            if not isinstance(elicitation_id, str) or (not descendants and owner != session_id):
-                continue
-            items.append(
-                PendingElicitationItem(
-                    session_id=owner, elicitation_id=elicitation_id, payload=event
-                )
-            )
-        return PendingElicitationList(data=items)
+        conv = await _answerable_session(request, session_id)
+        items, has_more = await asyncio.to_thread(
+            _collect_pending_prompts,
+            conversation_store,
+            conv,
+            descendants=descendants,
+            limit=limit,
+        )
+        return PendingElicitationList(data=items, has_more=has_more)
 
     @router.post(
-        "/elicitations/answers",
+        "/sessions/{session_id}/pending-elicitations/answers",
         include_in_schema=False,
         response_model=BulkAnswerResponse,
     )
     async def answer_pending_elicitations(
-        request: Request, body: BulkAnswerRequest
+        request: Request, session_id: str, body: BulkAnswerRequest
     ) -> BulkAnswerResponse:
         """
-        Answer several pending prompts, each as if answered on its own.
+        Answer several of a session tree's pending prompts, each as if answered on its own.
 
-        Every verdict is authorized on the session that owns its prompt at
+        The request is addressed to one session, so it reaches the server that
+        holds that session's prompts, the same one its feed is read from. Each
+        verdict must name that session or, with the ``pending_prompt_tree_feed``
+        feature, one of its sub-agent descendants. Every verdict is also
+        authorized on the session that owns its prompt at
         :data:`ELICITATION_RESOLVE_LEVEL`, so a bulk answer can never reach a
-        prompt the caller could not answer one at a time. Only prompts still in
-        the pending feed are answered; others report ``"resolved"``. A refused
-        or failed verdict is reported in its result and does not stop the others.
+        prompt the caller could not answer one at a time. A prompt this server
+        doesn't hold reports ``"not_pending"`` without delivery. A refused or
+        failed verdict is reported in its result and does not stop the others.
 
+        :param session_id: Session whose tree the prompts belong to.
         :param body: The verdicts, at most :data:`BULK_ANSWER_MAX_ITEMS`.
         :returns: One result per verdict, in request order.
         """
         user_id = _get_user_id(request, auth_provider)
+        conv = await _answerable_session(request, session_id)
+        others = sorted({item.session_id for item in body.answers} - {session_id, conv.id})
+        in_tree: set[str] = set()
+        if others and _tree_feed_enabled(request):
+            in_tree = set(
+                await asyncio.to_thread(
+                    _pending_descendant_session_ids, conversation_store, conv, others
+                )
+            )
         results = []
         for item in body.answers:
+            if item.session_id not in (session_id, conv.id) and item.session_id not in in_tree:
+                results.append(
+                    BulkAnswerResult(
+                        session_id=item.session_id,
+                        elicitation_id=item.elicitation_id,
+                        status="error",
+                        error_code=ErrorCode.NOT_FOUND,
+                        message="That prompt's session isn't in this session's tree",
+                    )
+                )
+                continue
             answer = ElicitationResult.model_validate(
                 item.model_dump(include={"action", "content", "meta"}, by_alias=True)
             )

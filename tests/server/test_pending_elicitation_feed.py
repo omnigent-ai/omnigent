@@ -7,10 +7,12 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
 from omnigent.runtime import pending_elicitations
 from omnigent.server import session_live_state
 from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes.sessions import routes_elicitations
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -45,9 +47,17 @@ def _clean_index() -> Iterator[None]:
     pending_elicitations.reset_for_tests()
 
 
+def _set_tree_feed(app: FastAPI, on: bool) -> None:
+    enabled = app.state.feature_flags.enabled_features - {Feature.PENDING_PROMPT_TREE_FEED}
+    if on:
+        enabled |= {Feature.PENDING_PROMPT_TREE_FEED}
+    app.state.feature_flags = FeatureFlags(enabled_features=enabled)
+
+
 @pytest.fixture()
-def tree() -> tuple[str, str, str]:
-    """A root session with a sub-agent child and grandchild."""
+def tree(app: FastAPI) -> tuple[str, str, str]:
+    """A root session with a sub-agent child and grandchild, with the tree feed on."""
+    _set_tree_feed(app, on=True)
     store = session_live_state.conversation_store()
     assert store is not None, "the app fixture configures the live-state store"
     root = store.create_conversation().id
@@ -88,7 +98,7 @@ async def test_a_bulk_answer_answers_each_prompt_and_reports_each_result(
     _park(grandchild, "elicit_grandchild", child, root)
 
     response = await client.post(
-        "/v1/elicitations/answers",
+        f"/v1/sessions/{root}/pending-elicitations/answers",
         json={
             "answers": [
                 {"session_id": child, "elicitation_id": "elicit_child", "action": "accept"},
@@ -106,7 +116,7 @@ async def test_a_bulk_answer_answers_each_prompt_and_reports_each_result(
     assert [result["status"] for result in response.json()["results"]] == [
         "answered",
         "answered",
-        "resolved",
+        "not_pending",
     ]
     session_live_state.submit("test barrier", lambda: None).result(timeout=10)
     left = await client.get(f"/v1/sessions/{root}/pending-elicitations?descendants=true")
@@ -132,7 +142,7 @@ async def test_an_unexpected_failure_is_reported_on_its_own_verdict(
 
     monkeypatch.setattr(routes_elicitations, "_resolve_elicitation", resolve)
     response = await client.post(
-        "/v1/elicitations/answers",
+        f"/v1/sessions/{root}/pending-elicitations/answers",
         json={
             "answers": [
                 {"session_id": child, "elicitation_id": "elicit_child", "action": "accept"},
@@ -170,8 +180,17 @@ async def test_a_bulk_answer_never_reaches_a_prompt_the_caller_could_not_answer(
     as_bob = {"X-Forwarded-Email": BOB}
 
     listed = await auth_client.get(f"/v1/sessions/{alices}/pending-elicitations", headers=as_bob)
+    addressed_to_alice = await auth_client.post(
+        f"/v1/sessions/{alices}/pending-elicitations/answers",
+        json={
+            "answers": [
+                {"session_id": alices, "elicitation_id": "elicit_alice", "action": "accept"}
+            ]
+        },
+        headers=as_bob,
+    )
     response = await auth_client.post(
-        "/v1/elicitations/answers",
+        f"/v1/sessions/{bobs}/pending-elicitations/answers",
         json={
             "answers": [
                 {"session_id": alices, "elicitation_id": "elicit_alice", "action": "accept"},
@@ -182,10 +201,10 @@ async def test_a_bulk_answer_never_reaches_a_prompt_the_caller_could_not_answer(
     )
 
     assert listed.status_code in (403, 404)
+    assert addressed_to_alice.status_code in (403, 404)
     assert response.status_code == 200, response.text
     results = response.json()["results"]
-    assert results[0]["status"] == "error"
-    assert results[0]["error_code"]
+    assert (results[0]["status"], results[0]["error_code"]) == ("error", "not_found")
     assert results[1]["status"] == "answered"
     assert pending_elicitations.lookup("elicit_alice", conversation_id=alices) is not None
     assert pending_elicitations.lookup("elicit_bob", conversation_id=bobs) is None
@@ -204,7 +223,7 @@ async def test_the_change_hook_reports_each_prompt_once_on_its_owner(
     _park(child, "elicit_child", root)
 
     response = await client.post(
-        "/v1/elicitations/answers",
+        f"/v1/sessions/{root}/pending-elicitations/answers",
         json={
             "answers": [
                 {"session_id": child, "elicitation_id": "elicit_child", "action": "accept"}
@@ -222,18 +241,79 @@ async def test_the_change_hook_reports_each_prompt_once_on_its_owner(
     assert resolved is None
 
 
-async def test_a_failing_change_hook_never_breaks_publication(
+async def test_the_feed_pages_and_says_when_prompts_were_left_out(
     client: httpx.AsyncClient, tree: tuple[str, str, str]
 ) -> None:
-    root, _child, _grandchild = tree
+    root, child, grandchild = tree
+    _park(root, "elicit_root")
+    _park(child, "elicit_child", root)
+    _park(grandchild, "elicit_grandchild", child, root)
 
-    def broken(*_args: object) -> None:
-        raise RuntimeError("consumer bug")
+    page = await client.get(f"/v1/sessions/{root}/pending-elicitations?descendants=true&limit=2")
+    whole = await client.get(f"/v1/sessions/{root}/pending-elicitations?descendants=true")
+    too_big = await client.get(f"/v1/sessions/{root}/pending-elicitations?limit=501")
 
-    pending_elicitations.set_prompt_change_hook(broken)
+    assert len(_items(page)) == 2
+    assert page.json()["has_more"] is True
+    assert len(_items(whole)) == 3
+    assert whole.json()["has_more"] is False
+    assert too_big.status_code == 422
 
-    _park(root, "elicit_solo")
-    assert pending_elicitations.count_for(root) == 1
-    pending_elicitations.resolve(root, "elicit_solo")
 
-    assert pending_elicitations.count_for(root) == 0
+async def test_descendant_prompts_stay_out_of_reach_while_the_tree_feed_is_off(
+    app: FastAPI, client: httpx.AsyncClient, tree: tuple[str, str, str]
+) -> None:
+    root, child, _grandchild = tree
+    _park(root, "elicit_root")
+    _park(child, "elicit_child", root)
+    _set_tree_feed(app, on=False)
+
+    descendants = await client.get(f"/v1/sessions/{root}/pending-elicitations?descendants=true")
+    own = await client.get(f"/v1/sessions/{root}/pending-elicitations")
+    response = await client.post(
+        f"/v1/sessions/{root}/pending-elicitations/answers",
+        json={
+            "answers": [
+                {"session_id": child, "elicitation_id": "elicit_child", "action": "accept"},
+                {"session_id": root, "elicitation_id": "elicit_root", "action": "accept"},
+            ]
+        },
+    )
+
+    assert descendants.status_code == 404
+    assert _items(own) == [(root, "elicit_root")]
+    assert [(r["status"], r["error_code"]) for r in response.json()["results"]] == [
+        ("error", "not_found"),
+        ("answered", None),
+    ]
+    assert pending_elicitations.identity_for(child, "elicit_child") is not None
+
+
+async def test_a_bulk_answer_only_reaches_prompts_in_the_addressed_tree(
+    client: httpx.AsyncClient, tree: tuple[str, str, str]
+) -> None:
+    root, child, _grandchild = tree
+    store = session_live_state.conversation_store()
+    assert store is not None
+    elsewhere = store.create_conversation().id
+    _park(elsewhere, "elicit_elsewhere")
+
+    response = await client.post(
+        f"/v1/sessions/{child}/pending-elicitations/answers",
+        json={
+            "answers": [
+                {
+                    "session_id": elsewhere,
+                    "elicitation_id": "elicit_elsewhere",
+                    "action": "accept",
+                },
+                {"session_id": root, "elicitation_id": "elicit_root", "action": "accept"},
+            ]
+        },
+    )
+
+    assert [(r["status"], r["error_code"]) for r in response.json()["results"]] == [
+        ("error", "not_found"),
+        ("error", "not_found"),
+    ]
+    assert pending_elicitations.identity_for(elsewhere, "elicit_elsewhere") is not None

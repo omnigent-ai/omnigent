@@ -1041,3 +1041,17 @@ def test_republication_preserves_only_the_same_bounded_opening(changed) -> None:
     assert (current != generation) is changed
     with pending_elicitations.claim_answer("conv_replayed", "elicit_replayed", current) as claimed:
         assert claimed is changed
+
+
+def test_a_failing_prompt_change_hook_never_breaks_publication() -> None:
+    def broken(*_args: object) -> None:
+        raise RuntimeError("consumer bug")
+
+    previous = pending_elicitations.set_prompt_change_hook(broken)
+    try:
+        pending_elicitations.record_publish("conv_solo", _elicit_event("elicit_solo"))
+        assert pending_elicitations.count_for("conv_solo") == 1
+        pending_elicitations.resolve("conv_solo", "elicit_solo")
+        assert pending_elicitations.count_for("conv_solo") == 0
+    finally:
+        pending_elicitations.set_prompt_change_hook(previous)
