@@ -2627,12 +2627,15 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         if bounded_store_reads_p2_enabled():
             workspace_id = current_workspace_id()
             page_size = 500
+            max_examined = 10_000
+            examined = 0
             release_shared_read_session(self._engine)
             for status_code in active_codes:
                 for null_kind in (True, False):
                     cursor_null: tuple[int, str] | None = None
                     cursor_non_null: tuple[int, int, str] | None = None
                     while True:
+                        page_limit = min(page_size, max_examined - examined + 1)
                         stmt = _seek_task_status(
                             select(
                                 (SqlScheduledTaskRun.conversation_id == conversation_id).label(
@@ -2664,7 +2667,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                             stmt = stmt.order_by(
                                 asc(SqlScheduledTaskRun.scheduled_at),
                                 asc(SqlScheduledTaskRun.id),
-                            ).limit(page_size)
+                            ).limit(page_limit)
                         else:
                             if cursor_non_null is not None:
                                 stmt = stmt.where(
@@ -2681,14 +2684,20 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                                 asc(SqlScheduledTaskRun.trigger_kind),
                                 asc(SqlScheduledTaskRun.scheduled_at),
                                 asc(SqlScheduledTaskRun.id),
-                            ).limit(page_size)
+                            ).limit(page_limit)
                         with self._unshared_session(
                             "select_active_run_by_conversation"
                         ) as session:
                             page = list(session.execute(stmt).all())
                         if any(row.conv_matches for row in page):
                             return True
-                        if len(page) < page_size:
+                        examined += len(page)
+                        if examined > max_examined:
+                            raise OmnigentError(
+                                "Too many active runs to check for conversation",
+                                code=ErrorCode.CONFLICT,
+                            )
+                        if len(page) < page_limit:
                             break
                         last = page[-1]
                         if null_kind:
