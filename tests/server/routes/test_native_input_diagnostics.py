@@ -250,6 +250,7 @@ async def test_follower_echo_classifies_held_inputs_from_the_rows_already_loaded
         ("completed", "accepted_missing_native_record", "completed_without_native_record"),
         ("cancelled", "interrupted_or_lifecycle", "response_cancelled"),
         ("incomplete", "interrupted_or_lifecycle", "response_incomplete"),
+        ("failed", "unknown", "response_failed"),
     ],
 )
 async def test_lifecycle_without_a_native_record_has_a_stable_cause_class(
@@ -332,7 +333,11 @@ async def test_lifecycle_without_a_native_record_has_a_stable_cause_class(
     assert record.attributes["lifecycle_response_id"] == "resp_missing"
     saved = {item.id: item for item in store.list_items(conv.id).data}
     assert saved[record.attributes["item_id"]].data.content[0]["text"] == "missing"
-    assert saved[record.attributes["error_item_id"]].data.code == "native_prompt_not_recorded"
+    error = saved[record.attributes["error_item_id"]].data
+    assert error.code == "native_prompt_not_recorded"
+    # A message whose own turn failed was not dropped in favour of the later one.
+    assert ("before accepting a later one" in error.message) is (outcome != "failed")
+    assert ("the turn that carried it failed" in error.message) is (outcome == "failed")
 
 
 @pytest.mark.parametrize("invalid_key", ["input_stable_id", "pending_id", "delivery_attempt_id"])
@@ -485,6 +490,9 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
     real_asyncio = asyncio
     fire_expiry = asyncio.Event()
     registered_delays: list[float] = []
+    # Whole seconds: a rounded sum can sit just short of the deadline and never move again.
+    receipt_time = [float(round(pending_inputs._now()))]
+    monkeypatch.setattr(pending_inputs, "_now", lambda: receipt_time[0])
 
     class ReceiptClock:
         def __getattr__(self, name):
@@ -493,6 +501,7 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
         async def sleep(self, delay):
             registered_delays.append(delay)
             await fire_expiry.wait()
+            receipt_time[0] += delay
 
     monkeypatch.setattr(startup_inputs, "asyncio", ReceiptClock())
     logger = logging.getLogger("owned-expiry-sse")
@@ -633,12 +642,93 @@ def test_running_turn_heartbeats_keep_queued_input_alive_until_they_stop(
         return [entry["pending_id"] for entry in pending_inputs.snapshot_for("conv")]
 
     heartbeat = {"type": "response.heartbeat"}
+    identity = pending_inputs.delivery_attributes_for("conv", queued)
+    _record_native_input_lifecycle("conv", {**heartbeat, **identity, "input_held": True})
+    assert pending_inputs.seconds_since_delivery_held("conv", queued) == 0
     for _ in range(44):  # 660 s of heartbeats, past the TTL
         clock[0] += 15
         _record_native_input_lifecycle("conv", heartbeat)
+    assert pending_inputs.seconds_since_delivery_held("conv", queued) == 660
     assert live_ids() == [queued]
     clock[0] += pending_inputs._TTL_S
     assert live_ids() == [queued]
     clock[0] += 1
     _record_native_input_lifecycle("conv", heartbeat)
     assert live_ids() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scenario", "gap_s", "stage", "trigger", "missing_confirmation"),
+    [
+        ("back_to_back", 0.4, "forward_accepted", "back_to_back", "turn_start_and_record"),
+        ("spaced_out_then_accepted", 120.0, "native_turn_accepted", "other", "transcript_record"),
+    ],
+)
+async def test_skipped_message_attributes_explain_what_exposed_the_miss(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    scenario: str,
+    gap_s: float,
+    stage: str,
+    trigger: str,
+    missing_confirmation: str,
+) -> None:
+    """A skipped web message's log says how soon it followed another and what is missing."""
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": "claude-native-ui"})
+    clock = {"now": 1_800_000_000.0}
+    monkeypatch.setattr(pending_inputs.time, "time", lambda: clock["now"])
+    previous = pending_inputs.record(conv.id, [{"type": "input_text", "text": "earlier"}])
+    pending_inputs.resolve(conv.id, previous)
+    clock["now"] += gap_s
+    private = f"private text for {scenario}"
+    first = pending_inputs.record(
+        conv.id, [{"type": "input_text", "text": private}], stable_id="a" * 32
+    )
+    if stage == "native_turn_accepted":
+        pending_inputs.mark_lifecycle(conv.id, "a" * 32, stage="native_turn_accepted")
+    else:
+        pending_inputs.mark_delivery_stage(conv.id, first, stage)  # type: ignore[arg-type]
+    clock["now"] += 0.2
+    second = pending_inputs.record(
+        conv.id, [{"type": "input_text", "text": "later message"}], stable_id="b" * 32
+    )
+    body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "later message"}],
+            },
+            "response_id": "resp_native",
+            "source_id": "native:later-record:0",
+        },
+    )
+    monkeypatch.setattr(session_stream, "publish", Mock())
+    caplog.set_level(logging.INFO)
+
+    await _persist_external_conversation_item(conv.id, conv, body, store)
+
+    rows = [
+        record_to_row(r, "server")
+        for r in caplog.records
+        if getattr(r, "event_name", None) == "native_input_settled"
+    ]
+    [lost] = [
+        row["attributes"]
+        for row in rows
+        if row["attributes"]["outcome"] == "skipped_without_native_record"
+    ]
+    assert lost["pending_id"] == first
+    assert lost["matched_pending_id"] == second
+    assert lost["match_method"] == "normalized_text"
+    assert lost["trigger"] == trigger
+    assert lost["missing_confirmation"] == missing_confirmation
+    assert int(lost["predecessor_gap_ms"]) == round(gap_s * 1000)
+    assert lost["queued_behind"] == "0"
+    assert lost["state_at_submit"] == "unknown"
+    assert private not in json.dumps(rows)
+    pending_inputs.reset_for_tests()

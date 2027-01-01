@@ -29,6 +29,7 @@ from omnigent.llms.errors import (
 )
 
 __all__ = [
+    "GATEWAY_CLI_VERSION_CHECK_FAILED",
     "HOST_PROCESS_LIMIT",
     "TERMINAL_CLOSED_OUTSIDE_OMNIGENT",
     "FailureDiagnosis",
@@ -50,6 +51,14 @@ CODEX_COMPACTION_MODEL_FAILED = "codex_compaction_model_failed"
 CODEX_PROVIDER_AUTH_FAILED = "codex_provider_auth_failed"
 # A runner that connected and then exited, as opposed to one that never came up.
 RUNNER_PROCESS_CRASH = "runner_process_crash"
+# An agent CLI stopped because the host reached its process and thread limit.
+HOST_PROCESS_LIMIT_CODE = "host_process_limit"
+# The gateway launcher could not read the Databricks CLI version, so it never started the agent.
+GATEWAY_CLI_VERSION_CHECK_FAILED_CODE = "gateway_cli_version_check_failed"
+# The model provider rejected the agent's credentials, or its token helper failed.
+PROVIDER_AUTH_FAILED = "provider_auth_failed"
+# The model provider rejected a malformed request, e.g. an unknown or oversized field.
+PROVIDER_INVALID_REQUEST = "provider_invalid_request"
 
 
 @dataclass(frozen=True)
@@ -63,12 +72,15 @@ class FailureDiagnosis:
     :param remediation: The concrete next step, e.g. a command to run or a
         config to change. ``None`` when there is no single clear fix.
     :param category: Fault attribution stamped on the failure's log row.
+    :param error_code: Turn error code naming this cause, e.g.
+        ``"host_process_limit"``. ``None`` keeps the caller's generic code.
     """
 
     title: str
     cause: str
     remediation: str | None = None
     category: ErrorCategory = ErrorCategory.CONFIG
+    error_code: str | None = None
 
 
 @dataclass(frozen=True)
@@ -190,6 +202,8 @@ _PROCESS_LIMIT_MARKERS = (
     "can't start new thread",
     "cannot fork",
     "fork: retry",
+    # Node (the npm ``codex`` launcher) aborts when libuv cannot start a thread.
+    "== (uv_thread_create(",
 )
 
 HOST_PROCESS_LIMIT = FailureDiagnosis(
@@ -204,6 +218,28 @@ HOST_PROCESS_LIMIT = FailureDiagnosis(
         "then send your message again to relaunch the agent."
     ),
     category=ErrorCategory.HOST,
+    error_code=HOST_PROCESS_LIMIT_CODE,
+)
+
+# --- gateway launcher could not read the Databricks CLI version -------------
+# The gateway launcher runs ``databricks --version`` with a short timeout before
+# it starts Claude Code, and exits when that times out on a busy host or its output
+# can't be parsed. Matched on compacted text because the pane wraps the long line.
+_GATEWAY_CLI_VERSION_MARKER = "couldnotparsedatabrickscliversion"
+
+GATEWAY_CLI_VERSION_CHECK_FAILED = FailureDiagnosis(
+    title="The gateway launcher couldn't read the Databricks CLI version",
+    cause=(
+        "The Databricks gateway launcher stopped before starting Claude Code because "
+        "`databricks --version` didn't answer in time or printed output it couldn't read. "
+        "This usually happens when the host is busy."
+    ),
+    remediation=(
+        "Check that `databricks --version` answers quickly on the host, close sessions or "
+        "stop heavy jobs you no longer need, then send your message again."
+    ),
+    category=ErrorCategory.HOST,
+    error_code=GATEWAY_CLI_VERSION_CHECK_FAILED_CODE,
 )
 
 # Ordered most-specific first: the root case also reads like a permission /
@@ -253,6 +289,12 @@ _TERMINAL_EXIT_MATCHERS: tuple[_TerminalMatcher, ...] = (
                 "output), stop it with `claude stop <session-id>`, then retry."
             ),
         ),
+    ),
+    # The launcher's own error names the cause; its pane can also carry broad markers.
+    _TerminalMatcher(
+        "gateway_cli_version_check_failed",
+        lambda s: _GATEWAY_CLI_VERSION_MARKER in _PANE_WRAP.sub("", s.output),
+        GATEWAY_CLI_VERSION_CHECK_FAILED,
     ),
     _TerminalMatcher(
         "missing_binary",
@@ -503,12 +545,15 @@ _CLIENT_UPDATE_REQUIRED = re.compile(
 # Claude Code's reply when the model's safeguards refuse a request (``stop_reason: refusal``),
 # in its current and older wordings. The request succeeded, so the text has no HTTP status.
 _CONTENT_POLICY_REFUSAL = re.compile(
-    r"\A\s*(?:API Error:\s+[^\r\n]+?(?:['’]s safeguards flagged this message\b"
+    r"\A\s*(?:API Error:\s+[^\r\n]+?(?:['’]s safeguards flagged this (?:message|session)\b"
     r"| can['’]t help with this\. Start a new session to continue\b)"
     r"|(?:API Error:\s+)?Claude Code is unable to respond to this request, "
     r"which appears to violate our Usage Policy\b"
     # A gateway-served OpenAI model's cybersecurity safeguard, relayed by Claude Code.
-    r"|(?:API Error:\s+(?:400\s+)?)?This content was flagged for possible cybersecurity risk\.)",
+    r"|(?:API Error:\s+(?:400\s+)?)?This content was flagged for possible cybersecurity risk\."
+    # A gateway-served Gemini model's safety filter.
+    r"|(?:API Error:\s+(?:400\s+)?)?(?:BAD_REQUEST:\s+)?Request to model \S+ was blocked"
+    r" due to: SAFETY\b)",
     re.IGNORECASE,
 )
 # Codex's report that a model provider's ``auth.command`` gave it no token, e.g.
@@ -516,6 +561,25 @@ _CONTENT_POLICY_REFUSAL = re.compile(
 _CODEX_PROVIDER_AUTH_FAILURE = re.compile(
     r"provider auth command `(?P<command>[^`\n]+)` (?P<outcome>exited with status"
     r"|produced an empty token|timed out|failed to start|wrote non-UTF-8)"
+)
+# Claude Code's report that its ``apiKeyHelper`` token command failed, a gateway rejecting
+# the credential it was sent (a narrow pane cuts it to "401 Creden…"), or Claude Code's
+# own ``authentication_failed`` classification.
+_PROVIDER_AUTH_REJECTION = re.compile(
+    r"\A\s*(?:Your apiKeyHelper script is failing\b"
+    r"|(?:Please run /login\s*·\s*)?API Error:\s*(?:401 (?:Credential was not sent\b|Creden…)"
+    r"|40[13] Invalid (?:access )?token\b)"
+    r"|Claude Code ended the turn with an API error \(authentication_failed\))",
+    re.IGNORECASE,
+)
+# A provider's request validation naming the field it rejected, e.g.
+# "Invalid 'input[3].call_id': string too long" or "default_model: Extra inputs are not
+# permitted", or Claude Code's own ``invalid_request`` classification.
+_PROVIDER_INVALID_REQUEST = re.compile(
+    r"\A\s*(?:API Error:\s*(?:400\s+)?)?(?:\{\s*\"message\"\s*:\s*\")?(?:"
+    r"Invalid '[^'\r\n]+': string too long\b"
+    r"|[\w.\[\]-]+: Extra inputs are not permitted\b"
+    r"|Claude Code ended the turn with an API error \(invalid_request\))",
 )
 _EXIT_STATUS_PREFIX = re.compile(r"^\s*(?:exit status: -?\d+|signal: \d+[^:\n]*):?\s*")
 _STORAGE_EXHAUSTED_FRAGMENTS = ("no space left on device", "disk quota exceeded")
@@ -529,9 +593,9 @@ def classify_native_turn_error(code: str, message: str) -> str:
     """Refine a native turn's generic code when its text identifies the cause.
 
     Recognizes disabled model endpoints, rate limits, transient upstream failures,
-    unsupported CLI versions, safeguard refusals, request-size caps and output-token
-    limits. Specific error codes retain precedence over matching text in an unrelated
-    diagnosis.
+    unsupported CLI versions, safeguard refusals, request-size caps, output-token
+    limits, rejected provider credentials and malformed provider requests. Specific
+    error codes retain precedence over matching text in an unrelated diagnosis.
 
     Also corrects ``codex_reauth_required`` for budget exhaustion and failed provider
     token commands, which ``codex login`` cannot renew.
@@ -564,6 +628,10 @@ def classify_native_turn_error(code: str, message: str) -> str:
         return "context_length_exceeded"
     if _OUTPUT_LIMIT_ERROR.search(message):
         return "output_limit_exceeded"
+    if _PROVIDER_AUTH_REJECTION.search(message):
+        return PROVIDER_AUTH_FAILED
+    if _PROVIDER_INVALID_REQUEST.search(message):
+        return PROVIDER_INVALID_REQUEST
     status_match = _NATIVE_ERROR_HTTP_STATUS.search(message)
     status = status_match.group(1) if status_match else None
     if status in {"401", "403"}:
@@ -899,6 +967,18 @@ _FAILURE_CODE_DESCRIPTIONS: dict[str, str] = {
     "agent_startup_pending": "The agent is still starting in the session terminal.",
     "databricks_sign_in_completed": "The Databricks sign-in completed and the agent is ready.",
     "codex_thread_not_started": "Codex stopped before it could start, so this turn never ran.",
+    HOST_PROCESS_LIMIT_CODE: (
+        "The agent stopped because the host ran out of processes, so this turn never ran."
+    ),
+    GATEWAY_CLI_VERSION_CHECK_FAILED_CODE: (
+        "The gateway launcher couldn't read the Databricks CLI version, so the agent never "
+        "started."
+    ),
+    PROVIDER_AUTH_FAILED: (
+        "The model provider didn't accept the agent's credentials. Sign in again on the "
+        "host, then retry."
+    ),
+    PROVIDER_INVALID_REQUEST: "The model provider rejected a request as invalid.",
     "native_turn_error": "The agent ran into an error during this turn.",
     "claude_prompt_pending": (
         "Message not sent: Claude Code is waiting for you to answer a prompt in its terminal."

@@ -26,8 +26,10 @@ _REPORT_INTERVAL_S = 60.0
 _MAX_TRACKED_SENDS = 64
 _MAX_TRACKED_PINGS = 8
 # A healthy peer's last frame can predate a local stall by up to one ping
-# interval (30 s), so a stall this close to the silence explains all of it.
-_LOCAL_STALL_SLACK_S = 35.0
+# interval, so a stall within that interval plus this margin of the silence
+# explains all of it. The interval comes from the connection's settings.
+_LOCAL_STALL_MARGIN_S = 5.0
+_DEFAULT_APP_PING_INTERVAL_S = 30.0
 
 
 class TunnelKeepaliveSettings(TypedDict, total=False):
@@ -132,7 +134,8 @@ def silence_source(silent_s: float, attrs: TunnelDiagnosticAttrs) -> str:
     :returns: ``"local_event_loop"`` or ``"peer"``.
     """
     lag = attrs.get("loop_lag_s")
-    if lag is not None and lag >= silent_s - _LOCAL_STALL_SLACK_S:
+    slack_s = attrs.get("app_ping_interval_s", _DEFAULT_APP_PING_INTERVAL_S)
+    if lag is not None and lag >= silent_s - (slack_s + _LOCAL_STALL_MARGIN_S):
         return "local_event_loop"
     return "peer"
 

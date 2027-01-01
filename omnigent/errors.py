@@ -170,6 +170,7 @@ class ErrorCode:
     :cvar INVALID_INPUT: Request validation failed (HTTP 400).
     :cvar ALREADY_EXISTS: Duplicate resource (HTTP 409).
     :cvar CONFLICT: Operation conflicts with current state (HTTP 409).
+    :cvar PARENT_ANSWER_IN_FLIGHT: Retry a human answer after the parent's delivery (HTTP 409).
     :cvar INTERNAL_ERROR: Unexpected server error (HTTP 500).
     :cvar HARNESS_PROTOCOL_VIOLATION: A harness emitted an SSE
         sequence that violates the Omnigent↔harness contract — e.g.
@@ -263,6 +264,7 @@ class ErrorCode:
     INVALID_INPUT = "invalid_input"
     ALREADY_EXISTS = "already_exists"
     CONFLICT = "conflict"
+    PARENT_ANSWER_IN_FLIGHT = "parent_answer_in_flight"
     FACTORY_ROLE_AGENT_REQUIRED = "factory_role_agent_required"
     FACTORY_ROUTER_UNAVAILABLE = "factory_router_unavailable"
     INTERNAL_ERROR = "internal_error"
@@ -315,6 +317,7 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.INVALID_INPUT: 400,
     ErrorCode.ALREADY_EXISTS: 409,
     ErrorCode.CONFLICT: 409,
+    ErrorCode.PARENT_ANSWER_IN_FLIGHT: 409,
     ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: 400,
     ErrorCode.FACTORY_ROUTER_UNAVAILABLE: 409,
     ErrorCode.INTERNAL_ERROR: 500,
@@ -380,6 +383,7 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.INVALID_INPUT: ErrorCategory.USER,
     ErrorCode.ALREADY_EXISTS: ErrorCategory.USER,
     ErrorCode.CONFLICT: ErrorCategory.USER,
+    ErrorCode.PARENT_ANSWER_IN_FLIGHT: ErrorCategory.USER,
     ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorCategory.USER,
     ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorCategory.USER,
     # Our fault, raised where the site knows it is ours.
@@ -469,6 +473,7 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.INVALID_INPUT: ErrorImpact.BENIGN,
     ErrorCode.ALREADY_EXISTS: ErrorImpact.BENIGN,
     ErrorCode.CONFLICT: ErrorImpact.BENIGN,
+    ErrorCode.PARENT_ANSWER_IN_FLIGHT: ErrorImpact.BENIGN,
     ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorImpact.BENIGN,
     ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorImpact.BENIGN,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorImpact.BENIGN,
@@ -500,6 +505,7 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.INVALID_INPUT: ErrorPhase.REQUEST,
     ErrorCode.ALREADY_EXISTS: ErrorPhase.REQUEST,
     ErrorCode.CONFLICT: ErrorPhase.REQUEST,
+    ErrorCode.PARENT_ANSWER_IN_FLIGHT: ErrorPhase.REQUEST,
     ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorPhase.REQUEST,
     ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorPhase.REQUEST,
     ErrorCode.WRONG_REPLICA: ErrorPhase.ROUTING,

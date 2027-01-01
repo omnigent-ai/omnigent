@@ -21,7 +21,7 @@ import {
   type SidebarShowField,
   type SidebarViewPreferences,
 } from "@/lib/sidebarViewPreferences";
-import { parseProjectSessionsQueryKey, recentlyCreatedSessions } from "@/lib/sessionListCache";
+import { isMarkedNew, parseProjectSessionsQueryKey } from "@/lib/sessionListCache";
 import { customSortOrder, isPinOrderUnit, sidebarSortBy } from "@/shell/sidebarNav";
 import type { SessionFilter } from "@/lib/sessionFilterPreferences";
 import {
@@ -248,8 +248,7 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     if (!order) return;
     const saved = new Set(order.ids);
     const arrivals = loadedRows.filter(
-      (row) =>
-        row.created_at === order.since && recentlyCreatedSessions.has(row.id) && !saved.has(row.id),
+      (row) => row.created_at === order.since && isMarkedNew(row.id) && !saved.has(row.id),
     );
     if (arrivals.length > 0)
       updateView({ custom: { ...order, ids: [...arrivals.map((row) => row.id), ...order.ids] } });

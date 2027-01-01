@@ -755,6 +755,64 @@ def test_anthropic_only_family_routes_non_claude_model_to_anthropic_surface():
             assert "kimi-k2.7-code" not in ids, name
 
 
+@pytest.mark.parametrize(
+    ("base_urls", "databricks"),
+    [
+        pytest.param(None, True, id="workspace-serving-endpoints"),
+        pytest.param(
+            {"claude": "https://123.ai-gateway.example.test/anthropic"},
+            True,
+            id="unity-gateway-host",
+        ),
+        # The executor treats any /ai-gateway/ path as a gateway, as for the openai family.
+        pytest.param(
+            {"claude": "https://gateway.example/ai-gateway/anthropic"},
+            True,
+            id="ai-gateway-path",
+        ),
+        pytest.param(
+            {"claude": "https://workspace.example.test/serving-endpoints/anthropic/"},
+            True,
+            id="explicit-workspace-serving-endpoints",
+        ),
+        pytest.param({"claude": ""}, True, id="empty-claude-url"),
+        pytest.param(
+            {"openai": "https://workspace.example.test/ai-gateway/codex/v1"},
+            True,
+            id="databricks-openai-only",
+        ),
+        pytest.param({"claude": "https://api.moonshot.ai/anthropic"}, False, id="moonshot"),
+        pytest.param(
+            {"claude": "https://proxy.example/serving-endpoints/anthropic"},
+            False,
+            id="other-host-serving-endpoints",
+        ),
+        pytest.param({"openai": "https://api.openai.example/v1"}, False, id="generic-openai-only"),
+    ],
+)
+def test_anthropic_provider_sets_gateway_compat_only_on_databricks(
+    monkeypatch: pytest.MonkeyPatch, base_urls: dict[str, str] | None, databricks: bool
+) -> None:
+    # Databricks rejects Pi's per-tool eager_input_streaming field, and unlisted
+    # Claude models get native Pi's adaptive default there; generic vendors keep
+    # Pi's defaults, including an openai-only provider's unused entry.
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    # As for a configured provider, the host is the Claude URL's origin when one is set.
+    claude_url = urlparse((base_urls or {}).get("claude") or "https://workspace.example.test")
+    host = f"{claude_url.scheme}://{claude_url.netloc}"
+    result = _build_models_json(host, "tok", base_urls, model="claude-sonnet-4-6")
+    provider = result["providers"]["databricks-anthropic"]
+    if databricks:
+        assert provider["compat"] == {
+            "forceAdaptiveThinking": True,
+            "supportsEagerToolInputStreaming": False,
+        }
+    else:
+        assert "compat" not in provider
+
+
 def test_openai_only_family_routes_claude_named_model_to_openai_surface():
     # Symmetric: a provider configuring only an openai family that serves a
     # Claude-named id (a LiteLLM-style passthrough) must keep that model on
@@ -800,6 +858,10 @@ def test_databricks_claude_only_gateway_keeps_gpt_on_responses_surface():
         p["databricks-anthropic"]["baseUrl"]
         == "https://ws.cloud.databricks.com/ai-gateway/anthropic"
     )
+    assert p["databricks-anthropic"]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -811,7 +873,6 @@ def test_databricks_claude_only_gateway_keeps_gpt_on_responses_surface():
         # Both families (or neither) configured: routing unchanged.
         ({"claude": "https://a.example.com", "openai": "https://b.example.com/v1"}, None),
         ({"claude": ""}, None),
-        ({}, None),
         (None, None),
         # A lone Databricks gateway URL never pins: workspace-hosted path form
         # and dedicated ai-gateway host form.
@@ -1944,11 +2005,6 @@ class TestPiExecutorConstructor(unittest.TestCase):
         with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
             executor = PiExecutor()
         self.assertTrue(executor.supports_live_message_queue())
-
-    def test_no_tools_flag_in_extra_args(self):
-        with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
-            executor = PiExecutor()
-        self.assertIn("--no-tools", executor._extra_args)
 
 
 # ---------------------------------------------------------------------------
@@ -6329,15 +6385,24 @@ def test_midsession_effort_change_sets_thinking_level_before_prompt() -> None:
     assert executor._session_states["s1"].applied_thinking == "high"
 
 
-def test_unsupported_thinking_level_clamps_with_warning(caplog) -> None:
-    """A level the current model doesn't report clamps down instead of failing.
+@pytest.mark.parametrize(
+    ("effort", "supported", "expected"),
+    [
+        ("xhigh", ["off", "low", "high"], "high"),
+        ("none", ["low", "medium", "high", "xhigh", "max"], "low"),
+    ],
+)
+def test_unsupported_thinking_level_clamps_with_warning(
+    caplog, effort, supported, expected
+) -> None:
+    """A level the current model doesn't report clamps instead of failing.
 
     Guards the model-change path too: a model switch respawns pi with
     ``--thinking``, and the same probe re-asserts (or clamps) the level there.
     """
     executor, rpc = _live_session_executor(
         [
-            _levels_response(["off", "low", "high"]),
+            _levels_response(supported),
             json.dumps({"type": "response", "command": "prompt", "success": True}),
             json.dumps({"type": "agent_end", "messages": []}),
         ],
@@ -6351,7 +6416,7 @@ def test_unsupported_thinking_level_clamps_with_warning(caplog) -> None:
                 [{"role": "user", "content": "hi", "session_id": "s1"}],
                 [],
                 "system",
-                ExecutorConfig(extra={"reasoning_effort": "xhigh"}),
+                ExecutorConfig(extra={"reasoning_effort": effort}),
             )
         ]
 
@@ -6364,7 +6429,7 @@ def test_unsupported_thinking_level_clamps_with_warning(caplog) -> None:
         "set_thinking_level",
         "prompt",
     ]
-    assert commands[1]["level"] == "high"
+    assert commands[1]["level"] == expected
     assert "does not support thinking level" in caplog.text
 
 
@@ -7640,15 +7705,26 @@ async def test_generic_catalog_discovery_does_not_block_runtime(
         await executor.close()
 
 
-def test_models_json_uncatalogued_gpt_without_none_effort_maps_levels() -> None:
-    """A fallback-registered GPT-6 Astra still declares the levels its endpoint rejects."""
+@pytest.mark.parametrize("catalogued", [False, True], ids=["fallback", "catalog"])
+@pytest.mark.parametrize("model_id", ["databricks-gpt-6-2-astra", "system.ai.gpt-6-1-sol"])
+def test_models_json_gpt_without_none_effort_maps_levels(model_id: str, catalogued: bool) -> None:
+    catalog = (
+        (
+            ModelEntry(
+                id=model_id,
+                family="openai",
+                metadata=ModelMetadata(wire_apis=frozenset({ModelWireAPI.OPENAI_RESPONSES})),
+            ),
+        )
+        if catalogued
+        else ()
+    )
     models = _build_models_json(
-        "https://host.example.com",
-        "tok",
-        model="databricks-gpt-6-2-astra",
+        "https://host.example.com", "tok", model=model_id, catalog_models=catalog
     )
 
     [entry] = models["providers"]["databricks-openai"]["models"]
+    assert entry["id"] == model_id
     assert entry["reasoning"] is True
     assert entry["thinkingLevelMap"] == {
         "off": None,

@@ -14,8 +14,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, Literal
 
@@ -32,6 +32,7 @@ from omnigent.db.account_authority import (
 from omnigent.debug_logging import add_audit_attrs
 from omnigent.entities import Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.managed_tasks import manager_ownership_policy
 from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
@@ -111,21 +112,55 @@ def scheduled_task_owner_id(user_id: str | None) -> str | None:
     return None if user_id == RESERVED_USER_LOCAL else user_id
 
 
+@dataclass(frozen=True)
+class ConnectionOwner:
+    """Who a connection and its watcher belong to: a user, or a verified team."""
+
+    kind: Literal["user", "team"]
+    #: A user id (``None`` or the reserved local user for the local owner), or ``owner_team``.
+    id: str | None
+
+    @classmethod
+    def of(cls, task: ScheduledTask) -> ConnectionOwner:
+        """The owner *task* is stored under."""
+        if task.owner_team is not None:
+            return cls("team", task.owner_team)
+        return cls("user", task.user_id)
+
+
+def owned_by_stored_owner(
+    task: ScheduledTask, owner_id: ConnectionOwner | str | None, *, include_deleted: bool = False
+) -> bool:
+    """Whether the live *task* is stored as *owner_id*'s, without an account generation check.
+
+    A team owner matches only its team's tasks, and a user id only that user's own tasks.
+    Include deleted rows only when checking who may replace or retire them.
+    """
+    if not include_deleted and task.state == "deleted":
+        return False
+    if isinstance(owner_id, ConnectionOwner):
+        if owner_id.kind == "team":
+            return owner_id.id is not None and task.owner_team == owner_id.id
+        owner_id = scheduled_task_owner_id(owner_id.id)
+    return task.owner_team is None and task.user_id == owner_id
+
+
 def owns_scheduled_task(
-    task: ScheduledTask, owner_id: str | None, *, include_deleted: bool = False
+    task: ScheduledTask, owner_id: ConnectionOwner | str | None, *, include_deleted: bool = False
 ) -> bool:
     """Whether *owner_id* (``None`` for the local user) owns the live *task*.
 
-    In accounts mode, a re-registered name does not own the old account's tasks.
-    Include deleted rows only when checking who may replace or retire them.
+    In accounts mode, a re-registered name does not own the old account's tasks. A team's
+    tasks belong to no account, so no account generation is checked for them.
     """
-    return (
-        (include_deleted or task.state != "deleted")
-        and task.user_id == owner_id
-        and (
-            current_account_user() is None
-            or task.account_generation == account_generation(owner_id or RESERVED_USER_LOCAL)
-        )
+    if not owned_by_stored_owner(task, owner_id, include_deleted=include_deleted):
+        return False
+    if isinstance(owner_id, ConnectionOwner):
+        if owner_id.kind == "team":
+            return True
+        owner_id = scheduled_task_owner_id(owner_id.id)
+    return current_account_user() is None or task.account_generation == account_generation(
+        owner_id or RESERVED_USER_LOCAL
     )
 
 
@@ -255,6 +290,15 @@ def has_scheduled_task_grants(permission_store: PermissionStore | None, task_id:
         return False
     grants, _ = permission_store.list_for_scheduled_task(task_id, limit=1)
     return bool(grants)
+
+
+def scheduled_tasks_with_grants(
+    permission_store: PermissionStore | None, task_ids: Collection[str]
+) -> frozenset[str]:
+    """The ids among *task_ids* that anyone holds a grant on, when the store supports sharing."""
+    if permission_store is None or not permission_store.supports_scheduled_task_grants:
+        return frozenset()
+    return permission_store.scheduled_task_ids_with_grants(task_ids)
 
 
 def without_legacy_sandbox_workspace(task: ScheduledTask) -> ScheduledTask:
@@ -549,7 +593,7 @@ def register_scheduled_task_permissions_routes(
         """
         store = require_sharing(request, granting=True)
         task = await owned_task(request, scheduled_task_id)
-        manager_marker_policy(task.prompt, "share")
+        await asyncio.to_thread(manager_ownership_policy, request, task, "share")
         if not body.user_id.strip():
             raise OmnigentError(
                 "Name a user or group to share the automation with",

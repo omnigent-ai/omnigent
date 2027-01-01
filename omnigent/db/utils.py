@@ -228,7 +228,7 @@ def is_postgresql_family(dialect_name: str) -> bool:
     return dialect_name in {"postgresql", "cockroachdb"}
 
 
-def _env_int(name: str, default: int, *, minimum: int) -> int:
+def env_int(name: str, default: int, *, minimum: int, maximum: int | None = None) -> int:
     """Read an integer environment setting, treating blank as unset."""
     raw = os.environ.get(name)
     if raw is None or not raw.strip():
@@ -239,6 +239,8 @@ def _env_int(name: str, default: int, *, minimum: int) -> int:
         raise RuntimeError(f"{name} must be an integer, got {raw!r}.") from exc
     if value < minimum:
         raise RuntimeError(f"{name} must be at least {minimum}, got {raw!r}.")
+    if maximum is not None and value > maximum:
+        raise RuntimeError(f"{name} must be at most {maximum}, got {raw!r}.")
     return value
 
 
@@ -356,8 +358,8 @@ def _create_engine(db_uri: str, *, pool: dict[str, Any] | None = None) -> Engine
         # thread limiter. The environment overrides are global for every
         # non-SQLite backend. SQLAlchemy permits a zero-sized base pool and
         # max_overflow=-1 for unlimited overflow.
-        "pool_size": _env_int("OMNIGENT_DB_POOL_SIZE", 200, minimum=0),
-        "max_overflow": _env_int("OMNIGENT_DB_MAX_OVERFLOW", 20, minimum=-1),
+        "pool_size": env_int("OMNIGENT_DB_POOL_SIZE", 200, minimum=0),
+        "max_overflow": env_int("OMNIGENT_DB_MAX_OVERFLOW", 20, minimum=-1),
         # Bound the wait when the pool is exhausted instead of
         # blocking indefinitely; surfaces real saturation as an
         # error rather than a hang.
@@ -1191,6 +1193,27 @@ def rollback_shared_reads() -> None:
     """
     for session in (_shared_read_sessions.get() or {}).values():
         session.rollback()
+
+
+def release_shared_read_session(engine: Engine) -> None:
+    """End and return *engine*'s checkout from an enclosing :func:`shared_read_scope`.
+
+    Multi-page reads that open independent short-lived transactions
+    (``reuse_shared_reads=False``) call this before paging so they never hold a
+    second pooled connection concurrently with the ambient scope's checkout
+    (which would deadlock on ``pool_size=1, max_overflow=0``). Subsequent reads
+    in the same scope lazily open a fresh shared session. No-op outside a scope.
+    """
+    shared = _shared_read_sessions.get()
+    if shared is None:
+        return
+    session = shared.pop(id(engine), None)
+    if session is None:
+        return
+    try:
+        _end_session_transaction(session)
+    finally:
+        _close_managed_session(session)
 
 
 def make_managed_session_maker(

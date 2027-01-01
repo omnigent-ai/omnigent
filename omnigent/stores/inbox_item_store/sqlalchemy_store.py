@@ -8,7 +8,17 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any, TypeVar
 
-from sqlalchemy import ColumnElement, Select, and_, func, or_, select, tuple_
+from sqlalchemy import (
+    ColumnElement,
+    Select,
+    and_,
+    bindparam,
+    case,
+    func,
+    or_,
+    select,
+    tuple_,
+)
 from sqlalchemy import update as sql_update
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
@@ -16,6 +26,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.db_models import SqlInboxItem, current_workspace_id
 from omnigent.db.enum_codecs import decode_inbox_item_status, encode_inbox_item_status
+from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     SchemaPolicy,
     get_or_create_engine,
@@ -32,6 +43,7 @@ from omnigent.stores.inbox_item_store import (
     InboxItemStore,
     InboxItemTooLargeError,
     InboxSessionCapError,
+    MarkReadBatch,
     NewInboxItem,
     is_server_card_key,
 )
@@ -192,30 +204,40 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
     def _insert(self, item: NewInboxItem, retire_item_id: str | None) -> InboxItemCreateResult:
         item_id = uuid.uuid4().hex
         created_at = now_epoch()
-        # Counting stops at the cap, so a session's row count never grows the query.
+        cap = INBOX_ITEMS_PER_SESSION
+        cutoff = created_at - 86_400
+        # Seek this session's history (agent posts grow by at most the daily cap). Each row
+        # counts for at least one limit, so 2 * cap - 1 matches prove one is full.
         posted = (
-            select(SqlInboxItem.id)
+            select(SqlInboxItem.status, SqlInboxItem.created_at)
             .where(
                 SqlInboxItem.workspace_id == current_workspace_id(),
                 SqlInboxItem.user_id == item.user_id,
                 SqlInboxItem.source_session_id == item.source_session_id,
+                or_(SqlInboxItem.status.in_(_OPEN_STATUS_CODES), SqlInboxItem.created_at > cutoff),
             )
-            .limit(INBOX_ITEMS_PER_SESSION)
-            .subquery()
+            .limit(2 * cap - 1)
         )
-        count_posted = select(func.count()).select_from(posted)
 
         def write(session: Session) -> InboxItemCreateResult:
             require_active_account(session, item.user_id)
-            if (
-                not is_server_card_key(item.dedupe_key)
-                and session.execute(count_posted).scalar_one() >= INBOX_ITEMS_PER_SESSION
-            ):
-                raise InboxSessionCapError(item.source_session_id)
+            if not is_server_card_key(item.dedupe_key):
+                rows = session.execute(posted).all()
+                if sum(status in _OPEN_STATUS_CODES for status, _ in rows) >= cap:
+                    raise InboxSessionCapError(item.source_session_id)
+                recent = [stamp for _, stamp in rows if stamp > cutoff]
+                if len(recent) >= cap:
+                    raise InboxSessionCapError(
+                        item.source_session_id, retry_after_s=min(recent) - cutoff
+                    )
             replaced_expired = False
             if retire_item_id is not None:
                 retired = self._owned_row(session, retire_item_id, item.user_id, for_update=True)
                 if retired is not None and retired.dedupe_key == item.dedupe_key:
+                    # An answer after the preflight can make a withdrawn item live again.
+                    expired = retired.expires_at is not None and retired.expires_at <= created_at
+                    if not expired and _answer(retired.resolution)[0] != "withdrawn":
+                        raise DuplicateInboxItemError(item.dedupe_key)
                     retired.dedupe_key = f"{item.dedupe_key}#{retired.id}"
                     session.flush()
                     replaced_expired = True
@@ -379,49 +401,180 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         agent_id: str | None = None,
         after: tuple[int, str] | None = None,
         limit: int,
-    ) -> tuple[list[str], tuple[int, str] | None]:
+        dismiss: bool = False,
+        newer_than: tuple[int, str] | None = None,
+        now: int | None = None,
+    ) -> MarkReadBatch:
         """See base class.
 
-        The read seeks ``ix_inbox_items_user_status_created`` and stops after
-        ``limit + 1`` rows, so a sparse agent match costs more batches, not a
-        longer scan. It locks what it read, so the ids it returns are the ones
-        the update changed.
+        Mark-read mode: one bounded seek over the owner's unread range of
+        ``ix_inbox_items_user_status_created``. Dismiss mode: one bounded,
+        cursor-bounded page over ``ix_inbox_items_user_created`` (immutable
+        ordering keys, so no status flip can be missed), filtering open
+        statuses and the agent within the page and advancing the cursor over
+        every scanned row, closed ones included. Two safeguards: the write's
+        open-status condition preserves an item resolved meanwhile, and the
+        row lock protects the feedback read into the dismissal envelope.
         """
-        unread = encode_inbox_item_status("unread")
 
-        def write(session: Session) -> tuple[list[str], tuple[int, str] | None]:
+        def write(session: Session) -> MarkReadBatch:
             require_active_account(session, user_id)
-            stmt = select(SqlInboxItem.id, SqlInboxItem.created_at, SqlInboxItem.agent_id).where(
+            if not dismiss:
+                ids, next_cursor = self._mark_unread_read_batch(
+                    session, user_id, agent_id=agent_id, after=after, limit=limit
+                )
+                return MarkReadBatch(ids=ids, next_cursor=next_cursor, first_cursor=None)
+            # Dismiss mode: one bounded walk over the owner/creation index.
+            # A narrow projection keeps unused content envelopes undecoded.
+            stmt = select(
+                SqlInboxItem.id,
+                SqlInboxItem.created_at,
+                SqlInboxItem.agent_id,
+                SqlInboxItem.status,
+                SqlInboxItem.resolution,
+            ).where(
                 SqlInboxItem.workspace_id == current_workspace_id(),
                 SqlInboxItem.user_id == user_id,
-                SqlInboxItem.status == unread,
             )
             if after is not None:
-                stmt = stmt.where(self._before_cursor(after))
+                stmt = stmt.where(
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlInboxItem.created_at, SqlInboxItem.id),
+                        after,
+                        descending=True,
+                    )
+                )
+            if newer_than is not None:
+                stmt = stmt.where(
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlInboxItem.created_at, SqlInboxItem.id),
+                        newer_than,
+                    )
+                )
             stmt = (
                 stmt.order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc())
                 .limit(limit + 1)
                 .with_for_update()
             )
-            rows = session.execute(stmt).all()
-            read = rows[:limit]
-            ids = [row.id for row in read if agent_id is None or row.agent_id == agent_id]
+            scanned = session.execute(stmt).all()
+            batch = scanned[:limit]
+            open_codes = _OPEN_STATUS_CODES
+            ids = [
+                row.id
+                for row in batch
+                if row.status in open_codes and (agent_id is None or row.agent_id == agent_id)
+            ]
             if ids:
+                # One UPDATE per batch; CASE preserves feedback using the
+                # column's envelope type.
+                resolved_at = now if now is not None else now_epoch()
+                resolution_type = SqlInboxItem.__table__.c.resolution.type
+                whens = [
+                    (
+                        SqlInboxItem.id == row.id,
+                        bindparam(
+                            f"dismissal_envelope_{position}",
+                            _resolution_envelope("not_now", None, _answer(row.resolution)[2]),
+                            type_=resolution_type,
+                        ),
+                    )
+                    for position, row in enumerate(batch)
+                    if row.id in ids
+                ]
                 session.execute(
                     sql_update(SqlInboxItem)
                     .where(
                         SqlInboxItem.workspace_id == current_workspace_id(),
                         SqlInboxItem.id.in_(ids),
                         SqlInboxItem.user_id == user_id,
-                        SqlInboxItem.status == unread,
+                        # Re-checked in the write: an item resolved between
+                        # the read and this update keeps its resolution.
+                        SqlInboxItem.status.in_(open_codes),
                     )
-                    .values(status=encode_inbox_item_status("read"))
+                    .values(
+                        status=encode_inbox_item_status("dismissed"),
+                        resolved_at=resolved_at,
+                        resolution=case(*whens),
+                    )
                     .execution_options(synchronize_session=False)
                 )
-            next_cursor = (read[-1].created_at, read[-1].id) if len(rows) > limit else None
-            return ids, next_cursor
+            # Advance over closed rows too; first_cursor records the top of
+            # a fresh walk.
+            next_cursor = (batch[-1].created_at, batch[-1].id) if len(scanned) > limit else None
+            first_cursor = (
+                (scanned[0].created_at, scanned[0].id) if after is None and scanned else None
+            )
+            return MarkReadBatch(ids=ids, next_cursor=next_cursor, first_cursor=first_cursor)
 
         return run_write_transaction(self._session_immediate, "mark_inbox_items_read", write)
+
+    def _mark_unread_read_batch(
+        self,
+        session: Session,
+        user_id: str,
+        *,
+        agent_id: str | None,
+        after: tuple[int, str] | None,
+        limit: int,
+    ) -> tuple[list[str], tuple[int, str] | None]:
+        """Mark one bounded batch of the owner's unread items, newest first,
+        marking read the rows the given agent posted (all of them when
+        ``agent_id`` is ``None``)."""
+        unread = encode_inbox_item_status("unread")
+        stmt = select(SqlInboxItem.id, SqlInboxItem.created_at, SqlInboxItem.agent_id).where(
+            SqlInboxItem.workspace_id == current_workspace_id(),
+            SqlInboxItem.user_id == user_id,
+            SqlInboxItem.status == unread,
+        )
+        if after is not None:
+            stmt = stmt.where(self._before_cursor(after))
+        stmt = (
+            stmt.order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc())
+            .limit(limit + 1)
+            .with_for_update()
+        )
+        rows = session.execute(stmt).all()
+        read = rows[:limit]
+        ids = [row.id for row in read if agent_id is None or row.agent_id == agent_id]
+        if ids:
+            session.execute(
+                sql_update(SqlInboxItem)
+                .where(
+                    SqlInboxItem.workspace_id == current_workspace_id(),
+                    SqlInboxItem.id.in_(ids),
+                    SqlInboxItem.user_id == user_id,
+                    SqlInboxItem.status == unread,
+                )
+                .values(status=encode_inbox_item_status("read"))
+                .execution_options(synchronize_session=False)
+            )
+        next_cursor = (read[-1].created_at, read[-1].id) if len(rows) > limit else None
+        return ids, next_cursor
+
+    def withdraw(
+        self, item_id: str, user_id: str, *, source_session_id: str, now: int
+    ) -> tuple[InboxItem, bool] | None:
+        """See base class."""
+
+        def write(session: Session) -> tuple[InboxItem, bool] | None:
+            require_active_account(session, user_id)
+            row = self._owned_row(session, item_id, user_id, for_update=True)
+            if (
+                row is None
+                or row.source_session_id != source_session_id
+                or is_server_card_key(row.dedupe_key)
+            ):
+                return None
+            if row.status not in _OPEN_STATUS_CODES:
+                return _to_entity(row), False
+            row.status = encode_inbox_item_status("dismissed")
+            row.resolution = _resolution_envelope("withdrawn", None, _answer(row.resolution)[2])
+            row.resolved_at = now
+            return _to_entity(row), True
+
+        return run_write_transaction(self._session_immediate, "withdraw_inbox_item", write)
 
     def update(
         self,

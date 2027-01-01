@@ -24,7 +24,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import cached_property
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -97,6 +97,7 @@ from omnigent.factory.ticket_store import (
 from omnigent.factory.work_rules import (
     WORK_RULES_SETTING,
     KindEdit,
+    RoleWorkRulesEdit,
     WorkRules,
     project_work_rules,
     store_work_rules,
@@ -104,7 +105,13 @@ from omnigent.factory.work_rules import (
     work_rules_fingerprint,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
-from omnigent.stores.project_store import APPROVAL_MEMBERSHIP, FACTORY_CONFIG_KEY
+from omnigent.spaces.telemetry import note as _note_space_telemetry
+from omnigent.spaces.telemetry import record_space_link as _record_space_link
+from omnigent.stores.project_store import (
+    APPROVAL_MEMBERSHIP,
+    FACTORY_CONFIG_KEY,
+    factory_config_enabled,
+)
 from omnigent.stores.project_store.access import GRANTABLE_LEVELS
 from omnigent.stores.project_store.factory_seal import (
     PLAIN_SETTINGS_KEYS,
@@ -143,6 +150,19 @@ NON_OWNER_SETTINGS: Mapping[str, int] = MappingProxyType(
 )
 #: Setting naming the Space shown in the project's Home tab (owner-only).
 HOME_SPACE_SETTING = "home_space_id"
+#: The Space the project's Lead built for Home and offers the owner while none is linked
+#: (owner-only; linking any Home clears it).
+HOME_SPACE_SUGGESTION_SETTING = "home_space_suggestion_id"
+#: Set once the owner hides the Home suggestion, so no later one shows (owner-only).
+HOME_SPACE_SUGGESTION_DISMISSED_SETTING = "home_space_suggestion_dismissed"
+#: Owner-only even for a team's Manager: the Home keys because a Space's readers come from
+#: its own grants, and ``landing`` because it acts as the owner.
+CREATOR_EXCLUDED_KEYS = (
+    HOME_SPACE_SETTING,
+    HOME_SPACE_SUGGESTION_SETTING,
+    HOME_SPACE_SUGGESTION_DISMISSED_SETTING,
+    "landing",
+)
 #: The settings a write may name. Keys a newer server stored are kept, but only that
 #: server writes them; ``stages`` changes through
 #: :meth:`SqlAlchemyFactorySettingsStore.update_stages`.
@@ -153,6 +173,8 @@ SETTINGS_KEYS: frozenset[str] = frozenset(
         "board_readers",
         "landing",
         HOME_SPACE_SETTING,
+        HOME_SPACE_SUGGESTION_SETTING,
+        HOME_SPACE_SUGGESTION_DISMISSED_SETTING,
         WORK_RULES_SETTING,
         ROUTER_SETTING,
         REVIEWER_SETTING,
@@ -188,8 +210,7 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
 
 def factory_enabled(config: Mapping[str, Any]) -> bool:
     """Whether the project's Factory settings turn Factory on. Never opens the seal."""
-    settings = config.get(FACTORY_CONFIG_KEY)
-    return isinstance(settings, dict) and settings.get("enabled") is True
+    return factory_config_enabled(config)
 
 
 def project_config_view(
@@ -198,14 +219,18 @@ def project_config_view(
     """*config* for a response. With *open_settings* false, a sealed Factory part shows
     only its plain flags, so no key call is made for an owner whose Factory is off."""
     settings = config.get(FACTORY_CONFIG_KEY)
+    if isinstance(settings, dict) and (open_settings or SEALED_SETTINGS_KEY not in settings):
+        return {**config, FACTORY_CONFIG_KEY: factory_settings(config)}
+    return flags_only_view(config)
+
+
+def flags_only_view(config: Mapping[str, Any]) -> dict[str, Any]:
+    """*config* with its Factory part, sealed or not, reduced to the plain flags."""
+    settings = config.get(FACTORY_CONFIG_KEY)
     if not isinstance(settings, dict):
         return dict(config)
-    if open_settings or SEALED_SETTINGS_KEY not in settings:
-        return {**config, FACTORY_CONFIG_KEY: factory_settings(config)}
-    return {
-        **config,
-        FACTORY_CONFIG_KEY: {k: settings[k] for k in PLAIN_SETTINGS_KEYS if k in settings},
-    }
+    plain = {k: settings[k] for k in PLAIN_SETTINGS_KEYS if k in settings}
+    return {**config, FACTORY_CONFIG_KEY: plain}
 
 
 def _changed(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
@@ -337,7 +362,7 @@ def _checked(key: str, value: object, project_id: str) -> object:
     if key == "mandate":
         return validate_mandate(value)
     if key == WORK_RULES_SETTING:
-        if isinstance(value, KindEdit):
+        if isinstance(value, (KindEdit, RoleWorkRulesEdit)):
             return value
         return validate_work_rules(value, draft=True).document()
     if key == REVIEWER_CHOICE_OPEN_SETTING:
@@ -350,8 +375,12 @@ def _checked(key: str, value: object, project_id: str) -> object:
         return validate_board_readers(value, project_id)
     if key == REVIEW_STAGE_SETTING and not (isinstance(value, str) and _STAGE_ID.fullmatch(value)):
         raise _invalid("review_stage must be a stage id")
-    if key == HOME_SPACE_SETTING and home_space_id_or_none(value) is None:
-        raise _invalid("home_space_id must be a space id")
+    if key in (HOME_SPACE_SETTING, HOME_SPACE_SUGGESTION_SETTING) and (
+        home_space_id_or_none(value) is None
+    ):
+        raise _invalid(f"{key} must be a space id")
+    if key == HOME_SPACE_SUGGESTION_DISMISSED_SETTING and value is not True:
+        raise _invalid(f"{key} can only be set to true")
     if key == MAX_CONCURRENT_HELPERS_SETTING:
         return validate_max_concurrent_helpers(value)
     return value
@@ -378,24 +407,23 @@ def _check_approvers(
     config: dict[str, Any],
     settings: dict[str, Any],
     previous: dict[str, Any],
-    enabled: Callable[[], bool],
+    uses_sql_sharing: Callable[[], bool],
 ) -> None:
     """Check new selections in one bounded read while membership changes are serialized."""
     from uuid import uuid4
 
-    def selections(config: dict[str, Any]) -> dict[str, set[str]]:
-        work = project_work_rules(config)
-        if not isinstance(work, WorkRules):
-            return {}
-        return {rule.key: set(rule.approvers.members) for rule in work.approvals if rule.approvers}
+    def selections(work: WorkRules) -> dict[str, set[str]]:
+        return {rule.id: set(rule.approvers.members) for rule in work.approvals if rule.approvers}
 
-    selected = selections(settings)
+    work = project_work_rules(settings)
+    selected = selections(work) if isinstance(work, WorkRules) else {}
+    if selected and not uses_sql_sharing():
+        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
     if not selected:
         config.pop(APPROVAL_MEMBERSHIP, None)
         return
-    if not enabled():
-        raise OmnigentError("Approval delegation is unavailable", code=ErrorCode.CONFLICT)
-    old = selections(previous)
+    before = project_work_rules(previous)
+    old = selections(before) if isinstance(before, WorkRules) else {}
     revision = config.get(APPROVAL_MEMBERSHIP)
     if not old or not isinstance(revision, str) or not _PROJECT_ID.fullmatch(revision):
         config[APPROVAL_MEMBERSHIP] = uuid4().hex
@@ -425,12 +453,6 @@ def _check_identity_settings(session: Session, project_id: str, settings: dict[s
     if RETIRED_SETTING in settings:
         settings[RETIRED_SETTING] = validate_retired_roles(settings[RETIRED_SETTING])
     present = set(identity_ids(session, project_id))
-    for identity_id in extras:
-        identity = get_envelope_row(
-            session, SqlProjectIdentity, (current_workspace_id(), project_id, identity_id)
-        )
-        if identity is not None and identity.created_by_session_id is not None:
-            raise _invalid("Extra reviewers must be identities created by a person")
     retired = retired_identities(settings)
     named = set(retired) | reviewers | ({router} if router else set())
     if named - present:
@@ -444,12 +466,17 @@ def _check_identity_settings(session: Session, project_id: str, settings: dict[s
 
 
 def _require_allowed(
-    row: SqlProject, keys: list[str], actor_user_id: str | None, actor_level: int | None
+    row: SqlProject,
+    keys: list[str],
+    actor_user_id: str | None,
+    actor_level: int | None,
+    creator_controls: bool = False,
 ) -> None:
     """Refuse unless the actor owns the project or holds each key's level in it.
 
     The owner is the locked row's ``user_id``, never a level: a Manager holds MANAGE
-    too, but can't change an owner-only key.
+    too, but can't change an owner-only key unless *creator_controls*, read before the
+    transaction, gives a verified team's Manager all but :data:`CREATOR_EXCLUDED_KEYS`.
     """
     if row.user_id == actor_user_id:
         return
@@ -460,6 +487,8 @@ def _require_allowed(
             "Only a signed-in person can change these settings", code=ErrorCode.FORBIDDEN
         )
     owner_only = sorted(key for key in keys if key not in NON_OWNER_SETTINGS)
+    if creator_controls:
+        owner_only = [key for key in owner_only if key in CREATOR_EXCLUDED_KEYS]
     if owner_only:
         raise OmnigentError(
             f"Only the project owner can change {', '.join(owner_only)}",
@@ -469,7 +498,7 @@ def _require_allowed(
     if (
         actor_level is None
         or actor_level not in GRANTABLE_LEVELS
-        or not all(actor_level >= NON_OWNER_SETTINGS[key] for key in keys)
+        or not all(actor_level >= NON_OWNER_SETTINGS.get(key, LEVEL_MANAGE) for key in keys)
     ):
         raise OmnigentError(
             f"You don't have access to change {', '.join(sorted(keys))}",
@@ -504,6 +533,36 @@ def _room_refusal(cause: OmnigentError, lead: str, shorten: str, plain: str) -> 
     )
 
 
+def _record_home_space_transition(
+    *,
+    previous_home: str | None,
+    new_home: str | None,
+    caller: Literal["viewer", "agent"],
+) -> None:
+    """Record audit attributes and OTel transition metric for a committed Home space write."""
+    if new_home is None:
+        action = "unlink"
+        changed = previous_home is not None
+    elif previous_home is None:
+        action = "link"
+        changed = True
+    elif previous_home == new_home:
+        action = "link"
+        changed = False
+    else:
+        action = "replace"
+        changed = True
+    _note_space_telemetry(
+        space_id=new_home if new_home is not None else previous_home,
+        space_caller=caller,
+        space_link_target="factory_project",
+        space_link_action=action,
+        space_link_changed=changed,
+    )
+    if changed:
+        _record_space_link(target="factory_project", action=action, caller=caller)
+
+
 class SqlAlchemyFactorySettingsStore:
     """Reads and writes ``projects.config.factory`` on the shared Omnigent database.
 
@@ -517,10 +576,14 @@ class SqlAlchemyFactorySettingsStore:
         storage_location: str,
         *,
         session_ids: SessionIdCodec = UUID_SESSION_IDS,
-        approval_delegation_enabled: Callable[[], bool] | None = None,
+        on_committed: Callable[[str], None] | None = None,
+        uses_sql_sharing: Callable[[], bool] | None = None,
     ) -> None:
-        self._approval_delegation_enabled = approval_delegation_enabled or (lambda: False)
+        self._storage_location = storage_location
+        self._uses_sql_sharing = uses_sql_sharing or (lambda: False)
         self._session_ids = session_ids
+        # Called with the project id after a settings write commits.
+        self._on_committed = on_committed
         self._identities = SqlAlchemyProjectIdentityStore(
             storage_location, session_ids=session_ids
         )
@@ -534,6 +597,12 @@ class SqlAlchemyFactorySettingsStore:
             query_name_prefix="omnigent.factory.project_settings",
         )
 
+    def _committed(self, project: Project | str | None) -> None:
+        """Hint a committed settings write to *project* (or its id); runs no query."""
+        if project is None or self._on_committed is None:
+            return
+        self._on_committed(project if isinstance(project, str) else project.id)
+
     def approver_levels(
         self, project_id: str, members: set[str], session: Session | None
     ) -> dict[str, int]:
@@ -544,8 +613,19 @@ class SqlAlchemyFactorySettingsStore:
             return _member_levels(reader, project_id, members)
 
     def lead_exists(self, project_id: str) -> bool:
-        """Whether the project has its Lead. Opens no Factory settings."""
-        return self._identities.identity_exists(project_id, LEAD_IDENTITY_UUID)
+        """Whether the project has its Lead. Opens no Factory settings.
+
+        Within one access check or trigger event, each project's Lead is read once.
+        """
+        from omnigent.server.session_sharing import session_policy_leads
+
+        return project_id in session_policy_leads(
+            self._storage_location,
+            [project_id],
+            lambda ids: {
+                pid for pid in ids if self._identities.identity_exists(pid, LEAD_IDENTITY_UUID)
+            },
+        )
 
     def snapshot(self, project: Project) -> FactorySettingsSnapshot:
         """Capture a project's settings and memoize its opt-in check for this read."""
@@ -556,13 +636,19 @@ class SqlAlchemyFactorySettingsStore:
     def projects_turned_on(self, projects: Mapping[str, Mapping[str, Any]]) -> set[str]:
         """Return opted-in project ids from stored configs with one Lead query at most.
 
-        Projects without an explicit true ``enabled`` setting need no identity read.
+        Projects without an explicit true ``enabled`` setting need no identity read, nor do
+        ones whose Lead this access check or trigger event already read.
         """
+        from omnigent.server.session_sharing import session_policy_leads
+
         candidates = [
             project_id for project_id, config in projects.items() if factory_enabled(config)
         ]
         if not candidates:
             return set()
+        return session_policy_leads(self._storage_location, candidates, self._projects_with_lead)
+
+    def _projects_with_lead(self, candidates: list[str]) -> set[str]:
         with self._read_session("select_projects_with_lead") as session:
             return set(
                 session.scalars(
@@ -632,7 +718,11 @@ class SqlAlchemyFactorySettingsStore:
         changes: Mapping[str, Any],
         actor_level: int | None = None,
         expected_config: Mapping[str, Any] | str | None = None,
+        expected_home_space_id: str | None = None,
+        require_no_home_space: bool = False,
         authorize: Callable[[Project, Session], None] | None = None,
+        home_space_caller: Literal["viewer", "agent"] = "viewer",
+        creator_controls: bool = False,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
 
@@ -641,12 +731,16 @@ class SqlAlchemyFactorySettingsStore:
         their level in the project as the caller resolved it, to reach each key's level
         in :data:`NON_OWNER_SETTINGS`; both are checked against the locked row. An
         *authorize* callback may recheck live access on the locked write connection.
+        *creator_controls*, read before the transaction, lets a verified team's Manager
+        change approvals and every owner-only key other than :data:`CREATOR_EXCLUDED_KEYS`.
         Turning ``enabled`` on also creates the project's Lead when it has none, in the
         same transaction. The first enable discards settings accepted before owner
         opt-in; other settings writes require an existing Lead.
 
         :param expected_config: The full project config for opt-in, or the quoted work rules
             ETag for a registry edit. Both are checked under the project lock.
+        :param expected_home_space_id: If given, unlink only this Home space under the lock.
+        :param require_no_home_space: Link only if no Home space is set under the lock.
         :returns: The updated project, or ``None`` when it doesn't exist.
         :raises OmnigentError: ``FORBIDDEN`` for a change the actor may not make;
             ``INVALID_INPUT`` for a key outside :data:`SETTINGS_KEYS`, an invalid
@@ -662,20 +756,34 @@ class SqlAlchemyFactorySettingsStore:
         unknown = sorted(set(changes) - SETTINGS_KEYS)
         if unknown:
             raise _invalid(f"Unknown Factory settings: {', '.join(unknown)}")
+        # A hidden suggestion stays hidden: clearing it with null is refused like false.
+        if changes.get(HOME_SPACE_SUGGESTION_DISMISSED_SETTING, True) is not True:
+            raise _invalid(f"{HOME_SPACE_SUGGESTION_DISMISSED_SETTING} can only be set to true")
         checked = {
             key: None if value is None else _checked(key, value, project_id)
             for key, value in changes.items()
         }
+        if expected_home_space_id is not None and (
+            home_space_id_or_none(expected_home_space_id) is None
+            or HOME_SPACE_SETTING not in checked
+            or checked[HOME_SPACE_SETTING] is not None
+        ):
+            raise _invalid("expected_home_space_id requires unlinking a valid Home space id")
+        if require_no_home_space and checked.get(HOME_SPACE_SETTING) is None:
+            raise _invalid("require_no_home_space requires linking a Home space")
         enabled = checked.get("enabled")
+        home_transition: tuple[str | None, str | None] | None = None
 
         def write(session: Session) -> Project | None:
+            nonlocal home_transition
+            home_transition = None
             require_active_account(session, actor_user_id)
             row = session.get(
                 SqlProject, (current_workspace_id(), project_id), with_for_update=True
             )
             if row is None:
                 return None
-            _require_allowed(row, list(checked), actor_user_id, actor_level)
+            _require_allowed(row, list(checked), actor_user_id, actor_level, creator_controls)
             if authorize is not None:
                 authorize(project_entity(row), session)
             config = decode_config(row.config)
@@ -685,6 +793,14 @@ class SqlAlchemyFactorySettingsStore:
                     code=ErrorCode.CONFLICT,
                 )
             settings = factory_settings(config)
+            if expected_home_space_id is not None or require_no_home_space:
+                current = home_space_id_or_none(settings.get(HOME_SPACE_SETTING))
+                if current != expected_home_space_id:
+                    raise OmnigentError(
+                        "The Home space changed.",
+                        code=ErrorCode.CONFLICT,
+                        details={"home_space_id": current},
+                    )
             if (
                 isinstance(expected_config, str)
                 and f'"{work_rules_fingerprint(settings)}"' != expected_config
@@ -695,6 +811,25 @@ class SqlAlchemyFactorySettingsStore:
                 )
             unchanged = dict(settings)
             previous_membership = config.get(APPROVAL_MEMBERSHIP)
+            proposed = checked.get("board_readers")
+            if isinstance(proposed, list) and proposed:
+                added = set(proposed) - set(settings.get("board_readers") or [])
+                if added:
+                    # Only the writer's own projects are checked, owner or team Manager alike:
+                    # no one else's can be inspected here, and reads grant a plain project nothing.
+                    readers = session.scalars(
+                        select(SqlProject).where(
+                            SqlProject.workspace_id == current_workspace_id(),
+                            SqlProject.id.in_(added),
+                            SqlProject.user_id == actor_user_id,
+                        )
+                    )
+                    for reader in readers:
+                        if not factory_enabled(decode_config(reader.config)):
+                            raise _invalid(
+                                f"{reader.name} isn't a Factory project, "
+                                "so it has no Lead to read this board"
+                            )
             if settings.get(FILES_DELETING):
                 raise OmnigentError(
                     "Project deletion is in progress; retry deletion before changing settings",
@@ -717,16 +852,23 @@ class SqlAlchemyFactorySettingsStore:
                 settings = fresh
             if EXTRA_REVIEWERS_SETTING not in checked:
                 normalize_extra_reviewers(session, project_id, settings)
+            previous_home = (
+                home_space_id_or_none(settings.get(HOME_SPACE_SETTING))
+                if HOME_SPACE_SETTING in checked
+                else None
+            )
             for key, value in checked.items():
                 if key == WORK_RULES_SETTING:
                     if (
-                        isinstance(value, KindEdit)
-                        or (isinstance(value, dict) and value["format"] == 2)
+                        isinstance(value, (KindEdit, RoleWorkRulesEdit))
+                        or (isinstance(value, dict) and value["format"] == 3)
                     ) and not isinstance(expected_config, str):
                         raise OmnigentError(
                             "Reload work rules before saving", code=ErrorCode.CONFLICT
                         )
-                    store_work_rules(settings, value, owner=row.user_id == actor_user_id)
+                    store_work_rules(
+                        settings, value, owner=row.user_id == actor_user_id or creator_controls
+                    )
                     if not isinstance(value, KindEdit):
                         _check_approvers(
                             session,
@@ -734,13 +876,21 @@ class SqlAlchemyFactorySettingsStore:
                             config,
                             settings,
                             unchanged,
-                            self._approval_delegation_enabled,
+                            self._uses_sql_sharing,
                         )
                     continue
                 if value is None:
                     settings.pop(key, None)
                 else:
                     settings[key] = value
+            if HOME_SPACE_SETTING in checked:
+                home_transition = (
+                    previous_home,
+                    home_space_id_or_none(settings.get(HOME_SPACE_SETTING)),
+                )
+            if checked.get(HOME_SPACE_SETTING) is not None:
+                # A linked Home answers the suggestion, so unlinking later doesn't revive it.
+                settings.pop(HOME_SPACE_SUGGESTION_SETTING, None)
             if EXTRA_REVIEWERS_SETTING in checked and checked[EXTRA_REVIEWERS_SETTING] is not None:
                 proposed = checked[EXTRA_REVIEWERS_SETTING]
                 if not isinstance(proposed, dict) or not extra_reviewer_identities(settings):
@@ -772,7 +922,15 @@ class SqlAlchemyFactorySettingsStore:
             flush_envelope_rows(session)
             return project_entity(row)
 
-        return run_write_transaction(self._session, "update_factory_settings", write)
+        project = run_write_transaction(self._session, "update_factory_settings", write)
+        self._committed(project)
+        if project is not None and home_transition is not None:
+            _record_home_space_transition(
+                previous_home=home_transition[0],
+                new_home=home_transition[1],
+                caller=home_space_caller,
+            )
+        return project
 
     def disable_for_cleanup(self, project_id: str, *, actor_user_id: str | None) -> Project | None:
         """Disable an owned project even when partial deletion already removed its Lead."""
@@ -794,7 +952,9 @@ class SqlAlchemyFactorySettingsStore:
                 row.updated_at = now_epoch()
             return project_entity(row)
 
-        return run_write_transaction(self._session, "disable_factory_for_cleanup", write)
+        project = run_write_transaction(self._session, "disable_factory_for_cleanup", write)
+        self._committed(project)
+        return project
 
     def set_retired(
         self,
@@ -871,7 +1031,9 @@ class SqlAlchemyFactorySettingsStore:
                     row.updated_at = now_epoch()
             return project_entity(row)
 
-        return run_write_transaction(self._session, "set_factory_identity_retired", write)
+        project = run_write_transaction(self._session, "set_factory_identity_retired", write)
+        self._committed(project)
+        return project
 
     def update_stages(
         self,
@@ -937,6 +1099,20 @@ class SqlAlchemyFactorySettingsStore:
                 change = stage_change(before, scanned, moves)
             previous = {stage.id: stage for stage in before.stages}
             removed = sorted(previous.keys() - {stage.id for stage in change.stages.stages})
+            rules = project_work_rules(settings)
+            if isinstance(rules, WorkRules):
+                unavailable = set(previous) - {
+                    stage.id for stage in change.stages.stages if not stage.is_complete
+                }
+                affected = [
+                    rule.name
+                    for rule in rules.approvals
+                    if any(unavailable.intersection(condition.stages) for condition in rule.when)
+                ]
+                if affected:
+                    raise _invalid(
+                        "Remove this stage from these approvals first: " + ", ".join(affected)
+                    )
             moving: list[tuple[str, SqlProjectTicket]] = []
             for stage_id in removed:
                 tickets = lock_stage_tickets(
@@ -994,6 +1170,8 @@ class SqlAlchemyFactorySettingsStore:
 
         committed_events: list[TicketEvent] = []
         stages = run_write_transaction(self._session, "update_factory_stages", write)
+        if stages is not None:
+            self._committed(project_id)
         if recorded is not None:
             recorded.extend(committed_events)
         if stages is not None:

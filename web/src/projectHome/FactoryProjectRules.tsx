@@ -1,3 +1,4 @@
+import { creatorControlsFor } from "./useFactoryProject";
 import { FactoryRulesOverview, type RulesSectionKey } from "./FactoryRulesOverview";
 import { LEAD_IDENTITY_ID, type FactorySettings } from "@/lib/factoryApi";
 import { useEffect, useRef, useState } from "react";
@@ -17,7 +18,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { FactoryTeamEditor, TEAM_ROUTING, teamAccess } from "./FactoryTeamDialog";
-import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
+import { resolveReviewStageName } from "./FactoryReviewerStatus";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import {
   type TeamEditorReturn,
@@ -60,17 +61,18 @@ export function FactoryProjectRules({
   projectName,
   active,
   viewActive,
-  reviewWorkflow,
   onStages,
   onSettings,
   settings,
   owner,
+  creatorControls = creatorControlsFor(settings, owner),
   onMandate,
   onShare,
   onBackToChat,
 }: {
   settings: FactorySettings;
   owner: boolean;
+  creatorControls?: boolean;
   onMandate: () => void;
   onShare: () => void;
   projectId: string;
@@ -78,7 +80,6 @@ export function FactoryProjectRules({
   /** Config is the selected view, even while a phone panel temporarily covers it. */
   viewActive: boolean;
   active: boolean;
-  reviewWorkflow: boolean;
   onStages?: () => void;
   onSettings?: () => void;
   /** Called as Back leaves the team editor for the chat whose team card opened it. */
@@ -147,7 +148,7 @@ export function FactoryProjectRules({
         <h2 className="sr-only">Config</h2>
         <nav
           aria-label="Config sections"
-          className="flex shrink-0 gap-1 overflow-x-auto pb-3 @min-[48rem]/rules:flex-col @min-[48rem]/rules:self-start @min-[48rem]/rules:overflow-visible"
+          className="flex shrink-0 flex-wrap gap-1 pb-3 @min-[48rem]/rules:flex-col @min-[48rem]/rules:self-start"
         >
           {sections.map(({ key, label, icon: Icon }) => {
             const next = new URLSearchParams(search);
@@ -162,7 +163,7 @@ export function FactoryProjectRules({
                 // Another section keeps Back to the chat.
                 state={nextChatReturnState(chatReturn, same)}
                 aria-current={selected === key ? "page" : undefined}
-                className={`flex shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm whitespace-nowrap text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-brand-accent/10 aria-[current=page]:font-medium aria-[current=page]:text-brand-accent ${key === "people" ? "@min-[48rem]/rules:relative @min-[48rem]/rules:mt-5 @min-[48rem]/rules:before:absolute @min-[48rem]/rules:before:inset-x-0 @min-[48rem]/rules:before:-top-3 @min-[48rem]/rules:before:border-t @min-[48rem]/rules:before:border-border/60" : ""}`}
+                className={`flex h-8 shrink-0 items-center gap-2 rounded-md px-2 py-1.5 text-sm leading-5 whitespace-nowrap text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-brand-accent/10 aria-[current=page]:font-medium aria-[current=page]:text-brand-accent ${key === "people" ? "@min-[48rem]/rules:relative @min-[48rem]/rules:mt-5 @min-[48rem]/rules:before:absolute @min-[48rem]/rules:before:inset-x-0 @min-[48rem]/rules:before:-top-3 @min-[48rem]/rules:before:border-t @min-[48rem]/rules:before:border-border/60" : ""}`}
               >
                 <Icon aria-hidden className="size-4 shrink-0" />
                 {label}
@@ -216,22 +217,14 @@ export function FactoryProjectRules({
                   <p role="status">Config is unavailable. Reload the page to check access again.</p>
                 ) : (
                   <FactoryTeamEditor
+                    reviewStageName={resolveReviewStageName(settings)}
                     projectId={projectId}
                     access={teamAccess(owner, settings.permission_level)}
+                    creatorControls={creatorControls}
                     active={viewActive}
                     focusOnEntry={focusTeamEntry}
                     initialSelection={teamSelection}
-                    reviewWorkflow={reviewWorkflow}
                     rulesRefusal
-                    routingStatus={
-                      <FactoryReviewerStatus
-                        projectId={projectId}
-                        owner={owner}
-                        repair
-                        reviewWorkflow={reviewWorkflow}
-                        label="Reviewer setup"
-                      />
-                    }
                     onSelectionChange={openTeam}
                   />
                 )}
@@ -243,6 +236,7 @@ export function FactoryProjectRules({
                   projectId={projectId}
                   settings={settings}
                   owner={owner}
+                  creatorControls={creatorControls}
                   active={active && selected !== "team"}
                   onMandate={onMandate}
                   onStages={onStages}

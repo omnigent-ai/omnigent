@@ -1,5 +1,6 @@
 import {
   type Query,
+  type QueryClient,
   replaceEqualDeep,
   queryOptions,
   useQueries,
@@ -19,8 +20,13 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
-import type { Conversation } from "@/hooks/useConversations";
+import { type Conversation, useProjects } from "@/hooks/useConversations";
 import { rowSessionState } from "@/hooks/useSessionState";
+import { joinTitle } from "@/lib/documentTitle";
+import { getProject, projectByIdKey } from "@/lib/projectsApi";
+import { findCachedListRow } from "@/lib/sessionListCache";
+import type { Session } from "@/lib/types";
+import { projectHomePath } from "./projectHomeNavigation";
 import {
   factoryKeys,
   LEAD_IDENTITY_ID,
@@ -28,6 +34,7 @@ import {
   type IdentityPage,
 } from "@/lib/factoryApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
+import { useFactoryRolePins } from "@/lib/factoryRolePinPreferences";
 import { factoryRoleAccessRefused, subscribeFactoryRoleAccess } from "@/lib/factoryRoleAccess";
 import { isFactoryRoleSession } from "@/lib/sessionCapabilities";
 import { isOwnedByViewer } from "@/shell/sidebarNav";
@@ -42,6 +49,94 @@ export function useFactorySessionProjectFixed() {
       featureOn && isFactoryRoleSession(session),
     [featureOn],
   );
+}
+
+type RoleActionSession = Pick<Conversation, "id" | "project_id" | "labels">;
+
+/**
+ * Whether to hide global Pin and Archive for *session* because it is a Factory role's
+ * current session. Once its project's *roster* names another active session for the
+ * role, this older one keeps both actions for cleanup.
+ */
+export function isFactoryRoleCurrentSession(
+  session: RoleActionSession | null | undefined,
+  roster: IdentityPage | undefined,
+  factoryOn: boolean,
+): boolean {
+  const identityId = session?.labels?.["omnigent.project_identity_id"]?.trim();
+  if (!factoryOn || !session || !identityId) return false;
+  const activeSessionId = roster?.data.find(
+    (role) => role.id === apiRoleId(identityId),
+  )?.active_session_id;
+  return !activeSessionId || activeSessionId === session.id;
+}
+
+/** `isFactoryRoleCurrentSession` from the cached roster only; it never fetches. */
+export function isCachedFactoryRoleCurrentSession(
+  queryClient: QueryClient,
+  session: RoleActionSession,
+  factoryOn: boolean,
+): boolean {
+  const roster = queryClient.getQueryData<IdentityPage>(
+    factoryKeys.identities(session.project_id ?? ""),
+  );
+  return isFactoryRoleCurrentSession(session, roster, factoryOn);
+}
+
+/** `isFactoryRoleCurrentSession` for one session, kept current as its cached roster changes. */
+export function useFactoryRoleSessionActionsHidden(
+  session: RoleActionSession | null | undefined,
+): boolean {
+  const factoryOn = useFactoryFeature();
+  const roleSession = factoryOn && isFactoryRoleSession(session);
+  const selectHidden = useCallback(
+    (roster: IdentityPage) => isFactoryRoleCurrentSession(session, roster, factoryOn),
+    [session, factoryOn],
+  );
+  const { data: hiddenByRoster } = useQuery({
+    ...roleIdentities(roleSession ? (session?.project_id ?? "") : ""),
+    enabled: false,
+    select: selectHidden,
+  });
+  return hiddenByRoster ?? isFactoryRoleCurrentSession(session, undefined, factoryOn);
+}
+
+/** Whether *session* is its Factory project's Lead, by its role label, while Factory is on. */
+export function useIsFactoryLeadSession(
+  session: Parameters<typeof isFactoryRoleSession>[0],
+): boolean {
+  const featureOn = useFactoryFeature();
+  const identityId = session?.labels?.["omnigent.project_identity_id"]?.trim();
+  return featureOn && !!identityId && apiRoleId(identityId) === LEAD_IDENTITY_ID;
+}
+
+/** Use the existing project catalog; rendering session actions starts no request. */
+export function useFactorySessionProjectSharePath(
+  session:
+    | { id?: string; project_id?: string | null; parent_session_id?: string | null }
+    | null
+    | undefined,
+): string | null {
+  const queryClient = useQueryClient();
+  const { data: projects } = useProjects({ enabled: false });
+  let governing = session;
+  const visited = new Set<string>();
+  while (governing?.parent_session_id) {
+    const parentId = governing.parent_session_id;
+    if (visited.has(parentId)) return null;
+    visited.add(parentId);
+    const loaded = queryClient.getQueryData<Session>(["session", parentId]);
+    governing = loaded
+      ? { id: loaded.id, project_id: loaded.projectId, parent_session_id: loaded.parentSessionId }
+      : (findCachedListRow(queryClient, parentId) ??
+        queryClient.getQueryData<Conversation>(["conversation-backfill", parentId]));
+    if (!governing) return null;
+  }
+  const projectId = governing?.project_id;
+  if (!projectId) return null;
+  const project = projects?.find((candidate) => candidate.id === projectId);
+  if (project?.sessions_follow_project_acl !== true) return null;
+  return `${projectHomePath(project.name, projectId)}&share=open`;
 }
 
 function roleSettings(projectId: string) {
@@ -67,7 +162,7 @@ function identitySessionAwaiting(session: ProjectIdentity["active_session"]) {
   );
 }
 
-/** A role session the sidebar lists beside the Lead: it needs a response or has failed. */
+/** Roles needing a response or with a failed session stay visible even when unpinned. */
 function needsAttention(row: Conversation) {
   const kind = rowSessionState(row)?.kind;
   return kind === "awaiting" || kind === "error";
@@ -213,6 +308,15 @@ function useSidebarRosterSessionUpdates(
             return {
               ...role,
               active_session: {
+                ...summary,
+                ...Object.fromEntries(
+                  ["host_id", "harness", "sandbox_status", "is_sandbox"]
+                    .filter(
+                      (key) =>
+                        Object.hasOwn(item, key) && (key !== "harness" || item.harness !== "auto"),
+                    )
+                    .map((key) => [key, Reflect.get(item, key)]),
+                ),
                 id: row.id,
                 title: row.title ?? null,
                 state:
@@ -234,13 +338,15 @@ function useSidebarRosterSessionUpdates(
   }, [client, watchedIds]);
 }
 
-function sidebarTeamProjects(rows: Conversation[]) {
+function sidebarTeamProjects(rows: Conversation[], folderProjectId: string | null) {
   const loaded = new Map(rows.map((row) => [row.id, row]));
   const labelled = new Set<string>();
   const missingHeads = new Set<string>();
+  const roleCreated = new Set<string>();
   for (const row of rows) {
     if (!row.project_id) continue;
     if (isFactoryRoleSession(row)) labelled.add(row.project_id);
+    if (row.family?.role_created) roleCreated.add(row.project_id);
     if (
       (row.parent_session_id && !loaded.has(row.parent_session_id)) ||
       (row.family?.representative_id && !loaded.has(row.family.representative_id))
@@ -248,27 +354,45 @@ function sidebarTeamProjects(rows: Conversation[]) {
       missingHeads.add(row.project_id);
     }
   }
-  return { projects: [...new Set([...labelled, ...missingHeads])], labelled, missingHeads, loaded };
+  return {
+    projects: [
+      ...new Set([
+        ...labelled,
+        ...missingHeads,
+        ...roleCreated,
+        ...(folderProjectId ? [folderProjectId] : []),
+      ]),
+    ],
+    labelled,
+    missingHeads,
+    roleCreated,
+    loaded,
+  };
 }
 
-/** A missing parent can be a role outside the loaded pages. Look up its
- * roster only when a role label or cached settings already establish Factory. */
-export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | null = null) {
+/** List pinned and attention roles once per session, with the Lead pinned by default.
+ * Cached rosters also supply rows outside the loaded session pages. */
+export function useSidebarTeamSessions(
+  rows: Conversation[],
+  viewerId: string | null = null,
+  folderProjectId: string | null = null,
+) {
   const flattenedRows = useRef(new WeakMap<Conversation, Conversation>());
   const info = useServerInfo();
   const available = useFactoryFeature();
   const enabled = available && isFeatureEnabled(info, "factory");
-  const { projects, labelled, missingHeads, loaded } = useMemo(
-    () => sidebarTeamProjects(enabled ? rows : []),
-    [enabled, rows],
+  const { projects, labelled, missingHeads, roleCreated, loaded } = useMemo(
+    () => sidebarTeamProjects(enabled ? rows : [], enabled ? folderProjectId : null),
+    [enabled, rows, folderProjectId],
   );
   const refused = useRefusedTeams(projects);
   const settings = useQueries({
     queries: projects.map((id) => ({
       ...roleSettings(id),
       ...sidebarObserver,
-      // Only keep the avatar's existing settings read active after its row disappears.
-      enabled: (query: Pick<Query, "state">) => labelled.has(id) && query.state.data !== undefined,
+      // Read settings for a role-created family; otherwise only keep the avatar's existing read.
+      enabled: (query: Pick<Query, "state">) =>
+        roleCreated.has(id) || (labelled.has(id) && query.state.data !== undefined),
     })),
     combine: (results) => results.map((result) => result.data?.enabled),
   });
@@ -284,6 +408,16 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
     })),
     combine: (results) => results.map((result) => result.data?.data),
   });
+  const { isPinned } = useFactoryRolePins(
+    projects.filter(
+      (id, index) =>
+        settings[index] !== false &&
+        !refused.has(id) &&
+        (settings[index] === true || labelled.has(id) || rosters[index] !== undefined),
+    ),
+    viewerId,
+    enabled,
+  );
   useSidebarRosterSessionUpdates(
     projects.flatMap((projectId, index) =>
       settings[index] !== false && !refused.has(projectId) && rosters[index]
@@ -297,6 +431,11 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
     const summaries = new Map<string, Conversation>();
     projects.forEach((id, index) => {
       if (settings[index] === false || refused.has(id)) return;
+      // A worker left heading its role's family, as when a restart didn't seat the new role.
+      for (const row of settings[index] === true ? rows : []) {
+        const head = row.family?.role_created ? row.family.representative_id : null;
+        if (head && row.project_id === id) hidden.add(head);
+      }
       for (const role of rosters[index] ?? []) {
         const sessionId = role.active_session_id;
         if (!sessionId) continue;
@@ -305,8 +444,7 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
         hidden.add(sessionId);
         if (
           !role.retired &&
-          (role.is_lead ||
-            role.id === LEAD_IDENTITY_ID ||
+          (isPinned(id, role) ||
             (row
               ? needsAttention(row)
               : identitySessionAwaiting(role.active_session) ||
@@ -317,10 +455,11 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
             const peer = rows.find(
               (session) => session.project_id === id && isOwnedByViewer(session, viewerId),
             );
-            if (peer)
+            const ownerId = peer?.owner ?? (id === folderProjectId ? viewerId : null);
+            if (peer || ownerId !== null)
               summaries.set(sessionId, {
-                ...identitySessionRow(role.active_session, id, peer.owner ?? null),
-                permission_level: peer.permission_level,
+                ...identitySessionRow(role.active_session, id, ownerId),
+                permission_level: peer?.permission_level ?? null,
                 labels: { "omnigent.project_identity_id": role.id },
               });
           }
@@ -357,7 +496,7 @@ export function useSidebarTeamSessions(rows: Conversation[], viewerId: string | 
       }),
       ...summaries.values(),
     ];
-  }, [rows, viewerId, projects, loaded, refused, rosters, settings]);
+  }, [rows, viewerId, projects, loaded, refused, rosters, settings, isPinned, folderProjectId]);
 }
 
 /** Shared folders read one roster only while expanded, without fetching sessions. */
@@ -366,11 +505,14 @@ export function useSidebarSharedTeamSessions(
   expanded: boolean,
   ownerId: string | null,
   loadedSessions?: Conversation[],
+  viewerId: string | null = null,
 ) {
   const featureOn = useFactoryFeature();
   const projects = useMemo(() => (projectId ? [projectId] : []), [projectId]);
   const refused = useRefusedTeams(projects);
-  const canRead = featureOn && expanded && !!projectId && !refused.has(projectId);
+  const canReadPins = featureOn && !!projectId && !refused.has(projectId);
+  const canRead = canReadPins && expanded;
+  const { isPinned } = useFactoryRolePins(projects, viewerId, canReadPins);
   const roster = useQuery({
     ...roleIdentities(projectId ?? ""),
     ...sidebarObserver,
@@ -386,19 +528,32 @@ export function useSidebarSharedTeamSessions(
     );
     const byId = new Map<string, Conversation>();
     for (const role of roster.data?.data ?? []) {
+      const sessionId = role.active_session_id;
+      if (!sessionId) continue;
       const session =
-        loaded.get(role.active_session_id ?? "") ??
-        (role.active_session && identitySessionRow(role.active_session, projectId, ownerId ?? ""));
-      if (
-        role.retired ||
-        !session ||
-        (!role.is_lead && role.id !== LEAD_IDENTITY_ID && !needsAttention(session))
-      )
+        loaded.get(sessionId) ??
+        (role.active_session?.id === sessionId &&
+          identitySessionRow(role.active_session, projectId, ownerId ?? ""));
+      if (role.retired || !session || (!isPinned(projectId, role) && !needsAttention(session)))
         continue;
-      byId.set(session.id, { ...session, family: undefined, parent_session_id: null });
+      byId.set(session.id, {
+        ...session,
+        labels: { ...session.labels, "omnigent.project_identity_id": role.id },
+        family: undefined,
+        parent_session_id: null,
+      });
     }
     return [...byId.values()];
-  }, [featureOn, projectId, ownerId, loadedSessions, roster.data, roster.isError, refused]);
+  }, [
+    featureOn,
+    projectId,
+    ownerId,
+    loadedSessions,
+    roster.data,
+    roster.isError,
+    refused,
+    isPinned,
+  ]);
   return {
     sessions,
     isLoading: roster.isLoading,
@@ -462,4 +617,33 @@ export function useFactorySessionTeam({
 
 export function useFactorySessionRole(session: Parameters<typeof useFactorySessionTeam>[0]) {
   return useFactorySessionTeam(session)?.role ?? null;
+}
+
+/**
+ * A top-level role session's tab title: its project's name for the Lead, and
+ * "<Role> · <Project>" for other roles. Reads only what the page has already
+ * loaded, and is null until the role and project are known.
+ */
+export function useFactoryRoleTabTitle(
+  session: Pick<Session, "id" | "parentSessionId" | "projectId" | "labels"> | null | undefined,
+): string | null {
+  const topLevelRole = session?.parentSessionId == null && isFactoryRoleSession(session);
+  const role = useFactorySessionRole({
+    sessionId: topLevelRole ? session?.id : null,
+    projectId: session?.projectId,
+    labels: session?.labels,
+    cacheOnly: true,
+  });
+  const projectId = role ? session?.projectId : null;
+  const { data: projects } = useProjects({ enabled: false });
+  const { data: sharedProject } = useQuery({
+    queryKey: projectByIdKey(projectId),
+    queryFn: () => getProject(projectId!),
+    enabled: false,
+  });
+  const projectName =
+    projects?.find((project) => project.id === projectId)?.name ??
+    (projectId != null && sharedProject?.id === projectId ? sharedProject.name : null);
+  if (!role || !projectName) return null;
+  return role.is_lead ? projectName : joinTitle(role.name, projectName);
 }

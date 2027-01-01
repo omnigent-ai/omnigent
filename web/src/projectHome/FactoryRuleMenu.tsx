@@ -11,12 +11,14 @@ export function FactoryRuleMenu({
   label,
   value,
   options,
+  fallback = "Unavailable",
   disabled,
   onChange,
 }: {
   label: string;
   value: string;
   options: Record<string, string>;
+  fallback?: string;
   disabled?: boolean;
   onChange: (value: string) => void;
 }) {
@@ -25,7 +27,7 @@ export function FactoryRuleMenu({
       <DropdownMenuTrigger asChild>
         <ComposerHarnessTrigger
           label={label}
-          model={options[value] ?? "Unavailable"}
+          model={options[value] ?? fallback}
           disabled={disabled}
           className="min-h-9 gap-1.5 text-foreground md:min-h-9"
         />

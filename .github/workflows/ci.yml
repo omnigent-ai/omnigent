@@ -88,7 +88,7 @@ jobs:
         uses: ./.github/actions/dependency-ci-scope
 
   pytest:
-    name: Pytest (${{ matrix.group }})
+    name: Pytest (${{ matrix.group }}${{ matrix.shard_suffix }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.backend == 'true' }}
     # coreutils on ubuntu-26.04 differs from what host env-wrapper tests compare against; keep 24.04 until tests are updated.
@@ -125,15 +125,35 @@ jobs:
       # pinned CLI only in the lanes that run them.
       - name: Install Codex CLI
         if: matrix.group == 'misc' || matrix.group == 'misc-core' || matrix.group == 'harnesses' || matrix.group == 'inner-rest'
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
         with:
           harness: codex
 
       - name: Install Pi CLI
         if: matrix.group == 'inner-rest'
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
         with:
           harness: pi
+
+      - name: Prepare test system dependency cache
+        id: system-dependencies
+        env:
+          EXTRA_PACKAGES: ${{ matrix.group == 'inner-rest' && 'dbus-daemon gnome-keyring' || '' }}
+        run: |
+          packages="ripgrep bubblewrap tmux"
+          {
+            echo "packages=$packages"
+            echo "extra-packages=$EXTRA_PACKAGES"
+            echo "image=$ImageOS-$ImageVersion"
+            echo "package-hash=$(printf '%s\n' "$packages" "$EXTRA_PACKAGES" | sha256sum | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache test system dependencies
+        id: apt-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/apt-cache
+          key: apt-v1-${{ runner.os }}-${{ steps.system-dependencies.outputs.image }}-${{ matrix.group == 'inner-rest' && 'inner-rest' || 'base' }}-${{ steps.system-dependencies.outputs.package-hash }}
 
       - name: Install test system dependencies
         timeout-minutes: 5
@@ -141,13 +161,33 @@ jobs:
         # needs it. tmux: the integration-mock shard spawns harness terminals.
         # apparmor sysctl: Ubuntu 24.04 blocks unprivileged user namespaces
         # that bwrap needs; scope is the ephemeral runner.
+        env:
+          PACKAGES: ${{ steps.system-dependencies.outputs.packages }}
+          EXTRA_PACKAGES: ${{ steps.system-dependencies.outputs.extra-packages }}
+          CACHE_HIT: ${{ steps.apt-cache.outputs.cache-hit }}
         run: |
-          apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
-          sudo apt-get "${apt_options[@]}" update
-          sudo apt-get "${apt_options[@]}" install -y ripgrep bubblewrap tmux
-          if [ "${{ matrix.group }}" = "inner-rest" ]; then
-            sudo apt-get "${apt_options[@]}" install -y --no-install-recommends dbus-daemon gnome-keyring
+          apt_cache="$HOME/apt-cache"
+          mkdir -p "$apt_cache/archives/partial" "$apt_cache/lists/partial"
+          apt_options=(-o Acquire::Retries=2 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30
+            -o "Dir::Cache::Archives=$apt_cache/archives" -o "Dir::State::Lists=$apt_cache/lists"
+            -o APT::Keep-Downloaded-Packages=true)
+          read -r -a packages <<< "$PACKAGES"
+          read -r -a extra_packages <<< "$EXTRA_PACKAGES"
+          install_packages() {
+            sudo apt-get "${apt_options[@]}" install -y "$@" "${packages[@]}" || return
+            if [ "${#extra_packages[@]}" -gt 0 ]; then
+              sudo apt-get "${apt_options[@]}" install -y --no-install-recommends "$@" "${extra_packages[@]}" || return
+            fi
+          }
+          # A cache hit stays offline; incomplete caches retry with fresh lists.
+          if [ "$CACHE_HIT" != "true" ] || ! install_packages --no-download; then
+            # Seed from the image's lists so update fetches only what changed.
+            sudo cp -a /var/lib/apt/lists/. "$apt_cache/lists/"
+            sudo apt-get "${apt_options[@]}" update
+            install_packages
           fi
+          sudo rm -rf "$apt_cache"/{archives,lists}/{lock,partial}
+          sudo chown -R "$(id -u):$(id -g)" "$apt_cache"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Cache virtualenv
@@ -181,11 +221,11 @@ jobs:
           PYTHONFAULTHANDLER: "1"
           DEPENDENCY: ${{ needs.scope.outputs.dependency }}
           PYTEST_PROGRESS_LOG_DIR: artifacts/progress
-          OMNIGENT_TOKEN_USAGE_JSON: artifacts/tokens-${{ matrix.group }}.json
+          OMNIGENT_TOKEN_USAGE_JSON: artifacts/tokens-${{ matrix.group }}${{ matrix.shard_suffix }}.json
           # Outside the repo: coverage.py's transient `.coverage.*` files
           # under the ro-bound cwd raced the sandbox's dotfile masker. Staged
           # back into artifacts/ below for the coverage-report job.
-          COVERAGE_FILE: ${{ runner.temp }}/omnigent-coverage/.coverage.${{ matrix.group }}
+          COVERAGE_FILE: ${{ runner.temp }}/omnigent-coverage/.coverage.${{ matrix.group }}${{ matrix.shard_suffix }}
           # sysmon: the default C-trace coverage backend pushed the heaviest
           # shard past its timeout; only line coverage is collected.
           COVERAGE_CORE: sysmon
@@ -203,14 +243,16 @@ jobs:
               -m "${{ matrix.markexpr || 'not databricks' }}" \
               -n ${{ matrix.workers || '4' }} \
               --dist=${{ matrix.dist || 'loadfile' }} \
+              --shard-id=${{ matrix.shard_id || 0 }} \
+              --num-shards=${{ matrix.num_shards || 1 }} \
               --timeout=300 \
-              --junitxml=artifacts/pytest-${{ matrix.group }}.xml \
+              --junitxml=artifacts/pytest-${{ matrix.group }}${{ matrix.shard_suffix }}.xml \
               --cov=omnigent --cov-report= \
               -v --tb=long --showlocals --log-level=INFO -r a \
               || { rc=$?; [ "$rc" -eq 5 ] && [ "$DEPENDENCY" != "true" ] && echo "::notice::No tests collected in this shard; treating as a pass." || exit "$rc"; }
 
       - name: Test installed sandbox profile example
-        if: ${{ !cancelled() && matrix.group == 'server-rest' }}
+        if: ${{ !cancelled() && matrix.group == 'server-rest' && !matrix.shard_id }}
         run: |
           trap 'uv pip uninstall --python .venv/bin/python omnigent-sandbox-profile-example' EXIT
           uv pip install --python .venv/bin/python --no-deps -e examples/sandbox-profile-provider
@@ -220,9 +262,9 @@ jobs:
         if: always()
         shell: bash
         run: |
-          cov_file="${{ runner.temp }}/omnigent-coverage/.coverage.${{ matrix.group }}"
+          cov_file="${{ runner.temp }}/omnigent-coverage/.coverage.${{ matrix.group }}${{ matrix.shard_suffix }}"
           if [[ -f "$cov_file" ]]; then
-            cp "$cov_file" "artifacts/.coverage.${{ matrix.group }}"
+            cp "$cov_file" "artifacts/.coverage.${{ matrix.group }}${{ matrix.shard_suffix }}"
           else
             echo "::notice::No coverage data file at $cov_file; nothing to stage."
           fi
@@ -231,7 +273,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: pytest-${{ matrix.group }}-${{ github.run_id }}
+          name: pytest-${{ matrix.group }}${{ matrix.shard_suffix }}-${{ github.run_id }}
           # A retry must replace the failed attempt's partial coverage.
           overwrite: true
           path: artifacts/
@@ -264,7 +306,7 @@ jobs:
           node-version: "22"
 
       - name: Install Claude CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
         with:
           harness: claude
 
@@ -337,7 +379,7 @@ jobs:
           node-version: "22"
 
       - name: Install Claude CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
         with:
           harness: claude
 
@@ -396,11 +438,15 @@ jobs:
           retention-days: 14
 
   stores-postgres:
-    name: Pytest (stores-postgres)
+    name: Pytest (stores-postgres-${{ matrix.shard_id }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && (needs.scope.outputs.database == 'true' || needs.scope.outputs.beta_database == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard_id: [0, 1]
     services:
       postgres:
         image: postgres:16
@@ -428,23 +474,25 @@ jobs:
         env:
           OMNIGENT_TEST_DB_URI: postgresql+psycopg://postgres:omnigent@localhost:5432/omnigent_root
         run: |
-          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py tests/server/test_plane_processes.py tests/factory/test_ticket_journeys.py tests/server/test_forwarded_turn_caps.py \
+          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py tests/server/test_plane_processes.py tests/factory/test_ticket_journeys.py tests/server/test_forwarded_turn_caps.py tests/server/test_factory_accept_page.py \
             -m "not databricks" \
             -n 4 \
             --dist=loadfile \
+            --shard-id=${{ matrix.shard_id }} \
+            --num-shards=2 \
             --timeout=300 \
-            --junitxml=artifacts/pytest-stores-postgres.xml
+            --junitxml=artifacts/pytest-stores-postgres-${{ matrix.shard_id }}.xml
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: pytest-stores-postgres-${{ github.run_id }}
+          name: pytest-stores-postgres-${{ matrix.shard_id }}-${{ github.run_id }}
           path: artifacts/
           retention-days: 14
 
   # Cover the minimum supported version and the recommended v25.2 release.
   # The full version matrix runs locally via `just crdb-test`.
   stores-cockroachdb:
-    name: Pytest (stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }})
+    name: Pytest (stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}${{ matrix.shard_suffix }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && needs.scope.outputs.database == 'true' }}
     runs-on: ubuntu-24.04
@@ -456,16 +504,65 @@ jobs:
           - crdb_version: "23.2.28"
             crdb_service: crdb-23-2-28
             crdb_port: 26323
+            shard_suffix: "-0"
+            shard_id: 0
+            num_shards: 2
+          - crdb_version: "23.2.28"
+            crdb_service: crdb-23-2-28
+            crdb_port: 26323
+            shard_suffix: "-1"
+            shard_id: 1
+            num_shards: 2
           - crdb_version: "25.2.10"
             crdb_service: crdb-25-2-10
             crdb_port: 26325
             markexpr: "not databricks and not crdb_schema_ddl"
+            shard_suffix: "-0"
+            shard_id: 0
+            num_shards: 2
           - crdb_version: "25.2.10"
             crdb_service: crdb-25-2-10
             crdb_port: 26325
-            suffix: "-ddl"
+            markexpr: "not databricks and not crdb_schema_ddl"
+            shard_suffix: "-1"
+            shard_id: 1
+            num_shards: 2
+          - crdb_version: "25.2.10"
+            crdb_service: crdb-25-2-10
+            crdb_port: 26325
             markexpr: "not databricks and crdb_schema_ddl"
             workers: "0"
+            suffix: "-ddl"
+            shard_suffix: "-0"
+            shard_id: 0
+            num_shards: 4
+          - crdb_version: "25.2.10"
+            crdb_service: crdb-25-2-10
+            crdb_port: 26325
+            markexpr: "not databricks and crdb_schema_ddl"
+            workers: "0"
+            suffix: "-ddl"
+            shard_suffix: "-1"
+            shard_id: 1
+            num_shards: 4
+          - crdb_version: "25.2.10"
+            crdb_service: crdb-25-2-10
+            crdb_port: 26325
+            markexpr: "not databricks and crdb_schema_ddl"
+            workers: "0"
+            suffix: "-ddl"
+            shard_suffix: "-2"
+            shard_id: 2
+            num_shards: 4
+          - crdb_version: "25.2.10"
+            crdb_service: crdb-25-2-10
+            crdb_port: 26325
+            markexpr: "not databricks and crdb_schema_ddl"
+            workers: "0"
+            suffix: "-ddl"
+            shard_suffix: "-3"
+            shard_id: 3
+            num_shards: 4
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
@@ -494,22 +591,28 @@ jobs:
             -m "${{ matrix.markexpr || 'not databricks' }}" \
             -n ${{ matrix.workers || '4' }} \
             --dist=loadfile \
+            --shard-id=${{ matrix.shard_id }} \
+            --num-shards=${{ matrix.num_shards }} \
             --timeout=300 \
             --durations=30 \
-            --junitxml=artifacts/pytest-stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}.xml
+            --junitxml=artifacts/pytest-stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}${{ matrix.shard_suffix }}.xml
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: pytest-stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}-${{ github.run_id }}
+          name: pytest-stores-crdb-${{ matrix.crdb_version }}${{ matrix.suffix }}${{ matrix.shard_suffix }}-${{ github.run_id }}
           path: artifacts/
           retention-days: 14
 
   stores-mysql:
-    name: Pytest (stores-mysql)
+    name: Pytest (stores-mysql-${{ matrix.shard_id }})
     needs: scope
     if: ${{ !github.event.pull_request.draft && (needs.scope.outputs.database == 'true' || needs.scope.outputs.beta_database == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard_id: [0, 1, 2]
     services:
       mysql:
         image: mysql:8.0
@@ -539,16 +642,18 @@ jobs:
         env:
           OMNIGENT_TEST_DB_URI: mysql+mysqldb://root:omnigent@127.0.0.1:3306/omnigent_root
         run: |
-          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py \
+          uv run pytest tests/stores tests/db tests/factory/test_beta_*.py tests/factory/test_mysql_index_hints.py tests/server/test_factory_accept_page.py \
             -m "not databricks" \
             -n 4 \
             --dist=loadfile \
+            --shard-id=${{ matrix.shard_id }} \
+            --num-shards=3 \
             --timeout=300 \
-            --junitxml=artifacts/pytest-stores-mysql.xml
+            --junitxml=artifacts/pytest-stores-mysql-${{ matrix.shard_id }}.xml
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: pytest-stores-mysql-${{ github.run_id }}
+          name: pytest-stores-mysql-${{ matrix.shard_id }}-${{ github.run_id }}
           path: artifacts/
           retention-days: 14
 
@@ -619,7 +724,7 @@ jobs:
           cache: ""
 
       - name: Install codex CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@75d817057138bd2cf5cd5af1cd954fdaca12e03d
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
         with:
           harness: codex
 
@@ -644,6 +749,13 @@ jobs:
           cargo build --locked \
             --manifest-path tests/codex_parity/sidecar/Cargo.toml \
             --target-dir .tmp-codex-parity-target
+
+      - name: Save sidecar binary for E2E UI Tests
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tmp-codex-parity-target/debug/codex-parity-sidecar
+          key: codex-parity-bin-locked-${{ runner.os }}-${{ steps.rustc.outputs.version }}-${{ hashFiles('tests/codex_parity/sidecar/**') }}
 
       - name: Run codex parity tests
         shell: bash

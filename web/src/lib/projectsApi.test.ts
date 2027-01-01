@@ -1,10 +1,14 @@
+import { ApiError } from "./apiError";
 // Unit tests for `projectsApi.ts` — the `/v1/projects` first-class CRUD
 // client. Happy-path requests with a mocked `fetch`, plus error-path coverage
 // that surfaces the server's structured `{error: {message}}` shape.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import * as capabilities from "./capabilities";
 import {
   createProject,
+  isFilteredProjectConfig,
+  projectAfterCreateConflict,
   deleteProjectTickets,
   clearProjectTickets,
   deleteProject,
@@ -34,6 +38,15 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it.each([
+  { shared: true, config: {}, filtered: true },
+  { shared: true, config: { factory: { enabled: true } }, filtered: false },
+  { shared: false, config: {}, filtered: false },
+  { shared: undefined, config: {}, filtered: false },
+])("recognizes filtered shared config ($shared, $config)", ({ shared, config, filtered }) => {
+  expect(isFilteredProjectConfig({ id: "p_1", name: "Work", shared, config })).toBe(filtered);
+});
+
 describe("listProjects", () => {
   it("GETs /v1/projects and returns the data array", async () => {
     fetchMock.mockResolvedValueOnce(
@@ -42,6 +55,30 @@ describe("listProjects", () => {
     const result = await listProjects();
     expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects");
     expect(result).toEqual([{ id: "p_1", name: "A" }]);
+  });
+});
+
+describe("projectAfterCreateConflict", () => {
+  it("refetches projects and reuses the matching row after a conflict", async () => {
+    const project = { id: "existing", name: "Roadmap" };
+    fetchMock.mockResolvedValueOnce(mockResponse({ data: [project] }));
+    await expect(
+      projectAfterCreateConflict("Roadmap", new ApiError("exists", 409, null)),
+    ).resolves.toEqual(project);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects");
+  });
+
+  it.each([403, 500])("does not refetch after a %s create failure", async (status) => {
+    const error = new ApiError("failed", status, null);
+    await expect(projectAfterCreateConflict("Roadmap", error)).rejects.toBe(error);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("keeps the conflict when the refreshed list has no matching project", async () => {
+    const error = new ApiError("exists", 409, null);
+    fetchMock.mockResolvedValueOnce(mockResponse({ data: [] }));
+    await expect(projectAfterCreateConflict("Roadmap", error)).rejects.toBe(error);
   });
 });
 
@@ -66,7 +103,10 @@ describe("createProject", () => {
         },
       ),
     );
-    await expect(createProject("New")).rejects.toThrow("already exists");
+    await expect(createProject("New")).rejects.toMatchObject({
+      status: 409,
+      message: expect.stringContaining("already exists"),
+    });
   });
 
   it("surfaces FastAPI detail when runtime validation rejects the project", async () => {
@@ -183,10 +223,47 @@ describe("deleteProject", () => {
 });
 
 describe("ticket cleanup", () => {
-  it("previews without mutation and accepts multi-batch progress on one ticket", async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 0, remaining: 1 }));
+  it("skips the ticket preview for an ordinary project", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ id: "p_1", name: "Project", config: {} }));
+    expect((await deleteProjectTickets("p_1", true)).remaining).toBe(0);
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(["/v1/projects/p_1"]);
+  });
+
+  const preview = ["/v1/projects/p_1", "/v1/projects/p_1/tickets:delete-all?dry_run=true"];
+  it.each([
+    { server: "has no ticket cleanup", cleanup: false, remaining: 0, calls: [] },
+    { server: "serves ticket cleanup", cleanup: true, remaining: 2, calls: preview },
+    { server: "doesn't say", cleanup: undefined, remaining: 2, calls: preview },
+    { server: "hasn't answered the probe", cleanup: null, remaining: 2, calls: preview },
+  ])(
+    "previews Factory tickets unless the server $server",
+    async ({ cleanup, remaining, calls }) => {
+      const cached = vi
+        .spyOn(capabilities, "getCachedServerInfo")
+        .mockReturnValue(
+          cleanup === null
+            ? null
+            : { ...capabilities.FALLBACK_SERVER_INFO, factory_ticket_cleanup: cleanup },
+        );
+      onTestFinished(() => cached.mockRestore());
+      fetchMock
+        .mockResolvedValueOnce(
+          mockResponse({ id: "p_1", name: "Project", config: { factory: { enabled: true } } }),
+        )
+        .mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 0, remaining: 2 }));
+      expect((await deleteProjectTickets("p_1", true)).remaining).toBe(remaining);
+      expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(calls);
+    },
+  );
+
+  it("previews tickets on a disabled Factory project before cleanup", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({ id: "p_1", name: "Project", config: { factory: { enabled: false } } }),
+      )
+      .mockResolvedValueOnce(mockResponse({ deleted: 0, removed_rows: 0, remaining: 1 }));
     expect((await deleteProjectTickets("p_1", true)).remaining).toBe(1);
-    expect(fetchMock.mock.calls[0][0]).toBe("/v1/projects/p_1/tickets:delete-all?dry_run=true");
+    expect(fetchMock.mock.calls[1][0]).toBe("/v1/projects/p_1/tickets:delete-all?dry_run=true");
     for (let i = 0; i < 9; i++)
       fetchMock.mockResolvedValueOnce(
         mockResponse({ deleted: 0, removed_rows: 200, remaining: 1 }),
@@ -242,6 +319,7 @@ describe("ticket cleanup", () => {
     "reports an unknown ticket count when an older server lacks the preview route %#",
     async (body) => {
       fetchMock
+        .mockResolvedValueOnce(mockResponse({ id: "p_1" }))
         .mockResolvedValueOnce(mockResponse(body, { ok: false, status: 404 }))
         .mockResolvedValueOnce(mockResponse({ accounts_enabled: false }));
       expect(await deleteProjectTickets("p_1", true)).toEqual({
@@ -249,7 +327,7 @@ describe("ticket cleanup", () => {
         removed_rows: 0,
         remaining: "unknown",
       });
-      expect(fetchMock.mock.calls[1][0]).toBe("/v1/info");
+      expect(fetchMock.mock.calls[2][0]).toBe("/v1/info");
     },
   );
 
@@ -259,6 +337,7 @@ describe("ticket cleanup", () => {
     { body: { accounts_enabled: false }, init: { ok: false, status: 503 } },
   ])("does not fall back without confirmed older-server capability %#", async ({ body, init }) => {
     fetchMock
+      .mockResolvedValueOnce(mockResponse({ id: "p_1" }))
       .mockResolvedValueOnce(
         mockResponse(
           { error: { code: "not_found", message: "Project not found" } },
@@ -273,6 +352,7 @@ describe("ticket cleanup", () => {
     { status: 403, body: { detail: "Not Found" }, dryRun: true },
     { status: 404, body: { detail: "Not Found" }, dryRun: false },
   ])("does not ignore cleanup refusal %#", async ({ status, body, dryRun }) => {
+    if (dryRun) fetchMock.mockResolvedValueOnce(mockResponse({ id: "p_1" }));
     fetchMock.mockResolvedValueOnce(mockResponse(body, { ok: false, status }));
     await expect(deleteProjectTickets("p_1", dryRun)).rejects.toThrow();
   });

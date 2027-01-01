@@ -33,6 +33,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
+
 try:
     import fcntl
 except ImportError:  # Windows: _locked uses filelock instead.
@@ -88,6 +90,9 @@ _GUARD_SCRIPT = r"""if [ ! -e @REVOKED@ ] && [ -r @CACHE@ ] && read -r allow_unt
   tool=${head#*'"tool_name":'}
   outer "${head%%'"hook_event_name":'*}" || event=
   outer "${head%%'"tool_name":'*}" || tool=
+  case ${tool# } in
+    @REVIEWED_TOOLS@) tool= ;;
+  esac
   case ${event# } in
     '"UserPromptSubmit"'*) exit 0 ;;
     '"PreToolUse"'*|'"PostToolUse"'*|'"PostToolUseFailure"'*)
@@ -221,8 +226,9 @@ def guarded_hook_command(bridge_dir: Path, command: str) -> str:
     Wrap a policy hook command so an open allow window answers in the shell.
 
     While the window is open, prompts and tool events that name their tool
-    exit 0 with no output, which is how the hooks express ALLOW. Only keys of
-    the outer JSON object count: the text before a key, less its strings and
+    exit 0 with no output, which is how the hooks express ALLOW. Reviewed
+    automation tools always run the hook. Only keys of the outer JSON object
+    count: the text before a key, less its strings and
     the objects and arrays it closes, must be ``{`` alone. Closed metadata
     objects before the keys, such as Claude Code's ``"effort": {"level":
     "medium"}``, are allowed; a name nested in tool input is ignored, whatever
@@ -239,9 +245,15 @@ def guarded_hook_command(bridge_dir: Path, command: str) -> str:
     """
     cache_path = shlex.quote(str(bridge_dir / _CACHE_FILENAME))
     revoked_path = shlex.quote(str(bridge_dir / _REVOKED_FILENAME))
+    reviewed_tools = "|".join(
+        shlex.quote(f'"{prefix}{tool}"') + "*"
+        for tool in POLICY_REVIEWED_AUTOMATION_TOOLS
+        for prefix in ("", "mcp__omnigent__")
+    )
     return (
         _GUARD_SCRIPT.replace("@CACHE@", cache_path)
         .replace("@REVOKED@", revoked_path)
+        .replace("@REVIEWED_TOOLS@", reviewed_tools)
         .replace("@COMMAND@", command)
     )
 

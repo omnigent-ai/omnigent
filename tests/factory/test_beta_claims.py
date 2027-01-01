@@ -1,4 +1,4 @@
-"""Binding/claim lifecycle, cleanup refusals and lock ordering use the real store."""
+"""Binding/claim lifecycle, watcher retirement, refusals and lock ordering use the real store."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ from omnigent.factory.beta.store import (
     day_of,
 )
 from omnigent.factory.beta.workers import run_sweep
+from omnigent.factory.managed_tasks import SLACK, WatcherTarget
 from omnigent.factory.runtime import BETA_RETENTION_INTERVAL_SECONDS, FactoryRuntime
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
@@ -106,6 +107,30 @@ def test_a_binding_and_its_claim_are_written_moved_and_deleted_together(
     assert _claims(store) == {} and store.get_doc(project, BINDING, binding) is None
     assert _counted(db_uri, WORKSPACE_SCOPE, CLAIM) == _counted(db_uri, project, BINDING) == 0
     assert _unlink(store, project, binding) is None
+
+
+def test_watcher_metadata_writes_take_the_claim_their_kind_holds(
+    store: SqlAlchemyBetaFactoryStore, project: str
+) -> None:
+    """A kind that holds no claim takes metadata writes as a plain compare; a binding can't."""
+    assert beta_store.held_claim(BINDING) == CLAIM and beta_store.held_claim("note") is None
+    store.put_doc(project, "note", "n1", {"v": 1, "manager_operation": None})
+    write = partial(store.update_claim_metadata, project, "note", "n1", claim_kind=None)
+    assert not write({"manager_task_id": "t1"}, expected_metadata={"manager_operation": "x"})
+    assert write({"manager_task_id": "t1"}, expected_metadata={"manager_operation": None})
+    released = store.cleanup_claim_metadata(
+        project,
+        "note",
+        "n1",
+        {"manager_task_id": None},
+        claim_kind=None,
+        expected_metadata={"manager_task_id": "t1"},
+    )
+    assert released and store.get_doc(project, "note", "n1").payload["manager_task_id"] is None
+    binding = uuid.uuid4().hex
+    _link(store, project, binding, "C0PLAIN")
+    with pytest.raises(beta_store.BetaStoreError):
+        store.update_claim_metadata(project, BINDING, binding, {"x": 1}, claim_kind=None)
 
 
 def test_a_moved_binding_locks_both_claims_before_any_counter(
@@ -337,11 +362,78 @@ def test_displaced_watcher_cleanup_deletes_only_its_generated_watcher(
     runtime.slack_manager_tasks = lambda: tasks
     if kind == "retargeted":
         task = tasks.update(original, prompt="Owner's unrelated work")
-    cleanup_pending_manager(runtime, project, binding, payload, actor=None)
+    cleanup_pending_manager(
+        runtime, WatcherTarget(project, binding, BINDING), payload, owner=None, actor=None
+    )
     assert tasks.get(original) == (task if kind == "retargeted" else None)
     assert store.get_doc(project, BINDING, binding).payload["manager_pending_retirement"] is None
     runtime._stores.pop("beta")
     runtime.close()
+
+
+# Guards the sweep's switches on the shared retire step, which a reviewer can misread among
+# its flags: bounded passes, the sandbox stops and the audit actor.
+@pytest.mark.parametrize("displaced, pages", [(False, 0), (False, 3), (True, 3)])
+def test_a_deleted_projects_sweep_retires_its_watcher_over_resumable_passes(
+    store: SqlAlchemyBetaFactoryStore, project: str, db_uri: str, displaced: bool, pages: int
+) -> None:
+    """A pass purges one history page; only a live current watcher's sandbox stops, once."""
+    from omnigent.factory.beta.slack_manager import pending_manager_retirement
+
+    owner, binding, watcher = "owner@example.com", uuid.uuid4().hex, uuid.uuid4().hex
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.create(
+        watcher,
+        "Watcher",
+        **manager_configuration(project, binding, "C0SWEEP"),
+        user_id=owner,
+        agent_id=uuid.uuid4().hex,
+        timezone="UTC",
+        execution_target="managed_sandbox",
+    )
+    for index in range(pages * tasks._deleted_task_purge_batch_size):
+        tasks.create_run(uuid.uuid4().hex, watcher, "succeeded", index)
+    current = None if displaced else watcher
+    payload: dict[str, Any] = {
+        "v": 1,
+        "channel_id": "C0SWEEP",
+        "linked_by": owner,
+        "manager_task_id": current,
+        "created_manager_task_id": current,
+    }
+    if displaced:
+        payload["manager_pending_retirement"] = pending_manager_retirement(watcher)
+    store.put_with_claim(project, BINDING, binding, payload, claim_kind=CLAIM)
+    runtime = FactoryRuntime(
+        db_uri, enabled_for=lambda _: True, access_provider=DefaultProjectAccessProvider()
+    )
+    runtime._stores["beta"] = store
+    runtime.slack_manager_tasks = lambda: tasks
+    stopped: list[str] = []
+    runtime.slack_manager_teardown = lambda task: stopped.append(task.id)
+    pending = 0
+    try:
+        # A pass that leaves history behind raises, and the next one resumes it.
+        while pending < 6:
+            try:
+                stop_deleted_project_managers(runtime, project)
+                break
+            except OmnigentError as error:
+                assert "cleanup is pending" in error.message
+                pending += 1
+    finally:
+        runtime._stores.pop("beta")
+        runtime.close()
+    assert 2 <= pending < 6 if pages else pending == 0
+    assert tasks.get(watcher) is None
+    # Later passes find the watcher deleted and leave its sandbox alone.
+    assert stopped == ([] if displaced else [watcher])
+    today = day_of(store.now())
+    events = store.read_events(project, "slack_audit", first_day=today, last_day=today).items
+    # The sweep's own stop names no actor; the displaced cleanup names the owner.
+    assert [(event.payload["action"], event.payload.get("actor")) for event in events] == [
+        ("manager_removed", owner if displaced else None)
+    ]
 
 
 @pytest.mark.parametrize(
@@ -383,7 +475,7 @@ def test_slack_unlink_stops_only_the_owners_manager(
         "created_manager_task_id": task_id if created_by_link else None,
     }
     with pytest.raises(OmnigentError):
-        stop_manager(store, project_id, binding, actor="other@example.com")
+        stop_manager(store, project_id, binding, actor="other@example.com", provider=SLACK)
     assert store.get(task_id).state == "active"
 
     # A database outage during grant deletion must not undo an owner's manager retirement.
@@ -395,7 +487,12 @@ def test_slack_unlink_stops_only_the_owners_manager(
         event.listen(permissions._engine, "do_execute", refuse_cleanup)
     try:
         action = stop_manager(
-            store, project_id, binding, actor="owner@example.com", permissions=permissions
+            store,
+            project_id,
+            binding,
+            actor="owner@example.com",
+            permissions=permissions,
+            provider=SLACK,
         )
     finally:
         if cleanup_fails:
@@ -413,7 +510,12 @@ def test_slack_unlink_stops_only_the_owners_manager(
         assert permissions.list_for_scheduled_task(task_id)[0]
         assert store.get(task_id) is None
         stop_manager(
-            store, project_id, binding, actor="owner@example.com", permissions=permissions
+            store,
+            project_id,
+            binding,
+            actor="owner@example.com",
+            permissions=permissions,
+            provider=SLACK,
         )
     assert not permissions.list_for_scheduled_task(task_id)[0]
     saved = store.get(task_id)

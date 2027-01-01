@@ -1,24 +1,29 @@
 """Conversation store — manages conversations and their items."""
 
+import asyncio
 import hashlib
 import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 from omnigent.chrome_browser_desktop_binding import (
     CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
 )
+from omnigent.chrome_browser_desktop_binding import SERVER_OWNED_LABEL_PREFIX
 from omnigent.entities import (
     Agent,
     Conversation,
     ConversationItem,
     NewConversationItem,
     PagedList,
+    Project,
+    SessionPermission,
 )
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
@@ -91,10 +96,24 @@ class DeliveryClaim:
 
 @dataclass(frozen=True)
 class BoundedSessionOwner:
-    """Owner resolution from a bounded grant scan."""
+    """Owner resolution and the reusable prefix of a bounded grant scan."""
 
     user_id: str | None
     complete: bool
+    grants: tuple[SessionPermission, ...] | None = None
+    cursor_viewer: str | None = None
+    cursor_granted: bool | None = None
+
+
+@dataclass(frozen=True)
+class SessionListCursor:
+    """A cursor's owner anchor and ordering values from one conversation read."""
+
+    id: str
+    root_conversation_id: str
+    created_at: float
+    updated_at: float
+    tiebreaker: str | int
 
 
 # Pending inputs share the item store, but are not harness transcript history yet.
@@ -116,6 +135,7 @@ STARTUP_FAILURE_DETAIL_LABEL_KEYS = (
     STARTUP_FAILURE_SETTLED_BY_LABEL,
 )
 MAX_PENDING_INPUTS = 100
+MAX_STORED_PENDING_INPUTS = 2 * MAX_PENDING_INPUTS
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
 # tree is read in pages or not at all, depending on the reader.
 SPAWN_TREE_READ_CAP = 2000
@@ -135,6 +155,24 @@ if TYPE_CHECKING:
 # chat session. Canonical home is the store layer; the server route and
 # the SQLAlchemy store both import it.
 FORK_SOURCE_LABEL_KEY = "omnigent.fork.source_id"
+PROJECT_CLEANUP_MEMBER_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.member.v1"
+PROJECT_CLEANUP_COMPLETED_LABEL_KEY = SERVER_OWNED_LABEL_PREFIX + "project_cleanup.completed.v2"
+
+
+def project_cleanup_certificate(project_id: str, fingerprint: str) -> str:
+    """Cleanup's completion certificate, naming the project whose cleanup wrote it.
+
+    A resume is refused only while the session is still filed in that project, so a
+    later move to another project needs no write to retire it.
+    """
+    return f"{project_id}:{fingerprint}"
+
+
+def project_cleanup_certificate_project(value: str | None) -> str | None:
+    """The project a completion certificate names, or ``None`` for any other value."""
+    project_id, separator, fingerprint = (value or "").partition(":")
+    return project_id if separator and project_id and fingerprint else None
+
 
 # One-shot fork directive: the SOURCE session's runtime-native session id
 # (e.g. the source claude-native Claude Code session uuid), stamped on the
@@ -189,6 +227,11 @@ RETIRED_PROJECT_LABEL_KEY = "omni_project"
 CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY = "omnigent.codex_native.collaboration_mode"
 
 
+def pending_input_is_waiting(status: str, startup_state: str | None) -> bool:
+    """Whether a saved input appears in the session's waiting queue."""
+    return status != "failed" and not (startup_state == "cancelled" and status == "incomplete")
+
+
 class DailyCostState(TypedDict):
     """Daily cost state record returned by list_daily_cost_states.
 
@@ -241,6 +284,10 @@ SIDE_CHAT_SOURCE_LABEL_KEY = "omnigent.side_chat.source_id"
 # Lets the parent's transcript show a link under that response. Absent on side chats
 # created before it existed and on parents without a response yet.
 SIDE_CHAT_SOURCE_RESPONSE_LABEL_KEY = "omnigent.side_chat.source_response_id"
+
+# Most items a continuation fork (a rewind's destination) copies. Reading the history is
+# bounded by this, so a longer one is refused rather than materialized or cut short.
+FORK_CONTINUATION_MAX_ITEMS = 10_000
 
 # Items a generic side chat copies from its parent get ids starting with the side
 # chat's own first 12 id characters, so any device can hide exactly that history.
@@ -307,6 +354,17 @@ ARCHIVED_AT_LABEL_KEY = "omnigent.archived_at"
 # A role restart can withdraw a create even when a concurrent attach already failed.
 ROLE_LAUNCH_WITHDRAWN_LABEL_KEY = "omnigent.sandbox.role_launch_withdrawn"
 
+
+def project_cleanup_launch_withdrawn(conversation_id: str) -> str:
+    """Cleanup's withdrawal under the same key, naming the session it archived.
+
+    Every unarchive deletes the key, and a fork's copy names its source, so neither
+    an owner's later archive nor a continuation reads as cleanup's. Readers of "1"
+    ignore this value.
+    """
+    return f"project_cleanup:{conversation_id}"
+
+
 # Server-owned origin, retained when a schedule's run history is deleted.
 SCHEDULED_TASK_ORIGIN_LABEL_KEY = "omnigent.scheduled_task_origin"
 SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY = "omnigent.scheduled_task_worktree_source_sha256"
@@ -321,6 +379,9 @@ LOOP_TIMER_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "current"
 # Server-owned: set once another session supersedes this one (/clear, /rewind). No loop
 # arms or fires here afterwards, so one armed as its viewers moved on can't tick unseen.
 LOOP_TIMER_SUPERSEDED_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "superseded"
+# Server-owned: a repeating timer's wakes in a row that reached no runner, as
+# ``<count>:<first failed at>`` under the timer's ID.
+TIMER_WAKE_FAILURE_LABEL_PREFIX = "omnigent.timer_wake_failures."
 
 
 class LoopSessionSupersededError(Exception):
@@ -329,6 +390,8 @@ class LoopSessionSupersededError(Exception):
 
 # The run whose agent has appended real activity; copied history never sets it.
 SCHEDULED_TASK_ACTIVITY_LABEL_KEY = "omnigent.scheduled_task_activity"
+# The outcome the agent reported for a run, which its end saves as failed.
+SCHEDULED_TASK_OUTCOME_LABEL_KEY = "omnigent.scheduled_task_outcome"
 
 # Server-owned: marks the copy an automation starts each run from (its source
 # session). The value is the task id; runs never inherit it.
@@ -368,6 +431,22 @@ def failed_unbound_startup(conversation: Conversation) -> bool:
     )
 
 
+def failed_managed_launch_reason(conv: Conversation) -> str | None:
+    """Read a hostless launch's durable failure; an empty string means legacy detail is absent."""
+    if (
+        conv.host_id is not None
+        or conv.runner_id is not None
+        or conv.labels.get(STARTUP_LABEL) != "failed"
+    ):
+        return None
+    if conv.labels.get(STARTUP_FAILURE_SETTLED_BY_LABEL, "") != conv.labels.get(
+        STARTUP_SETTLED_BY_LABEL, ""
+    ):
+        # An older replica settled a later launch without replacing these detail labels.
+        return ""
+    return "".join(conv.labels.get(key, "") for key in STARTUP_FAILURE_LABEL_KEYS)
+
+
 # Compare-and-swap rounds swap_label tries before giving up on a contended label.
 _LABEL_SWAP_ATTEMPTS = 5
 
@@ -381,6 +460,14 @@ FACTORY_STARTED_BY_LABEL_KEY = "omnigent.factory.started_by"
 FACTORY_STOPPED_BY_LABEL_KEY = "omnigent.factory.stopped_by"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
+# The same identity provenance keys are reserved on client, spec and policy writes.
+PROJECT_IDENTITY_LABEL_KEYS = frozenset(
+    {
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_PENDING_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    }
+)
 # Server-owned: the token count a Factory role session auto-compacts at, e.g. "250000".
 AUTO_COMPACT_WINDOW_LABEL_KEY = "omnigent.auto_compact_window"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
@@ -390,6 +477,34 @@ MAX_SESSION_FAMILY_MEMBERS = 100
 def family_pinned_label_key(user_id: str | None) -> str:
     """Derive the caller's family pin key within the label column's length limit."""
     return _scoped_pin_key(FAMILY_PIN_LABEL_PREFIX, user_id)
+
+
+def is_agent_created(labels: Mapping[str, str] | None) -> bool:
+    """Whether an agent created a session; role sessions count as made by people."""
+    labels = labels or {}
+    return CREATED_BY_SESSION_LABEL_KEY in labels and PROJECT_IDENTITY_LABEL_KEY not in labels
+
+
+def family_head_key(
+    member_id: str, family_id: str, *, archived: bool, created_at: float, labels: Mapping[str, str]
+) -> tuple[bool, bool, bool, float, str]:
+    """Order family members so the first heads it: active, then not agent-created, then founder."""
+    return (archived, is_agent_created(labels), member_id != family_id, created_at, member_id)
+
+
+def family_representative(members: Sequence[Conversation], family_id: str) -> Conversation | None:
+    """The member that lists for, moves and pins its family."""
+    return min(
+        members,
+        key=lambda member: family_head_key(
+            member.id,
+            family_id,
+            archived=member.archived,
+            created_at=member.created_at,
+            labels=member.labels or {},
+        ),
+        default=None,
+    )
 
 
 # Smallest and largest auto-compaction token counts a session may carry.
@@ -492,6 +607,8 @@ _SANDBOX_REPO_LABEL_KEY = "omnigent.sandbox.repo"
 # ``REQUESTED_HOST_ID_LABEL_KEY`` (cross-checked by a store test).
 _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY = "omnigent.sandbox.requested_host_id"
 _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
+    # The launch choice belongs to the source session, not its fork.
+    "omnigent.claude_native.launch_permission_mode",
     # Pending inputs do not move to forks, so their outstanding caps cannot move either,
     # and neither does the closure of the source's queue during a continuation.
     "omnigent.factory_forwarded_caps",
@@ -711,6 +828,20 @@ class ConversationNotFoundError(Exception):
     """
 
 
+class ConversationHostChangedError(ValueError):
+    """A host pin lost admission to a newer binding."""
+
+
+class CleanupArchivedLaunchError(OmnigentError):
+    """Project cleanup archived the session after its launch read it, so no runner binds."""
+
+    def __init__(self, conversation_id: str) -> None:
+        super().__init__(
+            f"Project cleanup archived session {conversation_id!r}, so its runner can't start",
+            code=ErrorCode.CONFLICT,
+        )
+
+
 class ConversationAlreadyExistsError(Exception):
     """Raised when a caller-supplied conversation id is already in use."""
 
@@ -804,6 +935,18 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
 
 
 @dataclass(frozen=True)
+class SessionRepairMember:
+    """Metadata and surviving archive state fenced by a missing-history repair."""
+
+    id: str
+    project_id: str | None
+    family_id: str | None
+    runner_id: str | None
+    host_id: str | None
+    archived: bool | None
+
+
+@dataclass(frozen=True)
 class ProfileHostBinding:
     """Prior binding state checked before a profiled host launch."""
 
@@ -828,6 +971,17 @@ class ProjectTextRefreshPage:
     candidates: list[str]
     examined: int
     next_after: str | None
+
+
+ProjectFence = bool | Callable[[str | None], bool]
+
+
+class ProjectFenceOptions(TypedDict, total=False):
+    fence_project: ProjectFence
+
+
+class RunnerBindingOptions(TypedDict, total=False):
+    launch_binding: Conversation
 
 
 class ConversationStore(ABC):
@@ -868,7 +1022,7 @@ class ConversationStore(ABC):
         return [], None
 
     def list_pending_inputs(self, conversation_id: str) -> list[ConversationItem]:
-        """Return all startup inputs (at most ``MAX_PENDING_INPUTS``) in submission order."""
+        """Return startup inputs in submission order, including failed and cancelled leftovers."""
         items: list[ConversationItem] = []
         after: int | None = None
         while True:
@@ -876,6 +1030,26 @@ class ConversationStore(ABC):
             items.extend(page)
             if after is None:
                 return items
+
+    def list_pending_inputs_by_status(
+        self,
+        conversation_id: str,
+        *,
+        statuses: tuple[str, ...] = ("completed", "in_progress", "incomplete"),
+        limit: int = MAX_PENDING_INPUTS,
+    ) -> list[ConversationItem]:
+        """Read a bounded prefix of selected startup statuses in submission order."""
+        raise NotImplementedError
+
+    def pending_input_snapshot(
+        self, conversation_id: str, startup_state: str | None
+    ) -> tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]:
+        """Read waiting inputs and recent failures with bounded transcript neighbors."""
+        raise NotImplementedError
+
+    def retry_pending_inputs(self, conversation_id: str) -> int:
+        """Re-admit the oldest failed inputs atomically, up to the waiting capacity."""
+        raise NotImplementedError
 
     def transition_pending_input(
         self,
@@ -914,7 +1088,7 @@ class ConversationStore(ABC):
         return None
 
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
-        """Atomically settle the startup label against current pending rows.
+        """Atomically settle saved inputs and the startup label under the conversation lock.
 
         Cancelling a failed launch preserves its failure and marks unsent inputs
         failed. Other cancellations delete unsent inputs and cancel submitted ones.
@@ -1011,6 +1185,12 @@ class ConversationStore(ABC):
         self.conversation_storage_location = conversation_storage_location
         # The app supplies a query-free opt-in while the stuck-call checker is installed.
         self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
+        self.saved_message_delivery_enabled: Callable[[], bool] | None = None
+        # Maps a launch's session to its Factory project, reading rows through the bind's own
+        # session.
+        self.runner_binding_project: (
+            Callable[[Conversation, Callable[[str], Project | None]], str | None] | None
+        ) = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
@@ -1047,6 +1227,25 @@ class ConversationStore(ABC):
         finally:
             _shared_read_sessions.reset(token)
 
+    def create_background_task[T](
+        self, coroutine: Coroutine[Any, Any, T], *, name: str | None = None
+    ) -> asyncio.Task[T]:
+        """
+        Start work that may outlive the request that started it.
+
+        When called from a request, call before it ends. A store whose calls
+        depend on per-request state can override it so the task keeps that
+        state after the request ends. An override that keeps request state
+        for the task must take it before returning and release it when the
+        task ends, also when the task is cancelled before it starts.
+        Overrides must also support callers without request state.
+
+        :param coroutine: The work to run.
+        :param name: Task name, e.g. ``"continue-conv_abc123"``.
+        :returns: The started task.
+        """
+        return asyncio.create_task(coroutine, name=name)
+
     @abstractmethod
     def create_conversation(
         self,
@@ -1070,6 +1269,8 @@ class ConversationStore(ABC):
         subagent_routing_override: str | None = None,
         harness_override: str | None = None,
         side_chat_parent_id: str | None = None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Create a new conversation. Generates a unique
@@ -1161,6 +1362,11 @@ class ConversationStore(ABC):
         :returns: The :class:`Conversation` if found, otherwise
             ``None``.
         """
+        ...
+
+    @abstractmethod
+    def get_session_list_cursor(self, conversation_id: str) -> SessionListCursor | None:
+        """Read a list cursor's root and ordering values without loading metadata."""
         ...
 
     def get_conversation_placement(self, conversation_id: str) -> ConversationPlacement | None:
@@ -1642,6 +1848,8 @@ class ConversationStore(ABC):
         pinned: bool = False,
         pinned_owner: str | None = None,
         title: str | None = None,
+        cursor_positions: Mapping[str, SessionListCursor] | None = None,
+        cursor_grants: Mapping[str, BoundedSessionOwner] | None = None,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -1656,6 +1864,10 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param before: Cursor conversation ID; return conversations
             appearing before this one in sort order.
+        :param cursor_positions: Already-read cursor projections from this request.
+            None keeps the raw-cursor order; any mapping, even empty, validates cursors
+            before prefetching.
+        :param cursor_grants: Bounded grant snapshots already read for cursor sessions.
         :param kind: Filter to conversations of this kind. Exact
             match. ``"default"`` returns only user-initiated.
             ``"sub_agent"`` returns only sub-agent conversations.
@@ -1858,7 +2070,8 @@ class ConversationStore(ABC):
             the first turn).
         :param share_workspace_files: Whether view-level collaborators may
             browse the workspace. ``True`` stores the share, ``False``
-            clears it (edit-only again), ``None`` leaves it unchanged.
+            clears it (back to the default, where browsing needs comment
+            access), ``None`` leaves it unchanged.
         :param terminal_launch_args: Per-session native-terminal
             pass-through args, e.g.
             ``["--dangerously-skip-permissions"]``. ``None`` leaves
@@ -2075,6 +2288,25 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    def set_labels_if_match(
+        self,
+        conversation_id: str,
+        expected: dict[str, str | None],
+        updates: dict[str, str],
+        *,
+        terminal_launch_args: list[str] | None = None,
+        expected_terminal_launch_args: list[str] | None = None,
+    ) -> bool:
+        """Atomically upsert labels only while selected current values match.
+
+        A ``None`` expected value means the label must be absent. Returns
+        ``False`` when any expected value changed. When launch args are supplied,
+        compare and commit those in the metadata database first. A later label
+        conflict or failure can leave the args committed without updated labels.
+        """
+        ...
+
+    @abstractmethod
     def delete_label(
         self,
         conversation_id: str,
@@ -2257,7 +2489,13 @@ class ConversationStore(ABC):
         raise NotImplementedError
 
     def add_new_sibling(
-        self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
+        self,
+        source_id: str,
+        session_id: str,
+        *,
+        user_id: str | None,
+        move_existing: bool = False,
+        fence_project: ProjectFence = False,
     ) -> None:
         """Join the source's family, detaching its oldest archived workers if full."""
         raise NotImplementedError
@@ -2272,13 +2510,42 @@ class ConversationStore(ABC):
         del source_id
 
     def set_session_nest(
-        self, session_id: str, source_id: str | None, *, user_id: str | None
+        self,
+        session_id: str,
+        source_id: str | None,
+        *,
+        user_id: str | None,
+        fence_project: ProjectFence = False,
     ) -> None:
         """Move one independent session into a nest, or detach it with ``None``."""
         raise NotImplementedError
 
+    def archive_conversation_if_project(
+        self,
+        conversation_id: str,
+        *,
+        expected_project_id: str,
+        return_transition: bool = False,
+    ) -> bool | None:
+        """Archive while the session still belongs to the expected project.
+
+        By default return success. With ``return_transition``, return whether the
+        locked row changed, or ``None`` when the session or project did not match.
+        """
+        raise NotImplementedError
+
     def get_session_family(self, session_id: str) -> list[Conversation]:
         """Return family members in stable creation order, including archived members."""
+        raise NotImplementedError
+
+    def get_session_repair_members(self, session_id: str) -> list[SessionRepairMember]:
+        """Read one bounded metadata family, including members with missing history."""
+        raise NotImplementedError
+
+    def repair_missing_session(
+        self, session_id: str, expected: list[SessionRepairMember], labels: dict[str, str]
+    ) -> bool:
+        """Unfile a stopped, archived family only if its complete snapshot still matches."""
         raise NotImplementedError
 
     def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
@@ -2294,6 +2561,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         project_id: str | None,
+        *,
+        fence_project: ProjectFence = False,
     ) -> bool:
         """
         File a conversation into a first-class project (or unfile it).
@@ -2486,8 +2755,19 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def get_session_owner_bounded(self, conversation_id: str) -> BoundedSessionOwner:
-        """Return the explicit owner and whether the bounded grant scan was complete."""
+    def get_session_owner_bounded(
+        self,
+        conversation_id: str,
+        *,
+        include_grants: bool = False,
+        cursor_viewer: str | None = None,
+    ) -> BoundedSessionOwner:
+        """Read bounded owner grants and an optional cursor decision using database collation.
+
+        ``include_grants`` opts into an ordered snapshot and the optional
+        ``cursor_viewer`` decision. An indeterminate decision requires a point
+        read beyond the prefix. The default preserves the owner-only statement.
+        """
         ...
 
     @abstractmethod
@@ -2503,7 +2783,13 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def set_runner_id(self, conversation_id: str, runner_id: str) -> bool:
+    def set_runner_id(
+        self,
+        conversation_id: str,
+        runner_id: str,
+        *,
+        launch_binding: Conversation | None = None,
+    ) -> bool:
         """
         Atomically pin ``conversations.runner_id`` only if currently NULL.
 
@@ -2517,8 +2803,12 @@ class ConversationStore(ABC):
             ``"conv_abc123"``.
         :param runner_id: Runner id to bind to, e.g.
             ``"runner_abc123"``.
+        :param launch_binding: The session as its launch read it. While Factory guards its
+            project, the session must still be filed there; an owner's archive since then
+            binds, while cleanup's archive or completion certificate refuses.
         :returns: ``True`` if this call won the bind (NULL → runner_id);
             ``False`` if already bound or the row doesn't exist.
+        :raises CleanupArchivedLaunchError: If project cleanup archived the session.
         """
         ...
 
@@ -2838,6 +3128,7 @@ class ConversationStore(ABC):
         expected_runner_id: str | None,
         keep_hostless: bool = False,
         profile_snapshot: dict[str, Any] | None = None,
+        launch_binding: Conversation | None = None,
     ) -> None:
         """Rotate a runner after accepting its profile, preserving its last host link."""
         raise NotImplementedError
@@ -2862,12 +3153,15 @@ class ConversationStore(ABC):
         expected_binding: ProfileHostBinding | None = None,
         replace_stale_runner: bool = False,
         expected_runner_id: str | None = None,
+        expected_host_id: str | None = None,
+        launch_binding: Conversation | None = None,
     ) -> ProfileHostBinding:
         """
         Bind host/profile; stale replacement requires the expected binding on the same host.
 
         :param expected_runner_id: Bind only while the session's runner is still this
             one (a sandbox launch's claim) and it has no other host, even a deleted one.
+        :param expected_host_id: Preserve a concurrent move by checking the locked host binding.
         :raises ValueError: If the binding no longer matches what the caller expected.
         """
         raise NotImplementedError
@@ -3077,13 +3371,14 @@ class ConversationStore(ABC):
         git_branch: str | None = None,
         *,
         expected_runner_id: str | None = None,
+        expected_host_id: str | None = None,
     ) -> Conversation:
         """
         Set the host that launched (or should launch) the runner.
 
         Used when the server asks a host to spawn a runner for
         an existing session. Last-write-wins semantics (like
-        :meth:`replace_runner_id`) unless *expected_runner_id* is set.
+        :meth:`replace_runner_id`) unless an expected runner or host is set.
 
         Runner/host binding is live state, not conversation activity, so
         this must NOT bump ``updated_at`` (it drives sidebar ordering
@@ -3108,11 +3403,11 @@ class ConversationStore(ABC):
         :param expected_runner_id: Bind only while the session's runner is
             still this one and it has no other host, checked atomically with
             the write, e.g. the claim a move holds on the session.
+        :param expected_host_id: Preserve a concurrent move by checking the locked host binding.
         :returns: The updated :class:`Conversation`.
         :raises ConversationNotFoundError: If no conversation row
             with ``conversation_id`` exists.
-        :raises ValueError: If *expected_runner_id* is set and the session
-            has another runner or another host.
+        :raises ValueError: If an expected runner or host no longer matches the binding.
         """
         ...
 
@@ -3173,6 +3468,7 @@ class ConversationStore(ABC):
         host_id: str | None = None,
         inference_snapshot: dict[str, Any] | None = None,
         created_by: str | None = None,
+        fence_project: ProjectFence = False,
     ) -> CreatedSession:
         """
         Atomically create a session and its session-scoped agent.
@@ -3261,6 +3557,8 @@ class ConversationStore(ABC):
         conversation_id: str | None = None,
         side_chat_parent_id: str | None = None,
         forked_by_owner: bool | None = None,
+        max_copied_items: int | None = None,
+        fence_project: ProjectFence = False,
     ) -> Conversation:
         """
         Deep-copy a conversation and its items into a new conversation.
@@ -3410,11 +3708,16 @@ class ConversationStore(ABC):
             marked. Either way the fork is tracked when the source's root is.
             ``None`` (tracking off) reads nothing beyond the source's own labels,
             so only a fork of a root keeps its tracked stamp.
+        :param max_copied_items: Most items the fork may copy, e.g. ``20000``.
+            Counted with one read of at most this many rows plus one, before any item
+            is loaded; a longer history raises instead of being copied in part.
+            ``None`` copies all of it.
         :returns: The newly created :class:`Conversation`.
         :raises LookupError: If no conversation with
             *source_conversation_id* exists.
         :raises ValueError: If *up_to_response_id* is set but no item in
-            the source conversation has that ``response_id``, if
+            the source conversation has that ``response_id``, if the history to
+            copy has more than *max_copied_items* items, if
             *before_item_id* names no item in the source conversation, or
             if both are set.
         """
