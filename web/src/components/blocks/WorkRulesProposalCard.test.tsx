@@ -5,24 +5,18 @@ import { afterEach, expect, it, vi } from "vitest";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { WorkRulesProposalCard } from "./WorkRulesProposalCard";
 
-const project = vi.hoisted(() => ({ owner: true, level: 0 }));
-vi.mock("./useFenceCardProject", () => ({
-  useFenceCardProject: () => ({
-    projectId: "project",
-    owner: project.owner,
-    loading: false,
-    settings: { data: { enabled: true, beta_available: true, permission_level: project.level } },
-  }),
-}));
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
 
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
-  project.owner = true;
 });
 
 function show({
   owner = true,
+  creatorControls = undefined as boolean | undefined,
   level = LEVEL_MANAGE,
   state = "pending",
   stale = false,
@@ -32,12 +26,21 @@ function show({
   changes = ["Renames the kind “Task” to “Chore”.", "Edits “Chore”'s start instructions."] as
     string[] | null,
 } = {}) {
-  project.owner = owner;
-  project.level = level;
   let attempted = false;
   let outcome = state;
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
+    if (path.includes("/sessions/projects"))
+      return Response.json(owner ? [{ id: "project", name: "Example" }] : []);
+    if (path.includes("/factory/shared-projects"))
+      return Response.json({ data: [{ id: "project", name: "Example" }], next_cursor: null });
+    if (path.endsWith("/factory"))
+      return Response.json({
+        enabled: true,
+        beta_available: true,
+        permission_level: level,
+        creator_controls: creatorControls,
+      });
     if (init?.method === "POST") {
       attempted = true;
       if (missingAfterMutation)
@@ -74,9 +77,20 @@ function show({
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
+  client.setQueryData(["session", "lead"], {
+    id: "lead",
+    projectId: "project",
+    labels: { "omnigent.project_identity_id": "orchestrator" },
+  });
   render(
     <QueryClientProvider client={client}>
-      <WorkRulesProposalCard proposalId={"a".repeat(32)} fallback={<p>Code</p>} />
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
+      >
+        <ConversationScopeContext.Provider value="lead">
+          <WorkRulesProposalCard proposalId={"a".repeat(32)} fallback={<p>Code</p>} />
+        </ConversationScopeContext.Provider>
+      </CapabilitiesProvider>
     </QueryClientProvider>,
   );
   return fetcher;
@@ -101,7 +115,7 @@ it.each([
   ["Editor", LEVEL_EDIT],
 ])("shows a %s the waiting message without actions", async (_role, level) => {
   show({ owner: false, level: Number(level) });
-  await screen.findByText("Waiting for the project owner");
+  await screen.findByText("Waiting for the project owner or a Manager to accept");
   expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Dismiss" })).toBeNull();
 });
@@ -143,9 +157,11 @@ it("shows that a newer proposal replaced this one", async () => {
 
 it("lets a Manager dismiss while waiting for the owner to accept", async () => {
   const fetcher = show({ owner: false, level: LEVEL_MANAGE });
-  await screen.findByText("Waiting for the project owner to accept");
-  expect(screen.getByText("Work rules change for the owner's approval")).toBeTruthy();
-  expect(screen.getByText("Needs the owner's acceptance because")).toBeTruthy();
+  await screen.findByText("Waiting for the project owner or a Manager to accept");
+  expect(
+    screen.getByText("Work rules change for the project owner or a Manager to approve"),
+  ).toBeTruthy();
+  expect(screen.getByText("Needs the project owner or a Manager to accept because")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
   await screen.findByText("Dismissed");
@@ -179,4 +195,40 @@ it("refetches a missing proposal after a failed action and hides acceptance", as
   await screen.findByText("This proposal is unavailable.");
   expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
   expect(screen.getByText("Proposal not found")).toBeTruthy();
+});
+
+it.each([true, false])(
+  "uses creator controls for a Manager's acceptance (%s)",
+  async (creatorControls) => {
+    const fetcher = show({ owner: false, creatorControls });
+    await screen.findByText("What it changes");
+    if (!creatorControls) {
+      expect(screen.queryByRole("button", { name: "Accept" })).toBeNull();
+      expect(
+        screen.getByText("Waiting for the project owner or a Manager to accept"),
+      ).toBeVisible();
+      return;
+    }
+    expect(screen.getByText("Work rules change for your approval")).toBeVisible();
+    expect(screen.getByText("Needs your acceptance because")).toBeVisible();
+    expect(screen.queryByText("Waiting for the project owner or a Manager to accept")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Accept" }));
+    await screen.findByText("Accepted");
+    expect(
+      fetcher.mock.calls.some(
+        ([url, init]) => String(url).endsWith("/accept") && init?.method === "POST",
+      ),
+    ).toBe(true);
+  },
+);
+
+it("keeps the owner's acceptance when settings report creator controls false", async () => {
+  const fetcher = show({ creatorControls: false });
+  fireEvent.click(await screen.findByRole("button", { name: "Accept" }));
+  await screen.findByText("Accepted");
+  expect(
+    fetcher.mock.calls.some(
+      ([url, init]) => String(url).endsWith("/accept") && init?.method === "POST",
+    ),
+  ).toBe(true);
 });

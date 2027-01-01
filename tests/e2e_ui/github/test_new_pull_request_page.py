@@ -653,8 +653,14 @@ def test_a_conversation_comments_time_links_to_the_comment(
         expect(card).to_have_count(1, timeout=60_000)
         link = card.get_by_role("link", name="2h ago")
         expect(link).to_have_attribute("href", _COMMENT_URL)
-        link.hover()
-        expect(link).to_have_css("text-decoration-line", "underline")
+
+        # Late content can move the link from under the pointer, so point at it again.
+        def underlined_on_hover() -> bool:
+            link.hover()
+            decoration = link.evaluate("element => getComputedStyle(element).textDecorationLine")
+            return decoration == "underline"
+
+        poll_until(underlined_on_hover, timeout_s=15)
         card.screenshot(path=str(tmp_path / "comment-time-link.png"))
 
         with page.expect_popup() as popup:
@@ -1072,6 +1078,12 @@ def test_the_pull_requests_app_opens_the_sessions_only_pull_request(
 ) -> None:
     """The app opens the session's one PR, here its branch's, until the list is asked for."""
     with _pull_request_stack(tmp_path, linked=False) as session:
+        # Import the branch's PR first: the app keeps its list when the list isn't imported yet.
+        httpx.get(
+            f"{session.base_url}/v1/sessions/{session.session_id}/resources/github",
+            timeout=60.0,
+            trust_env=False,
+        ).raise_for_status()
         page.set_viewport_size({"width": 1440, "height": 900})
         page.goto(f"{session.base_url}/c/{session.session_id}")
         sidebar = _open_pull_requests_app(page)
@@ -1202,6 +1214,8 @@ def test_a_chat_pull_request_link_opens_its_menu(
     link.focus()
     page.keyboard.press("Shift+F10")
     expect(menu).to_be_visible(timeout=10_000)
+    # The link's hover card can open just as the menu does; until it's gone, it takes Escape.
+    expect(page.get_by_test_id("pull-request-reference-card")).to_have_count(0)
     page.keyboard.press("Escape")
     expect(menu).to_have_count(0)
     expect(link).to_be_focused()

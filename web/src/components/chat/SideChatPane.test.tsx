@@ -19,6 +19,7 @@ import type { ComposerMicButtonProps } from "@/components/ComposerMicButton";
 import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
+import { writeSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import * as filesApi from "@/lib/filesApi";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -211,7 +212,7 @@ const renderPane = (ui: ReactNode) =>
     ),
   });
 
-/** The child's sent user message, as the transcript shows it for "Edit and resend". */
+/** The child's sent user message, as the transcript shows it for "Copy to composer". */
 function seedSentMessage(text = "Why did this build fail?") {
   conversationRegistry.acquire(childId).setState({
     sessionStatus: "idle",
@@ -340,7 +341,7 @@ describe("editing a sent side-chat message", () => {
     });
     renderPane(<SideChatPane childId={childId} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy to composer" }));
 
     const input = screen.getByTestId("side-chat-input");
     await waitFor(() => expect(input).toHaveValue(withMention));
@@ -362,7 +363,7 @@ describe("editing a sent side-chat message", () => {
     useChatStore.setState({ sideChatComposers: { [childId]: draft } });
     renderPane(<SideChatPane childId={childId} />);
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy to composer" }));
     fireEvent.click(
       within(await screen.findByRole("dialog", { name: "Replace your draft?" })).getByRole(
         "button",
@@ -372,7 +373,7 @@ describe("editing a sent side-chat message", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(useChatStore.getState().sideChatComposers[childId]?.quotes).toEqual(draft.quotes);
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy to composer" }));
     const dialog = await screen.findByRole("dialog", { name: "Replace your draft?" });
     fireEvent.click(within(dialog).getByRole("button", { name: "Replace draft" }));
 
@@ -387,7 +388,7 @@ describe("editing a sent side-chat message", () => {
     seedSentMessage();
     renderPane(<SideChatPane childId={childId} readOnly />);
     expect(screen.getByText("Why did this build fail?")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Edit and resend" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Copy to composer" })).toBeNull();
   });
 });
 
@@ -414,6 +415,26 @@ describe("side-chat working indicator", () => {
     );
     expect(screen.getByText("Earlier session history")).toBeInTheDocument();
     expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+    act(() =>
+      entry.setState({
+        blocks: [
+          ...entry.getState().blocks,
+          ...itemsToBlocks([
+            {
+              id: "reply",
+              response_id: "turn",
+              type: "message",
+              role: "assistant",
+              status: "completed",
+              phase: "final_answer",
+              content: [{ type: "output_text", text: "Hello!" }],
+            },
+          ]),
+        ],
+      }),
+    );
+    expect(screen.getByText("Hello!")).toBeVisible();
+    expect(screen.queryByTestId("working-indicator")).toBeNull();
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(localStorage.getItem(`omnigent.sideChatInherited:${childId}`)).toBeNull();
   });
@@ -1806,6 +1827,32 @@ describe("side-chat interrupt", () => {
   });
 });
 
+describe("side-chat send key", () => {
+  it.each([false, true])(
+    "follows the Submit with Mod+Enter setting (full session: %s)",
+    (fullSession) => {
+      writeSubmitWithModEnter(true);
+      conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+      renderPane(<SideChatPane childId={childId} fullSession={fullSession} />);
+      const input = screen.getByTestId("side-chat-input");
+      fireEvent.change(input, { target: { value: "First line" } });
+
+      fireEvent.keyDown(input, { key: "Enter" });
+      expect(send).not.toHaveBeenCalled();
+      expect(input).toHaveValue("First line");
+
+      fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+      expect(send).toHaveBeenCalledExactlyOnceWith(
+        "First line",
+        "agent_side",
+        undefined,
+        expect.objectContaining({ pinnedConversationId: childId }),
+      );
+      expect(input).toHaveValue("");
+    },
+  );
+});
+
 describe("seeded /side question survives an unmount before the child binds", () => {
   // Switching rail tabs (or crossing the mobile breakpoint) unmounts this pane.
   // The question must not die with it: it stays in the store until the send
@@ -2279,7 +2326,7 @@ describe("grid cell composer shares its session's draft", () => {
     seedCell("Old draft");
     gridCell();
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy to composer" }));
     fireEvent.click(
       within(await screen.findByRole("dialog", { name: "Replace your draft?" })).getByRole(
         "button",
@@ -2306,7 +2353,7 @@ describe("grid cell composer shares its session's draft", () => {
     });
     gridCell();
 
-    fireEvent.click(screen.getByRole("button", { name: "Edit and resend" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy to composer" }));
     fireEvent.click(
       within(await screen.findByRole("dialog", { name: "Replace your draft?" })).getByRole(
         "button",
