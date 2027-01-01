@@ -395,7 +395,11 @@ def test_cached_session_project_levels_d1_bind_limit(
             with record_bound_statements([provider._engine]) as statements:
                 actual = provider.session_levels(VIEWER, ids, sessions=rows)
         assert actual == expected == dict.fromkeys(ids, LEVEL_READ)
-        reads = [s for s in statements if s.sql.startswith("SELECT")]
+        reads = [
+            s
+            for s in statements
+            if s.sql.startswith("SELECT") and SqlProjectShare.__tablename__ in s.sql
+        ]
         if case in ("at-limit", "over-limit"):
             assert max(len(s.parameters) for s in statements) <= 100
         if case in ("flag-off", "sqlite", "at-limit"):

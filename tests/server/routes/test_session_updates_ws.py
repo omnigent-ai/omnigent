@@ -2044,7 +2044,62 @@ def test_watch_cap_d1_bind_limit(
             assert set(ids[expected:]).issubset({item["id"] for item in listed.json()["data"]})
     if dialect == "cloudflare_d1" and bounded:
         assert max(len(s.parameters) for s in statements) <= 100
-        # Plain sessions with one child, comment, PR summary and distinct host at the full cap.
-        assert len(statements) == 150
-        assert sum(s.sql.startswith("SELECT") for s in statements) == 58
     app.state.factory.close()
+
+
+@pytest.mark.parametrize("shape,expected_selects", [("plain", 58), ("families", 166)])
+def test_watch_rescan_d1_bind_limit_statement_count(
+    stores, comment_store, monkeypatch, shape, expected_selects, tmp_path, runtime_init
+):
+    """D1 bind-limit coverage pins one full-watch ticker rescan's SELECT budget."""
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from tests._helpers.bind_limits import record_bound_statements
+
+    ids, children, _ = _seed_d1_watch(stores, comment_store, 200, shape)
+    engine = stores[0]._engine
+    if shape == "plain":
+        with engine.begin() as connection:
+            connection.execute(
+                sa.delete(SqlConversationMetadata).where(
+                    SqlConversationMetadata.id.in_(children.values())
+                )
+            )
+            connection.execute(
+                sa.delete(SqlConversation).where(SqlConversation.id.in_(children.values()))
+            )
+    _bind_watch_hosts(stores, ids)
+    app = _full_d1_watch_app(stores, tmp_path)
+    monkeypatch.setattr(engine.dialect, "name", "cloudflare_d1")
+    monkeypatch.setattr(sessions_routes, "_SESSION_UPDATES_RESCAN_INTERVAL_S", 0.05)
+    armed, completed = threading.Event(), threading.Event()
+    recording = False
+
+    def interval():
+        nonlocal recording
+        if recording:
+            completed.set()
+            return 60
+        if armed.is_set():
+            # Interval boundaries isolate one complete tick after the snapshot.
+            statements.clear()
+            recording = True
+        return sessions_routes._SESSION_UPDATES_RESCAN_INTERVAL_S
+
+    app.state.session_updates_rescan_interval_s = interval
+    try:
+        with TestClient(app).websocket_connect(
+            "/v1/sessions/updates", headers={"X-Forwarded-Email": ALICE}
+        ) as ws:
+            ws.send_json({"type": "watch", "session_ids": ids})
+            snapshot = _recv_until(ws, {"snapshot"}, deadline=time.monotonic() + 20)
+            assert {item["id"] for item in snapshot["items"]} == set(ids)
+            assert len(snapshot["items"]) == 200
+            with record_bound_statements([engine]) as statements:
+                armed.set()
+                assert completed.wait(20), "Ticker rescan did not finish"
+            assert max(len(s.parameters) for s in statements) <= 100
+            # SQLite session makers retain PRAGMAs after the dialect rename; count SELECTs only.
+            selects = [s for s in statements if s.sql.lstrip().upper().startswith("SELECT")]
+            assert len(selects) == expected_selects
+    finally:
+        app.state.factory.close()
