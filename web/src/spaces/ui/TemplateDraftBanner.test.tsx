@@ -62,10 +62,12 @@ describe("a template draft", () => {
       screen.getByText("This preview runs with sample data. Nothing you change here is saved."),
     ).toBeInTheDocument();
     // The frame gets the pending page and its sample records, not the published space's.
-    expect(vi.mocked(SpaceFrame).mock.lastCall?.[0]).toMatchObject({
-      content: expect.objectContaining({ html: "<p>Lessons</p>" }),
-      previewRecords: DRAFT_REVISION.collection_defaults,
-    });
+    await waitFor(() =>
+      expect(vi.mocked(SpaceFrame).mock.lastCall?.[0]).toMatchObject({
+        content: expect.objectContaining({ html: "<p>Lessons</p>" }),
+        previewRecords: DRAFT_REVISION.collection_defaults,
+      }),
+    );
     expect(publishSpaceRevision).not.toHaveBeenCalled();
   });
 

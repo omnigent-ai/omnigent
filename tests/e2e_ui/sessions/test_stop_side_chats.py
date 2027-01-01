@@ -226,6 +226,9 @@ def test_stop_session_stops_hosted_side_chats(
             cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [point]})
             page.wait_for_timeout(750)
             cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+            # The sidebar's drag library drops clicks for 50 ms after a long press. A later timer
+            # in the same page fires once that has passed.
+            page.evaluate("() => new Promise((done) => setTimeout(done, 100))")
             cdp.detach()
         else:
             row.hover()

@@ -7,12 +7,14 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import inspect
 import json
 import math
 import numbers
 import re
 import secrets
 import time
+import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
@@ -39,6 +41,7 @@ from starlette.websockets import WebSocketState
 from omnigent.codex_approval_modes import (
     CODEX_NATIVE_PERMISSION_VALUES,
 )
+from omnigent.db.db_models import LABEL_KEY_MAX_LEN
 from omnigent.db.utils import (
     generate_agent_id,
     generate_conversation_id,
@@ -93,7 +96,6 @@ from omnigent.native._native_supersession import (
     supersession_notice_text,
 )
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
-from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.onboarding.sandboxes.registry import SandboxRegistryError
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.planes.session_harness import resolve_continuation_harness
@@ -149,6 +151,7 @@ from omnigent.server.creation_logging import creation_metadata, creation_stage, 
 from omnigent.server.failed_status_diagnostics import bound_runner_connection
 from omnigent.server.feature_flags import Feature, factory_enabled
 from omnigent.server.host_registry import HostLaunchResult, HostRegistry, RunnerExitReports
+from omnigent.server.launch_resolver import _derive_terminal_launch_args_from_spec
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.openapi_request_bodies import SESSION_CREATE_OPENAPI_EXTRA
 from omnigent.server.permissions import (
@@ -323,8 +326,10 @@ from omnigent.server.routes._sessions.orchestration import (
     _spawn_archive_stop,
     _spec_leaves_permission_mode_open,
     _validate_session_model_selection,
+    agent_creator_requires_role_approval,
     agent_home_factory_active,
     ensure_runner_connected,
+    require_agent_create_keeps_approval,
 )
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.server.runner_session_init import complete_session_init
@@ -373,6 +378,7 @@ from omnigent.server.session_sharing import (
     factory_session_policy_enabled,
     factory_session_policy_enabled_for,
     project_policy_read_scope,
+    project_uses_factory,
 )
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -467,6 +473,58 @@ _SESSION_GRANT_BATCH_SIZE = 500
 _CURSOR_FILTER_CHUNK_CHARS = 4 * 1024
 # How many exact label keys one labels read may ask for.
 _MAX_LABEL_KEYS = 16
+
+
+def _fold_label_key(key: str) -> str:
+    """Fold a label key the way the MySQL key column compares: case, accents, trailing spaces."""
+    if key.isascii():
+        return key.lower().rstrip(" ")
+    unaccented = "".join(
+        char for char in unicodedata.normalize("NFKD", key) if not unicodedata.combining(char)
+    )
+    return unaccented.casefold().rstrip(" ")
+
+
+# Labels one session update may set, well above real use, so per-key checks stay bounded.
+_MAX_UPDATE_LABEL_KEYS = 1000
+
+
+# Labels only the session's owner may write, as lowercase keys: each sets how the
+# session's host runs it.
+_OWNER_ONLY_PERMISSION_LABEL_KEYS: frozenset[str] = frozenset(
+    key.lower()
+    for key in (
+        _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+        _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
+        _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY,
+    )
+)
+
+
+def _is_printable_ascii(key: str) -> bool:
+    """Whether every character of a label key is printable ASCII, checked in C."""
+    return key.isascii() and key.isprintable()
+
+
+def _label_key_needs_owner(key: str) -> bool:
+    """Whether a request's label key needs owner access, checked before any Unicode work.
+    A non-ASCII key may fold onto an owner-only key in the database, so it always needs owner."""
+    if not _is_printable_ascii(key):
+        return True
+    return key.lower().rstrip(" ") in _OWNER_ONLY_PERMISSION_LABEL_KEYS
+
+
+def _owner_only_label_values(labels: Mapping[str, str], canonical_key: str) -> list[str]:
+    """Values of every body key that may be one owner-only key once the database folds it.
+    Any non-ASCII key counts too, since some fold onto the canonical key under the collation."""
+    canonical = _fold_label_key(canonical_key)
+    return [
+        value
+        for key, value in labels.items()
+        if not _is_printable_ascii(key) or _fold_label_key(key) == canonical
+    ]
+
+
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
@@ -665,15 +723,25 @@ def _project_acl_levels(
 def _update_skips_approval(body: UpdateSessionRequest, *, harness: str | None = None) -> bool:
     """Whether a session edit asks for a mode or launch args that skip approval, or turns
     on Codex's sandbox bypass."""
+    from omnigent.server.routes._session_create_validation import permission_mode_skips_approval
     from omnigent.server.scheduled.fire import launch_args_skip_approval
 
+    labels = body.labels or {}
     return (
-        body.permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES
-        or body.approval_mode in APPROVAL_SKIPPING_PERMISSION_MODES
+        (
+            body.permission_mode is not None
+            and permission_mode_skips_approval(body.permission_mode, harness=harness)
+        )
+        or (
+            body.approval_mode is not None
+            and permission_mode_skips_approval(body.approval_mode, harness="codex-native")
+        )
         or launch_args_skip_approval(body.terminal_launch_args or [], harness=harness)
-        or (body.labels or {}).get(_CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY) == "1"
-        or (body.labels or {}).get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
-        in APPROVAL_SKIPPING_PERMISSION_MODES
+        or "1" in _owner_only_label_values(labels, _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY)
+        or any(
+            permission_mode_skips_approval(value, harness="claude-native")
+            for value in _owner_only_label_values(labels, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
+        )
     )
 
 
@@ -705,9 +773,10 @@ def _validate_factory_role_edit(
             )
         if body.permission_mode is not None or body.approval_mode is not None:
             role_permission_args(harness, body.permission_mode or body.approval_mode)
-        labels = body.labels or {}
-        if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels:
-            role_permission_args("claude-native", labels[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY])
+        for value in _owner_only_label_values(
+            body.labels or {}, _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY
+        ):
+            role_permission_args("claude-native", value)
         if body.terminal_launch_args is not None:
             body.terminal_launch_args = role_permission_args(harness, None)
 
@@ -719,6 +788,7 @@ def _validate_session_approval_edit(
     agent_scoped: bool,
     agent_store: AgentStore,
     agent_cache: AgentCache | None,
+    request: Request | None = None,
 ) -> bool:
     """Validate role edits and interpret launch settings once, in a worker thread."""
     from omnigent.factory.role_launch import require_role_launch_flags, role_requires_approval
@@ -745,9 +815,10 @@ def _validate_session_approval_edit(
         or body.approval_mode is not None
         or body.terminal_launch_args is not None
     )
+    pi_edit = agent_scoped and not role_edit and body.terminal_launch_args is not None
     harness = None
     if (
-        agent_scoped and (skips_approval or codex_might_skip or genie_might_skip)
+        agent_scoped and (skips_approval or codex_might_skip or genie_might_skip or pi_edit)
     ) or role_needs_harness:
         harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
     if codex_might_skip:
@@ -761,6 +832,16 @@ def _validate_session_approval_edit(
             and session is not None
             and genie_permission_mode_from_launch_args(session.terminal_launch_args) is not None
         )
+    if pi_edit and canonicalize_harness(harness) == "pi-native":
+        from omnigent.factory.role_launch import agent_approval_launch_args
+
+        try:
+            launch_args = agent_approval_launch_args("pi-native", body.terminal_launch_args)
+        except ValueError:
+            skips_approval = True
+        else:
+            if request is not None and agent_home_factory_active(request):
+                body.terminal_launch_args = launch_args
     _validate_factory_role_edit(session, body, harness=harness, skips_approval=skips_approval)
     return skips_approval
 
@@ -1262,6 +1343,28 @@ def _grant_continuation(permission_store: Any, session_id: str, grants: dict[str
     """Give *session_id* each of *grants* (grantee to level), in one worker call."""
     for user_id, level in grants.items():
         permission_store.grant(user_id, session_id, level)
+
+
+async def _check_session_placement(
+    request: Request, conversation: Conversation, runner_id: str
+) -> None:
+    """An extension point for deployments that restrict which runners and hosts a session may use.
+
+    The hook is ``app.state.session_placement_check(request, session_id, runner_id)``.
+    Raise to refuse the bind, normally with ``HTTPException`` to return its status and detail.
+    The return value is ignored, so returning ``False`` still allows the bind.
+    A sync hook receives the live ``Request`` in a worker thread; an async hook
+    or a returned awaitable is awaited on the event loop.
+    The hook is skipped for an empty target, the session's current runner, or no hook set.
+    """
+    if not runner_id or runner_id == conversation.runner_id:
+        return
+    check = getattr(request.app.state, "session_placement_check", None)
+    if check is None:
+        return
+    result = await asyncio.to_thread(check, request, conversation.id, runner_id)
+    if inspect.isawaitable(result):
+        await result
 
 
 def _session_updates_rescan_interval_s(app_state: object) -> float:
@@ -3428,7 +3531,16 @@ def register_core_routes(
 
         from omnigent.factory.role_launch import role_requires_approval
 
-        if parent_conv is not None and role_requires_approval(parent_conv.labels):
+        approval_required = parent_conv is not None and role_requires_approval(parent_conv.labels)
+        factory_agent_create = not approval_required and agent_scope_enabled(request)
+        if factory_agent_create:
+            approval_required = await asyncio.to_thread(
+                agent_creator_requires_role_approval, request, parent_conv
+            ) and await asyncio.to_thread(
+                agent_home_factory_active, request, project_resolution.project
+            )
+            factory_agent_create = not approval_required
+        if approval_required:
             from omnigent.factory.agent_rules import role_spec_launch_args
 
             role_spec_launch_args(
@@ -3436,6 +3548,36 @@ def register_core_routes(
                 parsed_metadata.labels,
                 parsed_metadata.terminal_launch_args,
                 "This role's child",
+            )
+            from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
+
+            parsed_metadata.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+        elif factory_agent_create:
+            try:
+                launch_args = (
+                    parsed_metadata.terminal_launch_args
+                    if parsed_metadata.terminal_launch_args is not None
+                    else _derive_terminal_launch_args_from_spec(spec, headless_defaults=False)
+                )
+            except ValueError as exc:
+                raise OmnigentError(
+                    f"invalid terminal_launch_args in bundled spec: {exc}",
+                    code=ErrorCode.INVALID_INPUT,
+                ) from exc
+            await asyncio.to_thread(
+                require_agent_create_keeps_approval,
+                spec,
+                parsed_metadata.labels,
+                launch_args,
+                permission_mode=(
+                    spec.executor.config.get("permission_mode")
+                    if parsed_metadata.terminal_launch_args is None
+                    or not _spec_harness(spec).endswith("-native")
+                    else None
+                ),
+                factory_active=lambda: agent_home_factory_active(
+                    request, project_resolution.project
+                ),
             )
 
         # Caller-supplied external host: validate the workspace against
@@ -3637,6 +3779,8 @@ def register_core_routes(
                         agent_cache=agent_cache,
                         request=request,
                         project=project_resolution.project,
+                        approval_required=approval_required,
+                        factory_agent_create=factory_agent_create,
                     )
                 )
                 try:
@@ -3833,6 +3977,7 @@ def register_core_routes(
                             icon=icon if isinstance(icon, str) else None,
                             muted=proj.config.get("muted") is True,
                             factory_enabled=factory_config_enabled(proj.config),
+                            sessions_follow_project_acl=project_uses_factory(proj),
                         )
                     )
             from omnigent.stores.project_store import apply_project_order
@@ -5795,12 +5940,22 @@ def register_core_routes(
             raise OmnigentError(
                 "Move a session separately from other updates", code=ErrorCode.INVALID_INPUT
             )
+        # Bound the label input before any per-key check runs: a key count, then the key column.
+        if body.labels and len(body.labels) > _MAX_UPDATE_LABEL_KEYS:
+            raise OmnigentError(
+                f"one update sets at most {_MAX_UPDATE_LABEL_KEYS} labels",
+                code=ErrorCode.INVALID_INPUT,
+            )
+        if body.labels and any(len(key) > LABEL_KEY_MAX_LEN for key in body.labels):
+            raise OmnigentError(
+                f"label keys are at most {LABEL_KEY_MAX_LEN} characters",
+                code=ErrorCode.INVALID_INPUT,
+            )
         set_launch_args = (
             body.terminal_launch_args is not None
             or body.permission_mode is not None
             or body.approval_mode is not None
-            or _CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY in (body.labels or {})
-            or _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in (body.labels or {})
+            or any(_label_key_needs_owner(key) for key in (body.labels or {}))
         )
         set_share_workspace = "share_workspace_files" in body.model_fields_set
         # Mute is a per-viewer preference like a pin, so it needs only READ too.
@@ -5838,8 +5993,7 @@ def register_core_routes(
             raise OmnigentError(
                 f"invalid terminal_launch_args: {exc}", code=ErrorCode.INVALID_INPUT
             ) from exc
-        # An agent in a Factory project never switches any session to a mode that skips
-        # approval. Its project is read only for an edit that asks for one.
+        # The home project controls refusals and approval-asking rewrites of agents' Pi args.
         if set_launch_args:
             agent_scoped = agent_scope_enabled(request)
             skips_approval = await asyncio.to_thread(
@@ -5849,6 +6003,7 @@ def register_core_routes(
                 agent_scoped=agent_scoped,
                 agent_store=agent_store,
                 agent_cache=agent_cache,
+                request=request,
             )
             if (
                 agent_scoped
@@ -5856,7 +6011,8 @@ def register_core_routes(
                 and await asyncio.to_thread(agent_home_factory_active, request)
             ):
                 raise OmnigentError(
-                    "An agent can't switch a session to a mode that skips approval",
+                    "An agent can't switch a session to a mode that skips approval; "
+                    "use an approval-asking mode such as ask or default.",
                     code=ErrorCode.INVALID_INPUT,
                 )
         # Agent tools refile, rename, pin or archive only from a calling session the
@@ -5899,6 +6055,19 @@ def register_core_routes(
                 conversation_store.get_labels, session_id, tuple(body.labels)
             )
             _reject_server_reserved_label_seed(stored_labels)
+            # Backstop for stored spellings the fold misses; stored keys are column spellings.
+            if (
+                permission_store is not None
+                and required_level < LEVEL_OWNER
+                and any(
+                    _fold_label_key(key) in _OWNER_ONLY_PERMISSION_LABEL_KEYS
+                    for key in stored_labels
+                )
+            ):
+                raise OmnigentError(
+                    f"{user_id!r} needs owner permission on session {session_id!r}",
+                    code=ErrorCode.FORBIDDEN,
+                )
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.
@@ -6317,6 +6486,7 @@ def register_core_routes(
                         runner_router.require_runtime_support,
                         dataclasses.replace(conv, runner_id=runner_id),
                     )
+                await _check_session_placement(request, conv, runner_id)
                 try:
                     if (
                         conv.family_id is not None
@@ -6925,13 +7095,21 @@ def register_core_routes(
             )
         if requested_permission_mode is not None and live_forward:
             if await _session_change_runner_resolvable(session_id, runner_router):
+                mode_event: dict[str, object] = {
+                    "type": "permission_mode_change",
+                    "permission_mode": requested_permission_mode,
+                }
+                mode_forward_options: dict[str, float] = {}
+                if (
+                    updated.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY)
+                    == _CLAUDE_NATIVE_WRAPPER_LABEL_VALUE
+                ):
+                    # Claude's paste hint can hide the mode for longer than the
+                    # default forward timeout. Tell the runner it has time to wait.
+                    mode_event["extended_tui_timeout"] = True
+                    mode_forward_options["timeout_s"] = _TUI_INJECT_FORWARD_TIMEOUT_S
                 _mode_result = await _forward_session_change_to_runner(
-                    session_id,
-                    runner_router,
-                    {
-                        "type": "permission_mode_change",
-                        "permission_mode": requested_permission_mode,
-                    },
+                    session_id, runner_router, mode_event, **mode_forward_options
                 )
                 # Raises unless the runner confirms the switch, so the label can
                 # never claim a mode Claude isn't in. Stores the mode it reached.
