@@ -646,7 +646,8 @@ def copied_interpreter(builder_root: Path, monkeypatch: pytest.MonkeyPatch) -> P
     executable.parent.mkdir(mode=0o700)
     shutil.copy2(sys.executable, executable)
     executable.chmod(0o700)
-    (builder_root / "venv" / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    # Point home at the copied binary's own install so it loads a matching stdlib.
+    (builder_root / "venv" / "pyvenv.cfg").write_text(f"home = {Path(sys.base_prefix) / 'bin'}\n")
     monkeypatch.setattr(sys, "executable", str(executable))
     return executable
 
