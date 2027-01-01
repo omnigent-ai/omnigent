@@ -210,6 +210,6 @@ it("shows and changes the given session, not the active conversation", async () 
   act(() => conversationRegistry.peek("cell")!.setState({ costControlModeOverride: null }));
   expect(screen.getByTestId("composer-config-gear")).toHaveTextContent("Sonnet");
   openMenu();
-  fireEvent.click(screen.getByTestId("composer-agent-effort-high"));
+  fireEvent.keyDown(screen.getByRole("slider", { name: "Effort" }), { key: "End" });
   await waitFor(() => expect(setEffort).toHaveBeenCalledWith("high", "cell"));
 });

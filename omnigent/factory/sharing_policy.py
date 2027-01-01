@@ -129,37 +129,45 @@ class SharingPolicyProvider:
         return level
 
     def _apply_level_policy(
-        self, project: Project, user_id: str | None, level: int | None
+        self, project: Project, user_id: str | None, read_level: Callable[[], int | None]
     ) -> int | None:
         if project.user_id == user_id:
             # The owner is never capped on their own project.
-            return level
-        return self._project_level(level, factory_sharing_mode(self._state))
+            return read_level()
+        mode = factory_sharing_mode(self._state)
+        if mode == SharingMode.OFF:
+            return None
+        return self._project_level(read_level(), mode)
 
     def level(self, project: Project, user_id: str | None) -> int | None:
-        return self._apply_level_policy(project, user_id, self.inner.level(project, user_id))
+        return self._apply_level_policy(
+            project, user_id, lambda: self.inner.level(project, user_id)
+        )
 
     def level_for_active_project(self, project: Project, user_id: str | None) -> int | None:
         """Keep the live sharing policy when the caller already checked activity."""
         reader = getattr(self.inner, "level_for_active_project", self.inner.level)
-        return self._apply_level_policy(project, user_id, reader(project, user_id))
+        return self._apply_level_policy(project, user_id, lambda: reader(project, user_id))
 
     def cleanup_level(self, project: Project, user_id: str | None) -> int | None:
         """Keep administrative sharing caps when cleanup ignores feature rollout flags."""
         reader = getattr(self.inner, "cleanup_level", self.inner.level)
-        return self._apply_level_policy(project, user_id, reader(project, user_id))
+        return self._apply_level_policy(project, user_id, lambda: reader(project, user_id))
 
     def level_in_transaction(
         self, project: Project, user_id: str | None, *, session: Session
     ) -> int | None:
         """Retain the live sharing policy when a provider reuses a write transaction."""
         reader = getattr(self.inner, "level_in_transaction", None)
-        level = (
-            reader(project, user_id, session=session)
-            if reader is not None
-            else self.inner.level(project, user_id)
+        return self._apply_level_policy(
+            project,
+            user_id,
+            lambda: (
+                reader(project, user_id, session=session)
+                if reader is not None
+                else self.inner.level(project, user_id)
+            ),
         )
-        return self._apply_level_policy(project, user_id, level)
 
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         mode = factory_sharing_mode(self._state)
@@ -223,7 +231,12 @@ class SharingPolicyProvider:
         mode = factory_sharing_mode(self._state)
         if mode == SharingMode.OFF:
             return {}
-        levels = self.inner.session_levels(user_id, session_ids)
+        # Injected providers may answer by ids alone; one that takes rows reuses the caller's.
+        levels = (
+            self.inner.session_levels(user_id, session_ids, sessions=sessions)
+            if getattr(self.inner, "accepts_session_rows", False)
+            else self.inner.session_levels(user_id, session_ids)
+        )
         if mode not in _READ_ONLY_MODES:
             return levels
         levels = {
