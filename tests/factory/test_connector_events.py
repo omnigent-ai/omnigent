@@ -499,7 +499,8 @@ def test_rule_providers_match_the_provider_table() -> None:
 
 
 def test_capabilities_read_from_the_providers_events_keep_every_field() -> None:
-    """Only the outstanding review requests, which no watcher reads, are gone."""
+    """Only the outstanding review requests, which no watcher reads, are gone, and setup is
+    told that a reviewer filter matches users, not team requests."""
     assert {
         "jira": {
             "issue_created": Capability(True, "Visible issue creation"),
@@ -514,7 +515,10 @@ def test_capabilities_read_from_the_providers_events_keep_every_field() -> None:
                 True, "Visible pull request creation", frozenset({"author_id"})
             ),
             "review_requested": Capability(
-                True, "Review request event history required", frozenset({"reviewer_id"})
+                True,
+                "Review request event history required; reviewer filters match users, "
+                "not team requests",
+                frozenset({"reviewer_id"}),
             ),
         },
         "pagerduty": {"incident_created": Capability(True, "Incident creation, all statuses")},

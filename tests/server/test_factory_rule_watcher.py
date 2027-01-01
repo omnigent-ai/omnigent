@@ -408,6 +408,14 @@ _NARROWED = {
             "40_digits": "1" * 40,
         }.items()
     },
+    "numeric_reviewer": ("github", ["review_requested"], {"reviewer_id": "583231"}, None),
+    # A team's id names no user, and only a user is a requested reviewer.
+    "team_reviewer": (
+        "github",
+        ["review_requested"],
+        {"reviewer_id": "team:30"},
+        "Give the reviewer_id filter an account's stable id",
+    ),
 }
 
 
@@ -427,9 +435,9 @@ def test_a_rule_takes_only_filters_that_narrow_each_of_its_events_by_an_id(case:
 
 @pytest.mark.asyncio
 async def test_a_rules_filter_is_stored_and_its_watcher_reads_it(make: Any) -> None:
-    """A filter the rule's events take is stored and told to its watcher. One they don't take
-    gets a 422 that names it, an event the provider doesn't have gets the save's 409, and
-    neither stores anything."""
+    """A filter the rule's events take is stored and told to its watcher, as a reviewer's is to
+    a review request watcher. One they don't take gets a 422 that names it, an event the
+    provider doesn't have gets the save's 409, and neither stores anything."""
     app, client, project = await rule_project(make)
     author = {"author_id": "583231"}
     response = await save(client, project, _body(filters=author))
@@ -456,6 +464,13 @@ async def test_a_rules_filter_is_stored_and_its_watcher_reads_it(make: Any) -> N
     )
     assert [item.id for item in rules.list_by_project(project).items] == [rule.id]
     assert [item.id for item in app.state.scheduled_task_store.list()] == [task.id]
+    # Its watcher is told whose review requests to forward; applying that is its own job.
+    reviewed = {"repository_id": REPOSITORY_ID + 2, "repository": "example/reviews"}
+    reviewer = {"reviewer_id": "583231"}
+    body = _body("save-4", source_scope=reviewed, events=["review_requested"], filters=reviewer)
+    assert (await save(client, project, body)).status_code == 200
+    [reviews] = [watcher for watcher in watchers(app) if watcher.id != task.id]
+    assert "requested_reviewer.id in the API, is 583231; a request for a team" in reviews.prompt
 
 
 @pytest.mark.asyncio

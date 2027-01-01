@@ -12,6 +12,58 @@ export function githubFilterAuthorId(values: { value: string }): string {
   );
 }
 
+export function githubFilterReviewerId(values: { value: string }): string {
+  return (
+    "Forward only the review requests whose requested reviewer's GitHub user id, requested_reviewer.id in the API, is " +
+    values.value +
+    "; a request for a team names no user and never matches. Never match by login or name, and skip the rest."
+  );
+}
+
+export function githubRuleLookup(values: { repository_id: string; source: string }): string {
+  return (
+    "Read the repository only by its id, " +
+    values.repository_id +
+    ": its name " +
+    values.source +
+    " is only a label. On the first run, look it up by that id with gh api repositories/" +
+    values.repository_id +
+    "."
+  );
+}
+
+export function githubRuleIssueOpened(values: { repository_id: string }): string {
+  return (
+    "Each run, list the issues opened since your check time with gh api repositories/" +
+    values.repository_id +
+    "/issues, oldest first, reading every result page. Pull requests are not issues: leave them out."
+  );
+}
+
+export function githubRulePrOpened(values: { repository_id: string }): string {
+  return (
+    "Each run, list the pull requests opened since your check time, open or closed, with gh api \"repositories/" +
+    values.repository_id +
+    "/issues?state=all\", oldest first, reading every result page. That list holds issues too: keep only the entries with a pull_request field."
+  );
+}
+
+export function githubRuleIssueAndPrOpened(values: { repository_id: string }): string {
+  return (
+    "Each run, list the issues and pull requests opened since your check time, open or closed, with one read of gh api \"repositories/" +
+    values.repository_id +
+    "/issues?state=all\", oldest first, reading every result page. An entry with a pull_request field is a pull request: forward it as pr_opened, and every other entry as issue_opened."
+  );
+}
+
+export function githubRuleReviewRequested(values: { repository_id: string }): string {
+  return (
+    "Each run, list the review requests made since your check time with gh api repositories/" +
+    values.repository_id +
+    "/issues/events, which lists the newest first: read its pages until they pass your check time, keep the events whose event is review_requested, and work through them oldest first. Each request is its own item, even when it asks the same reviewer again: its first line's <id> is the event's id and its <number> is its pull request's number. If the pages end before your check time, report it and keep the previous check time."
+  );
+}
+
 export function jiraCreatedSearch(values: { jql: string }): string {
   return (
     "Use your Jira tools to search for (" +

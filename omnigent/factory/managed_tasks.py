@@ -33,8 +33,8 @@ class FirstLine:
     #: The pattern of the source the line names, which a rule's save checks too.
     source_pattern: str
     #: The item's URL from the rule's stored scope and instance, the item reference, its
-    #: number and the event's own id, if it has one.
-    url: Callable[[Mapping[str, Any], str, str, str, str | None], str | None]
+    #: number, the event and the event's own id, if it has one.
+    url: Callable[[Mapping[str, Any], str, str, str, str, str | None], str | None]
     #: The source_scope field naming the source on the line, when not its readable name.
     source_field: str | None = None
 
@@ -53,6 +53,8 @@ class RuleEvent:
     poll: str | None = None
     #: Whether the provider keeps its history, so a run can read back to its check time.
     history_available: bool = True
+    #: The provider list it's read from, when other events are read from the same list.
+    feed: str | None = None
 
 
 @dataclass(frozen=True)
@@ -101,8 +103,13 @@ class ConnectionProvider:
     url_scope_fields: Mapping[str, str] = field(default_factory=dict, hash=False)
     #: How its watcher picks the Owner's account, as personal automations do.
     account_instructions: str = ""
+    #: How its watcher finds the source by its stable id, which opens its reads.
+    source_lookup: str = ""
     #: The events its rules can watch, by name.
     events: Mapping[str, RuleEvent] = field(default_factory=dict, hash=False)
+    #: What its watcher reads each run from a feed, in place of each event's own read, when
+    #: a rule watches more than one of the feed's events.
+    feed_polls: Mapping[str, str] = field(default_factory=dict, hash=False)
     #: The filters its watcher reads, by name.
     filters: Mapping[str, RuleFilter] = field(default_factory=dict, hash=False)
     #: Whether this server runs its rules' watchers. Start, Repair and the fire refuse any
@@ -164,17 +171,20 @@ def _rule(source: str, name: str, source_name: str, **details: Any) -> Connectio
 _READS: Mapping[str, Mapping[str, str]] = json.loads(
     resources.files("omnigent.factory").joinpath("connection_reads.json").read_text("utf-8")
 )
+_GITHUB_READS = _READS["github"]
+# A pull request's forward links its own page, the html_url the API lists for it.
 _GITHUB = FirstLine(
     "#",
     r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}",
-    lambda scope, _instance, _item, number, _token: (
-        f"https://github.com/{scope['repository']}/issues/{number}"
+    lambda scope, _instance, _item, number, event, _token: (
+        f"https://github.com/{scope['repository']}/"
+        f"{'issues' if event == 'issue_opened' else 'pull'}/{number}"
     ),
 )
 _JIRA = FirstLine(
     "-",
     r"[A-Z][A-Z0-9_]{1,9}",
-    lambda scope, _instance, item, _number, _token: (
+    lambda scope, _instance, item, _number, _event, _token: (
         browse_url(scope["site_url"], item) if isinstance(scope.get("site_url"), str) else None
     ),
 )
@@ -182,7 +192,9 @@ _JIRA = FirstLine(
 _PAGERDUTY = FirstLine(
     "#",
     r"[A-Z0-9]{1,32}",
-    lambda _scope, instance, _item, _number, token: f"https://{instance}/incidents/{token}",
+    lambda _scope, instance, _item, _number, _event, token: (
+        f"https://{instance}/incidents/{token}"
+    ),
     source_field="service_id",
 )
 
@@ -230,27 +242,33 @@ PROVIDERS = {
             "GitHub",
             "repository",
             first_line=_GITHUB,
-            account_instructions=_READS["github"]["account_instructions"],
+            account_instructions=_GITHUB_READS["account_instructions"],
+            source_lookup=_GITHUB_READS["rule_lookup"],
             events={
                 "issue_opened": RuleEvent(
                     "Visible issue creation",
                     frozenset({"author_id"}),
-                    poll=(
-                        "Read the repository only by its id, {repository_id}: its name {source} "
-                        "is only a label. On the first run, look it up by that id with gh api "
-                        "repositories/{repository_id}. Each run, list the issues opened since "
-                        "your check time with gh api repositories/{repository_id}/issues, oldest "
-                        "first, reading every result page. Pull requests are not issues: leave "
-                        "them out."
-                    ),
+                    poll=_GITHUB_READS["rule_issue_opened"],
+                    feed="issues",
                 ),
-                "pr_opened": RuleEvent("Visible pull request creation", frozenset({"author_id"})),
+                "pr_opened": RuleEvent(
+                    "Visible pull request creation",
+                    frozenset({"author_id"}),
+                    poll=_GITHUB_READS["rule_pr_opened"],
+                    feed="issues",
+                ),
                 "review_requested": RuleEvent(
-                    "Review request event history required",
+                    "Review request event history required; reviewer filters match users, "
+                    "not team requests",
                     frozenset({"reviewer_id"}),
+                    poll=_GITHUB_READS["rule_review_requested"],
                 ),
             },
-            filters={"author_id": RuleFilter(_READS["github"]["filter_author_id"], NUMBER)},
+            feed_polls={"issues": _GITHUB_READS["rule_issue_and_pr_opened"]},
+            filters={
+                "author_id": RuleFilter(_GITHUB_READS["filter_author_id"], NUMBER),
+                "reviewer_id": RuleFilter(_GITHUB_READS["filter_reviewer_id"], NUMBER),
+            },
             live=True,
         ),
         _rule(
