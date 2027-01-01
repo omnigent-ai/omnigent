@@ -5965,6 +5965,7 @@ def test_rate_limited_tries_mysql_hint_and_sqlite_plan(
             for sql in mysql_sql:
                 if bounded:
                     assert "FORCE INDEX (uq_scheduled_task_runs_occurrence)" in sql
+                    assert ("LOCK IN SHARE MODE" in sql or "FOR SHARE" in sql) == current
                     assert "FOR UPDATE" not in sql
                 else:
                     assert "FORCE INDEX" not in sql

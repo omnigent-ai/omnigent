@@ -325,7 +325,9 @@ def _rate_limited_tries_before(
         # D1 caps binds at 100 (workspace_id + task_id + error_code + <=97 trigger keys).
         chunk_size = 97 if dialect_name == "cloudflare_d1" else 200
         if current:
-            # Discover candidate run IDs in bounded chunks, then lock in primary-key order.
+            # Discover candidate run IDs via a shared current read (FOR SHARE / LOCK IN
+            # SHARE MODE) so MySQL REPEATABLE READ sees failures committed before the
+            # caller acquired the task lock, then lock matched rows in primary-key order.
             candidate_ids: set[str] = set()
             for key_chunk in batched(sorted(set(earlier)), chunk_size):
                 stmt = (
@@ -341,6 +343,7 @@ def _rate_limited_tries_before(
                         SqlScheduledTaskRun.trigger_key.in_(key_chunk),
                         SqlScheduledTaskRun.error_code == RATE_LIMITED_STARTUP_ERROR_CODE,
                     )
+                    .with_for_update(read=True)
                 )
                 candidate_ids.update(session.scalars(stmt))
             pk_chunk_size = 98 if dialect_name == "cloudflare_d1" else 200
