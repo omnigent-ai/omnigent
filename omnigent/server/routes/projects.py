@@ -440,9 +440,6 @@ def create_projects_router(
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
         expected_runtime_config: dict[str, Any] | None = None
-        host_id = (body.config or {}).get("host_id")
-        if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
-            await check_request_host(request, user_id, host_id)
         _check_auto_compact_window(body.config)
         _check_system_prompt(body.config)
         factory_on = _opens_settings(request, user_id)
@@ -462,6 +459,11 @@ def create_projects_router(
             saved_prompt = current.config.get(PROJECT_SYSTEM_PROMPT_KEY) if current else None
             if body.config.get(PROJECT_SYSTEM_PROMPT_KEY) != saved_prompt:
                 raise OmnigentError(AGENT_SYSTEM_PROMPT_REFUSAL, code=ErrorCode.FORBIDDEN)
+        host_id = (body.config or {}).get("host_id")
+        if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
+            await check_request_host(
+                request, manager.principal_id if manager is not None else user_id, host_id
+            )
         # The caller's flag; a Manager only gets here when the owner's Factory is on too.
         if body.config is not None and current is not None and factory_on:
             if manager is not None:

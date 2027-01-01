@@ -21,6 +21,7 @@ from omnigent.db.utils import builtin_agent_id, get_or_create_engine
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.team import FactoryTeam
 from omnigent.host.frames import (
     HostHelloFrame,
     HostImportedLocalSession,
@@ -695,6 +696,90 @@ async def test_request_host_grid(
                 elif row.startswith("session-"):
                     selected = response.json().get("id") or response.json().get("session_id")
                     assert conversations.get_conversation(selected).host_id == HOST
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+@pytest.mark.parametrize(
+    "row",
+    ["project-update", "identity-create", "identity-update", "identity-keep", "identity-clear"],
+)
+async def test_non_owner_manager_host_choices(
+    client_for: Any, db_uri: str, tmp_path: Path, row: str, admitted: bool
+) -> None:
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    app = client._transport.app
+    project_id, identity_id = await identities._project_with_identity(
+        client, db_uri, factory_on=True
+    )
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.get(project_id, user_id=OWNER)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
+    app.state.factory.factory_team = lambda _project: FactoryTeam("project-group", OWNER, HOST)
+    identity_store = SqlAlchemyProjectIdentityStore(db_uri)
+    identity_store.update_identity(
+        project_id, identity_id, actor_user_id=OWNER, session_overrides={"host_id": HOST}
+    )
+    method, url = "PATCH", f"/v1/projects/{project_id}"
+    payload: dict[str, Any] = {
+        "config": {**project.config, "host_id": HOST, "workspace": "/another"}
+    }
+    if row != "project-update":
+        url += "/identities"
+        if row == "identity-create":
+            method = "POST"
+            payload = {"name": "New role", "agent_id": identities.PROJECT_AGENT_ID}
+        else:
+            url += f"/{identity_id}"
+            payload = {"name": "Changed role"}
+        payload["session_overrides"] = (
+            {}
+            if row == "identity-keep"
+            else {"host_id": None if row == "identity-clear" else OTHER_HOST}
+        )
+    observed: list[tuple[str | None, str]] = []
+
+    async def check(_request: Request, user_id: str | None, host_id: str) -> None:
+        observed.append((user_id, host_id))
+        if not admitted:
+            raise HTTPException(418, detail=DETAIL, headers=ERROR_HEADERS)
+
+    app.state.request_host_check = check
+    async with _host_peers(app) as frames:
+        before = _snapshot(db_uri)
+        artifacts = _artifacts(tmp_path / "artifacts")
+        with recorded_statements(db_uri) as statements:
+            response = await client.request(
+                method, url, json=payload, headers={"X-Forwarded-Email": identities.BOB}
+            )
+        named = row not in {"identity-keep", "identity-clear"}
+        assert observed == (
+            [(identities.BOB, HOST if row == "project-update" else OTHER_HOST)] if named else []
+        )
+        if named and not admitted:
+            assert response.status_code == 418, response.text
+            assert response.json() == {"detail": DETAIL}
+            assert response.headers["X-Host-Choice"] == "unavailable"
+            assert _snapshot(db_uri) == before
+            assert _artifacts(tmp_path / "artifacts") == artifacts
+            assert not [sql for sql in statements if is_write_statement(sql)]
+            assert not frames
+        else:
+            assert response.status_code == 200, response.text
+            if row == "project-update":
+                saved = projects.get(project_id, user_id=OWNER)
+                assert saved is not None and saved.config == payload["config"]
+            else:
+                stored = identity_store.get_identity(project_id, response.json()["id"])
+                assert stored is not None
+                assert stored.session_overrides.get("host_id") == (
+                    HOST
+                    if row == "identity-keep"
+                    else None
+                    if row == "identity-clear"
+                    else OTHER_HOST
+                )
 
 
 async def test_session_placement_refusals(client_for: Any, db_uri: str, tmp_path: Path) -> None:
