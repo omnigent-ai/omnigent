@@ -70,15 +70,8 @@ export interface NewTabRecent {
   icon: ReactNode;
 }
 
-/** The apps shown as cards; the rest are rows under More. */
-const CARD_APPS: readonly string[] = [
-  "terminal",
-  "side-chat",
-  "changes",
-  "files",
-  "pulls",
-  "agents",
-];
+/** The apps always shown as cards; Browser, or Agents without one, joins them. The rest are rows. */
+const CARD_APPS: readonly string[] = ["terminal", "side-chat", "changes", "files", "pulls"];
 
 /** The terminal's hint names its shell and says when it waits on the sandbox. */
 function appHint(entry: NewTabEntry, sandbox: SandboxResumeStatus): string | undefined {
@@ -167,7 +160,11 @@ function pickCategory(id: string): string {
   return id;
 }
 
-function toItem(entry: NewTabEntry, sandbox: SandboxResumeStatus): QuickPickItem<PageAction> {
+function toItem(
+  entry: NewTabEntry,
+  card: boolean,
+  sandbox: SandboxResumeStatus,
+): QuickPickItem<PageAction> {
   const Icon = ICONS[iconIdOf(entry.id)] ?? SquareTerminalIcon;
   const shortcut = entry.shortcut ? shortcutKeys(entry.shortcut) : undefined;
   return {
@@ -179,9 +176,7 @@ function toItem(entry: NewTabEntry, sandbox: SandboxResumeStatus): QuickPickItem
     iconTile: true,
     ...(shortcut ? { shortcut } : {}),
     ...(entry.disabledReason ? { disabledReason: entry.disabledReason } : {}),
-    ...(CARD_APPS.includes(entry.id)
-      ? { group: "Apps", layout: "card" as const }
-      : { group: "More" }),
+    ...(card ? { group: "Apps", layout: "card" as const } : { group: "More" }),
     rememberInHistory: false,
     value: entry.action,
   };
@@ -234,10 +229,13 @@ export function NewTabPage({
 
   const trackPick = (id: string) => trackClick(`workspace.new_tab.${pickCategory(id)}`);
 
-  const appItems = useMemo(
-    () => rootEntries.map((entry) => toItem(entry, sandbox)),
-    [rootEntries, sandbox],
-  );
+  const appItems = useMemo(() => {
+    // Only the desktop app lists its own browser.
+    const lastCard = rootEntries.some((entry) => entry.id === "browser") ? "browser" : "agents";
+    return rootEntries.map((entry) =>
+      toItem(entry, entry.id === lastCard || CARD_APPS.includes(entry.id), sandbox),
+    );
+  }, [rootEntries, sandbox]);
   const recentItems = useMemo(() => (recents ?? []).map(recentItem), [recents]);
   // Without a query, other shells wait in Terminal's menu; a search lists them as rows.
   const visibleApps = appItems

@@ -301,12 +301,12 @@ describe("NewTabPage sections", () => {
       "Diffs",
       "Files",
       "Pull Requests",
-      "Agents",
+      "Browser",
     ]);
     const cards = Array.from(document.querySelectorAll("[data-layout=card]")).map(
       (card) => card.querySelector("[data-slot=quick-pick-label]")?.textContent,
     );
-    expect(cards).toEqual(["Terminal", "Side chat", "Diffs", "Files", "Pull Requests", "Agents"]);
+    expect(cards).toEqual(["Terminal", "Side chat", "Diffs", "Files", "Pull Requests", "Browser"]);
     expect(screen.getAllByRole("option", { name: /^Pull Requests/ })[0]).toHaveTextContent(
       "Review the pull requests for this workspace",
     );
@@ -316,7 +316,14 @@ describe("NewTabPage sections", () => {
     expect(screen.getByRole("option", { name: /^Files/ })).toHaveTextContent(
       "Browse and open the workspace's files",
     );
-    expect(labelsIn(groups()[1]!)).not.toContain("bash");
+    expect(labelsIn(groups()[1]!)).toEqual(["Agents"]);
+  });
+
+  it("gives Agents the last card where there's no desktop browser, such as on the web", () => {
+    renderPage({ facts: { ...baseFacts, browser: false, chromeBrowser: { available: true } } });
+    expect(labelsIn(groups()[0]!).at(-1)).toBe("Agents");
+    expect(labelsIn(groups()[0]!)).toHaveLength(6);
+    expect(labelsIn(groups()[1]!)).toEqual(["Chrome browser"]);
   });
 
   it("tiles row icons and makes app hints searchable without replacing space details", async () => {
@@ -346,7 +353,7 @@ describe("NewTabPage sections", () => {
     expect(screen.getByRole("option", { name: /^Search text/ })).toHaveTextContent(
       "Find text in the workspace's files",
     );
-    for (const name of [/^Browser/, /^Search text/, /^recent/]) {
+    for (const name of [/^Agents/, /^Search text/, /^recent/]) {
       expect(screen.getByRole("option", { name }).querySelector("svg")?.parentElement).toHaveClass(
         "size-7",
         "rounded-md",
