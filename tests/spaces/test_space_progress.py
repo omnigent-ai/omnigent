@@ -747,6 +747,19 @@ def test_progress_rules_without_the_store():
         now=NOW + 10,
     )
     assert resumed_root.status == "running"
+    # The owner is loaded only to explain a failure; as on main, it does not keep a failed
+    # assigned worker's action open.
+    assigned_failed_child = derive_progress(
+        {"state": "queued", "session_id": "s_native"},
+        Delivery("s_space", NOW),
+        sessions={"s_space": offline_root, "s_native": failed_child},
+        earlier_open=False,
+        next_delivered_at=None,
+        now=NOW + 3,
+    )
+    assert assigned_failed_child == progress_module.ActionProgress(
+        "interrupted", "child_failed", ("s_native",)
+    )
 
     incomplete_silent_root = progress_module.SessionStates(
         {
