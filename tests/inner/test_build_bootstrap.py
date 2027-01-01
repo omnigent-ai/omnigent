@@ -1186,7 +1186,7 @@ def test_teardown_attempts_every_resource_after_a_failure(
             assert "Could not remove stale builder" in caplog.text
 
 
-@pytest.mark.parametrize("blocked", ["live", "symlink"])
+@pytest.mark.parametrize("blocked", ["live", "symlink", "deep-tree", "discovery"])
 def test_cache_lock_and_recovery_work_are_bounded(
     blocked: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1232,6 +1232,63 @@ def test_cache_lock_and_recovery_work_are_bounded(
     sweep_stale_builders(tmp_path, (tmp_path / "rootlesskit", Path(sys.executable)))
     assert not target.exists() and canary.read_text() == "kept"
     monkeypatch.setattr(build_launch, "_SWEEP_BUILDER_LIMIT", 4)
+    monkeypatch.setattr(build_launch, "_SWEEP_REMOVAL_LIMIT", 256)
+    if blocked == "deep-tree":
+        stale = tmp_path / ".builder-deep"
+        directory = stale
+        for _ in range(300):
+            directory /= "d"
+        directory.mkdir(parents=True)
+        (directory / "link").symlink_to(canary)
+        for _ in range(8):
+            sweep_stale_builders(tmp_path, (tmp_path / "rootlesskit", Path(sys.executable)))
+            if not stale.exists():
+                break
+        assert not stale.exists() and canary.read_text() == "kept"
+        return
+    if blocked == "discovery":
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        roots = [cache / f".builder-prefix-{index}" for index in range(192)]
+        discovery_locks = {}
+        for index, root in enumerate(roots):
+            root.mkdir()
+            state = root.with_name(root.name + "-rootless")
+            if index % 2:
+                discovery_locks[root] = create_state_directory(state)
+            else:
+                state.symlink_to(root, target_is_directory=True)
+            (cache / f"metadata-{index}").touch()
+        try:
+            with os.scandir(cache) as entries:
+                names = [entry.name for entry in entries]
+            stale = next(root for root in roots if names.index(root.name) > 128)
+            state = stale.with_name(stale.name + "-rootless")
+            if stale in discovery_locks:
+                os.close(discovery_locks.pop(stale))
+                shutil.rmtree(state)
+            else:
+                state.unlink()
+            with os.scandir(cache) as entries:
+                assert stale.name not in [entry.name for entry in entries][:128]
+            for _ in range(256):
+                sweep_stale_builders(cache, (cache / "rootlesskit", Path(sys.executable)))
+                assert len(build_launch._SWEEP_DISCOVERY) <= build_launch._SWEEP_CACHE_LIMIT
+                assert len(build_launch._SWEEP_DISCOVERY[cache].pending) <= 128
+                if not stale.exists():
+                    break
+            assert not stale.exists()
+            for index, root in enumerate(roots):
+                if root == stale:
+                    continue
+                assert root.is_dir()
+                state = root.with_name(root.name + "-rootless")
+                assert state.is_dir() if index % 2 else state.is_symlink()
+                assert (cache / f"metadata-{index}").is_file()
+        finally:
+            for descriptor in discovery_locks.values():
+                os.close(descriptor)
+        return
     live_locks: list[int] = []
     blocked_roots = [tmp_path / f".builder-live-{index}" for index in range(4)]
     try:

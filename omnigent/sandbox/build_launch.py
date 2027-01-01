@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import contextlib
-import itertools
 import json
 import logging
 import os
+import secrets
 import shlex
 import shutil
 import signal
@@ -19,6 +19,7 @@ import sysconfig
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -46,7 +47,22 @@ _SWEEP_ENTRY_LIMIT = 128
 _SWEEP_BUILDER_LIMIT = 4
 _SWEEP_REMOVAL_LIMIT = 256
 _SWEEP_SECONDS = 5
-_SWEEP_CURSORS: dict[Path, str] = {}
+_SWEEP_CACHE_LIMIT = 16
+
+
+@dataclass
+class _SweepDiscovery:
+    identity: os.stat_result
+    entries: Iterator[os.DirEntry[str]] | None = None
+    pending: dict[str, None] = field(default_factory=dict)
+    resources: contextlib.ExitStack = field(default_factory=contextlib.ExitStack)
+
+    def close(self) -> None:
+        self.resources.close()
+        self.entries = None
+
+
+_SWEEP_DISCOVERY: dict[Path, _SweepDiscovery] = {}
 _SESSION_LOCK = "session.lock"
 # Runs as the mapping's root, which owns every subordinate-owned file the builder wrote.
 _REMOVE_MAPPED = (
@@ -271,26 +287,95 @@ def _sweep_tree(path: Path, deadline: float, remaining: list[int]) -> None:
 
     def remove_contents(directory: int) -> None:
         with os.scandir(directory) as entries:
-            for entry in entries:
-                if remaining[0] <= 0 or time.monotonic() >= deadline:
+            while remaining[0] > 0:
+                if time.monotonic() >= deadline:
                     raise TimeoutError("Builder sweep work budget exhausted")
+                entry = next(entries, None)
+                if entry is None:
+                    return
                 remaining[0] -= 1
                 if entry.is_dir(follow_symlinks=False):
                     child = os.open(entry.name, flags, dir_fd=directory)
                     try:
-                        remove_contents(child)
+                        if remaining[0] == 0 and directory != root_directory:
+                            # Lift the unfinished subtree so the next bounded descent gets farther.
+                            os.rename(
+                                entry.name,
+                                ".sweep-" + secrets.token_hex(16),
+                                src_dir_fd=directory,
+                                dst_dir_fd=root_directory,
+                            )
+                            raise TimeoutError("Builder sweep work budget exhausted")
+                        try:
+                            remove_contents(child)
+                        except TimeoutError:
+                            if time.monotonic() < deadline:
+                                with contextlib.suppress(OSError):
+                                    os.rmdir(entry.name, dir_fd=directory)
+                            raise
                     finally:
                         os.close(child)
                     os.rmdir(entry.name, dir_fd=directory)
                 else:
                     os.unlink(entry.name, dir_fd=directory)
+            raise TimeoutError("Builder sweep work budget exhausted")
 
-    directory = os.open(path, flags)
+    root_directory = os.open(path, flags)
     try:
-        remove_contents(directory)
+        remove_contents(root_directory)
         os.rmdir(path)
     finally:
-        os.close(directory)
+        os.close(root_directory)
+
+
+def _sweep_candidates(cache_root: Path, deadline: float) -> list[str]:
+    """Resume discovery and inspect queued names before newly discovered candidates."""
+    for root, discovery in list(_SWEEP_DISCOVERY.items()):
+        if time.monotonic() >= deadline:
+            return []
+        try:
+            unchanged = os.path.samestat(root.lstat(), discovery.identity)
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            discovery.close()
+            del _SWEEP_DISCOVERY[root]
+    if cache_root not in _SWEEP_DISCOVERY:
+        if len(_SWEEP_DISCOVERY) >= _SWEEP_CACHE_LIMIT:
+            _SWEEP_DISCOVERY.pop(next(iter(_SWEEP_DISCOVERY))).close()
+        _SWEEP_DISCOVERY[cache_root] = _SweepDiscovery(cache_root.lstat())
+    discovery = _SWEEP_DISCOVERY[cache_root]
+    if discovery.entries is None and not discovery.pending:
+        descriptor = os.open(
+            cache_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+        try:
+            if not os.path.samestat(os.fstat(descriptor), discovery.identity):
+                raise OSError(f"Builder cache changed: {cache_root}")
+            discovery.entries = discovery.resources.enter_context(os.scandir(descriptor))
+        finally:
+            os.close(descriptor)
+    bases: set[str] = set()
+    for _ in range(_SWEEP_ENTRY_LIMIT):
+        if (
+            discovery.entries is None
+            or len(discovery.pending) + len(bases) >= _SWEEP_ENTRY_LIMIT
+            or time.monotonic() >= deadline
+        ):
+            break
+        entry = next(discovery.entries, None)
+        if entry is None:
+            discovery.close()
+            break
+        if entry.name.startswith((".builder-", ".cleanup-")):
+            base = entry.name.removesuffix("-rootless").removesuffix("-egress")
+            if base not in discovery.pending:
+                bases.add(base)
+    discovery.pending.update(dict.fromkeys(sorted(bases)))
+    candidates = list(discovery.pending)[:_SWEEP_BUILDER_LIMIT]
+    for base in candidates:
+        del discovery.pending[base]
+    return candidates
 
 
 def _remove_root(
@@ -341,19 +426,9 @@ def sweep_stale_builders(cache_root: Path, cleanup: tuple[Path, Path]) -> None:
     """
     deadline = time.monotonic() + _SWEEP_SECONDS
     remaining = [_SWEEP_REMOVAL_LIMIT]
-    with os.scandir(cache_root) as entries:
-        bases = {
-            entry.name.removesuffix("-rootless").removesuffix("-egress")
-            for entry in itertools.islice(entries, _SWEEP_ENTRY_LIMIT)
-            if entry.name.startswith((".builder-", ".cleanup-"))
-        }
-    cursor = _SWEEP_CURSORS.get(cache_root, "")
-    candidates = sorted(bases, key=lambda name: (name <= cursor, name))
-    for base in candidates[:_SWEEP_BUILDER_LIMIT]:
+    for base in _sweep_candidates(cache_root, deadline):
         if time.monotonic() >= deadline:
             break
-        # Advance even when a live session or a cleanup failure prevents removal.
-        _SWEEP_CURSORS[cache_root] = base
         state = cache_root / (base + "-rootless")
         held: list[int] | None = []
         try:
