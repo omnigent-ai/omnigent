@@ -397,11 +397,12 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
             dialect_name = self._engine.dialect.name
             page_cap = 500
             multi_page = limit > page_cap
-            # Cloudflare D1 executes each HTTP /raw call in autocommit mode without a
-            # cross-request read snapshot, so limits above one page use the single-statement
-            # index-covered bounded aggregate to preserve snapshot consistency.
-            if multi_page and dialect_name == "cloudflare_d1":
-                d1_bounded = (
+            # Cloudflare D1 executes each HTTP /raw call in autocommit mode, and CockroachDB
+            # runs application transactions at READ COMMITTED (SERIALIZABLE overrides are
+            # prohibited), so limits above one page use a single-statement index-covered
+            # bounded aggregate on those dialects to preserve snapshot consistency.
+            if multi_page and dialect_name in {"cloudflare_d1", "cockroachdb"}:
+                single_stmt_bounded = (
                     select(SqlInboxItem.id)
                     .where(
                         SqlInboxItem.workspace_id == workspace_id,
@@ -414,12 +415,14 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                 )
                 with self._session("count_unread_inbox_items") as session:
                     return int(
-                        session.execute(select(func.count()).select_from(d1_bounded)).scalar_one()
+                        session.execute(
+                            select(func.count()).select_from(single_stmt_bounded)
+                        ).scalar_one()
                     )
             # Keep multi-page counts inside one physical read snapshot:
             # - SQLite: begin sqlite3's DBAPI transaction explicitly (PRAGMA setup leaves
             #   SQLAlchemy's wrapper in_transaction while sqlite3 itself is not yet in one).
-            # - PostgreSQL: REPEATABLE READ; CockroachDB: SERIALIZABLE; MySQL: REPEATABLE READ.
+            # - PostgreSQL & MySQL: REPEATABLE READ.
             if multi_page:
                 release_shared_read_session(self._engine)
             session_maker = self._unshared_session if multi_page else self._session
@@ -431,8 +434,6 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
                         session.execute(
                             text("SET LOCAL TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                         )
-                    elif dialect_name == "cockroachdb":
-                        session.execute(text("SET LOCAL TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
                     elif dialect_name == "sqlite":
                         raw_conn = session.connection().connection.dbapi_connection
                         if raw_conn is not None and not getattr(raw_conn, "in_transaction", False):
