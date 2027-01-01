@@ -43,10 +43,10 @@ describe("newTabEntries", () => {
   it("lists every app in a fixed order whatever order the commands come in", () => {
     expect(entries().map((entry) => entry.id)).toEqual([
       "terminal",
+      "shell:bash",
       "side-chat",
       "changes",
       "files",
-      "shell:bash",
       "pulls",
       "agents",
       "browser",
@@ -113,10 +113,10 @@ describe("newTabEntries", () => {
     });
     expect(withTasks.map((entry) => entry.id)).toEqual([
       "terminal",
+      "shell:bash",
       "side-chat",
       "changes",
       "files",
-      "shell:bash",
       "pulls",
       "agents",
       "tasks",
@@ -219,7 +219,7 @@ describe("hidden commands", () => {
       ),
       textSearch: false,
     }).map((entry) => entry.id);
-    expect(ids).toEqual(["terminal", "side-chat", "files", "shell:bash", "browser"]);
+    expect(ids).toEqual(["terminal", "shell:bash", "side-chat", "files", "browser"]);
     const hiddenShells = workspaceOpenCommands(facts()).map((command) =>
       command.kind === "shell" ? { ...command, availability: HIDDEN } : command,
     );

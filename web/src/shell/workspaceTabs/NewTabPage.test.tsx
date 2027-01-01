@@ -204,6 +204,8 @@ describe("NewTabPage", () => {
   it("hides the chevron for a single shell or a disabled terminal", () => {
     renderPage({ facts: { ...baseFacts, shells: { ...baseFacts.shells!, declared: ["zsh"] } } });
     expect(screen.queryByRole("button", { name: "Choose another shell" })).toBeNull();
+    fireEvent.keyDown(appList()!, { key: "ArrowRight" });
+    expect(screen.queryByRole("menu")).toBeNull();
     cleanup();
     renderPage({ facts: { ...baseFacts, shells: { ...baseFacts.shells!, connect: "offline" } } });
     expect(screen.queryByRole("button", { name: "Choose another shell" })).toBeNull();

@@ -163,7 +163,7 @@ with their own terminal retain the switcher.
   session-actions menu's **Shells** shows the session's selected or last shell tab,
   or a New tab to start one. On the New tab, **Terminal** opens the default shell;
   its chevron lists the available shells, and typing a shell's name finds it directly.
-  Right Arrow on the Terminal card opens that menu. A shell tab that can't show its terminal yet says why:
+  Right Arrow on the Terminal card opens that menu; while searching, the shells are rows instead. A shell tab that can't show its terminal yet says why:
   **Resume session** appears when the session isn't running, for anyone who can edit it
   (a viewer is told to ask an editor), and **Try Again** appears when the shell list
   can't be read or doesn't show the shell within 20 seconds. While the session's sandbox

@@ -1,8 +1,6 @@
-// The new-tab page's rows: the workspace's apps, in a fixed order, built from the
-// same commands as the "+" menu and ⌘K so labels, availability and shortcuts
-// can't drift. Picking an app either shows a place in the tab (Files, a blank
-// browser page, a side-chat draft), runs a command (starting a shell), or opens
-// the workspace text search. Other shells can be found by search.
+// The New tab page's entries, from the same commands as the "+" menu and ⌘K so labels,
+// availability and shortcuts can't drift. Picking one shows a place, runs a command, or
+// opens the workspace text search.
 
 import { isCommandListed, type CommandAvailability } from "@/store/paletteCommands";
 import type { ShortcutId } from "@/lib/shortcuts/registry";
@@ -84,8 +82,8 @@ const ORDER: readonly NewTabAppId[] = [
 ];
 
 function orderOf(entry: NewTabEntry): number {
-  // Other shells sit just before Pull Requests, in the order they were declared.
-  if (entry.id.startsWith("shell:")) return ORDER.indexOf("pulls") - 0.5;
+  // The other shells follow Terminal, in the order they were declared.
+  if (entry.id.startsWith("shell:")) return ORDER.indexOf("terminal");
   // The spaces follow New space, in the order the session lists them.
   if (entry.id.startsWith("space:")) return ORDER.indexOf("space");
   return ORDER.indexOf(entry.id as NewTabAppId);
