@@ -332,6 +332,7 @@ def require_agent_origin(
     auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
     if not required and (auth_off or ORCHESTRATION_SOURCE_HEADER not in request.headers):
         return None
+    # Imported here to avoid an import cycle with agent_session_scope.
     from omnigent.server.agent_session_scope import AUTOMATION_SOURCE_LABEL_KEYS
 
     # The session-scope cache and automation checks reuse this source row.
