@@ -312,7 +312,7 @@ describe("mobile side-by-side sidebar swipe", () => {
     const { setOpen, sidebar } = renderSideBySide(true);
 
     expect(sidebar).toHaveClass(
-      "max-md:w-[var(--sidebar-width)]",
+      "max-md:w-[var(--omnigent-sidebar-width)]",
       "max-md:transition-[margin-right,opacity,transform]",
       "max-md:duration-150",
       "max-md:ease-out",
@@ -325,7 +325,7 @@ describe("mobile side-by-side sidebar swipe", () => {
     expect(sidebar.style.marginRight).toBe("0px");
 
     setOpen(false);
-    expect(sidebar).toHaveClass("max-md:w-[var(--sidebar-width)]", "max-md:opacity-0");
+    expect(sidebar).toHaveClass("max-md:w-[var(--omnigent-sidebar-width)]", "max-md:opacity-0");
     expect(sidebar.style.transform).toBe("translateX(-320px)");
     expect(sidebar.style.marginRight).toBe("-320px");
     expect(sidebar).not.toHaveClass("-translate-x-full");

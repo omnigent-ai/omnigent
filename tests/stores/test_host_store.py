@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import event, insert, update
+from sqlalchemy.engine import ExecutionContext
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import Session
 
@@ -788,6 +789,147 @@ def test_reconnect_with_rotated_host_id_repoints_bound_conversations(
     )
 
 
+def _scheduled_task_store(db_uri: str) -> Any:
+    """A scheduled-task store over the test database that accepts host pins."""
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+        SqlAlchemyScheduledTaskStore,
+    )
+
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks.configure_dispatch(True)
+    return tasks
+
+
+def _create_pinned_task(
+    tasks: Any, user_id: str | None, host_id: str, *, task_id: str | None = None, **fields: Any
+) -> str:
+    """Create a daily task owned by *user_id* and pinned to *host_id*; returns its id."""
+    fields.setdefault("rrule", "FREQ=DAILY;BYHOUR=9;BYMINUTE=0")
+    task = tasks.create(
+        scheduled_task_id=task_id or uuid.uuid4().hex,
+        name="Nightly triage",
+        prompt="Triage the inbox",
+        user_id=user_id,
+        agent_id=uuid.uuid4().hex,
+        timezone="UTC",
+        host_id=host_id,
+        **fields,
+    )
+    return task.id
+
+
+def test_reconnect_with_rotated_host_id_repoints_pinned_scheduled_tasks(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """A machine that lost its identity file keeps its automations and timers on reconnect."""
+    from omnigent.server.scheduled.fire import _require_pinned_host
+    from omnigent.server.scheduled.schedule import timer_rule
+
+    old_host_id, new_host_id = uuid.uuid4().hex, uuid.uuid4().hex
+    owner = "dana@example.com"
+    host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
+    conversation = SqlAlchemyConversationStore(db_uri).create_conversation(
+        host_id=old_host_id, workspace="/work/proj"
+    )
+    tasks = _scheduled_task_store(db_uri)
+
+    def pinned(user_id: str | None, **fields: Any) -> str:
+        return _create_pinned_task(tasks, user_id, old_host_id, **fields)
+
+    automation = pinned(owner)
+    ownerless = pinned(None)
+    first_run_at = now_epoch() + 600
+    timer = pinned(
+        owner,
+        rrule=timer_rule(600, repeat=True),
+        session_mode="continue",
+        session_id=conversation.id,
+        first_run_at=first_run_at,
+        kind="timer",
+        schedule_anchor=first_run_at - 600,
+    )
+    # Another owner's task could never run on this host, so the rotation leaves it alone.
+    foreign = pinned("erin@example.com")
+
+    with serving_features({Feature.ROTATION_MOVES_SCHEDULED_TASKS}):
+        rotated = host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+
+    assert rotated.host_id == new_host_id
+    rebound = SqlAlchemyConversationStore(db_uri).get_conversation(conversation.id)
+    assert rebound is not None and rebound.host_id == new_host_id
+    for task_id in (automation, ownerless, timer):
+        task = tasks.get(task_id)
+        assert task is not None and task.host_id == new_host_id
+        host = _require_pinned_host(
+            host_store.get_host(task.host_id),
+            task.user_id,
+            task.account_generation,
+            task.host_id,
+        )
+        assert host.host_id == new_host_id
+    assert tasks.get(foreign).host_id == old_host_id
+
+
+@pytest.mark.parametrize(("pinned_count", "moved"), [(3, 3), (5, 3)], ids=["at_limit", "over"])
+def test_rotated_host_moves_at_most_its_pin_limit_in_one_bounded_read(
+    host_store: HostStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    pinned_count: int,
+    moved: int,
+) -> None:
+    """A rotation reads its pins once with a LIMIT, moves up to the limit by key, and warns."""
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr("omnigent.stores.host_store.HOST_PINNED_TASK_LIMIT", 3)
+    old_host_id, other_host_id, new_host_id = (uuid.uuid4().hex for _ in range(3))
+    owner = "dana@example.com"
+    host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
+    tasks = _scheduled_task_store(db_uri)
+    # Created with the flag off, so the pin limit doesn't stop the host passing it.
+    owned = [_create_pinned_task(tasks, owner, old_host_id) for _ in range(pinned_count)]
+    elsewhere = _create_pinned_task(tasks, owner, other_host_id)
+
+    with (
+        serving_features({Feature.ROTATION_MOVES_SCHEDULED_TASKS}),
+        recorded_statements(engines=[host_store._engine]) as statements,
+    ):
+        host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+
+    owned_hosts = [tasks.get(task_id).host_id for task_id in owned]
+    assert owned_hosts.count(new_host_id) == moved
+    assert owned_hosts.count(old_host_id) == pinned_count - moved
+    assert tasks.get(elsewhere).host_id == other_host_id
+    task_statements = [sql for sql in statements if "scheduled_tasks" in sql]
+    [read] = [sql for sql in task_statements if sql.lstrip().startswith("SELECT")]
+    assert "LIMIT" in read and "scheduled_tasks.host_id =" in read
+    [write] = [sql for sql in task_statements if sql.lstrip().startswith("UPDATE")]
+    assert re.search(r"scheduled_tasks\.id IN", write)
+    warned = [record for record in caplog.records if "stay on the old host id" in record.message]
+    assert bool(warned) is (pinned_count > moved)
+
+
+def test_rotation_with_the_flag_off_leaves_pinned_tasks_and_reads_none(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """With the rotation flag off, a rotation neither reads nor moves scheduled tasks."""
+    from tests._helpers.statements import recorded_statements
+
+    old_host_id, new_host_id = uuid.uuid4().hex, uuid.uuid4().hex
+    owner = "dana@example.com"
+    host_store.upsert_on_connect(host_id=old_host_id, name="dev-box", user_id=owner)
+    tasks = _scheduled_task_store(db_uri)
+    pinned = [_create_pinned_task(tasks, user_id, old_host_id) for user_id in (owner, None)]
+
+    with recorded_statements(engines=[host_store._engine]) as statements:
+        rotated = host_store.upsert_on_connect(host_id=new_host_id, name="dev-box", user_id=owner)
+
+    assert rotated.host_id == new_host_id
+    assert [tasks.get(task_id).host_id for task_id in pinned] == [old_host_id, old_host_id]
+    assert not [sql for sql in statements if "scheduled_tasks" in sql]
+
+
 def test_reown_host_id_across_owner_change_preserves_conversation_binding(
     host_store: HostStore,
     db_uri: str,
@@ -1233,6 +1375,23 @@ def test_owner_host_probe_counts_deleted_rows_in_its_bounded_window(
     assert host_store.owner_may_have_online_host("alice@example.com") is expected
 
 
+@pytest.mark.parametrize("user_hosts_only", [False, True])
+def test_owner_host_probe_can_leave_out_managed_sandboxes(
+    host_store: HostStore, db_uri: str, user_hosts_only: bool
+) -> None:
+    """A live sandbox is one of the owner's hosts unless only user hosts are asked for."""
+    host_id = uuid.uuid4().hex
+    host_store.upsert_on_connect(host_id, "sandbox", "alice@example.com")
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlHost)
+            .where(SqlHost.workspace_id == current_workspace_id(), SqlHost.host_id == host_id)
+            .values(sandbox_provider="modal")
+        )
+    probe = host_store.owner_may_have_online_host
+    assert probe("alice@example.com", user_hosts_only=user_hosts_only) is not user_hosts_only
+
+
 def test_is_online_true_for_fresh_online_host(host_store: HostStore) -> None:
     """
     Verify is_online is True for an online host seen just now.
@@ -1330,6 +1489,286 @@ def test_online_host_ids_empty_input_skips_query(host_store: HostStore) -> None:
     rather than issue a degenerate ``IN ()`` query.
     """
     assert host_store.online_host_ids([]) == set()
+
+
+def test_get_hosts_respects_d1_bind_limit(
+    host_store: HostStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    engine = host_store._engine
+    host_ids = {f"{index + 1:032x}" for index in range(100)}
+    with engine.begin() as connection:
+        connection.execute(
+            insert(SqlHost),
+            [
+                {
+                    "workspace_id": current_workspace_id(),
+                    "host_id": host_id,
+                    "user_id": "owner@example.com",
+                    "name": host_id,
+                    "status": encode_host_status("online"),
+                    "created_at": now_epoch(),
+                    "updated_at": now_epoch(),
+                }
+                for host_id in host_ids
+            ],
+        )
+    expected = host_store.get_hosts(host_ids)
+    assert set(expected) == host_ids
+    if engine.dialect.name == "sqlite":
+        # Use SQLite execution with D1's chunk size, as in the online_host_ids regression.
+        monkeypatch.setattr(engine.dialect, "name", "cloudflare_d1")
+    bind_counts: list[int] = []
+
+    def record_binds(
+        _connection: Any,
+        _cursor: Any,
+        _statement: str,
+        parameters: Any,
+        context: ExecutionContext,
+        _executemany: bool,
+    ) -> None:
+        if context.compiled is not None and context.compiled.statement.is_select:
+            bind_counts.append(len(parameters))
+
+    event.listen(engine, "before_cursor_execute", record_binds)
+    try:
+        result = host_store.get_hosts(host_ids)
+    finally:
+        event.remove(engine, "before_cursor_execute", record_binds)
+    assert result == expected
+    if engine.dialect.name == "cloudflare_d1":
+        assert len(bind_counts) == 2, bind_counts
+        assert all(count <= 100 for count in bind_counts), bind_counts
+    else:
+        assert len(bind_counts) == 1, bind_counts
+
+
+def test_bounded_online_host_ids_chunks_pk_lookups_and_isolates_transactions(
+    host_store: HostStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded online_host_ids chunks PK IN lists, pins PRIMARY, and bounds transactions."""
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.db.utils import shared_read_scope
+    from omnigent.stores import host_store as host_store_mod
+    from tests._helpers.statements import recorded_statements
+
+    engine = get_or_create_engine(db_uri)
+    fixed_now = 2_000_000_000
+    monkeypatch.setattr(host_store_mod, "now_epoch", lambda: fixed_now)
+
+    # Seed 450 hosts covering all 5 liveness outcomes (live fresh, live at exact TTL boundary,
+    # live 1s past TTL, offline, and tombstoned), plus identical IDs in another workspace.
+    kinds = (
+        ("online", fixed_now, None),
+        ("online", fixed_now - HOST_LIVENESS_TTL_S, None),
+        ("online", fixed_now - HOST_LIVENESS_TTL_S - 1, None),
+        ("offline", fixed_now, None),
+        ("online", fixed_now, fixed_now),
+    )
+    known_ids = [f"{idx + 1:032x}" for idx in range(450)]
+    unknown_ids = [f"{idx + 1:032x}" for idx in range(450, 510)]
+    ws = current_workspace_id()
+    rows = [
+        {
+            "workspace_id": ws,
+            "host_id": hid,
+            "user_id": "alice@example.com",
+            "name": f"h-{idx:04d}",
+            "status": encode_host_status(kinds[idx % len(kinds)][0]),
+            "created_at": kinds[idx % len(kinds)][1],
+            "updated_at": kinds[idx % len(kinds)][1],
+            "deleted_at": kinds[idx % len(kinds)][2],
+        }
+        for idx, hid in enumerate(known_ids)
+    ] + [
+        {
+            "workspace_id": ws + 1,
+            "host_id": hid,
+            "user_id": "alice@example.com",
+            "name": f"other-h-{idx:04d}",
+            "status": encode_host_status("online"),
+            "created_at": fixed_now,
+            "updated_at": fixed_now,
+            "deleted_at": None,
+        }
+        for idx, hid in enumerate(known_ids[:20])
+    ]
+    with engine.begin() as conn:
+        conn.execute(insert(SqlHost), rows)
+
+    def _capture(fn: Any) -> tuple[set[str], list[tuple[str, Any]], list[str]]:
+        stmts: list[tuple[str, Any]] = []
+        txns: list[str] = []
+
+        def _on_exec(
+            _conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            if "FROM hosts" in stmt:
+                stmts.append((stmt, params))
+
+        def _on_begin(_conn: Any) -> None:
+            txns.append("begin")
+
+        def _on_end(_conn: Any) -> None:
+            txns.append("end")
+
+        event.listen(engine, "before_cursor_execute", _on_exec)
+        event.listen(engine, "begin", _on_begin)
+        event.listen(engine, "rollback", _on_end)
+        event.listen(engine, "commit", _on_end)
+        try:
+            res = fn()
+        finally:
+            event.remove(engine, "before_cursor_execute", _on_exec)
+            event.remove(engine, "begin", _on_begin)
+            event.remove(engine, "rollback", _on_end)
+            event.remove(engine, "commit", _on_end)
+        return res, stmts, txns
+
+    def _in_count(sql: str, params: Any) -> int:
+        assert "hosts.host_id IN (" in sql, sql
+        # Every bound parameter other than workspace_id is one host_id in the IN list.
+        return len(params) - 1
+
+    # Boundary sizes (at real 200-key production chunk size!) + duplicates + equivalent spellings
+    # + whitespace-containing malformed strings (which decode to <16 bytes under uuid_to_bytes).
+    alias_ids = [str(uuid.UUID(known_ids[0])), f"host_{known_ids[1]}", known_ids[0], known_ids[1]]
+    whitespace_malformed = [" " * 32, " " * 30 + "ab"]
+    cases = [
+        ("empty", []),
+        ("one", known_ids[:1]),
+        ("exact_200", known_ids[:200]),
+        ("over_200", known_ids[:201]),
+        ("exact_400", known_ids[:400]),
+        ("510_with_unknowns", known_ids + unknown_ids),
+        ("duplicates_and_aliases", known_ids + known_ids[:100] + alias_ids),
+        ("whitespace_malformed_alone", whitespace_malformed),
+        ("whitespace_malformed_mixed", [known_ids[0], *whitespace_malformed]),
+    ]
+    with serving_features(set()) as active:
+        for label, ids in cases:
+            active.discard(Feature.BOUNDED_STORE_READS)
+            with recorded_statements(db_uri) as off_all_stmts:
+                off_res, off_stmts, _ = _capture(lambda ids=ids: host_store.online_host_ids(ids))
+            active.add(Feature.BOUNDED_STORE_READS)
+            on_res, on_stmts, _ = _capture(lambda ids=ids: host_store.online_host_ids(ids))
+            assert on_res == off_res, label
+            off_queries = [s for s in off_all_stmts if not s.lstrip().upper().startswith("PRAGMA")]
+            if not ids:
+                assert off_queries == [] and off_stmts == [] and on_stmts == []
+                continue
+            assert len(off_queries) == 1 and "FORCE INDEX" not in off_stmts[0][0]
+            assert all(_in_count(s, p) <= 200 for s, p in on_stmts), label
+            if label == "duplicates_and_aliases":
+                assert [_in_count(s, p) for s, p in on_stmts] == [200, 200, 50]
+            if engine.dialect.name == "mysql":
+                assert all("FORCE INDEX (PRIMARY)" in s for s, _ in on_stmts), label
+
+        # Ordinary invalid non-UUID string raises identically with flag off and on.
+        active.discard(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError):
+            host_store.online_host_ids(["not-a-uuid"])
+        active.add(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError):
+            host_store.online_host_ids(["not-a-uuid"])
+
+        # Multi-chunk call inside a warmed shared_read_scope() releases ambient checkout first
+        # and executes each 200-key chunk in its own strictly sequential DB transaction.
+        active.add(Feature.BOUNDED_STORE_READS)
+        with shared_read_scope():
+            assert host_store.get_host(known_ids[0]) is not None
+            _, multi_stmts, multi_txns = _capture(
+                lambda: host_store.online_host_ids(known_ids + unknown_ids)
+            )
+            assert host_store.get_host(known_ids[0]) is not None
+        assert len(multi_stmts) == 3  # 200 + 200 + 110
+        assert [_in_count(s, p) for s, p in multi_stmts] == [200, 200, 110]
+        assert multi_txns == ["end"] + ["begin", "end"] * 3
+
+        # Cloudflare D1 caps single-statement binds at 100 (workspace_id + <=99 host_ids).
+        if engine.dialect.name == "sqlite":
+            with monkeypatch.context() as d1_mp:
+                d1_mp.setattr(engine.dialect, "name", "cloudflare_d1")
+                d1_res, d1_stmts, _ = _capture(lambda: host_store.online_host_ids(known_ids[:150]))
+            assert len(d1_stmts) == 2
+            assert all(len(p) <= 100 for _, p in d1_stmts)
+            assert d1_res == {hid for idx, hid in enumerate(known_ids[:150]) if idx % 5 < 2}
+
+
+@pytest.mark.parametrize("shared_scope_reader", ["online_host_ids", "get_hosts"])
+def test_host_readers_release_shared_scope_with_single_connection_pool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, shared_scope_reader: str
+) -> None:
+    """Both host readers complete multiple chunks in a shared scope with a one-connection pool."""
+    from sqlalchemy import create_engine as sa_create_engine
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db.utils import make_named_managed_session_maker, shared_read_scope
+    from omnigent.stores import host_store as host_store_mod
+
+    fixed_now = 2_000_000_000
+    monkeypatch.setattr(host_store_mod, "now_epoch", lambda: fixed_now)
+    kinds = (
+        ("online", fixed_now, None),
+        ("online", fixed_now - HOST_LIVENESS_TTL_S, None),
+        ("online", fixed_now - HOST_LIVENESS_TTL_S - 1, None),
+        ("offline", fixed_now, None),
+        ("online", fixed_now, fixed_now),
+    )
+    known_ids = [f"{index + 1:032x}" for index in range(205)]
+    rows = [
+        {
+            "workspace_id": current_workspace_id(),
+            "host_id": host_id,
+            "user_id": "alice@example.com",
+            "name": f"h-{index:04d}",
+            "status": encode_host_status(kinds[index % len(kinds)][0]),
+            "created_at": kinds[index % len(kinds)][1],
+            "updated_at": kinds[index % len(kinds)][1],
+            "deleted_at": kinds[index % len(kinds)][2],
+        }
+        for index, host_id in enumerate(known_ids)
+    ]
+    with serving_features({Feature.BOUNDED_STORE_READS}):
+        finite_db = tmp_path / "finite_online_hosts.db"
+        finite_store = HostStore(f"sqlite:///{finite_db}")
+        finite_engine = sa_create_engine(
+            f"sqlite:///{finite_db}",
+            poolclass=QueuePool,
+            pool_size=1,
+            max_overflow=0,
+            pool_timeout=1,
+        )
+        try:
+            finite_store._engine = finite_engine
+            finite_store._session = make_named_managed_session_maker(
+                finite_engine, query_name_prefix="omnigent.host_store"
+            )
+            finite_store._unshared_session = make_named_managed_session_maker(
+                finite_engine, query_name_prefix="omnigent.host_store", reuse_shared_reads=False
+            )
+            finite_store._session_immediate = make_named_managed_session_maker(
+                finite_engine, query_name_prefix="omnigent.host_store", immediate=True
+            )
+            with finite_engine.begin() as conn:
+                conn.execute(insert(SqlHost), rows[:205])
+            with shared_read_scope():
+                assert finite_store.get_host(known_ids[0]) is not None
+                if shared_scope_reader == "get_hosts":
+                    hosts = finite_store.get_hosts(set(known_ids[:205]))
+                    assert set(hosts) == {
+                        hid for idx, hid in enumerate(known_ids[:205]) if idx % 5 < 4
+                    }
+                    assert all(host.host_id == host_id for host_id, host in hosts.items())
+                else:
+                    f_res = finite_store.online_host_ids(known_ids[:205])
+                    assert f_res == {hid for idx, hid in enumerate(known_ids[:205]) if idx % 5 < 2}
+                assert finite_store.get_host(known_ids[0]) is not None
+        finally:
+            finite_engine.dispose()
 
 
 def test_host_is_live_boundary_is_inclusive() -> None:
@@ -1475,6 +1914,140 @@ def test_host_identity_taken(
     assert host_store.host_identity_taken(host_id=host_id, user_id=user_id, name=name) is taken
     with workspace_scope(current_workspace_id() + 1):
         assert host_store.host_identity_taken(host_id=host_id, user_id=user_id, name=name) is False
+
+
+def test_bounded_host_identity_taken_uses_hinted_point_lookups_and_matches_legacy(
+    host_store: HostStore, db_uri: str
+) -> None:
+    """Bounded host_identity_taken splits into two LIMIT 1 unique-key lookups matching legacy."""
+    engine = get_or_create_engine(db_uri)
+    other_host = "44444444444444444444444444444444"
+
+    # Empty table parity before seeding.
+    with serving_features(set()) as active:
+        assert (
+            host_store.host_identity_taken(
+                host_id=_FRESH_HOST, user_id="alice@example.com", name="fresh"
+            )
+            is False
+        )
+        active.add(Feature.BOUNDED_STORE_READS)
+        assert (
+            host_store.host_identity_taken(
+                host_id=_FRESH_HOST, user_id="alice@example.com", name="fresh"
+            )
+            is False
+        )
+
+    host_store.upsert_on_connect(host_id=_LIVE_HOST, name="laptop", user_id="alice@example.com")
+    host_store.upsert_on_connect(
+        host_id=_TOMBSTONED_HOST, name="retired", user_id="alice@example.com"
+    )
+    host_store.upsert_on_connect(host_id=other_host, name="desktop", user_id="alice@example.com")
+    with Session(engine) as session:
+        session.execute(
+            update(SqlHost)
+            .where(SqlHost.host_id == _TOMBSTONED_HOST)
+            .values(deleted_at=now_epoch())
+        )
+        session.commit()
+
+    def _capture(fn: Any) -> tuple[bool, list[tuple[str, Any]]]:
+        seen: list[tuple[str, Any]] = []
+
+        def _on_exec(
+            _conn: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool
+        ) -> None:
+            if "FROM hosts" in stmt:
+                seen.append((stmt, params))
+
+        event.listen(engine, "before_cursor_execute", _on_exec)
+        try:
+            res = fn()
+        finally:
+            event.remove(engine, "before_cursor_execute", _on_exec)
+        return res, seen
+
+    def _extract_limits(sql: str, params: Any) -> list[int]:
+        if isinstance(params, dict):
+            return [int(params[m.group(1)]) for m in re.finditer(r"LIMIT\s+%\(([^)]+)\)s", sql)]
+        values: list[int] = []
+        for match in re.finditer(r"LIMIT\s+(?:(\d+)|(\?)|(%s))", sql):
+            if match.group(1) is not None:
+                values.append(int(match.group(1)))
+            elif match.group(2) is not None:
+                values.append(int(params[sql[: match.start()].count("?")]))
+            else:
+                values.append(int(params[len(re.findall(r"(?<!%)%s", sql[: match.start()]))]))
+        return values
+
+    cases = [
+        (_LIVE_HOST, "bob@example.com", "fresh", True),
+        (str(uuid.UUID(_LIVE_HOST)), "bob@example.com", "fresh", True),
+        (_TOMBSTONED_HOST, "bob@example.com", "fresh", True),
+        (_FRESH_HOST, "alice@example.com", "laptop", True),
+        (_FRESH_HOST, "alice@example.com", "retired", True),
+        (_LIVE_HOST, "alice@example.com", "laptop", True),
+        (_LIVE_HOST, "alice@example.com", "desktop", True),
+        (_FRESH_HOST, "bob@example.com", "laptop", False),
+        (_FRESH_HOST, "alice@example.com", "fresh", False),
+        # Collation-sensitive case variant matches legacy on every engine.
+        (_FRESH_HOST, "alice@example.com", "LAPTOP", engine.dialect.name == "mysql"),
+    ]
+    with serving_features(set()) as active:
+        for hid, uid, nm, expected in cases:
+            active.discard(Feature.BOUNDED_STORE_READS)
+            off = host_store.host_identity_taken(host_id=hid, user_id=uid, name=nm)
+            active.add(Feature.BOUNDED_STORE_READS)
+            on = host_store.host_identity_taken(host_id=hid, user_id=uid, name=nm)
+            assert on == off == expected, (hid, uid, nm)
+
+        # Workspace isolation parity.
+        with workspace_scope(current_workspace_id() + 1):
+            active.add(Feature.BOUNDED_STORE_READS)
+            assert (
+                host_store.host_identity_taken(
+                    host_id=_LIVE_HOST, user_id="alice@example.com", name="laptop"
+                )
+                is False
+            )
+
+        # SQL shape: flag OFF uses single EXISTS statement without FORCE INDEX.
+        active.discard(Feature.BOUNDED_STORE_READS)
+        off_res, off_stmts = _capture(
+            lambda: host_store.host_identity_taken(
+                host_id=_FRESH_HOST, user_id="alice@example.com", name="fresh"
+            )
+        )
+        assert off_res is False and len(off_stmts) == 1
+        assert "EXISTS" in off_stmts[0][0].upper() and "FORCE INDEX" not in off_stmts[0][0]
+
+        # Flag ON short-circuits on host_id hit (1 statement, LIMIT 1, PRIMARY hint).
+        active.add(Feature.BOUNDED_STORE_READS)
+        hit_res, hit_stmts = _capture(
+            lambda: host_store.host_identity_taken(
+                host_id=_LIVE_HOST, user_id="bob@example.com", name="fresh"
+            )
+        )
+        assert hit_res is True and len(hit_stmts) == 1
+        assert "EXISTS" not in hit_stmts[0][0].upper()
+        assert _extract_limits(*hit_stmts[0]) == [1]
+        if engine.dialect.name == "mysql":
+            assert "FORCE INDEX (PRIMARY)" in hit_stmts[0][0]
+
+        # Flag ON issues both LIMIT 1 unique-key lookups on host_id miss.
+        miss_res, miss_stmts = _capture(
+            lambda: host_store.host_identity_taken(
+                host_id=_FRESH_HOST, user_id="alice@example.com", name="laptop"
+            )
+        )
+        assert miss_res is True and len(miss_stmts) == 2
+        assert all(
+            "EXISTS" not in s.upper() and _extract_limits(s, p) == [1] for s, p in miss_stmts
+        )
+        if engine.dialect.name == "mysql":
+            assert "FORCE INDEX (PRIMARY)" in miss_stmts[0][0]
+            assert "FORCE INDEX (uq_hosts_workspace_user_id_name)" in miss_stmts[1][0]
 
 
 def test_upsert_replaces_host_id_on_owner_name_conflict(

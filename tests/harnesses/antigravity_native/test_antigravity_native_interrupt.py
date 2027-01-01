@@ -6,6 +6,7 @@ import json
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -610,10 +611,20 @@ def test_idle_agy_without_explicit_session_idle_is_not_confirmed(
     """A readable response with no running root still needs this session's explicit IDLE."""
     _bridge(tmp_path)
     requests = _install_transport(monkeypatch, [{"trajectorySummaries": summaries}])
+    # Only the retry's own waits use up the deadline, not a pause of the test process.
+    now = 1000.0
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(
+        interrupt_module, "time", SimpleNamespace(monotonic=lambda: now, sleep=_sleep)
+    )
 
     stopped = interrupt_module.stop_running_agy_turn(
         tmp_path,
-        deadline=time.monotonic() + 0.3,
+        deadline=now + 0.3,
         wait_for_running=False,
         idle_stop_confirmed=True,
     )

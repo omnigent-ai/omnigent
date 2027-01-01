@@ -141,11 +141,14 @@ async def _push_text(
     envelope = await with_session_instructions({SESSION_INIT_PAYLOAD_KEY: {}}, conversation)
     init = envelope.get(SESSION_INIT_PAYLOAD_KEY)
     text = init.get("session_instructions") if isinstance(init, dict) else None
-    if not isinstance(text, str):
+    if not isinstance(init, dict) or not isinstance(text, str):
         return None
+    body = {"session_instructions": text}
+    if "session_update_instructions" in init:
+        body["session_update_instructions"] = init["session_update_instructions"]
     return await runner_client.post(
         f"/v1/sessions/{quote(conversation.id, safe='')}/instructions",
-        json={"session_instructions": text},
+        json=body,
         timeout=timeout,
         extensions={"runner_tunnel_generation": generation},
     )

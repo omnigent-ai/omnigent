@@ -9,8 +9,7 @@ import type { ConfigEnv, Plugin, ProxyOptions, UserConfig } from "vite";
 import { defineConfig } from "vitest/config";
 import { isLocalServerOrigin } from "./src/lib/serverOrigin";
 import { databricksProfileForWorkspace } from "./vite.databricksProfile";
-import { shikiManualChunk } from "./vite.shiki";
-import { streamdownManualChunk } from "./vite.streamdown";
+import { appChunkGroups } from "./vite.chunks";
 import { devServerWorkerExports, workerBuildOptions } from "./vite.workerExports";
 import { withReactOverride } from "./vite.reactOverride";
 
@@ -409,6 +408,12 @@ const appConfig = ({ command, mode }: ConfigEnv): UserConfig => ({
     },
   },
   server: {
+    // Tailwind watches test sources for class names and requests a page reload when they change.
+    // Keep those edits in Vitest's watcher so saving a test preserves the open preview.
+    watch:
+      command === "serve" && mode !== "test" && !process.env.VITEST
+        ? { ignored: /\.(?:test|spec)\.[cm]?[jt]sx?$/ }
+        : undefined,
     // Set by `omnidev ui --https`. Vite 8 serves HTTP/2 whenever https is set, proxy included
     // (resolveHttpServer ignores the proxy; the "downgrades to TLS" note in its d.ts is stale).
     https:
@@ -424,7 +429,7 @@ const appConfig = ({ command, mode }: ConfigEnv): UserConfig => ({
     emptyOutDir: true,
     rollupOptions: {
       output: {
-        manualChunks: (id: string) => streamdownManualChunk(id) ?? shikiManualChunk(id),
+        codeSplitting: { groups: appChunkGroups },
       },
     },
   },

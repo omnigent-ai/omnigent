@@ -428,6 +428,8 @@ export const ComposerHarnessTrigger = forwardRef<
   Omit<ComponentPropsWithoutRef<typeof Button>, "children"> & {
     label: string;
     model: string;
+    /** Agent name shown before the model, for an agent that runs on a harness. */
+    agent?: string;
     loading?: boolean;
     pending?: boolean;
     effort?: string;
@@ -440,6 +442,7 @@ export const ComposerHarnessTrigger = forwardRef<
   {
     label,
     model,
+    agent,
     effort,
     icon,
     loading = false,
@@ -495,9 +498,21 @@ export const ComposerHarnessTrigger = forwardRef<
         )}
         data-testid={`${testIdPrefix}-agent-config-value`}
       >
+        {agent && (
+          <span
+            className="min-w-0 shrink truncate text-left text-ui leading-5 font-medium text-foreground"
+            title={agent}
+            data-testid={`${testIdPrefix}-agent-name-value`}
+          >
+            {agent}
+          </span>
+        )}
         {model && (
           <span
-            className="min-w-0 truncate text-left text-ui leading-5 font-medium text-foreground"
+            className={cn(
+              "min-w-0 truncate text-left text-ui leading-5",
+              agent ? "font-normal text-muted-foreground" : "font-medium text-foreground",
+            )}
             title={model}
             data-testid={`${testIdPrefix}-agent-model-value`}
           >

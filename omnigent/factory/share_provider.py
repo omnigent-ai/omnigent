@@ -89,18 +89,17 @@ def _granted(level: int | None, owner_id: str | None, user_id: str, turned_on: b
     return level if turned_on else None
 
 
-def delete_project_shares_batch(session: Session, project_id: str) -> int:
-    """Delete one indexed batch inside the caller's transaction."""
-    users = list(
-        session.scalars(
-            select(SqlProjectShare.user_id)
-            .where(
-                SqlProjectShare.workspace_id == current_workspace_id(),
-                SqlProjectShare.project_id == project_id,
-            )
-            .limit(DELETE_BATCH)
-        )
+def delete_project_shares_batch(
+    session: Session, project_id: str, *, preserve_user_id: str | None = None
+) -> int:
+    """Delete one indexed batch, retaining a deleting Manager's grant across retries."""
+    query = select(SqlProjectShare.user_id).where(
+        SqlProjectShare.workspace_id == current_workspace_id(),
+        SqlProjectShare.project_id == project_id,
     )
+    if preserve_user_id is not None:
+        query = query.where(SqlProjectShare.user_id != preserve_user_id)
+    users = list(session.scalars(query.limit(DELETE_BATCH)))
     if users:
         session.execute(
             delete(SqlPreference).where(
@@ -159,7 +158,11 @@ class SqlProjectShareProvider:
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
     """
 
+    # session_levels takes its caller's loaded rows, so a wrapping policy passes them on.
+    accepts_session_rows = True
+
     def __init__(self, storage_location: str) -> None:
+        self._storage_location = storage_location
         self._settings = SqlAlchemyFactorySettingsStore(storage_location)
         self._engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
@@ -414,11 +417,16 @@ class SqlProjectShareProvider:
         *,
         sessions: Mapping[str, Conversation] | None = None,
     ) -> dict[str, int]:
-        """Levels on sessions filed in projects that have turned Factory on."""
-        del sessions
+        """Levels on sessions filed in projects that have turned Factory on.
+
+        When this access check already read every session's project, only the caller's
+        shares are read; otherwise one query joins each session to its project and share.
+        """
         ids = _batch(session_ids)
         if not ids:
             return {}
+        if (known := self._policy_session_rows(user_id, ids, sessions)) is not None:
+            return self._session_levels(user_id, known)
         metadata = SqlConversationMetadata
         stmt = (
             select(
@@ -448,8 +456,21 @@ class SqlProjectShareProvider:
         )
         with self._session("select_project_session_levels") as session:
             rows = session.execute(stmt).all()
+        return self._session_levels(
+            user_id,
+            [
+                (sid, pid, owner, decode_config(config), *share)
+                for sid, pid, owner, config, *share in rows
+            ],
+        )
+
+    def _session_levels(
+        self,
+        user_id: str,
+        rows: Sequence[tuple[str, str, str | None, Mapping[str, Any], int | None, str | None]],
+    ) -> dict[str, int]:
         turned_on = self._settings.projects_turned_on(
-            {project_id: decode_config(config) for _, project_id, _, config, _, _ in rows}
+            {project_id: config for _, project_id, _, config, _, _ in rows}
         )
         levels: dict[str, int] = {}
         for session_id, project_id, owner_id, _config, stored, grantee in rows:
@@ -465,6 +486,49 @@ class SqlProjectShareProvider:
             if (level := session_level_via_project(project_level)) is not None:
                 levels[session_id] = level
         return levels
+
+    def _policy_session_rows(
+        self, user_id: str, ids: Sequence[str], sessions: Mapping[str, Conversation] | None
+    ) -> list[tuple[str, str, str | None, Mapping[str, Any], int | None, str | None]] | None:
+        """Each session's project and the caller's share, when this check read every project."""
+        from omnigent.server.session_sharing import read_session_policy_project
+
+        known = {
+            session_id: project
+            for session_id in ids
+            if sessions is not None
+            and (session := sessions.get(session_id)) is not None
+            and session.project_id is not None
+            and (
+                project := read_session_policy_project(self._storage_location, session.project_id)
+            )
+            is not None
+        }
+        if len(known) < len(ids):
+            return None
+        with self._session("select_project_session_levels") as session:
+            shares = {
+                project_id: (level, grantee)
+                for project_id, level, grantee in session.execute(
+                    select(
+                        SqlProjectShare.project_id, SqlProjectShare.level, SqlProjectShare.user_id
+                    ).where(
+                        SqlProjectShare.workspace_id == current_workspace_id(),
+                        SqlProjectShare.project_id.in_({project.id for project in known.values()}),
+                        SqlProjectShare.user_id == user_id,
+                    )
+                )
+            }
+        return [
+            (
+                session_id,
+                project.id,
+                project.user_id,
+                project.config,
+                *shares.get(project.id, (None, None)),
+            )
+            for session_id, project in known.items()
+        ]
 
     def on_project_created(self, project: Project) -> None:
         del project
