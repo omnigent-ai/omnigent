@@ -372,6 +372,13 @@ def local_server_still_serves(server_url: str) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class _DarwinListener:
+    """Without netstat rows, only a single verified loopback PID can prove ownership."""
+
+    pid: int | None
+
+
 def local_url_has_foreign_listener(server_url: str) -> bool:
     """Whether a listener on *server_url*'s loopback port may belong to another user.
 
@@ -391,6 +398,8 @@ def local_url_has_foreign_listener(server_url: str) -> bool:
     if port is None:
         return False
     uids = _loopback_listener_uids(port)
+    if isinstance(uids, _DarwinListener):
+        return uids.pid is None or _read_local_server_pid_file() != (uids.pid, port)
     if uids is None:
         return True
     return bool(uids) and uids != {os.getuid()}
@@ -515,6 +524,8 @@ def _listener_ownership(port: int, pid: int) -> bool | None:
         read at all.
     """
     uids = _loopback_listener_uids(port)
+    if isinstance(uids, _DarwinListener):
+        return None if uids.pid is None else uids.pid == pid
     if uids is not None:
         return uids == {os.getuid()}
     if sys.platform == "win32":
@@ -523,7 +534,7 @@ def _listener_ownership(port: int, pid: int) -> bool | None:
 
 
 def _pid_listens_on_port(pid: int, port: int) -> bool | None:
-    """Whether *pid* holds a listening TCP socket on *port*, via psutil.
+    """Whether *pid* holds an IPv4 loopback listener on *port*, via psutil.
 
     Unlike ``lsof``, this runs no subprocess and cannot pick another process
     that shares the port.
@@ -538,7 +549,10 @@ def _pid_listens_on_port(pid: int, port: int) -> bool | None:
     except (psutil.AccessDenied, psutil.NoSuchProcess):
         return None
     return any(
-        conn.status == psutil.CONN_LISTEN and conn.laddr and conn.laddr.port == port
+        conn.status == psutil.CONN_LISTEN
+        and conn.laddr
+        and conn.laddr.port == port
+        and conn.laddr.ip in ("127.0.0.1", "0.0.0.0")
         for conn in connections
     )
 
@@ -570,7 +584,7 @@ def _raise_if_recorded_server_unverifiable() -> None:
     )
 
 
-def _loopback_listener_uids(port: int) -> set[int] | None:
+def _loopback_listener_uids(port: int) -> set[int] | _DarwinListener | None:
     """Return the owner uids of the TCP sockets that can accept ``127.0.0.1:port``.
 
     Counts listeners on ``127.0.0.1``, ``0.0.0.0``, ``::`` and their
@@ -578,8 +592,8 @@ def _loopback_listener_uids(port: int) -> set[int] | None:
     of them.
 
     :param port: Loopback TCP port, e.g. ``6767``.
-    :returns: The set of uids (empty when nothing listens), or ``None`` when
-        ``/proc/net/tcp`` can't be read (non-Linux).
+    :returns: The owner uids, a PID check for incomplete macOS output, or
+        ``None`` when the owner cannot be determined.
     """
     v4_uids: set[int] = set()
     wildcard_v6_uids: set[int] = set()
@@ -617,7 +631,7 @@ def _loopback_listener_uids(port: int) -> set[int] | None:
     return v4_uids | wildcard_v6_uids
 
 
-def _darwin_listener_uids(port: int) -> set[int] | None:
+def _darwin_listener_uids(port: int) -> set[int] | _DarwinListener | None:
     """Return the owner uids of the loopback listeners on *port* on macOS.
 
     ``lsof`` run without root omits other users' sockets, so an empty ``lsof``
@@ -626,8 +640,8 @@ def _darwin_listener_uids(port: int) -> set[int] | None:
     listener ``lsof`` can't attribute is unverifiable rather than absent.
 
     :param port: Loopback TCP port, e.g. ``6767``.
-    :returns: The owner uids (empty when nothing listens), or ``None`` when the
-        owner can't be determined.
+    :returns: The owner uids, a PID check for incomplete macOS output, or
+        ``None`` when the owner cannot be determined.
     """
     try:
         netstat = subprocess.run(
@@ -638,7 +652,7 @@ def _darwin_listener_uids(port: int) -> set[int] | None:
             timeout=5.0,
         )
         lsof = subprocess.run(
-            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpu"],
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpun"],
             capture_output=True,
             text=True,
             check=False,
@@ -656,6 +670,16 @@ def _darwin_listener_uids(port: int) -> set[int] | None:
         for line in lsof.stdout.splitlines()
         if line.startswith("u") and line[1:].isdigit()
     }
+    if not netstat_rows and uids == {os.getuid()}:
+        # A matching uid alone might describe another process or interface.
+        # Never let conflicting lsof evidence fall through to the psutil probe.
+        fields = lsof.stdout.splitlines()
+        pids = {line[1:] for line in fields if line.startswith("p")}
+        names = {line[1:] for line in fields if line.startswith("n")}
+        if lsof.returncode or len(pids) != 1 or names != {f"127.0.0.1:{port}"}:
+            return _DarwinListener(None)
+        pid = pids.pop()
+        return _DarwinListener(int(pid) if pid.isdecimal() else None)
     return uids or None
 
 

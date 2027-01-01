@@ -338,21 +338,33 @@ def test_darwin_listener_owner_comes_from_lsof(monkeypatch: pytest.MonkeyPatch) 
     assert local_server._darwin_listener_uids(6767) == {501}
 
 
-def test_darwin_empty_netstat_still_accepts_our_listener(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("listener_pid", "address", "ours"),
+    [(123, "127.0.0.1", True), (456, "127.0.0.1", False), (123, "192.0.2.1", False)],
+)
+def test_darwin_empty_netstat_requires_recorded_loopback_listener(
+    pidfile, monkeypatch: pytest.MonkeyPatch, listener_pid: int, address: str, ours: bool
 ) -> None:
     monkeypatch.delenv(local_server._REUSE_OWNER_CHECK_ENV_VAR, raising=False)
+    pidfile(123, 6767)
     monkeypatch.setattr(
         local_server.subprocess,
         "run",
-        _fake_subprocess_run({"netstat": (0, ""), "lsof": (0, f"p123\nu{os.getuid()}\n")}),
+        _fake_subprocess_run(
+            {
+                "netstat": (0, ""),
+                "lsof": (0, f"p{listener_pid}\nu{os.getuid()}\nf3\nn{address}:6767\n"),
+            }
+        ),
     )
     monkeypatch.setattr(
         local_server, "_loopback_listener_uids", local_server._darwin_listener_uids
     )
 
-    assert local_server._reused_server_listener_is_ours(6767, 123)
-    assert not local_server.local_url_has_foreign_listener("http://127.0.0.1:6767")
+    with patch.object(local_server, "_pid_listens_on_port", return_value=True) as probe:
+        assert local_server._reused_server_listener_is_ours(6767, 123) is ours
+        assert local_server.local_url_has_foreign_listener("http://127.0.0.1:6767") is not ours
+        probe.assert_not_called()
 
 
 def test_darwin_empty_netstat_without_lsof_owner_is_unknown(
