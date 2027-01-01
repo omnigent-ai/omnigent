@@ -2902,6 +2902,30 @@ async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any
     assert len(queries) == BOUND_CONNECTED_POLL_STATEMENTS, "\n".join(queries)
 
 
+# Queries one link's view runs with its watcher, by the watcher's team, excluding PRAGMAs.
+LINK_VIEW_STATEMENTS = {None: 18, "team-a": 15}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_team", [None, "team-a"], ids=["personal", "team"])
+async def test_a_link_view_runs_the_same_statements(make: Any, owner_team: str | None) -> None:
+    from omnigent.db.db_models import SqlScheduledTask
+
+    app, client, project, _binding, task = await _manager(make)
+    with app.state.scheduled_task_store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlScheduledTask)
+            .where(SqlScheduledTask.id == task.id)
+            .values(owner_team=owner_team)
+        )
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        response = await client.get(_links(project))
+    assert response.status_code == 200, response.text
+    queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
+    # A team's session is never usable, so it skips watcher_session_usable's 3 reads.
+    assert len(queries) == LINK_VIEW_STATEMENTS[owner_team], "\n".join(queries)
+
+
 @pytest.mark.asyncio
 async def test_a_repairs_held_sync_leaves_an_unusable_replacement_paused(
     make: Any, monkeypatch: pytest.MonkeyPatch
