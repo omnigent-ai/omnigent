@@ -196,7 +196,7 @@ darwin-seatbelt = ["h2>=4.0,<5"]
 modal = ["modal>=1.0,<2"]
 # Daytona sandbox launcher (`omnigent sandbox --provider daytona` and
 # server-managed `sandbox.provider: daytona`).
-# Same lazy-import posture as modal; 2.20+ waits for Daytona's queued starts.
+# Same lazy-import posture as modal; 2.20+ handles Daytona's queued starts.
 daytona = ["daytona>=2.20,<3"]
 # Blaxel sandbox launcher (`omnigent sandbox --provider blaxel` and
 # server-managed `sandbox.provider: blaxel`).

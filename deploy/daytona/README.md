@@ -21,11 +21,10 @@ later launches reuse the image and start in seconds.
 pip install 'omnigent[daytona]'   # installs the daytona SDK extra
 ```
 
-The provider needs Daytona SDK
-[2.20](https://www.daytona.com/changelog/capacity-waits-mac-reservation-terms-and-tls-passthrough-domains)
-or later. From 6 January 2027 Daytona
+The provider needs Daytona SDK 2.20 or later. From 6 January 2027 Daytona
 [queues sandbox starts](https://www.daytona.com/docs/lifecycle#capacity-queue)
-while it has no free capacity, and earlier releases can't wait for them.
+while it has no free capacity, and 2.20 is the
+[first version that handles queued starts](https://www.daytona.com/changelog/capacity-waits-mac-reservation-terms-and-tls-passthrough-domains).
 
 Omnigent uses the Daytona SDK's v2 client, which connects to Daytona Cloud.
 To stay on Daytona v0, pin Omnigent 0.27, the last release on Daytona v0. For

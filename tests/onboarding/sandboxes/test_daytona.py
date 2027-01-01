@@ -1101,7 +1101,7 @@ def test_self_hosted_api_url_is_refused(
 def test_missing_or_old_sdk_gives_install_hint(
     fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch, v2_installed: bool
 ) -> None:
-    """SDK 0.x has no ``daytona.v2``; SDK 2.x before 2.20 cannot wait for capacity."""
+    """SDK 0.x has no ``daytona.v2``; SDK 2.x before 2.20 cannot limit a queued start."""
     if v2_installed:
         monkeypatch.delattr(fake_daytona.v2, "QueueTimeoutError")
     else:

@@ -206,7 +206,7 @@ def _ensure_sdk() -> None:
     Called at the top of every launcher entry point because the SDK is
     an optional dependency — the base ``omnigent`` install does not
     pull it in. SDK 0.x has no ``daytona.v2``, and SDK 2.x before 2.20
-    cannot wait for capacity, so either gets the install hint.
+    cannot limit or recognize a queued start, so either gets the install hint.
 
     :raises click.ClickException: When Daytona SDK 2.20 or later is not installed.
     """
