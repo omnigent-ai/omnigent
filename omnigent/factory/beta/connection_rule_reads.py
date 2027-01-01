@@ -64,7 +64,7 @@ from omnigent.factory.connectors.types import RuleProvider
 from omnigent.factory.managed_tasks import LIVE_RULE_PROVIDERS, PROVIDERS, ConnectionProvider
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.slack_trigger import ManagerPlacement
-from omnigent.factory.team import FactoryTeam, require_factory_team
+from omnigent.factory.team import FactoryTeam, project_team
 from omnigent.factory.ticket_store import parse_id
 from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
@@ -350,9 +350,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         # Read once for the page, and not at all for an empty one.
         team = None
         if page.items:
-            team = await asyncio.to_thread(
-                require_factory_team, request.app.state.factory, caller.project
-            )
+            team = await asyncio.to_thread(project_team, request.app.state.factory, caller.project)
         return {
             "object": "list",
             "data": await views(request, caller, page.items, team),
@@ -368,9 +366,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         """One rule; a rule the list would skip as unreadable is not found here either."""
         rules = ConnectionRuleStore(request.app.state.factory.beta)
         rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
-        team = await asyncio.to_thread(
-            require_factory_team, request.app.state.factory, caller.project
-        )
+        team = await asyncio.to_thread(project_team, request.app.state.factory, caller.project)
         return (await views(request, caller, [rule], team))[0]
 
     async def rule_view_after(
