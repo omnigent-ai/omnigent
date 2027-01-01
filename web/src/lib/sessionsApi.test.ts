@@ -2606,8 +2606,6 @@ describe("approve", () => {
       action: "accept",
       content: { confirm: true },
     });
-    // Without it the server acknowledges an expired prompt's answer as sent.
-    expect(new Headers(init.headers).get("X-Omnigent-Elicitation-Outcomes")).toBe("expired");
   });
 
   it("omits content when not supplied", async () => {

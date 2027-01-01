@@ -9,7 +9,6 @@ so older clients (including tabs opened before an upgrade) keep working.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from contextvars import ContextVar
 from typing import overload
 from urllib.parse import parse_qsl
@@ -23,10 +22,6 @@ from omnigent.server.auth import LEVEL_COMMENT, LEVEL_READ
 PERMISSION_LEVELS_HEADER = "X-Omnigent-Permission-Levels"
 _PERMISSION_LEVELS_HEADER_BYTES = PERMISSION_LEVELS_HEADER.lower().encode("latin-1")
 PERMISSION_LEVELS_QUERY_PARAM = "omnigent_permission_levels"
-
-# Comma-separated answer outcomes the client can show besides delivery,
-# e.g. ``"expired"``.
-ELICITATION_OUTCOMES_HEADER = "X-Omnigent-Elicitation-Outcomes"
 
 # Only a WebSocket handshake reads the query parameter, since it can't set
 # headers, and only up to this size: a longer query advertises nothing.
@@ -54,19 +49,6 @@ def client_permission_level(level: int | None) -> int | None:
     if level == LEVEL_COMMENT and not _understands_comment_level.get():
         return LEVEL_READ
     return level
-
-
-def client_shows_expired_answers(headers: Mapping[str, str]) -> bool:
-    """Return whether the client can show an answer that arrived after its prompt expired.
-
-    Older clients treat an unknown 409 as a send failure and offer a Retry
-    that fails the same way, so they keep the 202 instead.
-
-    :param headers: The answer request's headers.
-    :returns: ``True`` when :data:`ELICITATION_OUTCOMES_HEADER` lists ``expired``.
-    """
-    outcomes = headers.get(ELICITATION_OUTCOMES_HEADER, "")
-    return "expired" in {part.strip().lower() for part in outcomes.split(",")}
 
 
 def _query_levels(scope: Scope) -> list[str]:
