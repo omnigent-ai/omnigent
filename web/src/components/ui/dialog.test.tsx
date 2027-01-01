@@ -61,13 +61,16 @@ describe("DialogContent column sizing", () => {
 });
 
 describe("DialogOverlay", () => {
-  it("stays mounted through its fade-out after the dialog closes", () => {
+  it("keeps closed-state pointer classes on content and overlay during the close animation", () => {
     // jsdom runs no CSS animations, so the closed overlay reports a fade-out name
     // and Radix Presence waits for its animationend before unmounting it.
     const nativeGetComputedStyle = window.getComputedStyle.bind(window);
     vi.stubGlobal("CSS", { escape: (value: string) => value });
     vi.spyOn(window, "getComputedStyle").mockImplementation((element, pseudo) => {
-      if (!(element instanceof HTMLElement) || element.dataset.slot !== "dialog-overlay") {
+      if (
+        !(element instanceof HTMLElement) ||
+        !["dialog-overlay", "dialog-content"].includes(element.dataset.slot ?? "")
+      ) {
         return nativeGetComputedStyle(element, pseudo);
       }
       return {
@@ -89,6 +92,11 @@ describe("DialogOverlay", () => {
 
     rerender(dialog(false));
     expect(overlay).toBeInTheDocument();
+    const content = document.querySelector('[data-slot="dialog-content"]');
+    for (const surface of [overlay, content]) {
+      expect(surface).toHaveAttribute("data-state", "closed");
+      expect(surface).toHaveClass("data-[state=closed]:pointer-events-none");
+    }
 
     const animationEnd = new Event("animationend");
     Object.defineProperty(animationEnd, "animationName", { value: "fade-out" });
