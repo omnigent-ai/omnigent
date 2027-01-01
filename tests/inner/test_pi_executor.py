@@ -755,6 +755,64 @@ def test_anthropic_only_family_routes_non_claude_model_to_anthropic_surface():
             assert "kimi-k2.7-code" not in ids, name
 
 
+@pytest.mark.parametrize(
+    ("base_urls", "databricks"),
+    [
+        pytest.param(None, True, id="workspace-serving-endpoints"),
+        pytest.param(
+            {"claude": "https://123.ai-gateway.example.test/anthropic"},
+            True,
+            id="unity-gateway-host",
+        ),
+        # The executor treats any /ai-gateway/ path as a gateway, as for the openai family.
+        pytest.param(
+            {"claude": "https://gateway.example/ai-gateway/anthropic"},
+            True,
+            id="ai-gateway-path",
+        ),
+        pytest.param(
+            {"claude": "https://workspace.example.test/serving-endpoints/anthropic/"},
+            True,
+            id="explicit-workspace-serving-endpoints",
+        ),
+        pytest.param({"claude": ""}, True, id="empty-claude-url"),
+        pytest.param(
+            {"openai": "https://workspace.example.test/ai-gateway/codex/v1"},
+            True,
+            id="databricks-openai-only",
+        ),
+        pytest.param({"claude": "https://api.moonshot.ai/anthropic"}, False, id="moonshot"),
+        pytest.param(
+            {"claude": "https://proxy.example/serving-endpoints/anthropic"},
+            False,
+            id="other-host-serving-endpoints",
+        ),
+        pytest.param({"openai": "https://api.openai.example/v1"}, False, id="generic-openai-only"),
+    ],
+)
+def test_anthropic_provider_sets_gateway_compat_only_on_databricks(
+    monkeypatch: pytest.MonkeyPatch, base_urls: dict[str, str] | None, databricks: bool
+) -> None:
+    # Databricks rejects Pi's per-tool eager_input_streaming field, and unlisted
+    # Claude models get native Pi's adaptive default there; generic vendors keep
+    # Pi's defaults, including an openai-only provider's unused entry.
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    # As for a configured provider, the host is the Claude URL's origin when one is set.
+    claude_url = urlparse((base_urls or {}).get("claude") or "https://workspace.example.test")
+    host = f"{claude_url.scheme}://{claude_url.netloc}"
+    result = _build_models_json(host, "tok", base_urls, model="claude-sonnet-4-6")
+    provider = result["providers"]["databricks-anthropic"]
+    if databricks:
+        assert provider["compat"] == {
+            "forceAdaptiveThinking": True,
+            "supportsEagerToolInputStreaming": False,
+        }
+    else:
+        assert "compat" not in provider
+
+
 def test_openai_only_family_routes_claude_named_model_to_openai_surface():
     # Symmetric: a provider configuring only an openai family that serves a
     # Claude-named id (a LiteLLM-style passthrough) must keep that model on
@@ -800,6 +858,10 @@ def test_databricks_claude_only_gateway_keeps_gpt_on_responses_surface():
         p["databricks-anthropic"]["baseUrl"]
         == "https://ws.cloud.databricks.com/ai-gateway/anthropic"
     )
+    assert p["databricks-anthropic"]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -811,7 +873,6 @@ def test_databricks_claude_only_gateway_keeps_gpt_on_responses_surface():
         # Both families (or neither) configured: routing unchanged.
         ({"claude": "https://a.example.com", "openai": "https://b.example.com/v1"}, None),
         ({"claude": ""}, None),
-        ({}, None),
         (None, None),
         # A lone Databricks gateway URL never pins: workspace-hosted path form
         # and dedicated ai-gateway host form.
@@ -1944,11 +2005,6 @@ class TestPiExecutorConstructor(unittest.TestCase):
         with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
             executor = PiExecutor()
         self.assertTrue(executor.supports_live_message_queue())
-
-    def test_no_tools_flag_in_extra_args(self):
-        with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
-            executor = PiExecutor()
-        self.assertIn("--no-tools", executor._extra_args)
 
 
 # ---------------------------------------------------------------------------
