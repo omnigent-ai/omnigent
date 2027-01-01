@@ -2363,27 +2363,34 @@ async def test_a_new_action_is_counted_once_and_its_states_are_recorded(
     assert [event.caller for event in requested_events] == ["viewer"]
 
 
-async def test_action_progress_uses_projected_native_subagent_labels(
-    client: httpx.AsyncClient, stores: SimpleNamespace
+@pytest.mark.parametrize(
+    "worker_labels",
+    [
+        pytest.param({"omnigent.wrapper": "claude-code-native-ui-subagent"}, id="native-wrapper"),
+        pytest.param({"omnigent.acp.subagent_id": "synthetic-child"}, id="acp-child"),
+    ],
+)
+async def test_action_progress_uses_projected_parent_owned_subagent_labels(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    worker_labels: dict[str, str],
 ) -> None:
-    from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
-
     space = await _published(client, actions=[_ACTION])
     parent_runner = token_bound_runner_id(_TOKEN)
     parent = stores.conversations.create_conversation(runner_id=parent_runner)
-    native_child = stores.conversations.create_conversation(
+    worker = stores.conversations.create_conversation(
         title="Native worker",
         kind="sub_agent",
         parent_conversation_id=parent.id,
         runner_id="runner_old",
-        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+        labels=worker_labels,
     )
     stores.permissions.grant(ALICE, parent.id, LEVEL_OWNER)
-    stores.permissions.grant(ALICE, native_child.id, LEVEL_OWNER)
+    stores.permissions.grant(ALICE, worker.id, LEVEL_OWNER)
     now = int(time.time())
     stores.conversations.touch_runner_liveness([parent_runner], now)
     stores.conversations.touch_runner_liveness(["runner_old"], now - 3600)
-    stores.conversations.set_session_live_status(native_child.id, "running")
+    stores.conversations.set_session_live_status(worker.id, "running")
 
     linked = await client.put(
         f"/v1/spaces/{space['id']}/sessions/{parent.id}",
@@ -2410,7 +2417,7 @@ async def test_action_progress_uses_projected_native_subagent_labels(
             "if_version": action["version"],
             "operation_id": "native-running",
             "state": "running",
-            "session_id": native_child.id,
+            "session_id": worker.id,
         },
         headers=_as(ALICE),
     )
