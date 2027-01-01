@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import functools
 import hashlib
+import inspect
 import json
 import math
 import numbers
@@ -1342,6 +1343,28 @@ def _grant_continuation(permission_store: Any, session_id: str, grants: dict[str
     """Give *session_id* each of *grants* (grantee to level), in one worker call."""
     for user_id, level in grants.items():
         permission_store.grant(user_id, session_id, level)
+
+
+async def _check_session_placement(
+    request: Request, conversation: Conversation, runner_id: str
+) -> None:
+    """An extension point for deployments that restrict which runners and hosts a session may use.
+
+    The hook is ``app.state.session_placement_check(request, session_id, runner_id)``.
+    Raise to refuse the bind, normally with ``HTTPException`` to return its status and detail.
+    The return value is ignored, so returning ``False`` still allows the bind.
+    A sync hook receives the live ``Request`` in a worker thread; an async hook
+    or a returned awaitable is awaited on the event loop.
+    The hook is skipped for an empty target, the session's current runner, or no hook set.
+    """
+    if not runner_id or runner_id == conversation.runner_id:
+        return
+    check = getattr(request.app.state, "session_placement_check", None)
+    if check is None:
+        return
+    result = await asyncio.to_thread(check, request, conversation.id, runner_id)
+    if inspect.isawaitable(result):
+        await result
 
 
 def _session_updates_rescan_interval_s(app_state: object) -> float:
@@ -6463,6 +6486,7 @@ def register_core_routes(
                         runner_router.require_runtime_support,
                         dataclasses.replace(conv, runner_id=runner_id),
                     )
+                await _check_session_placement(request, conv, runner_id)
                 try:
                     if (
                         conv.family_id is not None

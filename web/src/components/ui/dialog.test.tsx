@@ -61,7 +61,7 @@ describe("DialogContent column sizing", () => {
 });
 
 describe("DialogOverlay", () => {
-  it("ignores pointer input on content and overlay during the close animation", () => {
+  it("keeps closed-state pointer classes on content and overlay during the close animation", () => {
     // jsdom runs no CSS animations, so the closed overlay reports a fade-out name
     // and Radix Presence waits for its animationend before unmounting it.
     const nativeGetComputedStyle = window.getComputedStyle.bind(window);

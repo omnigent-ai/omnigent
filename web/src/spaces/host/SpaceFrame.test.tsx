@@ -522,9 +522,10 @@ describe("SpaceFrame", () => {
 
     await list("t1");
     const allow = await screen.findByRole("button", { name: "Allow" });
+    const realNow = Date.now.bind(Date);
     const clock = vi
       .spyOn(Date, "now")
-      .mockReturnValue(Date.now() + SPACE_PENDING_INPUT_ARM_DELAY_MS);
+      .mockImplementation(() => realNow() + SPACE_PENDING_INPUT_ARM_DELAY_MS);
     fireEvent.click(allow);
     clock.mockRestore();
     await waitFor(() => expect(ticketRead).toHaveBeenCalledOnce());
