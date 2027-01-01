@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from starlette.requests import Request
 
 from omnigent.db.utils import get_or_create_engine
@@ -532,13 +533,32 @@ async def test_parent_access_precedes_cap_ancestry_reads(client_for: Any, db_uri
     )
     permissions = client._transport.app.state.permission_store
     permissions.grant("other@example.test", parent.id, LEVEL_OWNER)
-    with recorded_statements(db_uri, own_work_only=True) as statements:
-        refused = await client.post(
-            "/v1/sessions",
-            headers=HEADERS,
-            json={"agent_id": IDENTITY_AGENT_ID, "parent_session_id": parent.id},
-        )
+    bound_ids: list[str] = []
+
+    def record_ids(_conn, _cursor, sql, parameters, *_args):
+        if "FROM conversations" in sql:
+            values = parameters.values() if isinstance(parameters, dict) else parameters
+            bound_ids.extend(
+                bytes(value).hex()
+                if isinstance(value, (bytes, bytearray, memoryview))
+                else str(value)
+                for value in values
+            )
+
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_ids)
+    try:
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            refused = await client.post(
+                "/v1/sessions",
+                headers=HEADERS,
+                json={"agent_id": IDENTITY_AGENT_ID, "parent_session_id": parent.id},
+            )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_ids)
     assert refused.status_code == 404, refused.text
+    assert parent.id in bound_ids, bound_ids
+    assert ancestor.id not in bound_ids, bound_ids
     reads = [sql for sql in statements if "FROM conversations" in sql]
     assert len(reads) == 2, reads
 
@@ -624,6 +644,117 @@ async def test_project_cap_statement_budget(client_for: Any, db_uri: str, flag_o
     assert listed.status_code == 200, listed.text
     expected = (35 if flag_on else 30) if child else 25
     assert len(statements) == expected, (len(statements), statements)
+
+
+@pytest.mark.parametrize("flag_on", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize("depth", [1, 3])
+@pytest.mark.parametrize("legacy_id", [False, True], ids=["canonical", "legacy"])
+@pytest.mark.parametrize("orchestration", [False, True], ids=["child", "orchestration"])
+async def test_create_cap_statement_budget(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    flag_on: bool,
+    depth: int,
+    legacy_id: bool,
+    orchestration: bool,
+):
+    import asyncio
+    from contextlib import suppress
+    from uuid import uuid4
+
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+    from tests.server.integration.test_session_orchestration import _answer_workspace_and_launch
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    client = client_for("factory,factory_forwarded_turn_caps" if flag_on else "factory")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    headers = await _older_child(client, db_uri, project_id, LEVEL_READ)
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    source_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    for index in range(1, depth):
+        source_id = store.create_conversation(
+            agent_id=IDENTITY_AGENT_ID,
+            parent_conversation_id=source_id,
+            project_id=project_id,
+            kind="sub_agent",
+            sub_agent_name=f"helper-{index}",
+        ).id
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    source_form = f"conv_{source_id}" if legacy_id else source_id
+    headers = (
+        {**HEADERS, **_bind_runner(db_uri, source_id)}
+        if depth > 1
+        else {key: value for key, value in headers.items() if key != ORCHESTRATION_SOURCE_HEADER}
+    )
+    body = {"agent_id": IDENTITY_AGENT_ID}
+    if orchestration:
+        headers[ORCHESTRATION_SOURCE_HEADER] = source_form
+    else:
+        body["parent_session_id"] = source_form
+
+    host_id = uuid4().hex
+    _register_online_host(app, host_id, ALICE)
+    store.set_host_id(source_id, host_id, workspace="/work/helper")
+    connection = app.state.host_registry.get(host_id)
+
+    async def answer_host_frames():
+        while True:
+            frame = await connection.outbound_queue.get()
+            _answer_workspace_and_launch(connection, frame.data)
+
+    host = asyncio.create_task(answer_host_frames())
+    try:
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            created = await client.post("/v1/sessions", headers=headers, json=body)
+    finally:
+        host.cancel()
+        with suppress(asyncio.CancelledError):
+            await host
+    assert created.status_code == 201, created.text
+    assert store.get_conversation(created.json()["id"]).labels.get(TURN_LEVEL_CAP_LABEL) == (
+        str(LEVEL_READ) if flag_on else None
+    )
+    reads = [sql for sql in statements if "FROM conversations" in sql]
+    if orchestration:
+        expected_reads, expected_statements = {1: (17, 180), 3: (25, 220)}[depth]
+    else:
+        expected_reads, expected_statements = {
+            (1, False): (16, 121),
+            (1, True): (17, 126),
+            (3, False): (26, 170),
+            (3, True): (29, 185),
+        }[depth, flag_on]
+    assert (len(reads), len(statements)) == (expected_reads, expected_statements)
+
+
+@pytest.mark.parametrize("cache_legacy", [False, True], ids=["canonical-cache", "legacy-cache"])
+@pytest.mark.parametrize("walk_legacy", [False, True], ids=["canonical-walk", "legacy-walk"])
+async def test_inherited_cap_cache_accepts_session_id_forms(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    cache_legacy: bool,
+    walk_legacy: bool,
+):
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+
+    client = client_for("factory,factory_forwarded_turn_caps")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    headers = await _older_child(client, db_uri, project_id, LEVEL_READ)
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    source_id = headers[ORCHESTRATION_SOURCE_HEADER]
+    source = store.get_conversation(source_id)
+    parent = store.get_conversation(source.parent_conversation_id)
+    cache = {f"conv_{row.id}" if cache_legacy else row.id: row for row in (source, parent)}
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        cap = app.state.agent_session_scope.inherited_level_cap(
+            f"conv_{source_id}" if walk_legacy else source_id, cache=cache
+        )
+    assert cap == LEVEL_READ
+    assert statements == []
 
 
 class _OwnerFreeSwitch(FeatureFlags):

@@ -206,16 +206,22 @@ class AgentSessionScope:
         return chain
 
     def inherited_level_cap(
-        self, session_id: str, *, loaded: Conversation | None = None
+        self,
+        session_id: str,
+        *,
+        loaded: Conversation | None = None,
+        cache: dict[str, Any] | None = None,
     ) -> int | None:
         """Keep the lowest ancestry cap; unresolved ancestry permits only Viewer access.
 
         Call only while forwarded caps are enabled. Reuse a source already read with
-        both immutable and forwarded cap labels.
+        both immutable and forwarded cap labels. Cached rows need those labels too.
         """
         from omnigent.server.factory_turn_cap import effective_level_cap
 
-        cache: dict[str, Any] = {}
+        cache = {} if cache is None else cache
+        # Ownership reads can be keyed by a noncanonical parent ID.
+        cache.update({normalize_uuid(key) or key: row for key, row in cache.items()})
         label_keys = (*SESSION_SCOPE_LABEL_KEYS, FORWARDED_INPUT_CAP_LABEL)
         source = (
             loaded if loaded is not None else self._get(session_id, cache, label_keys=label_keys)

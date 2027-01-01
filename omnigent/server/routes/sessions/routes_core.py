@@ -2881,10 +2881,13 @@ def register_core_routes(
             from omnigent.server.factory_turn_cap import effective_level_cap, enabled
 
             if enabled(request.app, user_id):
+                # This request's ownership recheck loaded full rows with all labels.
+                source_reads = getattr(request.state, "orchestration_source_reads", None)
                 source_level_cap = await asyncio.to_thread(
                     request.app.state.agent_session_scope.inherited_level_cap,
                     source.id,
                     loaded=source,
+                    cache=source_reads[0] if source_reads is not None else None,
                 )
             else:
                 source_level_cap = effective_level_cap(source.labels, forwarded=False)
