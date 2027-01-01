@@ -160,7 +160,7 @@ def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any
     )
     from omnigent.factory.beta.repair_checkpoint import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
     from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_note
-    from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
+    from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD, watch_status
     from omnigent.factory.beta.watcher_prompt import rule_run_note
     from omnigent.server.scheduled.source_session import (
         MANAGER_CHECKPOINT,
@@ -179,8 +179,9 @@ def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any
         MANAGER_RECOVERY.set(recovery_note(record))
     target = watcher_target(task.prompt)
     if target is not None and target.kind == "connection_rule":
+        reported = watch_status(payload, task) or "ok"
         try:
-            MANAGER_RULE_NOTE.set(rule_run_note(read_connection_rule(payload)))
+            MANAGER_RULE_NOTE.set(rule_run_note(read_connection_rule(payload), reported))
         except ConnectionRuleUnreadableError:
             # Every forward of an unreadable rule is refused, with or without its note.
             _logger.warning("Watcher %s's rule can't be read for its run note", task.id)

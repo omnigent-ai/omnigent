@@ -71,6 +71,8 @@ class ConnectionProvider:
     url_scope_fields: Mapping[str, str] = field(default_factory=dict, hash=False)
     #: How its watcher picks the Owner's account, as personal automations do.
     account_instructions: str = ""
+    #: How its rule watcher's tools say which account they read as, checked every run.
+    account_lookup: str = ""
     #: What its watcher reads for each event it handles, keyed by CAPABILITIES' event names.
     poll_instructions: Mapping[str, str] = field(default_factory=dict, hash=False)
     #: Whether this server runs its rules' watchers. Start, Repair and the fire refuse any
@@ -101,6 +103,7 @@ def _rule(source: str, name: str, source_name: str, **details: Any) -> Connectio
         "manager_task_id",
         None,
         source_name=source_name,
+        account_lookup=_READS[source]["account_lookup"],
         **details,
     )
 

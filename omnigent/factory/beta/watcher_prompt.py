@@ -29,13 +29,6 @@ WATCHER_INTERVAL_MINUTES = 60
 RULE_FORWARDS_PER_RUN = 20
 #: Minutes before its check time a rule's watcher starts each read, for items indexed late.
 READ_OVERLAP_MINUTES = 5
-#: How each rule provider's tools say which account they read as.
-_ACCOUNT_LOOKUPS = {
-    "github": "gh api user",
-    "jira": "GET /rest/api/3/myself",
-    "linear": "the viewer query",
-    "pagerduty": "GET /users/me",
-}
 #: When a rule's watcher reports each status.
 _STATUS_MEANINGS: Mapping[WatchStatus, str] = {
     "ok": "once reads work again",
@@ -182,9 +175,9 @@ def rule_watcher_configuration(
     )
 
 
-def rule_run_note(rule: ConnectionRule) -> str:
+def rule_run_note(rule: ConnectionRule, reported: WatchStatus) -> str:
     """The note each run of *rule*'s watcher carries: the account it reads as, how it reads
-    and the status line it sends when its reads change.
+    and the status line it sends when its reads change from the *reported* one.
 
     :raises ValueError: When the rule's first lines can't name its source.
     """
@@ -199,17 +192,17 @@ def rule_run_note(rule: ConnectionRule) -> str:
     return (
         f"<omnigent-{provider.source}-reads>\n"
         f"Read {name} only as the account {account}, which this rule was saved with. This "
-        "supersedes the account steps above: never choose another account. On the first run, "
-        f"and on each run while your last status isn't ok, check which account your {name} "
-        f"tools read as with {_ACCOUNT_LOOKUPS[provider.source]} before any read. If it isn't "
-        f"{account}, read nothing and report account_mismatch.\n"
+        "supersedes the account steps above: never choose another account. On every run, "
+        f"before any read, check which account your {name} tools read as with "
+        f"{provider.account_lookup}. If it isn't {account}, read nothing and report "
+        "account_mismatch.\n"
         f"Start each read {READ_OVERLAP_MINUTES} minutes before your check time, so items "
         "indexed late are read; the server refuses the repeats as duplicates. If a read times "
         "out, is rate limited (429) or fails with a 5xx error, stop that read without "
         "advancing CHECKED_THROUGH; the next run retries it.\n"
         f'When what you can read changes, report it: send sys_session_message to "lead" with '
-        f"the one line {name} {source} status <code>, where <code> is {codes}. Send it only "
-        "when the code differs from the last one you sent; until then it is ok. Status lines "
-        "count toward the per-run limit above.\n"
+        f"the one line {name} {source} status <code>, where <code> is {codes}. Your last "
+        f"reported status is {reported}. Send the line only when its code differs from your "
+        "last report. Status lines count toward the per-run limit above.\n"
         f"</omnigent-{provider.source}-reads>"
     )

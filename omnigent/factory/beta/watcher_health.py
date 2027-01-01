@@ -39,7 +39,7 @@ START_FAILURE_FIELD = "manager_start_failure"
 WATCH_STATUS_FIELD = "watch_status"
 # How an otherwise healthy watcher's reported status shows: an account that can't read needs
 # reconnecting, a watcher without tools needs Repair, and a gap in its reads is only noted.
-_REPORTED: Mapping[str, tuple[WatcherState, WatcherAction | None, str]] = {
+_REPORTED: Mapping[WatchStatus, tuple[WatcherState, WatcherAction | None, str]] = {
     "access_denied": (
         "needs_repair",
         "reconnect_account",

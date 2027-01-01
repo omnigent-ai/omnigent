@@ -4,6 +4,12 @@
 export const GITHUB_ACCOUNT_INSTRUCTIONS =
   "Before using GitHub.com, verify which authenticated account can access the target repository. Prefer your GitHub tools when they have the required access. With the GitHub CLI, inspect gh auth status --hostname github.com and use a read-only repository lookup to verify access. If the active account is wrong, choose an already authenticated account authorized for that repository and scope its token to each gh command with GH_TOKEN, obtained from gh auth token --hostname github.com --user <account> without printing or recording it. Do not use gh auth switch: changing shared CLI state can disrupt other sessions. Keep the verified account for reads and writes; do not treat an access failure as no matches. If no configured account has access, report the blocker without attempting to grant access.";
 
+export const GITHUB_ACCOUNT_LOOKUP =
+  "gh api user";
+
+export const JIRA_ACCOUNT_LOOKUP =
+  "GET /rest/api/3/myself";
+
 export function jiraCreatedSearch(values: { jql: string }): string {
   return (
     "Use your Jira tools to search for (" +
@@ -19,6 +25,9 @@ export function jiraRuleIssueCreated(values: { source: string }): string {
     " since your check time, oldest first, reading every result page. In JQL, give that time as a minute offset such as created >= \"-95m\", rounded up, never as days, hours or a date."
   );
 }
+
+export const LINEAR_ACCOUNT_LOOKUP =
+  "the viewer query";
 
 export function linearCreatedList(values: { where: string; team: string }): string {
   return (
@@ -37,6 +46,9 @@ export function linearPaging(values: { stop: string }): string {
     " in this run and keep the previous check time."
   );
 }
+
+export const PAGERDUTY_ACCOUNT_LOOKUP =
+  "GET /users/me";
 
 export function pagerdutyIncidentList(values: { services: string; ids: string }): string {
   return (

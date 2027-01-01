@@ -346,8 +346,8 @@ def _readable_rule(payload: dict[str, Any] | None) -> ConnectionRule | None:
 
 
 def _record_status(factory: FactoryRuntime, forward: RuleForward, status: WatchStatus) -> bool:
-    """Keep the read status the rule's current watcher reports, fenced by its task as an accept
-    is; an unchanged one writes nothing. False when the watcher is no longer current."""
+    """Keep the read status the rule's watcher reports, only while the rule still names its
+    task, active and outside an operation; an unchanged one writes nothing. False otherwise."""
     rule, task_id = forward.rule, forward.task_id
     reported = {"task_id": task_id, "status": status}
     if rule.extra.get(WATCH_STATUS_FIELD) == reported:

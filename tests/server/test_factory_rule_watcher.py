@@ -513,7 +513,7 @@ async def test_pause_resume_repair_and_delete_change_the_watcher_through_its_rul
         f"</{tag}>"
     )
     # Every run also carries its rule's own note.
-    rule_note = rule_run_note(rule)
+    rule_note = rule_run_note(rule, "ok")
     assert prompts == [
         f"{current.prompt}\n\n{note}\n\n{rule_note}",
         f"{current.prompt}\n\n{rule_note}",
@@ -830,12 +830,17 @@ async def test_every_fire_sends_the_watchers_saved_prompt_with_its_rules_note(
     queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
     assert (len(delivered), len(queries)) == (1, BOUND_CONNECTED_POLL_STATEMENTS), queries
     # Every run carries the rule's note, and no Slack note about Slack senders.
-    note = rule_run_note(rule)
+    note = rule_run_note(rule, "ok")
     assert prompts == [f"{task.prompt.rstrip()}\n\n{note}"] * 2
     # It reads only as the rule's account, over the saved prompt's own account choice.
     assert f'Read {name} only as the account "octo"' in note
     assert "supersedes the account steps above" in note
-    assert 'If it isn\'t "octo", read nothing and report account_mismatch.' in note
+    # Every run checks that account with the provider's own lookup before it reads.
+    account_lookup = PROVIDERS[provider].account_lookup
+    assert (
+        f"On every run, before any read, check which account your {name} tools read as with "
+        f'{account_lookup}. If it isn\'t "octo", read nothing and report account_mismatch.' in note
+    )
     # Each read overlaps its check time, and a refused read leaves the check time alone.
     assert "Start each read 5 minutes before your check time" in note
     assert (

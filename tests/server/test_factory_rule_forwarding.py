@@ -668,8 +668,11 @@ async def test_a_status_line_shows_in_health_reaches_no_one_and_never_holds_poll
     }
     assert watcher.receipts() == {}
     assert watcher.lead_turns(watcher.status_line("account_mismatch")) == []
-    delivered, run = await fire_watcher(env.app, env.tasks.get(watcher.task_id))
+    prompts: list[str] = []
+    delivered, run = await fire_watcher(env.app, env.tasks.get(watcher.task_id), prompts=prompts)
     assert (len(delivered), run.status) == (1, "succeeded"), run.error
+    # The run names the stored status, so the watcher reports ok even if it forgot its send.
+    assert "Your last reported status is account_mismatch." in prompts[0]
     assert (await watcher.report("ok")).status_code == 202
     assert await watcher.health() == HEALTHY
 
@@ -710,15 +713,22 @@ async def test_a_replaced_watchers_status_no_longer_shows(watcher: Watcher) -> N
 async def test_a_rate_limited_run_keeps_its_check_time_and_accepts_nothing_past_it(
     watcher: Watcher,
 ) -> None:
-    """After a forward, the next run's read gets a 429. Its reply reports the gap and keeps
-    the earlier CHECKED_THROUGH, so nothing past it is accepted and that check time is still
-    the one a Repair would carry."""
+    """After a forward, the next run's read gets a 429 at a later time. Its reply reports the
+    gap and keeps the earlier CHECKED_THROUGH, so nothing past it is accepted and that check
+    time, not the later one, is the one a Repair would carry."""
     env = watcher.env
-    checked = (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    checked, refused = (
+        (datetime.now(UTC) - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for minutes in (60, 5)
+    )
     assert (await watcher.forward(watcher.message(1))).accepted
     _reply(env.app, watcher.source, f"Forwarded 1 item.\n\nCHECKED_THROUGH: {checked}")
     assert (await watcher.report("rate_limited")).status_code == 202
-    _reply(env.app, watcher.source, f"GitHub rate limited the read.\n\nCHECKED_THROUGH: {checked}")
+    _reply(
+        env.app,
+        watcher.source,
+        f"GitHub answered 429 at {refused}; stopped that read.\n\nCHECKED_THROUGH: {checked}",
+    )
     assert list(watcher.receipts()) == [parse_first_line(watcher.rule, watcher.line(1)).item_id]
     assert await watcher.health() == {
         **HEALTHY,
