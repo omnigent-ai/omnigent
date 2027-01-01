@@ -5033,7 +5033,7 @@ function createBrowserRegistryForWindow(win) {
     },
     copyTextToClipboard: (text) => clipboard.writeText(text),
     openUrlExternal: (url) => void shell.openExternal(url),
-    // Only the shown tab's page opens Okta Verify, as in the Chrome tab.
+    // A background or covered tab must not launch an app the user didn't see it ask for.
     openOktaVerify: (url, wc) => {
       if (!canPrompt(wc)) return;
       openOktaVerifyForBrowserTab(url).catch((error) =>

@@ -10,6 +10,7 @@ const OKTA_VERIFY_LINK = "com-okta-authenticator:/deviceChallenge?challengeReque
 // What an unrelated cross-origin frame, such as an ad, might try to open.
 const CROSS_ORIGIN_FRAME_LINK =
   "com-okta-authenticator:/deviceChallenge?challengeRequest=cross-origin";
+const REDIRECT_FRAME_LINK = "com-okta-authenticator:/deviceChallenge?challengeRequest=redirect";
 const CROSS_ORIGIN_FRAME_PAGE = `<!doctype html><script>
 window.location.href = ${JSON.stringify(CROSS_ORIGIN_FRAME_LINK)};
 </script>`;
@@ -37,8 +38,8 @@ setTimeout(launchInFrame, 500);
 </script>`;
 
 /**
- * The sign-in page is on localhost; its cross-origin frame is on 127.0.0.1.
- * @returns {Promise<{ grafanaUrl: string, verifyPath: string, crossOriginFrameUrl: string, close: () => Promise<void> }>}
+ * The sign-in page is on localhost; its cross-origin frames are on 127.0.0.1.
+ * @returns {Promise<{ grafanaUrl: string, verifyPath: string, crossOriginFrameUrl: string, redirectFrameUrl: string, close: () => Promise<void> }>}
  */
 async function startFakeOktaVerifyPage() {
   const server = http.createServer((request, response) => {
@@ -58,6 +59,11 @@ async function startFakeOktaVerifyPage() {
       response.end(CROSS_ORIGIN_FRAME_PAGE);
       return;
     }
+    if (url.pathname === "/redirect-frame") {
+      response.writeHead(302, { Location: REDIRECT_FRAME_LINK });
+      response.end();
+      return;
+    }
     response.writeHead(404);
     response.end();
   });
@@ -68,6 +74,7 @@ async function startFakeOktaVerifyPage() {
     grafanaUrl: `http://localhost:${server.address().port}/grafana`,
     verifyPath: "/oauth2/v1/authorize",
     crossOriginFrameUrl: `http://127.0.0.1:${server.address().port}/cross-origin-frame`,
+    redirectFrameUrl: `http://127.0.0.1:${server.address().port}/redirect-frame`,
     close: () =>
       new Promise((resolve) => {
         server.closeAllConnections();
@@ -76,4 +83,9 @@ async function startFakeOktaVerifyPage() {
   };
 }
 
-module.exports = { startFakeOktaVerifyPage, OKTA_VERIFY_LINK, CROSS_ORIGIN_FRAME_LINK };
+module.exports = {
+  startFakeOktaVerifyPage,
+  OKTA_VERIFY_LINK,
+  CROSS_ORIGIN_FRAME_LINK,
+  REDIRECT_FRAME_LINK,
+};

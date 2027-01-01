@@ -62,12 +62,14 @@ function httpUrlForWebSocket(url) {
 }
 
 /** Whether the page itself, not a cross-origin frame such as an ad, started this navigation. */
-function isRequestedByPage(event, webContents) {
+function isRequestedByPage(event, webContents, redirected) {
   const pageOrigin = webContents.mainFrame?.origin;
   const onPageOrigin = (frame) =>
     Boolean(pageOrigin) && pageOrigin !== "null" && frame?.origin === pageOrigin;
   if (event?.initiator && !onPageOrigin(event.initiator)) return false;
-  return event?.isMainFrame !== false || onPageOrigin(event?.frame);
+  if (event?.isMainFrame === true) return true;
+  // A frame's redirect target comes from the server it loads, not from the frame's current origin.
+  return !redirected && onPageOrigin(event?.frame);
 }
 
 /**
@@ -399,8 +401,8 @@ function createBrowserViewRegistry({
   function attachAgentNavGuard(conversationId, entry) {
     const wc = entry.view && entry.view.webContents;
     if (!wc || typeof wc.on !== "function") return;
-    const guard = (event, targetUrl) => {
-      if (isOktaVerifyLink(targetUrl) && isRequestedByPage(event, wc)) {
+    const guard = (event, targetUrl, redirected = false) => {
+      if (isOktaVerifyLink(targetUrl) && isRequestedByPage(event, wc, redirected)) {
         try {
           event.preventDefault();
         } catch {
@@ -430,7 +432,7 @@ function createBrowserViewRegistry({
       beginAgentNavigation(conversationId);
       guard(event, targetUrl);
     });
-    wc.on("will-redirect", guard);
+    wc.on("will-redirect", (event, targetUrl) => guard(event, targetUrl, true));
     // Subframe navigations (iframes) can also reach an internal host; guard them
     // too. Older Electron may not emit this event — harmless if it never fires.
     wc.on("will-frame-navigate", (event) => {

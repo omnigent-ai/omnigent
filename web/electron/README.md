@@ -753,8 +753,8 @@ An Okta sign-in can also open Okta Verify with a `com-okta-authenticator:` link
 instead of its loopback service. The pane hands the shown tab's Okta Verify link,
 and no other app's, to the system (`src/oktaVerify.js`), at most once every
 5 seconds across Browser tabs. A link from a background, hidden, or covered tab
-is dropped. So is one sent by a frame on another origin, such as an ad: it stays
-blocked like every other non-web link.
+is dropped. So is one sent by a frame on another origin, such as an ad, or by a
+frame's server redirect: it stays blocked like every other non-web link.
 
 ### Browser implementation
 

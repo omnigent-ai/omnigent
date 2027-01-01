@@ -2812,6 +2812,7 @@ describe("browser permission wiring", () => {
       const requestLink = (wc) => {
         const event = {
           url: link,
+          isMainFrame: true,
           prevented: false,
           preventDefault: () => (event.prevented = true),
         };
