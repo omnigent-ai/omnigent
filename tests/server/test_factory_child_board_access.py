@@ -259,19 +259,22 @@ async def test_a_forwarded_cap_on_a_middle_parent_reaches_the_grandchild(
     assert not failed, page
 
 
-@pytest.mark.parametrize("owner_on", [False, True], ids=["owner-gate-off", "owner-gate-on"])
+@pytest.mark.parametrize("gate", ["global-gate-off", "owner-gate-off", "owner-gate-on"])
 async def test_one_child_call_reads_the_family_s_grants_once_behind_the_live_gate(
     client_for: Any,  # noqa: F811
     db_uri: str,
-    owner_on: bool,
+    gate: str,
 ) -> None:
-    """A child's tool call takes one grant snapshot, and none while its owner's Factory is off."""
+    """A child's tool call takes one grant snapshot, and none while Factory is off for it."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     child = _child_of(db_uri, _agent_in(db_uri, project_id))
-    if not owner_on:
+    owner_on = gate == "owner-gate-on"
+    if gate == "owner-gate-off":
         client._transport.app.state.factory._enabled_for = lambda _user: False
+    elif gate == "global-gate-off":
+        client._transport.app.state.factory._may_be_enabled = lambda: False
     with recorded_statements(db_uri) as statements:
         response = await _rpc(
             client, child, "tools/call", {"name": "ticket_list", "arguments": {}}

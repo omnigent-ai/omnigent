@@ -262,6 +262,9 @@ def inherited_board(
     store = factory.conversation_store
     if store is None or (credential_owner is None and not owner_is_root):
         raise not_found()
+    # With Factory off everywhere, no parent row is worth reading.
+    if not factory.may_be_enabled():
+        raise not_found()
     caps: list[int] = []
     seen = {child.id}
     current = child
