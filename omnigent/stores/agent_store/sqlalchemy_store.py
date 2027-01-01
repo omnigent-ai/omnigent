@@ -264,7 +264,9 @@ class SqlAlchemyAgentStore(AgentStore):
             # Template names are unique within a workspace. This can't be a
             # partial unique index (MySQL has none), so enforce it here.
             conflict = session.execute(
-                select(SqlAgent.id).where(
+                select(SqlAgent.id)
+                .with_hint(SqlAgent, "FORCE INDEX (ix_agents_name)", dialect_name="mysql")
+                .where(
                     SqlAgent.workspace_id == current_workspace_id(),
                     SqlAgent.name == name,
                     SqlAgent.kind == encode_agent_kind("server"),
@@ -338,6 +340,7 @@ class SqlAlchemyAgentStore(AgentStore):
             # Bounded to two rows: a second match is refused, as it always was, not picked.
             row = session.execute(
                 select(SqlAgent)
+                .with_hint(SqlAgent, "FORCE INDEX (ix_agents_name)", dialect_name="mysql")
                 .where(
                     SqlAgent.workspace_id == current_workspace_id(),
                     SqlAgent.name == name,
@@ -378,7 +381,13 @@ class SqlAlchemyAgentStore(AgentStore):
                 SqlAgent.kind == encode_agent_kind("server"), SqlAgent.created_by.is_(None)
             )
             in_workspace = SqlAgent.workspace_id == current_workspace_id()
-            stmt = select(SqlAgent).where(in_workspace, is_template)
+            stmt = (
+                select(SqlAgent)
+                .with_hint(
+                    SqlAgent, "FORCE INDEX (ix_agents_kind_owner_created)", dialect_name="mysql"
+                )
+                .where(in_workspace, is_template)
+            )
             # Seeking on the whole (created_at, id) key keeps a page's scan at
             # O(limit) even when many rows share the cursor's created_at.
             sort_key = (SqlAgent.created_at, SqlAgent.id)
@@ -386,9 +395,9 @@ class SqlAlchemyAgentStore(AgentStore):
                 if not cursor_id:
                     continue
                 cursor_at = session.execute(
-                    select(SqlAgent.created_at).where(
-                        in_workspace, SqlAgent.id == cursor_id, is_template
-                    )
+                    select(SqlAgent.created_at)
+                    .with_hint(SqlAgent, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(in_workspace, SqlAgent.id == cursor_id, is_template)
                 ).scalar_one_or_none()
                 if cursor_at is None:
                     return PagedList(data=[], first_id=None, last_id=None, has_more=False)
@@ -826,8 +835,9 @@ class SqlAlchemyAgentStore(AgentStore):
         Project agents the owner added appear; the ones Factory minted for project
         roles don't, since each exists for one role, not for the owner's chats.
 
-        One keyset seek on ``ix_agents_kind_owner_created`` reading at most
-        ``_USER_AGENT_READ_CAP`` rows.
+        One keyset seek on ``ix_agents_kind_owner_created``, or on
+        ``ix_agents_owner_project_created`` while Factory filters project agents
+        out, reading at most ``_USER_AGENT_READ_CAP`` rows.
 
         :param owner: Owning user id, or ``None`` on an auth-less server.
         :param limit: Maximum agents to return, e.g. ``50``.
@@ -959,8 +969,12 @@ class SqlAlchemyAgentStore(AgentStore):
         )
         from sqlalchemy.orm import undefer
 
+        # A project filter seeks the owner-project index; without one the owner
+        # index serves the filter and the created_at order.
+        index = "ix_agents_kind_owner_created"
         if project_id is not None:
             mine = (*mine, SqlAgent.project_id == project_id)
+            index = "ix_agents_owner_project_created"
         elif (
             self._factory_available is not None
             and self._factory_available(owner)
@@ -970,18 +984,25 @@ class SqlAlchemyAgentStore(AgentStore):
             and self._project_column_ready
         ):
             mine = (*mine, SqlAgent.project_id.is_(None))
+            index = "ix_agents_owner_project_created"
         session_context = (
             self._session("list_user_agents")
             if project_id is None
             else self._session("list_project_agents")
         )
         with session_context as session:
-            stmt = select(SqlAgent).where(*mine)
+            stmt = (
+                select(SqlAgent)
+                .with_hint(SqlAgent, f"FORCE INDEX ({index})", dialect_name="mysql")
+                .where(*mine)
+            )
             if project_id is not None:
                 stmt = stmt.options(undefer(SqlAgent.project_id))
             if after:
                 cursor_at = session.execute(
-                    select(SqlAgent.created_at).where(*mine, SqlAgent.id == after)
+                    select(SqlAgent.created_at)
+                    .with_hint(SqlAgent, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(*mine, SqlAgent.id == after)
                 ).scalar_one_or_none()
                 if cursor_at is None:
                     raise StaleCursorError(after)
