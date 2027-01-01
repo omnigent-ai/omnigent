@@ -1612,8 +1612,8 @@ export interface ProjectIdentity {
   /** Whether it's the Reviewer the owner chose. */
   reviewer?: boolean;
   /**
-   * The owner-only settings that are set, the agent reference included. Only the owner
-   * and the owner's agents see their values; everyone else gets these names only.
+   * Restricted settings that are set, the agent reference included. Callers with creator
+   * controls see their values; other callers get these names only.
    */
   owner_set?: string[];
   /**
@@ -1850,7 +1850,7 @@ export async function createIdentity(
   );
 }
 
-/** Managers edit roles; only the owner changes agent and credential-bearing settings. */
+/** Managers edit roles; creator controls also allow agent and launch settings. */
 export async function updateIdentity(
   projectId: string,
   identityId: string,
