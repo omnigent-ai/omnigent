@@ -792,9 +792,12 @@ class SqlAlchemyProjectStore(ProjectStore):
                     if user_id is None
                     else (SqlProject.user_id == user_id)
                 )
+                max_scan_rows = 10_000
+                examined = 0
                 after_cursor: tuple[int, str] | None = None
                 taken = False
                 while not taken:
+                    page_limit = min(500, max_scan_rows - examined + 1)
                     stmt = (
                         select(
                             SqlProject.created_at,
@@ -806,7 +809,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                         )
                         .where(SqlProject.workspace_id == workspace_id, user_filter)
                         .order_by(SqlProject.created_at.asc(), SqlProject.id.asc())
-                        .limit(500)
+                        .limit(page_limit)
                     )
                     if after_cursor is not None:
                         stmt = stmt.where(
@@ -820,8 +823,14 @@ class SqlAlchemyProjectStore(ProjectStore):
                     if any(matched for _, _, matched in page):
                         taken = True
                         break
-                    if len(page) < 500:
+                    examined += len(page)
+                    if len(page) < page_limit:
                         break
+                    if examined > max_scan_rows:
+                        raise OmnigentError(
+                            "Too many projects to verify unique name",
+                            code=ErrorCode.CONFLICT,
+                        )
                     after_cursor = (page[-1][0], page[-1][1])
                 if taken:
                     raise OmnigentError(
