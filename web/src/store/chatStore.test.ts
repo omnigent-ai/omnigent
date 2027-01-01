@@ -8113,18 +8113,20 @@ describe("chatStore — startStreamPump reconnect loop", () => {
 
   it.each([
     { bound: "idle", saved: true, withinMs: 3_000 },
-    { bound: "idle", saved: true, withinMs: 60_000, failedRead: true },
+    { bound: "idle", saved: true, withinMs: 60_000, failedRead: "items" },
+    { bound: "idle", saved: true, withinMs: 60_000, failedRead: "session" },
     { bound: "running", saved: true, withinMs: 60_000 },
     { bound: "idle", saved: false, withinMs: 3_000 },
   ])(
     "re-reads history only for a reply saved before the first stream open ($bound, saved: $saved, failed read: $failedRead)",
-    async ({ bound, saved, withinMs, failedRead = false }) => {
+    async ({ bound, saved, withinMs, failedRead }) => {
       const id = "conv_first_open_gap";
       const prompt = userMessage("resp_1", "do the plan");
       seedSession(id, [prompt]);
       let status = bound;
       let updatedAt = 1;
       let itemReads = 0;
+      let sessionReadsAfterSave = 0;
       const otherTab = userMessage("resp_1b", "from another tab");
       const sentDuringCheck: PendingUserMessage = {
         tempId: "pend_newer",
@@ -8144,10 +8146,16 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         }
         if (path === `/v1/sessions/${id}/items`) {
           itemReads += 1;
-          if (failedRead && itemReads === 2) throw new Error("temporary item outage");
+          if (failedRead === "items" && itemReads === 2) throw new Error("temporary item outage");
         }
         if (path === `/v1/sessions/${id}` && !init?.method) {
-          if (updatedAt === 2) useChatStore.setState({ pendingUserMessages: [sentDuringCheck] });
+          if (updatedAt === 2) {
+            sessionReadsAfterSave += 1;
+            if (sessionReadsAfterSave === 1)
+              useChatStore.setState({ pendingUserMessages: [sentDuringCheck] });
+            if (failedRead === "session" && sessionReadsAfterSave === 1)
+              throw new Error("temporary session outage");
+          }
           return mockResponse({
             id,
             agent_id: "agent_xyz",
@@ -8176,10 +8184,9 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         saved ? { type: "text_done", fullText: "Done" } : { type: "user_message" },
       );
       expect(useChatStore.getState().sessionStatus).toBe("idle");
-      if (saved && bound === "idle")
-        expect(useChatStore.getState().pendingUserMessages).toEqual([sentDuringCheck]);
+      if (saved) expect(useChatStore.getState().pendingUserMessages).toEqual([sentDuringCheck]);
       await vi.advanceTimersByTimeAsync(20_000);
-      expect(itemReads).toBe(1 + Number(saved) + Number(failedRead));
+      expect(itemReads).toBe(1 + Number(saved) + Number(failedRead === "items"));
     },
   );
 

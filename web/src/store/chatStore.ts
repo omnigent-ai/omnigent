@@ -7752,6 +7752,8 @@ interface MissedEventRecovery {
   revealedPendingIds: Set<string>;
   /** Ended turns already recycled for; a later tick settles them from the snapshot. */
   recycledTurnKeys: Set<string>;
+  /** Sends pending at the first stream open; later ones are acknowledged live. Null until then. */
+  pendingAtFirstOpen: PendingUserMessage[] | null;
   /**
    * Set while the latest reconnect backfill failed a read, so status reconciles retry it: the
    * sends it could settle, which newer ones must not join.
@@ -7777,8 +7779,9 @@ async function recoverItemsMissedByFirstOpen(
   readSession: () => Promise<Session>,
 ): Promise<void> {
   const bound = bindSessionReads.get(controller);
+  const { pendingAtFirstOpen } = recovery;
   const state = get();
-  if (bound === undefined || !endsTurn(state.sessionStatus)) return;
+  if (bound === undefined || pendingAtFirstOpen === null || !endsTurn(state.sessionStatus)) return;
   const last = state.blocks.at(-1);
   const endsWithoutReply =
     last !== undefined &&
@@ -7794,7 +7797,7 @@ async function recoverItemsMissedByFirstOpen(
   }
   bindSessionReads.delete(controller);
   if (!changed || controller.signal.aborted || isConversationDisposed(id)) return;
-  await recovery.backfill(true, state.pendingUserMessages);
+  await recovery.backfill(true, pendingAtFirstOpen);
 }
 
 /**
@@ -8634,6 +8637,7 @@ export async function startStreamPump(
     },
     revealedPendingIds: new Set<string>(),
     recycledTurnKeys: new Set<string>(),
+    pendingAtFirstOpen: null,
     backfillOwed: null,
     backfill: async (settleStatus, pendingBefore = get().pendingUserMessages) => {
       backfillRuns += 1;
@@ -8941,6 +8945,7 @@ export async function startStreamPump(
           // A launch's `ready` sent before this first open subscribed is in no snapshot
           // read yet, so re-read its stage over the next ~20 s while it still shows.
           // Items saved in that same gap are looked for then too.
+          missedEventRecovery.pendingAtFirstOpen = get().pendingUserMessages;
           scheduleStatusCatchup(false);
         }
         let reason = await pumpPromise;
