@@ -15370,7 +15370,19 @@ describe("Config contents", () => {
             },
           ];
         }
-        if (!owner && path === project) return [404, {}];
+        if (!owner && path === project)
+          return creatorControls
+            ? [
+                200,
+                {
+                  id: PROJECT_ID,
+                  name: "Payments",
+                  shared: true,
+                  permission_level: level,
+                  config: { factory: { enabled: true } },
+                },
+              ]
+            : [404, {}];
         if (path === `${project}/identities`) {
           if (refused) return ["denial" in row ? row.denial! : 403, { detail: "Access refused" }];
           if (rolesUnavailable) return [503, { detail: "Temporarily unavailable" }];
@@ -15436,7 +15448,7 @@ describe("Config contents", () => {
       editingDraft
         ? `/projects/Payments?tab=rules&rules_section=mandate&ticket=${TICKET_ID}`
         : undefined,
-      { sidebar: owner },
+      { sidebar: owner || (scenario === "dialogs" && creatorControls) },
     );
     await screen.findByTestId("factory-ticket-board");
     const navigation = screen.getByRole("navigation", { name: "Project views" });
@@ -15497,7 +15509,7 @@ describe("Config contents", () => {
             : [],
       );
       expect(within(rules).queryByRole("button", { name: "Session defaults" }) !== null).toBe(
-        owner,
+        owner || creatorControls,
       );
       // Managers and the owner edit the helper limit; anyone else sees the value only.
       expect(
@@ -15578,40 +15590,35 @@ describe("Config contents", () => {
       else fireEvent.keyDown(dialog, { key: "Escape" });
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       select("Advanced");
-      if (owner) {
+      if (owner || creatorControls) {
+        expect(within(rules).queryByRole("combobox", { name: "Default effort" })).toBeNull();
         fireEvent.click(within(rules).getByRole("button", { name: "Session defaults" }));
         const settings = await screen.findByRole("dialog", { name: "Project settings" });
         expect(within(settings).getByTestId("project-settings-host")).toBeVisible();
+        if (!owner) {
+          expect(
+            await within(settings).findByText("Only the project owner can turn Factory back on."),
+          ).toBeVisible();
+          act(() =>
+            client.setQueryData<FactorySettings>(
+              factoryKeys.optIn(PROJECT_ID),
+              (current) => current && { ...current, enabled: false },
+            ),
+          );
+          const factory = within(settings).getByRole("switch", { name: "Factory" });
+          await waitFor(() => {
+            expect(factory).not.toBeChecked();
+            expect(factory).toBeDisabled();
+          });
+          fireEvent.click(factory);
+          expect(
+            recorded.filter(
+              ({ method, path }) => method === "PUT" && path === `${project}/factory`,
+            ),
+          ).toEqual([]);
+        }
         fireEvent.keyDown(settings, { key: "Escape" });
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-      } else if (creatorControls) {
-        expect(within(rules).queryByRole("button", { name: "Session defaults" })).toBeNull();
-        expect(screen.queryByRole("dialog", { name: "Project settings" })).toBeNull();
-        for (const name of ["Host", "Agent", "Base branch", "Default permission mode"])
-          expect(screen.queryByRole("combobox", { name })).toBeNull();
-        expect(screen.queryByRole("textbox", { name: "Working directory" })).toBeNull();
-        expect(screen.queryByRole("textbox", { name: "Repository URL" })).toBeNull();
-        const effort = await within(rules).findByRole("combobox", { name: "Default effort" });
-        expect(await within(rules).findByRole("switch", { name: "Factory" })).toBeChecked();
-        fireEvent.pointerDown(effort, { button: 0, pointerType: "mouse" });
-        fireEvent.click(await screen.findByRole("option", { name: "High" }));
-        fireEvent.click(within(rules).getByRole("button", { name: "Save session defaults" }));
-        await waitFor(() =>
-          expect(recorded).toContainEqual(
-            expect.objectContaining({
-              method: "PATCH",
-              path: `${project}/factory/session-defaults`,
-              body: {
-                model: "initial-model",
-                effort: "high",
-                expected: { model: "initial-model", effort: "medium" },
-              },
-            }),
-          ),
-        );
-        expect(recorded.filter(({ method, path }) => method !== "GET" && path === project)).toEqual(
-          [],
-        );
       }
     }
     if (scenario === "paging") {
