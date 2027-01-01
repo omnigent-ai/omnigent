@@ -2,12 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Spinner } from "@/components/ui/spinner";
 import { authenticatedFetch } from "@/lib/identity";
+import { isIOSShell } from "@/lib/nativeBridge";
 import { queryRetryDelay } from "@/lib/queryRetry";
 import {
   SERVER_ANSWER_EVENT,
   SERVER_RESTART_EVENT,
   SERVER_RESTART_MESSAGE,
 } from "@/lib/serverRestart";
+import { cn } from "@/lib/utils";
 
 /** Show sustained restart failures, then refresh the app when the server returns. */
 export function ServerRestartBanner() {
@@ -94,7 +96,12 @@ export function ServerRestartBanner() {
   return (
     <div
       role="status"
-      className="pointer-events-none fixed top-3 left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-border bg-background px-4 py-2 text-sm shadow-md"
+      className={cn(
+        "pointer-events-none fixed left-1/2 z-50 flex -translate-x-1/2 items-center gap-2 rounded-full border border-border bg-background px-4 py-2 text-sm shadow-md",
+        isIOSShell()
+          ? "top-[calc(var(--omnigent-inset-top,0px)+var(--omnigent-header-height,3.5rem))]"
+          : "top-3",
+      )}
     >
       <Spinner aria-hidden className="size-3.5" />
       {SERVER_RESTART_MESSAGE}
