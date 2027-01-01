@@ -110,6 +110,12 @@ function cachedWindowKey(
   );
 }
 
+export function getTrustedTicketActivityEvents(
+  data: Pick<ActivityData, "pages"> | undefined,
+): TicketEvent[] {
+  return data?.pages.flatMap((page) => ("trusted" in page && !page.trusted ? [] : page.data)) ?? [];
+}
+
 /** The events the ticket's timeline has loaded, oldest first, read from its cache with no request. */
 export function useLoadedTicketEvents(projectId: string, ticketId: string): readonly TicketEvent[] {
   const client = useQueryClient();
@@ -146,10 +152,7 @@ export function useLoadedTicketEvents(projectId: string, ticketId: string): read
   return useMemo(() => {
     const merged = new Map<number, TicketEvent>();
     for (const data of cachedPages)
-      for (const page of data.pages) {
-        if ("trusted" in page && !page.trusted) continue;
-        for (const event of page.data) merged.set(event.position, event);
-      }
+      for (const event of getTrustedTicketActivityEvents(data)) merged.set(event.position, event);
     return [...merged.values()].sort((left, right) => left.position - right.position);
   }, [cachedPages]);
 }
