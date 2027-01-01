@@ -3507,8 +3507,11 @@ describe("Factory routing and opt-in", () => {
         expect(toggle).toBeChecked();
         expect(toggle).toBeEnabled();
       });
-      expect(screen.getByTestId("location").textContent).toBe(
-        firstEnable ? `/c/${NEW_SESSION}` : "/",
+      // The switch can settle a moment before the router shows the new page.
+      await waitFor(() =>
+        expect(screen.getByTestId("location").textContent).toBe(
+          firstEnable ? `/c/${NEW_SESSION}` : "/",
+        ),
       );
       expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(1);
     },
