@@ -296,7 +296,8 @@ object NativeBridgeScript {
               // answers each request with an emit, resolving every waiter.
               const pending = new Promise((resolve) => { serverPickerWaiters.add(resolve); });
               const rendersReload = !!request && request.rendersReload === true;
-              post({ method: "requestServerPicker", rendersReload });
+              const rendersDebugActions = !!request && request.rendersDebugActions === true;
+              post({ method: "requestServerPicker", rendersReload, rendersDebugActions });
               return pending;
             },
             switchServer(url) {

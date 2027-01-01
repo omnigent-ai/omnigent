@@ -862,6 +862,8 @@ export interface ServerPickerInfo {
 export interface ServerPickerRequest {
   /** The picker shows "Reload" when the shell offers it. Older pages omit it. */
   rendersReload?: boolean;
+  /** Older Android pickers can show Reload alone. */
+  rendersDebugActions?: boolean;
 }
 
 /** A debug authentication fault the shell can inject, e.g. "Clear Session Cookie". */
@@ -1719,7 +1721,7 @@ export async function getServerPicker(): Promise<ServerPickerInfo | null> {
   const native = nativeApi();
   if (!native?.getServerPicker) return null;
   try {
-    return await native.getServerPicker({ rendersReload: true });
+    return await native.getServerPicker({ rendersReload: true, rendersDebugActions: true });
   } catch (err) {
     console.warn("[nativeBridge] native getServerPicker failed:", err);
     return null;

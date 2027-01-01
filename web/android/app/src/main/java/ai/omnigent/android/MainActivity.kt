@@ -67,18 +67,15 @@ internal fun isServerChange(
         originOf(newServerUrl).let { it != null && it != pinnedOrigin }
     }
 
-/**
- * Whether the floating server pill stays up once the page's sidebar picker loads: only for
- * an older page whose picker lacks Reload and the debug faults (workspace, or an OIDC
- * sign-in the shell owns in a debug build).
- */
+/** Some older pickers render Reload but have no menu for authentication faults. */
 internal fun keepsServerPill(
     workspace: Boolean,
-    shellOwnsOidcSignIn: Boolean,
+    hasDebugActions: Boolean,
     pickerRendersReload: Boolean,
+    pickerRendersDebugActions: Boolean,
 ): Boolean =
-    !pickerRendersReload &&
-        (workspace || (OidcAuthDebugMenu.ACTIONS.isNotEmpty() && shellOwnsOidcSignIn))
+    (workspace && !pickerRendersReload) ||
+        (hasDebugActions && !pickerRendersDebugActions)
 
 /**
  * The single WebView host. Mirrors the iOS `WebShellView` + `OmnigentWebView`:
@@ -824,13 +821,17 @@ class MainActivity : AppCompatActivity() {
      * The web asked for the picker payload — proof the page hosts the
      * in-sidebar server picker, so selection lives there for this document.
      */
-    private fun onServerPickerRequested(rendersReload: Boolean) {
+    private fun onServerPickerRequested(
+        rendersReload: Boolean,
+        rendersDebugActions: Boolean,
+    ) {
         switchButton.removeCallbacks(revealSwitcherFallback)
         val keepsPill =
             keepsServerPill(
                 workspace = workspaceSession != null,
-                shellOwnsOidcSignIn = oidcSession?.canSignOut == true,
+                hasDebugActions = authDebugActions().isNotEmpty(),
                 pickerRendersReload = rendersReload,
+                pickerRendersDebugActions = rendersDebugActions,
             )
         switchButton.visibility = if (keepsPill) View.VISIBLE else View.GONE
         emitServerPicker()

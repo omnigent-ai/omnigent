@@ -509,7 +509,7 @@ class MainActivityTest {
         val webView = activity.webView()
 
         webView.webViewClient.onPageStarted(webView, "https://example.com/app", null)
-        activity.requestServerPicker(rendersReload = false)
+        activity.requestServerPicker(rendersReload = false, rendersDebugActions = false)
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
         assertEquals(View.GONE, activity.switchButton().visibility)
 
@@ -536,7 +536,7 @@ class MainActivityTest {
         activity.connectOidc("https://example.com")
 
         webView.webViewClient.onPageStarted(webView, "https://example.com/app", null)
-        activity.requestServerPicker(rendersReload = false)
+        activity.requestServerPicker(rendersReload = false, rendersDebugActions = false)
         assertEquals(
             if (OidcAuthDebugMenu.ACTIONS.isNotEmpty()) View.VISIBLE else View.GONE,
             activity.switchButton().visibility,
@@ -557,21 +557,21 @@ class MainActivityTest {
     fun `the pill hides once the picker renders Reload and the debug faults`() {
         fun keeps(
             workspace: Boolean,
-            oidc: Boolean,
+            faults: Boolean,
             reload: Boolean,
+            showsFaults: Boolean,
         ) = keepsServerPill(
             workspace = workspace,
-            shellOwnsOidcSignIn = oidc,
+            hasDebugActions = faults,
             pickerRendersReload = reload,
+            pickerRendersDebugActions = showsFaults,
         )
-        assertTrue(keeps(workspace = true, oidc = false, reload = false))
-        assertFalse(keeps(workspace = true, oidc = false, reload = true))
-        assertFalse(keeps(workspace = false, oidc = false, reload = false))
-        assertEquals(
-            OidcAuthDebugMenu.ACTIONS.isNotEmpty(),
-            keeps(workspace = false, oidc = true, reload = false),
-        )
-        assertFalse(keeps(workspace = false, oidc = true, reload = true))
+        assertTrue(keeps(workspace = true, faults = false, reload = false, showsFaults = true))
+        assertFalse(keeps(workspace = true, faults = false, reload = true, showsFaults = false))
+        assertTrue(keeps(workspace = true, faults = true, reload = true, showsFaults = false))
+        assertTrue(keeps(workspace = false, faults = true, reload = true, showsFaults = false))
+        assertFalse(keeps(workspace = true, faults = true, reload = true, showsFaults = true))
+        assertFalse(keeps(workspace = false, faults = false, reload = false, showsFaults = false))
     }
 
     @Test
@@ -591,8 +591,14 @@ class MainActivityTest {
 
         webView.webViewClient.onPageStarted(webView, page.toString(), null)
         // An older page's picker has no Reload, so the pill keeps it reachable.
-        activity.requestServerPicker(rendersReload = false)
+        activity.requestServerPicker(rendersReload = false, rendersDebugActions = false)
         assertEquals(View.VISIBLE, activity.switchButton().visibility)
+
+        activity.requestServerPicker(rendersDebugActions = false)
+        assertEquals(
+            if (DatabricksAuthDebugMenu.ACTIONS.isNotEmpty()) View.VISIBLE else View.GONE,
+            activity.switchButton().visibility,
+        )
 
         activity.requestServerPicker()
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(7))
@@ -1030,8 +1036,15 @@ class MainActivityTest {
             .apply { isAccessible = true }
             .get(this) as View
 
-    private fun MainActivity.requestServerPicker(rendersReload: Boolean = true) =
-        invoke("onServerPickerRequested", arrayOf(Boolean::class.java), rendersReload)
+    private fun MainActivity.requestServerPicker(
+        rendersReload: Boolean = true,
+        rendersDebugActions: Boolean = true,
+    ) = invoke(
+        "onServerPickerRequested",
+        arrayOf(Boolean::class.java, Boolean::class.java),
+        rendersReload,
+        rendersDebugActions,
+    )
 
     private fun MainActivity.invoke(
         name: String,
