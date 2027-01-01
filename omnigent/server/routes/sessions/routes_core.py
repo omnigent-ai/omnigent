@@ -18,7 +18,7 @@ import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
 from itertools import batched
-from typing import TYPE_CHECKING, Annotated, Any, TypedDict
+from typing import TYPE_CHECKING, Annotated, Any, NoReturn, TypedDict
 
 import httpx
 from fastapi import (
@@ -170,6 +170,7 @@ from omnigent.server.proactive_agent import (
 from omnigent.server.project_session_cleanup import (
     guarded_launch_read,
     project_fence_options,
+    project_requires_session_cleanup,
     runner_binding_options,
 )
 from omnigent.server.routes._agent_origin import is_agent_connection
@@ -380,6 +381,10 @@ from omnigent.server.session_sharing import (
     project_policy_read_scope,
     project_uses_factory,
 )
+from omnigent.server.session_stop_status import (
+    SessionStopVerificationError,
+    verify_session_stopped,
+)
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -404,6 +409,7 @@ from omnigent.stores.conversation_store import (
     BoundedSessionOwner,
     ConversationNotFoundError,
     SessionListCursor,
+    SessionRepairMember,
     family_representative,
     muted_label_key,
     pinned_label_key,
@@ -5905,6 +5911,138 @@ def register_core_routes(
     if register_session_archive is not None:
         register_session_archive(archive_session_for_person)
 
+    async def _repair_missing_history(
+        request: Request, session_id: str, body: UpdateSessionRequest, user_id: str | None
+    ) -> SessionResponse | None:
+        """Repair only an owner's stopped, missing-history Factory session family."""
+        factory = getattr(request.app.state, "factory", None)
+        if (
+            body.model_fields_set - {"labels"} != {"archived", "project_id"}
+            or body.archived is not True
+            or body.project_id != ""
+            or factory is None
+            or not factory.may_be_enabled()
+            or not factory.enabled_for(user_id)
+            or permission_store is None
+            or project_store is None
+        ):
+            return None
+        if user_id is None:
+            return None
+        level = await _get_permission_level(user_id, session_id, permission_store)
+        if level is None:
+            return None
+        if await asyncio.to_thread(conversation_store.get_conversation, session_id) is not None:
+            return None
+
+        def refuse(code: str) -> NoReturn:
+            raise OmnigentError(f"Session repair refused: {code}", code=ErrorCode.CONFLICT)
+
+        if is_agent_connection(request):
+            refuse("person_required")
+        if not level_satisfies(level, LEVEL_OWNER):
+            refuse("session_not_owner")
+        members = await asyncio.to_thread(
+            conversation_store.get_session_repair_members, session_id
+        )
+        canonical_id = normalize_uuid(session_id) or session_id
+        source = next((member for member in members if member.id == canonical_id), None)
+        if source is None or source.project_id is None:
+            return None
+        project = await asyncio.to_thread(project_store.get, source.project_id, user_id=user_id)
+        if project is None:
+            refuse("project_not_owner")
+        if not project_requires_session_cleanup(project, factory):
+            return None
+        for member in members:
+            member_level = await _get_permission_level(user_id, member.id, permission_store)
+            if not level_satisfies(member_level, LEVEL_OWNER):
+                refuse("session_not_owner")
+        if any(member.project_id != source.project_id for member in members):
+            refuse("family_spans_projects")
+        if source.archived is not None or any(member.archived is False for member in members):
+            refuse("family_not_archived")
+        labels = dict(body.labels or {})
+        _reject_server_reserved_label_seed(labels)
+        _reject_reserved_cost_control_label_seed(labels)
+        stored = (
+            await asyncio.to_thread(conversation_store.get_labels, session_id, tuple(labels))
+            if labels
+            else {}
+        )
+        _reject_server_reserved_label_seed(stored)
+        await asyncio.to_thread(
+            _validate_session_approval_edit,
+            None,
+            body,
+            agent_scoped=False,
+            agent_store=agent_store,
+            agent_cache=agent_cache,
+        )
+        labels.pop(PINNED_LABEL_KEY, None)
+        labels.pop(pinned_label_key(user_id), None)
+        labels.pop(RETIRED_PROJECT_LABEL_KEY, None)
+        if MUTED_LABEL_KEY in labels:
+            labels[muted_label_key(user_id)] = labels.pop(MUTED_LABEL_KEY)
+        host_store = getattr(request.app.state, "host_store", None)
+        registry = getattr(request.app.state, "host_registry", None)
+        host_ids = {member.host_id for member in members if member.host_id}
+        for host_id in host_ids:
+            if (
+                _deployment_is_sharded()
+                and (registry is None or registry.get(host_id) is None)
+                and runner_router is not None
+                and await asyncio.to_thread(runner_router.host_is_on_another_replica, host_id)
+            ):
+                if len(host_ids) > 1:
+                    refuse("family_spans_replicas")
+                raise WrongReplicaError("session host is on another replica", host_id=host_id)
+        semaphore = asyncio.Semaphore(4)
+
+        async def verify(member: SessionRepairMember) -> None:
+            async with semaphore:
+                # The owner permits repair without a stop query when both bindings are empty.
+                if not member.runner_id and not member.host_id:
+                    return
+                if host_store is None:
+                    raise SessionStopVerificationError("host_store_unavailable")
+                await verify_session_stopped(
+                    registry,
+                    host_store,
+                    member.id,
+                    member.runner_id,
+                    member.host_id,
+                    user_id=user_id,
+                )
+
+        results = await asyncio.gather(
+            *(verify(member) for member in members), return_exceptions=True
+        )
+        for result in results:
+            if isinstance(result, SessionStopVerificationError):
+                refuse(result.code)
+            if isinstance(result, BaseException):
+                raise result
+        if not await asyncio.to_thread(
+            conversation_store.repair_missing_session, session_id, members, labels
+        ):
+            refuse("session_changed")
+        return _build_session_response(
+            Conversation(
+                id=canonical_id,
+                root_conversation_id=canonical_id,
+                created_at=0,
+                updated_at=0,
+                agent_id="",
+                archived=True,
+            ),
+            [],
+            "idle",
+            permission_level=level,
+            harness=None,
+            viewer_id=user_id,
+        )
+
     async def _update_session(
         request: Request,
         session_id: str,
@@ -5990,18 +6128,29 @@ def register_core_routes(
             required_level = LEVEL_EDIT
         # The access check's read of the session serves every check below: nothing is
         # written before them. The check still reads the caller's grants live.
-        pre_write_conv = await _require_access(
-            user_id,
-            session_id,
-            required_level,
-            permission_store,
-            conversation_store,
-            read_conversation=True,
-        )
+        try:
+            pre_write_conv = await _require_access(
+                user_id,
+                session_id,
+                required_level,
+                permission_store,
+                conversation_store,
+                read_conversation=True,
+            )
+        except OmnigentError as error:
+            if error.code == ErrorCode.NOT_FOUND:
+                repaired = await _repair_missing_history(request, session_id, body, user_id)
+                if repaired is not None:
+                    return repaired
+            raise
         if pre_write_conv is None:  # Without permissions the check reads nothing.
             pre_write_conv = await asyncio.to_thread(
                 conversation_store.get_conversation, session_id
             )
+            if pre_write_conv is None:
+                repaired = await _repair_missing_history(request, session_id, body, user_id)
+                if repaired is not None:
+                    return repaired
         # Bound the launch args before any check scans them.
         try:
             _validate_terminal_launch_args(body.terminal_launch_args)
