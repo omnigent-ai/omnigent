@@ -33,7 +33,11 @@ from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 from omnigent.stores import ConversationStore, PermissionStore
-from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    BoundedSessionOwner,
+)
 
 #: How each level is shown to people.
 LEVEL_NAMES = {
@@ -226,11 +230,13 @@ class InheritedBoard:
     :param project: The nearest ancestor's active project.
     :param level_cap: The lowest level cap any ancestor carries, or ``None``.
     :param owner: The session family's owner, who is the credential owner.
+    :param root_owner: The root's bounded owner read, for callers that need it again.
     """
 
     project: Project
     level_cap: int | None
     owner: str
+    root_owner: BoundedSessionOwner | None = None
 
 
 def is_side_chat(conversation: Conversation) -> bool:
@@ -348,7 +354,7 @@ def inherited_board(
             "A session shared for editing can't work on its parents' project",
             code=ErrorCode.FORBIDDEN,
         )
-    return InheritedBoard(project, lowest_level(*caps), owner)
+    return InheritedBoard(project, lowest_level(*caps), owner, bounded)
 
 
 def lowest_level(*levels: int | None) -> int | None:

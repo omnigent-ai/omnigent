@@ -212,12 +212,15 @@ async def _factory_tools_on(
     session_owner: Callable[[], Awaitable[str | None]],
     *,
     owner_lookup: list[str | None],
+    memory_owner_lookup: list[BoundedSessionOwner],
     ancestry: dict[str, Conversation | None],
 ) -> bool:
     """Whether to serve Factory tools to *conv*. Without registered tools it runs nothing.
 
     :param owner_lookup: The request's memoized owner, seeded here from an unfiled
         child's family owner so later checks don't read it again.
+    :param memory_owner_lookup: The request's memoized bounded root owner, seeded
+        from the same read so memory discovery doesn't repeat it.
     :param ancestry: Full rows the request's access check already read.
     """
     factory = getattr(request.app.state, "factory", None)
@@ -242,6 +245,8 @@ async def _factory_tools_on(
                 return False
             if not known:
                 owner_lookup.append(inherited.owner)
+            if not memory_owner_lookup and inherited.root_owner is not None:
+                memory_owner_lookup.append(inherited.root_owner)
             return True
         return await asyncio.to_thread(factory.session_active, conv, await session_owner())
     except Exception:
@@ -557,7 +562,12 @@ def register_agent_routes(
                 if key.startswith(MCP_SELECTION_PREFIX) and key != FACTORY_MCP_SELECTION
             }
             if await _factory_tools_on(
-                request, conv, session_owner, owner_lookup=owner_lookup, ancestry=ancestry
+                request,
+                conv,
+                session_owner,
+                owner_lookup=owner_lookup,
+                memory_owner_lookup=memory_owner_lookup,
+                ancestry=ancestry,
             ):
                 selection[FACTORY_MCP_SELECTION] = "1"
             selection_headers[MCP_SELECTION_HEADER] = json.dumps(selection)

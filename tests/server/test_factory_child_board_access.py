@@ -15,6 +15,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.access import _INHERITED_LABELS, LineageRows
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.mcp_selection import FACTORY_MCP_SELECTION, MCP_SELECTION_HEADER
+from omnigent.memory_availability import MEMORY_HEADER, MEMORY_PREFERENCE_HEADER
 from omnigent.server.auth import (
     LEVEL_COMMENT,
     LEVEL_EDIT,
@@ -27,6 +28,7 @@ from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.user_settings_store import open_user_settings_store
 from tests._helpers.statements import recorded_statements
 from tests.server.routes.test_factory_identity_sessions import (
     ALICE,
@@ -311,19 +313,29 @@ def _owner_reads(statements: list[str]) -> list[str]:
     ]
 
 
-@pytest.mark.parametrize("owner_on", [True, False], ids=["owner-gate-on", "owner-gate-off"])
+@pytest.mark.parametrize(
+    ("owner_on", "memory_on"),
+    [(True, False), (False, False), (True, True)],
+    ids=["owner-gate-on", "owner-gate-off", "owner-gate-on-with-memory"],
+)
 async def test_discovery_reuses_the_access_check_s_rows_and_reads_the_owner_once(
     client_for: Any,  # noqa: F811
     db_uri: str,
     owner_on: bool,
+    memory_on: bool,
 ) -> None:
     """Offering a child its parent's board reads the family owner once and no parent twice."""
     client = client_for("factory")
     _with_tools(client, db_uri)
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     child = _child_of(db_uri, _child_of(db_uri, _agent_in(db_uri, project_id)))
+    state = client._transport.app.state
     if not owner_on:
-        client._transport.app.state.factory._enabled_for = lambda _user: False
+        state.factory._enabled_for = lambda _user: False
+    if memory_on:
+        # Memory discovery needs the same bounded owner, so it must reuse the board's read.
+        state.memory_available = lambda: True
+        state.user_settings_store = open_user_settings_store(SqlAlchemyConversationStore(db_uri))
     with recorded_statements(db_uri) as statements:
         response = await client.get(
             f"/v1/sessions/{_session_of(child)[0]}/agent/contents",
@@ -332,6 +344,9 @@ async def test_discovery_reuses_the_access_check_s_rows_and_reads_the_owner_once
     assert response.status_code == 200, response.text
     offered = json.loads(response.headers[MCP_SELECTION_HEADER]).get(FACTORY_MCP_SELECTION)
     assert offered == ("1" if owner_on else None)
+    if memory_on:
+        assert response.headers.get(MEMORY_HEADER) == "1", response.headers
+        assert response.headers.get(MEMORY_PREFERENCE_HEADER) == "1", response.headers
     flat = [" ".join(statement.split()) for statement in statements]
     assert len(_owner_reads(flat)) == (1 if owner_on else 0), _owner_reads(flat)
     assert _walk_reads(flat) == [], flat
