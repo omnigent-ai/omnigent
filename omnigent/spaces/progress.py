@@ -228,14 +228,21 @@ def derive_progress(
     # second: posting the message marks a session working, so an older failure would not
     # still show. That is known, so it counts before any sessions that weren't read; other
     # activity counts only after that second, which the post itself fills.
+    failure_states = {state.id: state for state in states}
+    for state in states:
+        if state.runner_owner_id is not None:
+            owner = sessions.get(state.runner_owner_id)
+            if owner is not None:
+                failure_states.setdefault(owner.id, owner)
     failed = [
         state
-        for state in states
+        for state in failure_states.values()
         if state.status == "failed"
         and state.updated_at >= delivery.delivered_at
         and not _working(state)
     ]
     if failed:
+        # Loaded runner owners explain a child's failure, but they are not workers for this action.
         return ActionProgress("interrupted", failed[0].error_code or "session_failed", tuple(ids))
     # Not every session that could do the work was read: one of them may still run it.
     if not getattr(sessions, "complete", True) and now - delivery.delivered_at < (

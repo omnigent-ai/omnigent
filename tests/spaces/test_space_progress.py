@@ -626,6 +626,18 @@ def test_progress_rules_without_the_store():
     assert known_failure == progress_module.ActionProgress(
         "interrupted", "runner_failed_to_start", ("s_space", "s_native")
     )
+    assigned_failure = derive_progress(
+        {"state": "queued", "session_id": "s_native"},
+        Delivery("s_space", NOW),
+        sessions={"s_space": failed_parent, "s_native": offline_native},
+        earlier_open=False,
+        next_delivered_at=None,
+        now=NOW + 3,
+    )
+    # The owner explains the failure without changing worker session IDs.
+    assert assigned_failure == progress_module.ActionProgress(
+        "interrupted", "runner_failed_to_start", ("s_native",)
+    )
 
     old_failure = SessionState(
         id="s_space",
@@ -648,6 +660,15 @@ def test_progress_rules_without_the_store():
         now=NOW + 3,
     )
     assert waking.status == "queued"
+    assigned_waking = derive_progress(
+        {"state": "queued", "session_id": "s_native"},
+        Delivery("s_space", NOW),
+        sessions={"s_space": old_failure, "s_native": offline_native},
+        earlier_open=False,
+        next_delivered_at=None,
+        now=NOW + 3,
+    )
+    assert assigned_waking == progress_module.ActionProgress("queued", None, ("s_native",))
     after_wake_grace = derive_progress(
         {"state": "queued"},
         Delivery("s_space", NOW),
@@ -658,6 +679,17 @@ def test_progress_rules_without_the_store():
     )
     assert after_wake_grace == progress_module.ActionProgress(
         "interrupted", "runner_offline", ("s_space", "s_native")
+    )
+    assigned_after_wake_grace = derive_progress(
+        {"state": "queued", "session_id": "s_native"},
+        Delivery("s_space", NOW),
+        sessions={"s_space": old_failure, "s_native": offline_native},
+        earlier_open=False,
+        next_delivered_at=None,
+        now=NOW + progress_module.RUNNER_START_GRACE_S + 1,
+    )
+    assert assigned_after_wake_grace == progress_module.ActionProgress(
+        "interrupted", "runner_offline", ("s_native",)
     )
 
 
