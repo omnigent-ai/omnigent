@@ -7126,14 +7126,18 @@ def upgrade(
         if _is_newer(new_version, current):
             click.echo(f"✓ Upgraded to v{new_version}.")
             return
+        explicit_hint = (
+            ""
+            if target_version
+            else " Request the release explicitly to see the installer's reason: "
+            f"`{cli_invocation(name='omni')} upgrade --target-version {expected_version}`."
+        )
         raise click.ClickException(
             f"The upgrade command ran but omnigent is still v{new_version} (expected "
             f"v{expected_version}). The install is likely version-pinned, the new release "
             "needs a dependency version your package index doesn't serve, a cooldown / "
-            "exclude-newer is excluding the new release, or the index cache is stale. "
-            "Request the release explicitly to see the installer's reason — e.g. "
-            f"`uv tool upgrade --reinstall 'omnigent=={expected_version}'` or "
-            f"`pip install --force-reinstall 'omnigent=={expected_version}'`."
+            "exclude-newer is excluding the new release, or the index cache is stale."
+            + explicit_hint
         )
 
 

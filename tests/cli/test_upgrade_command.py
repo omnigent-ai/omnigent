@@ -996,6 +996,7 @@ def test_upgrade_noop_install_reports_failure_not_success(
 
     assert result.exit_code != 0, result.output
     assert "still v0.1.0" in result.output
+    assert "upgrade --target-version 0.2.0`" in result.output
     assert "✓ Upgraded" not in result.output
     assert restarted == [_STOPPED_SERVER_ONLY]
 
