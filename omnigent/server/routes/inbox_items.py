@@ -1,6 +1,6 @@
 """Routes for Inbox items: suggestions an agent posts to its owner's Inbox.
 
-``POST /v1/inbox/items`` is for agents only: the request must come from a
+Posting or withdrawing an item is for agents only: the request must come from a
 session the caller owns, through that session's runner, and the session's
 agent must enable the ``user_inbox`` tool group. ``GET``, ``PATCH`` and
 ``POST /v1/inbox/items/mark-read`` serve the owner's Inbox.
@@ -36,6 +36,7 @@ from omnigent.server.inbox_dedupe import (
     normalize_topic,
 )
 from omnigent.server.inbox_media import MAX_MEDIA_BLOCKS, InboxMediaBlock, stored_media
+from omnigent.server.proactive_agent import PROACTIVE_AGENT_IDS
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore
@@ -47,6 +48,7 @@ from omnigent.stores.inbox_item_store import (
     InboxSessionCapError,
     NewInboxItem,
 )
+from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -59,7 +61,6 @@ MAX_FEEDBACK_CHARS = 2000
 UNREAD_COUNT_LIMIT = 100
 # Unread items one mark-read call reads, so each call is one bounded transaction.
 MARK_READ_BATCH_LIMIT = 100
-_POST_ACTION = "Inbox posts"
 _ITEM_ID = re.compile(r"[0-9a-f]{32}")
 _CURSOR = re.compile(r"([0-9]{1,19}):([0-9a-f]{32})")
 # Largest value a signed 64-bit (BIGINT) timestamp column holds.
@@ -96,13 +97,42 @@ class InboxItemLink(BaseModel):
     label: str | None = Field(default=None, max_length=200)
 
 
+# C0 controls Claude Code's terminal drops, which would otherwise hide a leading "!".
+_DROPPED_CONTROLS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_HARNESS_EXIT_WORDS = frozenset({"exit", "quit", ":q", ":q!", ":wq", ":wq!"})
+
+
+def _is_harness_command(prompt: str) -> bool:
+    """Whether some harness would run *prompt* itself instead of giving it to the model."""
+    text = _DROPPED_CONTROLS.sub("", prompt).strip()
+    return text.startswith(("!", "/")) or text in _HARNESS_EXIT_WORDS
+
+
 class InboxItemAction(BaseModel):
-    """An agent-defined action: a button that opens a session prefilled with ``prompt``."""
+    """
+    An agent-defined action: a button carrying ``prompt``.
+
+    ``target`` says where the prompt goes. ``"new_session"`` (the default when
+    omitted) opens a new session prefilled with it; ``"source_session"`` sends
+    it as the user's message to the session that posted the item.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     label: str = Field(min_length=1, max_length=60)
     prompt: str = Field(min_length=1, max_length=4000)
+    target: Literal["source_session", "new_session"] | None = None
+
+    @model_validator(mode="after")
+    def _reply_is_plain_text(self) -> InboxItemAction:
+        # The agent writes the prompt but it runs as the user's own input, where a
+        # direct shell command bypasses the session's tool policies.
+        if self.target == "source_session" and _is_harness_command(self.prompt):
+            raise ValueError(
+                "a source_session prompt must be a plain message, not a shell (!) or slash (/) "
+                "command"
+            )
+        return self
 
 
 class CreateInboxItemRequest(BaseModel):
@@ -165,6 +195,26 @@ def _item_json(item: InboxItem) -> dict[str, Any]:
     return {field.name: getattr(item, field.name) for field in dataclasses.fields(item)}
 
 
+def _log_item_update(
+    item: InboxItem, operation: str, resolution: str, action_index: int | None = None
+) -> None:
+    with contextlib.suppress(Exception):
+        _logger.info(
+            "Inbox response recorded",
+            extra=debug_event(
+                "inbox_item_updated",
+                user_id=item.user_id,
+                session_id=item.source_session_id,
+                item_id=item.id,
+                operation=operation,
+                resolution=resolution,
+                action_index=action_index if action_index is not None else "none",
+                status=item.status,
+                item_count=1,
+            ),
+        )
+
+
 def _parse_cursor(after: str | None) -> tuple[int, str] | None:
     if after is None:
         return None
@@ -207,8 +257,17 @@ def create_inbox_items_router(
 
     router = APIRouter(dependencies=[Depends(require_enabled)])
 
-    def _posting_agent(source_session_id: str) -> str:
-        """Return the source session's agent id, if it may post."""
+    def _inbox_agent(request: Request, owner: str, action: str) -> tuple[str, str]:
+        source_session_id = require_agent_origin(
+            request,
+            action=action,
+            owner=owner,
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            required=True,
+        )
+        assert source_session_id is not None
         conversation = conversation_store.get_conversation(source_session_id)
         agent = (
             agent_store.get(conversation.agent_id)
@@ -236,25 +295,23 @@ def create_inbox_items_router(
                 "Inbox posts require an agent with the user_inbox tool group",
                 code=ErrorCode.FORBIDDEN,
             )
-        return agent.id
+        return source_session_id, agent.id
 
     @router.post("/inbox/items")
     async def create_inbox_item(request: Request, body: CreateInboxItemRequest) -> dict[str, Any]:
         """Post an item to the caller's Inbox, or return the item it repeats."""
         owner = _owner(request)
-        source_session_id = await asyncio.to_thread(
-            lambda: require_agent_origin(
-                request,
-                action=_POST_ACTION,
-                owner=owner,
-                auth_provider=auth_provider,
-                conversation_store=conversation_store,
-                permission_store=permission_store,
-                required=True,
-            )
+        source_session_id, agent_id = await asyncio.to_thread(
+            _inbox_agent, request, owner, "Inbox posts"
         )
-        assert source_session_id is not None
-        agent_id = await asyncio.to_thread(_posting_agent, source_session_id)
+        # Its session is hidden from the viewer, so a reply into it would be unseen.
+        if normalize_uuid(agent_id) in PROACTIVE_AGENT_IDS and any(
+            action.target == "source_session" for action in body.actions
+        ):
+            raise OmnigentError(
+                "Omni Advisor items cannot use target 'source_session'; omit target",
+                code=ErrorCode.INVALID_INPUT,
+            )
 
         links = [link.model_dump(exclude_none=True) for link in body.links]
         try:
@@ -290,7 +347,7 @@ def create_inbox_items_router(
             title=body.title,
             body_md=body.body_md,
             links=links,
-            actions=[action.model_dump() for action in body.actions],
+            actions=[action.model_dump(exclude_none=True) for action in body.actions],
             media=media,
             primary_link=inputs.primary_link,
             topic=inputs.topic,
@@ -310,10 +367,19 @@ def create_inbox_items_router(
                 raise
             return {"item": _item_json(existing), "duplicate": True}
         except InboxSessionCapError as exc:
-            raise OmnigentError(
-                f"This session already posted {MAX_ITEMS_PER_SESSION} Inbox items",
-                code=ErrorCode.INVALID_INPUT,
-            ) from exc
+            if exc.retry_after_s is None:
+                message = (
+                    f"This session already has {MAX_ITEMS_PER_SESSION} open Inbox items. "
+                    "Withdraw one that no longer matters, or wait for the user to answer one."
+                )
+            else:
+                hours = (exc.retry_after_s + 3599) // 3600
+                message = (
+                    f"This session has posted {MAX_ITEMS_PER_SESSION} Inbox items in the last "
+                    f"24 hours, the most allowed. It can post again in about {hours} "
+                    f"{'hour' if hours == 1 else 'hours'}."
+                )
+            raise OmnigentError(message, code=ErrorCode.INVALID_INPUT) from exc
         except InboxItemTooLargeError as exc:
             raise OmnigentError(
                 "The item's body, links, actions, or media are too large to store "
@@ -409,6 +475,23 @@ def create_inbox_items_router(
             "unread_count_capped": unread >= UNREAD_COUNT_LIMIT,
         }
 
+    @router.post("/inbox/items/{item_id}/withdraw", include_in_schema=False)
+    async def withdraw_inbox_item(request: Request, item_id: str) -> dict[str, Any]:
+        """Withdraw this session's open post; return an already closed item unchanged."""
+        owner = _owner(request)
+        source, _ = await asyncio.to_thread(_inbox_agent, request, owner, "Inbox withdrawals")
+        if _ITEM_ID.fullmatch(item_id) is None:
+            raise OmnigentError("Inbox item not found", code=ErrorCode.NOT_FOUND)
+        result = await asyncio.to_thread(
+            store.withdraw, item_id, owner, source_session_id=source, now=int(time.time())
+        )
+        if result is None:
+            raise OmnigentError("Inbox item not found", code=ErrorCode.NOT_FOUND)
+        item, withdrawn = result
+        if withdrawn:
+            _log_item_update(item, "withdraw", "withdrawn")
+        return {"item": _item_json(item), "withdrawn": withdrawn}
+
     @router.patch("/inbox/items/{item_id}")
     async def update_inbox_item(
         request: Request, item_id: str, body: UpdateInboxItemRequest
@@ -445,25 +528,9 @@ def create_inbox_items_router(
             raise OmnigentError("Inbox item not found", code=ErrorCode.NOT_FOUND)
         # A late read/unread PATCH cannot reopen a resolved item.
         if body.resolution is not None or (body.status is not None and item.status == body.status):
-            with contextlib.suppress(Exception):
-                _logger.info(
-                    "Inbox response recorded",
-                    extra=debug_event(
-                        "inbox_item_updated",
-                        user_id=owner,
-                        session_id=item.source_session_id,
-                        item_id=item.id,
-                        operation="patch",
-                        resolution=body.resolution
-                        if body.resolution is not None
-                        else f"mark_{body.status}",
-                        action_index=body.resolution_action
-                        if body.resolution_action is not None
-                        else "none",
-                        status=item.status,
-                        item_count=1,
-                    ),
-                )
+            _log_item_update(
+                item, "patch", body.resolution or f"mark_{body.status}", body.resolution_action
+            )
         # The caller's unread total after this change, so a client can set its
         # badge from the server's count instead of inferring the move from a
         # page it fetched at some unknown point during the request.

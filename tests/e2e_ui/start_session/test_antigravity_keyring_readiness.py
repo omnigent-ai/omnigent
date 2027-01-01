@@ -157,6 +157,7 @@ def keyring_agy_host(
         yield {
             **row,
             "workspace": str(workspace),
+            "home": host_home,
             "agy_version": agy_version,
             "agy_models_exit": models.returncode,
         }
@@ -274,11 +275,17 @@ def test_keyring_login_is_ready_for_antigravity_native(
     row = _fetch_host_row(live_server, keyring_agy_host["name"])
     assert row is not None, "keyring-login host dropped offline mid-test"
     availability = (row.get("configured_harnesses") or {}).get(_HARNESS)
+    tmux_logs = [
+        line
+        for path in keyring_agy_host["home"].glob(".omnigent/logs/host/*.log")
+        for line in path.read_text(errors="replace").splitlines()
+        if "tmux_compat" in line
+    ]
     detail = (
         f"agy {keyring_agy_host['agy_version']} on {sys.platform}, `agy models` exit "
         f"{keyring_agy_host['agy_models_exit']}, no GEMINI_API_KEY, no token file; the picker "
         f"showed badge_count={observed['badge_count']}, row_disabled={observed['row_disabled']}, "
-        f"tooltip={observed['tooltip']!r}"
+        f"tooltip={observed['tooltip']!r}; host tmux checks: {tmux_logs}"
     )
     assert availability is True, (
         f"host must report {_HARNESS} ready for a keyring-only agy login, got "

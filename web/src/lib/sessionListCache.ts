@@ -13,6 +13,7 @@ import type { InfiniteData, QueryClient, QueryFilters } from "@tanstack/react-qu
 import { scopeBoundaryRow } from "@/lib/sidebarData";
 import type { Conversation, ConversationsPage, SessionSortBy } from "@/hooks/useConversations";
 import type { Session } from "@/lib/types";
+import { getOmnigentSidebarCacheTtlSeconds } from "@/lib/host";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 
 /** Cache value shape for a `useConversations` infinite query. */
@@ -417,27 +418,70 @@ export function mergeItemsIntoPages(
 // optimistic-create writer) can reach it without an import cycle.
 export const recentlyCreatedSessions = new Map<string, Conversation>();
 
-/** Grace window for the server's async create reindex. */
-const CREATED_KEEPALIVE_MS = 60_000;
+/** Grace window for the server's async create reindex when the host sets none. */
+const DEFAULT_KEEPALIVE_MS = 60_000;
+/** Upper bound, so a mis-set host window can't pin rows for hours. */
+const MAX_KEEPALIVE_MS = 3_600_000;
 
-/** Keep a just-created session in the first-page list fetch until it's indexed. */
-export function markRecentlyCreated(conv: Conversation): void {
-  recentlyCreatedSessions.set(conv.id, conv);
-  setTimeout(() => recentlyCreatedSessions.delete(conv.id), CREATED_KEEPALIVE_MS);
-}
-
-/** Clear the keep-alive map — exported for test cleanup (mirrors `unmarkSessionsDeleting`). */
-export function clearRecentlyCreated(): void {
-  recentlyCreatedSessions.clear();
+/**
+ * The keep-alive window (ms), read on each mark: a new host value applies
+ * without a reload, and rows already kept keep the expiry they were marked with.
+ */
+function keepAliveMs(): number {
+  const secs = getOmnigentSidebarCacheTtlSeconds();
+  if (typeof secs !== "number" || !Number.isFinite(secs) || secs < 0) return DEFAULT_KEEPALIVE_MS;
+  return Math.min(secs * 1000, MAX_KEEPALIVE_MS);
 }
 
 /**
- * Drop one row from the keep-alive map — e.g. an optimistic unarchive whose
+ * Ids this tab marked as created, for ordering only, each with the time its
+ * mark ends. A mark lasts as long as the keep-alive, or the default window
+ * while it's off, so an off window still orders a new row as new. Marking an
+ * id again never ends its mark sooner, and an older mark's timer can't end a
+ * newer one, so a kept row always counts as new.
+ */
+const markedNew = new Map<string, number>();
+
+function markNew(id: string, ms: number): void {
+  const until = Date.now() + ms;
+  if ((markedNew.get(id) ?? -Infinity) >= until) return;
+  markedNew.set(id, until);
+  setTimeout(() => {
+    if (markedNew.get(id) === until) markedNew.delete(id);
+  }, ms);
+}
+
+/** Whether this tab marked the session as just created, even with the keep-alive off. */
+export function isMarkedNew(id: string): boolean {
+  return markedNew.has(id);
+}
+
+/**
+ * Keep a just-created session in the first-page list fetch until it's indexed,
+ * for the {@link keepAliveMs} window. With the window off, the row isn't kept.
+ */
+export function markRecentlyCreated(conv: Conversation): void {
+  const ttlMs = keepAliveMs();
+  markNew(conv.id, ttlMs > 0 ? ttlMs : DEFAULT_KEEPALIVE_MS);
+  if (ttlMs <= 0) return;
+  recentlyCreatedSessions.set(conv.id, conv);
+  setTimeout(() => recentlyCreatedSessions.delete(conv.id), ttlMs);
+}
+
+/** Clear the keep-alive state — exported for test cleanup (mirrors `unmarkSessionsDeleting`). */
+export function clearRecentlyCreated(): void {
+  recentlyCreatedSessions.clear();
+  markedNew.clear();
+}
+
+/**
+ * Drop one row's keep-alive and new mark — e.g. an optimistic unarchive whose
  * PATCH failed, so the row must stop being re-injected and fall back to
  * archived. Safe to call for an id that isn't tracked.
  */
 export function unmarkRecentlyCreated(id: string): void {
   recentlyCreatedSessions.delete(id);
+  markedNew.delete(id);
 }
 
 /** Overlay a streamed copy onto a kept-alive row, keeping its original expiry. */
@@ -447,7 +491,8 @@ export function refreshRecentlyCreated(item: SessionListWireItem): void {
 }
 
 /**
- * Sidebar row from a session snapshot; snapshots carry no `owner`, so it reads as viewer-owned.
+ * Sidebar row from a session snapshot. Snapshots carry no `owner`, so ownership falls back to
+ * the snapshot's permission level (see `isOwnedByViewer`).
  */
 export function conversationRowFromSession(session: Session): Conversation {
   return {
