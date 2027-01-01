@@ -899,10 +899,16 @@ async def test_create_session_repl_terminal_dispatch(
     # Keep the codex-native branch's bridge writes inside tmp_path.
     monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-bridge")
 
+    executor = ExecutorSpec(type="omnigent", config={"harness": harness})
     spec = AgentSpec(
         spec_version=1,
         name="dispatch-agent",
-        executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
+        executor=executor,
+        sub_agents=(
+            [AgentSpec(spec_version=1, name=sub_agent_name, executor=executor)]
+            if sub_agent_name is not None
+            else []
+        ),
     )
 
     created_sessions: list[str] = []
@@ -1089,9 +1095,8 @@ async def test_ensure_terminal_route_recreates_dead_registered_pane(
                     session_id, resource_registry, publish_event, **kwargs
                 )
             assert isinstance(selected, AgentSpec)
-            expected = child if sub_agent_name == "worker" else root
-            assert selected.name == expected.name
-            assert selected.instructions == expected.instructions
+            assert selected.name == child.name
+            assert selected.instructions == child.instructions
 
         return SessionResourceView(
             id=f"terminal_{terminal_name}_main",
@@ -1185,6 +1190,12 @@ async def test_ensure_terminal_route_recreates_dead_registered_pane(
         assert resp.status_code == 500, resp.text
         assert auto_create_calls == []
         assert "preparing framework guidance" not in caplog.text
+        return
+    if sub_agent_name != "worker":
+        # An undeclared child never starts, not even on the parent's spec.
+        assert resp.status_code == 410, resp.text
+        assert resp.json()["error"]["code"] == "sub_agent_unresolved"
+        assert auto_create_calls == []
         return
     if resolution_failure in ("fetch", "fetch-recovery"):
         assert "Could not fetch Antigravity startup instructions" in caplog.text

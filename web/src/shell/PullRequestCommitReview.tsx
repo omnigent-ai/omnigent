@@ -4,15 +4,12 @@
 
 import { useCallback, useMemo, useRef, useState } from "react";
 import type { FileDiffMetadata } from "@pierre/diffs";
-import { SearchIcon } from "lucide-react";
 import { DiffReview, type DiffReviewSourceLayer } from "@/components/diff-review/DiffReview";
 import type { DiffReviewFile } from "@/components/diff-review/diffReviewModel";
 import type { PullRequestChangedFile } from "@/newPullRequestPage/hooks/usePullRequests";
 import { useSavedWrapLines } from "@/hooks/useSavedWrapLines";
 import { useFindSurface } from "@/lib/findRouting";
-import { FIND_IN_CHANGES_LABEL } from "@/components/diff-review/diffReviewCommands";
 import { PULL_REQUEST_FIND_HIGHLIGHTS } from "@/components/diff-review/findHighlight";
-import { IconButton } from "./PullRequestPanelControls";
 import {
   pullRequestFileActions,
   pullRequestFolderActions,
@@ -115,15 +112,6 @@ export function PullRequestCommitReview({
     findHighlightNames: PULL_REQUEST_FIND_HIGHLIGHTS,
     onLineSelection,
     selectedLines,
-    toolbar: (
-      <IconButton
-        label={FIND_IN_CHANGES_LABEL}
-        onClick={openFind}
-        className="size-7 text-muted-foreground"
-      >
-        <SearchIcon className="size-4" />
-      </IconButton>
-    ),
   };
 
   return (

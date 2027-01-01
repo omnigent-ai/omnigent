@@ -20,13 +20,15 @@ of this guide:
 - **A credential gateway.** Islo can inject LLM/API keys into a sandbox's
   outbound traffic at the network layer, so the raw key never reaches the
   sandbox process. This is a first-class, recommended path for model
-  credentials (see [Model credentials](#model-credentials-llm-keys)) and
-  has no equivalent on Modal or Daytona.
+  credentials (see [Model credentials](#model-credentials-llm-keys)).
+  Modal has no equivalent; on Daytona, the closest match is
+  [`sandbox.daytona.secrets`](../daytona/README.md#server-managed-sandboxes),
+  which mounts secrets you create in Daytona yourself.
 - **No local port forward.** Islo can't forward a sandbox→laptop callback
   port, so the interactive in-sandbox `omnigent login` / App OAuth step is
   skipped automatically (as on Modal and Daytona).
-- **No lifetime cap.** Islo sandboxes run until deleted (like Daytona,
-  unlike Modal's 24 h).
+- **No lifetime cap.** Islo sandboxes run until deleted (unlike Modal's
+  24 h, or Daytona's lifetime timer that keepalives push back).
 
 ## Prerequisites
 
@@ -294,7 +296,9 @@ deliberately per harness.
 
 ### Option A — Islo gateway integration (recommended)
 
-This is the Islo-native path with no Modal/Daytona equivalent. Islo
+This is the Islo-native path. Modal has no equivalent, and on Daytona you
+create each secret yourself and map it to an env var with
+[`sandbox.daytona.secrets`](../daytona/README.md#server-managed-sandboxes). Islo
 [gateways](https://docs.islo.dev/cli/gateways) "automatically attach API
 keys, tokens, and secrets to outbound requests" at the **network layer** —
 *"credentials never reach the sandbox process."* You connect a provider
@@ -494,9 +498,9 @@ guide](../modal/README.md#git-credentials-private-repositories).
   yourself. The policy is set when the sandbox is created, so changing it
   affects new managed sandboxes, not existing ones. This uses Islo's
   pause/resume lifecycle because the workspace survives and Omnigent can
-  wake it on the next message. Daytona's 15-minute provider default is
-  disabled in Omnigent instead, because Daytona auto-stop would otherwise
-  kill the host between turns.
+  wake it on the next message. Daytona instead stops a sandbox 24 hours
+  after its last keepalive by default; `sandbox.daytona.auto_stop_minutes`
+  shortens that.
 - **Managed resume.** Paused or stopped server-managed Islo sandboxes can
   resume in place under the same sandbox id and workspace. Session delete
   still deletes the sandbox. This resume path is what wakes a 15-minute

@@ -1,7 +1,7 @@
 """Real setup -> local daemon -> runner -> agy, using a fake Gemini gateway.
 
 Run with OMNIGENT_E2E_ANTIGRAVITY=mock. The UI CI job installs pinned agy
-1.5.2; this journey checks the backend used by a host-bound native chat.
+1.6.2; this journey checks the backend used by a host-bound native chat.
 """
 
 from __future__ import annotations
@@ -305,6 +305,8 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
             "OMNIGENT_LOCAL_SINGLE_USER": "1",
             "OMNIGENT_DISABLE_CATALOG_LOOKUP": "1",
             "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+            # The background daemon drops unlisted variables; an agy self-update ends its session.
+            "OMNIGENT_RUNNER_ENV_PASSTHROUGH": "AGY_CLI_DISABLE_AUTO_UPDATE",
             "NO_PROXY": "127.0.0.1,localhost",
         }
     )
@@ -370,10 +372,10 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
                 "setup",
                 "--no-internal-beta",
                 stdin="\n".join(
-                    ["7", "3", "1", "3", "gateway-test", "q", "q", "q"]
+                    ["8", "3", "1", "3", "gateway-test", "q", "q", "q"]
                     if databricks
                     else [
-                        "7",
+                        "8",
                         "3",
                         "1",
                         "2",
@@ -434,7 +436,14 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
                 str(client.base_url).rstrip("/"),
                 harness="antigravity",
                 instructions="Begin every reply with AGY-STARTUP.",
-                metadata={"host_id": host["host_id"], "workspace": str(workspace)},
+                metadata={
+                    "host_id": host["host_id"],
+                    "workspace": str(workspace),
+                    "terminal_launch_args": [
+                        "--settings",
+                        json.dumps({"trustedWorkspaces": [str(workspace.resolve())]}),
+                    ],
+                },
             )
             session_id = created["session_id"]
             agent_id = created["agent_id"]
@@ -452,7 +461,12 @@ def test_setup_gateway_reaches_real_agy_through_fresh_local_daemon(
             composer.fill("Read gateway-tool-check.txt, then reply GATEWAY_SETUP_OK.")
             page.get_by_role("button", name="Send", exact=True).click()
             replies = page.locator('[data-testid="message-bubble"][data-role="assistant"]')
-            expect(replies.filter(has_text="GATEWAY_SETUP_OK")).to_have_count(1, timeout=90_000)
+            setup_reply = replies.filter(has_text="GATEWAY_SETUP_OK")
+            error_pill = page.get_by_test_id("error-pill")
+            expect(setup_reply.or_(error_pill).first).to_be_visible(timeout=90_000)
+            # A refused message names its reason only in the session's items.
+            assert error_pill.count() == 0, client.get(f"/v1/sessions/{session_id}/items").text
+            expect(setup_reply).to_have_count(1, timeout=90_000)
             expect(replies.filter(has_text="AGY-STARTUP GATEWAY_SETUP_OK")).to_have_count(1)
             expect(page.get_by_test_id("working-indicator")).to_have_count(0, timeout=30_000)
             assert tool_completed.is_set(), "gateway did not receive the real file tool result"

@@ -1,4 +1,4 @@
-import { type ReactNode, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { AlertCircleIcon } from "lucide-react";
 
 import { QuickPickDialog, type QuickPickItem } from "@/components/ui/quick-pick";
@@ -10,15 +10,10 @@ import { useAttachPullRequestContext } from "./pullRequestLinks/useAttachPullReq
 import { useLinkSessionPullRequest } from "./pullRequestLinks/useLinkSessionPullRequest";
 
 import {
-  attachPullRequestFromInput,
   attachPullRequestHint,
   attachPullRequestSuggestions,
   attachPullRequestWaitsForRemote,
 } from "./attachPullRequestItems";
-
-function withIcon<Result>(result: Result, icon: ReactNode): Result {
-  return result && typeof result === "object" && "id" in result ? { ...result, icon } : result;
-}
 
 /**
  * The shared "Link a pull request" picker. Mounted once; the PR panel and ⌘K
@@ -57,7 +52,7 @@ function AttachPullRequestPicker({
   const draft = usePullRequestAttachStore((state) => state.drafts[sessionId] ?? "");
   const setDraft = usePullRequestAttachStore((state) => state.setDraft);
   const attempt = usePullRequestAttachStore((state) => state.attempts[sessionId]);
-  const { context, copy, icon, unavailableReason, preview, suggestions } =
+  const { context, copy, icon, unavailableReason, preview, suggestions, resolveInput } =
     useAttachPullRequestContext(sessionId, { open, draft, conversations });
   const linkSessionPullRequest = useLinkSessionPullRequest(sessionId, copy.prNumberPrefix);
   const repository = context.repository;
@@ -154,11 +149,7 @@ function AttachPullRequestPicker({
       segments={[{ sourceId: "items", ranking: "client", items }]}
       query={draft}
       onQueryChange={(next) => setDraft(sessionId, next)}
-      createItem={(input) =>
-        unavailableReason
-          ? { error: unavailableReason }
-          : withIcon(attachPullRequestFromInput(input, context), icon)
-      }
+      createItem={resolveInput}
       emptyMessage={emptyMessage}
       acceptLabel="Link"
       onAccept={handleAccept}

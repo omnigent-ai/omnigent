@@ -2,19 +2,28 @@
 
 Automations show a red warning beside the name when their latest run failed,
 including paused automations. Inbox surfaces the latest failed run without a
-session, while session-linked failures keep their existing session Inbox entry.
+session, and a failure the run's agent reported with `sys_scheduled_run_report`.
+Another failure that started a session shows on that session's sidebar row and
+Kanban card instead.
 
 ## Sub-features
 
 - `card-warning`: latest failed runs show a red warning with “Last run failed”.
 - `paused-warning`: pausing a failed automation preserves its warning.
+- `host-offline-label`: a repeating automation whose latest run was skipped because its
+  host was offline shows a neutral “Host offline” label, not the warning.
 - `source-session-missing`: an automation created from a session whose copy is gone fails
   its run with `source_session_missing` and pauses itself.
 - `workflow-missing`: an automation that runs a saved workflow its owner can no longer run
   fails its run with `workflow_missing` and pauses itself.
-- `inbox-failure`: Inbox All and Unread show the automation name, time and failure reason.
+- `inbox-failure`: Inbox All shows the automation name, time and failure reason.
 - `session-deduplication`: a failure linked to a session creates no automation Inbox item,
-  even when the session is already read or outside the loaded session pages.
+  even when the session is already read or outside the loaded session pages, unless the
+  run's agent reported it blocked or failed with `sys_scheduled_run_report`; that item shows
+  the agent's one-line reason.
+- `continued-session-limit`: a run that continues an existing session ends when its prompt
+  is delivered, so its agent can't report it; the tool returns
+  `continued_session_not_supported`.
 - `read-state`: Mark as read dismisses that occurrence in this browser, including after reload;
   a new failed run can surface again. Reading does not clear the automation's warning.
 - `pagination`: Check more automations examines another page, including after an empty page.
@@ -25,12 +34,30 @@ session, while session-linked failures keep their existing session Inbox entry.
 - **Automations:** open Automations from the sidebar. Failed active and paused
   cards show the warning. With the detail page enabled, open the card for run history.
 - **Inbox:** open Inbox from the sidebar or visit `/inbox`. Expand an Automation
-  failed item, then choose Open automation or Mark as read. These items appear in
-  All and Unread, and do not appear in Awaiting response or, where the server
+  failed item, then choose Open automation or Mark as read. Agent-posted
+  suggestion items offer a split Dismiss control: **Dismiss** closes the item
+  right away, and **More dismiss options** opens a menu of dismissal reasons.
+  An action with `target: "source_session"` is a reply: the card lists its prompt
+  under "Sent as your message to <session>" before any click, and the button sends
+  that prompt to the posting session without leaving the Inbox. The item closes and
+  a "Sent to <session>" toast shows only after the send is accepted. A failed send
+  keeps the card with the reason (including a send the session rejects); if only
+  closing the item fails, retrying the button retries the close and never resends,
+  even after leaving the Inbox or reloading the page (the delivery is kept in
+  browser storage, per device). The server refuses reply prompts that a harness
+  would run as a command (`!`, `/`, `exit`), and refuses `source_session` on
+  Omni Advisor items, whose session is hidden. Other actions open the
+  new-session composer.
+  These automation-failure suggestions appear in
+  All, and do not appear in Awaiting response or, where the server
   offers Omni Advisor, in its Omni Advisor filter, which lists only that agent's
   suggestions.
-- **Inbox header:** on All or Unread, Mark all as read dismisses every listed
-  failure along with the tab's other unread items.
+- **Inbox header:** Mark all as read sits on the All tab and, on the Omni
+  Advisor tab, works on that agent's suggestions only. On All it dismisses
+  every listed failure along with the tab's other unread items. Agent-posted
+  suggestions the server can dismiss in batches are closed too — unread and
+  read-but-open alike, and they leave the list; on older servers the unread
+  ones are marked read and stay listed.
 - **Command palette:** open Search or press Cmd+K (Mac) / Ctrl+K (Linux/Windows),
   then choose Go to Inbox or Go to Automations.
 - **Narrow screens / embedded UI:** the same Automations and Inbox pages are
@@ -91,6 +118,11 @@ no connected host so Run now fails naturally without touching a real host.
   startup again by itself. While a retry waits it is the latest run, so the
   warning and Inbox item appear once the retries run out, or when a waiting
   retry is dropped because the automation was paused or its retries turned off.
+- A repeating automation's scheduled run whose host is offline, or that finds none
+  of its owner's hosts online, is skipped, not failed: the card shows a neutral
+  “Host offline” label instead of the warning, and Inbox lists nothing. The next slot
+  after the host reconnects runs as usual. A one-time automation and Run now still
+  fail.
 - An occurrence skipped because the previous run was still going is the latest
   run. If that previous run fails afterwards, the list shows the skip, with no
   warning or Inbox item; the failure is in the run history.

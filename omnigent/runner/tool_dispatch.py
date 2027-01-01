@@ -23,6 +23,7 @@ import asyncio
 import base64
 import contextlib
 import dataclasses
+import functools
 import io
 import json
 import logging
@@ -36,12 +37,13 @@ import time
 import uuid
 import weakref
 from collections.abc import Awaitable, Callable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, Protocol, cast
 
-from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
+from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY, MAX_PENDING_INPUTS
+from omnigent.util.http_retry import jittered_retry_delay, wait_out_rate_limits
 from omnigent.util.json_serialization import json_dumps_transport_safe
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -50,6 +52,7 @@ if TYPE_CHECKING:
     from omnigent.inner.os_env import OSEnvironment
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runner.resource_registry import SessionResourceRegistry, ToolEnvironmentLease
+    from omnigent.runner.subagent_work import MessageSendHold
     from omnigent.runtime.filesystem_registry import FilesystemRegistry
     from omnigent.spec.types import AgentSpec, SkillSpec
     from omnigent.terminals.registry import TerminalRegistry
@@ -57,6 +60,12 @@ if TYPE_CHECKING:
 import httpx
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.entities.scheduled_task import (
+    AGENT_REPORTED_REASON_MAX_CHARS,
+    DEFAULT_AUTOMATION_PROJECT_NAME,
+    create_uses_default_automation_project,
+)
+from omnigent.errors import ErrorCode
 from omnigent.harness_aliases import (
     canonicalize_harness,
     is_native_harness,
@@ -73,15 +82,21 @@ from omnigent.models.model_override import (
 )
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.policies.builtins.safety import scheduled_task_review_error
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.runner.bounded_queue import INBOX_CAP, bounded_put
+from omnigent.runner.identity import AGENT_DOWNLOAD_TOOL_HEADER, ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
+    _is_unrouted,
     execute_journal_tool,
+    read_server_info_response,
+    server_session_triggers_enabled,
     server_workflows_enabled,
 )
+from omnigent.runner.session_instructions import latest_session_skills
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
+from omnigent.session_host import normalize_session_id
 from omnigent.spec.types import MEMORY_TOOL_NAMES
 from omnigent.tools import ToolManager
 from omnigent.tools.base import Tool, ToolContext
@@ -104,12 +119,16 @@ from omnigent.tools.builtins.os_env import (
     SysOsShellTool,
     SysOsWriteTool,
 )
+from omnigent.tools.builtins.scheduled_run_report import SysScheduledRunReportTool
 from omnigent.tools.builtins.scheduled_tasks import (
+    canonical_scheduled_task_id,
     reminder_name,
     reminder_prompt,
     reminder_rrule,
+    reminder_title,
     resolve_reminder_time,
 )
+from omnigent.tools.builtins.session_compact import SysSessionCompactTool
 from omnigent.tools.builtins.session_message import (
     LEGACY_SESSION_MESSAGE_MAX_CHARS,
     SESSION_MESSAGE_MAX_CHARS,
@@ -147,13 +166,14 @@ from omnigent.tools.builtins.sys_terminal import (
 from omnigent.tools.builtins.timer import (
     # Shared with the in-process tool and the server's timer route, so every
     # surface rejects the same arguments and honors one delay ceiling.
-    DURABLE_TIMER_MIN_SECONDS,
+    resolve_durable_timer_min_seconds,
     validate_timer_set_args,
 )
 from omnigent.tools.builtins.ui import OpenFileRequest, UiOpenFileTool
 from omnigent.tools.builtins.update_comment import UpdateCommentTool
 from omnigent.tools.builtins.upload_file import (
     _OPEN_BENEATH_SUPPORTED,
+    FACTORY_IMAGE_UPLOAD_TOOL,
     UploadFileTool,
     safe_open,
     safe_resolve,
@@ -162,15 +182,28 @@ from omnigent.util.reasoning_effort import validate_effort_for_harness
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
     CLOSED_LABEL_VALUE,
+    blocked_on_asks_person,
     is_session_closed,
     title_without_closed_marker,
 )
+from omnigent.util.session_list_cursor import is_private_session_list_cursor
 
 _logger = logging.getLogger(__name__)
 
 _EventPublisher = Callable[[str, _JsonObject], None]
-# (session_id, handle_id, tool_name, status) once a background result is in the inbox.
-AsyncResultWake = Callable[[str, str, str, str], None]
+# (session_id, handle_id, tool_name, status) once a background result is in the inbox,
+# plus keyword ``created_by`` (the actor whose turn dispatched the task) when it is known.
+AsyncResultWake = Callable[..., None]
+
+# a runner-originated wake (background-task result,
+# runner timer, late workflow answer) names the actor whose turn created the deferred work,
+# so the server never attributes it to the session owner by default. "0" turns it off.
+DEFERRED_WAKE_ACTOR_ENV_VAR = "OMNIGENT_DEFERRED_WAKE_ACTOR"
+
+
+def deferred_wake_actor_enabled() -> bool:
+    """Whether deferred runner wakes carry the actor responsible for them."""
+    return os.environ.get(DEFERRED_WAKE_ACTOR_ENV_VAR, "1").strip() != "0"
 
 
 class _UnsetLocalToolWorkdir:
@@ -267,6 +300,11 @@ _ASK_GATE_DELIVERY_TIMEOUT = httpx.Timeout(_ASK_GATE_DELIVERY_READ_TIMEOUT_S, co
 # response, so this covers only the server's own create work.
 _SESSION_CREATE_READ_TIMEOUT_S = 120.0
 _SESSION_CREATE_TIMEOUT = httpx.Timeout(30.0, read=_SESSION_CREATE_READ_TIMEOUT_S)
+# A rate limiter refuses a create before the server takes it, so waiting out a short
+# limit and re-sending can't make a second session. The waits stay within this budget.
+_CREATE_RATE_LIMIT_BUDGET_S = 60.0
+_create_retry_clock = time.monotonic
+_create_retry_sleep = asyncio.sleep
 
 # Read timeouts for the two MCP-proxy hops that carry a tool call back to the
 # runner (runner → Omnigent server → runner). ``sys_os_shell`` accepts caller-provided
@@ -320,7 +358,14 @@ _OS_ENV_TOOLS = frozenset(tool_cls.name() for tool_cls in OS_ENV_TOOL_TYPES)
 _REST_TOOLS: frozenset[str] = frozenset()
 
 # Priority 5c: File tools — runner calls the server's session file APIs.
-_FILE_TOOLS = frozenset({UploadFileTool.name(), ListFilesTool.name(), DownloadFileTool.name()})
+_FILE_TOOLS = frozenset(
+    {
+        UploadFileTool.name(),
+        ListFilesTool.name(),
+        DownloadFileTool.name(),
+        FACTORY_IMAGE_UPLOAD_TOOL,
+    }
+)
 
 # Priority 5d: Terminal tools — runner-local TerminalRegistry.
 _TERMINAL_TOOLS = frozenset(
@@ -368,10 +413,13 @@ _SESSION_QUERY_TOOLS = frozenset(
         "sys_session_close",
         "sys_session_get_info",
         "sys_session_share",
+        "sys_session_answer_question",
     }
 )
 
-_SESSION_SELF_WRITE_TOOLS = frozenset({SysSessionRenameTool.name()})
+_SESSION_SELF_WRITE_TOOLS = frozenset(
+    {SysSessionRenameTool.name(), SysSessionCompactTool.name(), SysScheduledRunReportTool.name()}
+)
 # Project and session organizing proxy the sidebar's owner-gated REST endpoints.
 _PROJECT_TOOLS = frozenset(
     {
@@ -443,6 +491,8 @@ _LIST_MODELS_TOOLS = frozenset({"sys_list_models"})
 
 # Priority 5g: Timer tools — saved and fired by the server as scheduled tasks.
 _TIMER_TOOLS = frozenset({"sys_timer_set", "sys_timer_cancel"})
+# Priority 5g.2: Session watcher tools — runner-local zero-LLM condition checks.
+_WATCH_TOOLS = frozenset({"sys_watch_set", "sys_watch_cancel"})
 
 # Priority 5f.3: sys_advise_models — server-side via MCP intercept;
 # included in the tool surface only when smart routing is enabled.
@@ -496,6 +546,7 @@ _SCHEDULED_TASK_TOOLS = frozenset(
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
         "sys_reminder_set",
+        "sys_trigger_subscription_update",
     }
 )
 
@@ -507,7 +558,9 @@ _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
 _SPACE_TOOLS = SPACE_TOOL_NAMES
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
-_USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
+_USER_INBOX_TOOLS = frozenset(
+    {"sys_user_inbox_post", "sys_user_inbox_list", "sys_user_inbox_withdraw"}
+)
 
 # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
 # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise
@@ -585,6 +638,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     # A timer's wake reaches a native session as a message does, and a saved one
     # outlives the CLI's own background waits.
     | _TIMER_TOOLS
+    | _WATCH_TOOLS
     # ``browser_*`` must ride the native relay: the Omnigent desktop app
     # runs native (claude/codex/pi) sessions, which ignore ``request.tools``
     # and see ONLY this relay surface — without this union member the
@@ -619,6 +673,42 @@ def strip_browser_tool_schemas(schemas: list[_JsonObject]) -> list[_JsonObject]:
     :returns: The same list minus any ``browser_*`` entries.
     """
     return _strip_tool_schemas(schemas, _BROWSER_TOOLS)
+
+
+async def shape_turn_browser_tools(
+    schemas: list[_JsonObject],
+    msg_body: _JsonObject,
+    *,
+    server_client: httpx.AsyncClient | None,
+    agent_spec: object,
+) -> list[_JsonObject]:
+    """
+    Fit a request-driven turn's spec tools to the browser that will perform them.
+
+    Without a renderer subscribed to the session stream the browser tools are
+    dropped; native harnesses ignore this per-turn list and keep their relay
+    surface. An absent hint from an older server keeps them. When the session's
+    host Chrome performs them, no renderer is needed and the schemas show what
+    that Chrome performs. Request-supplied tools are the caller's and untouched.
+
+    :param schemas: The turn's spec tool schemas.
+    :param msg_body: The runner message for the turn.
+    :param server_client: The runner's server client.
+    :param agent_spec: The session's agent spec.
+    :returns: The schemas the model may see this turn.
+    """
+    from omnigent.runner.chrome_browser_agent import HOST_CHROME_BROWSER_TOOLS
+    from omnigent.runner.chrome_browser_agent_routing import host_chrome_browser_enabled
+    from omnigent.tools.browser_agent_tools import filter_turn_browser_tools
+
+    host_chrome = await host_chrome_browser_enabled(server_client, agent_spec)
+    if msg_body.get("browser_renderer_available") is False and not host_chrome:
+        schemas = strip_browser_tool_schemas(schemas)
+    return filter_turn_browser_tools(
+        schemas,
+        msg_body,
+        host_chrome_tools=HOST_CHROME_BROWSER_TOOLS if host_chrome else None,
+    )
 
 
 def filter_workflow_tool_schemas(
@@ -662,6 +752,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
         without the spec. This mirrors the relay.
     :returns: Flat tool schemas for native bridges.
     """
+    from omnigent.runtime import child_questions_stamp
     from omnigent.tools.builtins.agents import (
         SysAgentDownloadTool,
         SysAgentGetTool,
@@ -669,6 +760,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
     )
     from omnigent.tools.builtins.list_comments import ListCommentsTool
     from omnigent.tools.builtins.spawn import (
+        SysSessionAnswerQuestionTool,
         SysSessionGetHistoryTool,
         SysSessionGetInfoTool,
         SysSessionListTool,
@@ -716,8 +808,11 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             UpdateCommentTool,
             SysSessionListTool,
             SysSessionGetHistoryTool,
+            SysSessionAnswerQuestionTool,
             SysSessionGetInfoTool,
+            SysSessionCompactTool,
             SysSessionRenameTool,
+            SysScheduledRunReportTool,
             SysSessionMessageTool,
             SysProjectListTool,
             SysSessionLinkPrTool,
@@ -731,6 +826,8 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
             SysPolicyRegistryTool,
         ):
             if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
+                continue
+            if _cls is SysSessionAnswerQuestionTool and not child_questions_stamp():
                 continue
             fallback_schema = _string_object_dict(_cls().get_schema())
             if fallback_schema is None:
@@ -761,8 +858,17 @@ _RUNNER_STATUS_CONCURRENCY = 8
 _SESSION_LIST_DEFAULT_VISIBILITY = "mine"
 # Newest sessions ``sys_session_list`` returns when the agent passes no ``limit``.
 _SESSION_LIST_DEFAULT_LIMIT = 50
-# Most sessions one ``created_by_this_session`` call scans before it returns a cursor.
-_CREATED_SESSIONS_SCAN_LIMIT = 5 * _AGENT_LIST_PAGE_LIMIT
+# Most sessions one ``created_by_this_session`` or ``needs_user`` call scans before it
+# returns a cursor.
+_FILTERED_SESSIONS_SCAN_LIMIT = 5 * _AGENT_LIST_PAGE_LIMIT
+# A failed turn older than this no longer counts as needing the user. Prompts have no
+# age limit, since the ones that waited longest matter most.
+_NEEDS_USER_FAILURE_MAX_AGE_S = 7 * 24 * 60 * 60
+# Per ``needs_user`` call: sessions whose prompts are read, and prompts kept for each.
+_NEEDS_USER_PROMPT_READS = 25
+_NEEDS_USER_PROMPTS_PER_SESSION = 3
+_NEEDS_USER_PROMPT_KEYS = ("elicitation_id", "prompt", "questions", "preview")
+_NEEDS_USER_PROMPT_MAX_CHARS = 500
 _SESSION_LIST_VISIBILITIES = ("mine", "shared", "all")
 
 _DISCOVERY_LIST_MAX_LIMIT = 100
@@ -868,9 +974,11 @@ class _DiscoveryPage:
     has_more: bool
     next_after: str | None = None
     failed: bool = False
-    # Whether a row id is a valid server cursor, so a trimmed page can resume
-    # mid-page. Servers may issue opaque page tokens instead.
+    # Whether a trimmed page can resume mid-page, from the row id or row_positions.
     row_cursors: bool = False
+    # Per-row positions to resume after, used instead of the row id when set.
+    row_positions: tuple[str, ...] | None = None
+    cursor_expired: bool = False
 
 
 def _parse_discovery_page(body: object) -> _DiscoveryPage:
@@ -899,6 +1007,27 @@ def _parse_discovery_page(body: object) -> _DiscoveryPage:
     return _DiscoveryPage(rows, has_more, cast(str | None, last_id))
 
 
+def _discovery_response_page(
+    response: httpx.Response, *, sent_cursor: str | None
+) -> _DiscoveryPage:
+    """Distinguish expired positions from retryable discovery read failures."""
+    try:
+        body = response.json()
+    except ValueError:
+        return _DiscoveryPage([], False, failed=True)
+    if response.status_code == 400 and isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict) and error.get("code") == ErrorCode.STALE_CURSOR:
+            details = error.get("details")
+            if (isinstance(details, dict) and details.get("private_cursor") is True) or (
+                sent_cursor is not None and is_private_session_list_cursor(sent_cursor)
+            ):
+                return _DiscoveryPage([], False, cursor_expired=True)
+    if response.status_code != 200:
+        return _DiscoveryPage([], False, failed=True)
+    return _parse_discovery_page(body)
+
+
 def _bounded_discovery_result(
     sections: dict[str, list[_JsonObject]],
     *,
@@ -915,6 +1044,15 @@ def _bounded_discovery_result(
 
     ``default_limit`` caps paged rows when the caller passes no ``limit``.
     """
+    if any(page.cursor_expired for page in source_pages.values()):
+        return json.dumps(
+            {
+                "error": (
+                    f"{tool_name}: this listing's position expired; list again without a cursor."
+                ),
+                "code": ErrorCode.STALE_CURSOR,
+            }
+        )
     paged = page_sections or tuple(sections)
     complete = json.dumps(sections)
     if (
@@ -951,6 +1089,8 @@ def _bounded_discovery_result(
             ):
                 if name == "local_configs":
                     position = _optional_string(page_rows[-1].get("path"))
+                elif source_page.row_positions is not None:
+                    position = source_page.row_positions[len(page_rows) - 1]
                 else:
                     identifier = "agent_id" if name == "builtins" else "session_id"
                     position = _optional_string(page_rows[-1].get(identifier))
@@ -1097,6 +1237,7 @@ _ALL_LOCAL_TOOLS = (
     | _NIMBLE_EXTRACT_TOOLS
     | _HINDSIGHT_TOOLS
     | _TIMER_TOOLS
+    | _WATCH_TOOLS
     | _TASK_LIFECYCLE_TOOLS
     | _SKILL_TOOLS
     | _COMMENT_TOOLS
@@ -1170,13 +1311,13 @@ def should_dispatch_locally(tool_name: str, agent_spec: object = None) -> bool:
     return tool_name in _ALL_LOCAL_TOOLS
 
 
-# Granted tool names per live AgentSpec, effective harness, and routing answer,
+# Granted tool names per live AgentSpec, effective harness, and server tool stamps,
 # keyed by ``id(spec)`` because AgentSpec is an unhashable dataclass. The weakref
 # guards against id reuse after the spec is garbage-collected. The routing answer
-# is part of the key because it gates ``sys_advise_models``, so a flip is seen
+# and child-question answers are part of the key, so a flip is seen
 # on the next call without clearing the cache.
 _granted_tool_names_cache: dict[
-    tuple[int, str | None, bool], tuple[weakref.ref[AgentSpec], frozenset[str]]
+    tuple[int, str | None, bool, bool], tuple[weakref.ref[AgentSpec], frozenset[str]]
 ] = {}
 _GRANTED_TOOL_NAMES_CACHE_MAX = 256
 
@@ -1218,9 +1359,9 @@ def _granted_tool_names(agent_spec: AgentSpec, harness: str | None = None) -> fr
     :raises Exception: Propagates ``ToolManager`` construction failures so
         callers can fail closed instead of guessing at the surface.
     """
-    from omnigent.runtime import routing_stamp
+    from omnigent.runtime import child_questions_stamp, routing_stamp
 
-    cache_key = (id(agent_spec), harness, routing_stamp())
+    cache_key = (id(agent_spec), harness, routing_stamp(), child_questions_stamp())
     cached = _granted_tool_names_cache.get(cache_key)
     if cached is not None and cached[0]() is agent_spec:
         return cached[1]
@@ -1261,6 +1402,11 @@ def _ungranted_tool_reason(
     """
     from omnigent.spec.types import AgentSpec as _AgentSpec
 
+    if tool_name == "sys_session_answer_question":
+        from omnigent.runtime import child_questions_stamp
+
+        if not child_questions_stamp():
+            return "Child question answers are not enabled by the server"
     if agent_spec is None and tool_name in _FILE_TOOLS:
         return (
             f"tool {tool_name!r} is not enabled: the agent spec is unavailable, "
@@ -1675,7 +1821,9 @@ async def _find_existing_child_session(
         )
         title_value = child.get("title")
         session_title = title_value if isinstance(title_value, str) else None
-        if is_session_closed(labels, session_title):
+        if is_session_closed(
+            labels, session_title, conversation_id=_optional_string(child.get("id"))
+        ):
             continue
         return child
     return None
@@ -1708,6 +1856,7 @@ async def _get_session_metadata(
     session_id: str,
     *,
     timeout: float,
+    headers: dict[str, str] | None = None,
     include_items: bool = False,
     include_usage: bool = False,
     include_liveness: bool = False,
@@ -1725,6 +1874,7 @@ async def _get_session_metadata(
     :param server_client: HTTP client pointed at the Omnigent server.
     :param session_id: Session to read, e.g. ``"conv_abc123"``.
     :param timeout: Request timeout in seconds.
+    :param headers: Optional request headers, e.g. the orchestration source.
     :param include_items: Return the latest committed ``items``.
     :param include_usage: Return ``total_cost_usd`` / ``usage_by_model``.
     :param include_liveness: Return ``runner_online`` / ``host_online``.
@@ -1741,6 +1891,7 @@ async def _get_session_metadata(
     return await server_client.get(
         _session_url(session_id),
         params={name: "true" if enabled else "false" for name, enabled in flags.items()},
+        headers=headers,
         timeout=timeout,
     )
 
@@ -1751,23 +1902,117 @@ async def _session_turn_actor(
     conversation_id: str,
 ) -> str | None:
     """Return the parent turn actor label for runner-originated callbacks."""
+    _read, actor = await _read_session_turn_actor(
+        server_client=server_client, conversation_id=conversation_id
+    )
+    return actor
+
+
+async def _get_session_turn_actor_label(
+    server_client: httpx.AsyncClient, session_id: str
+) -> httpx.Response:
+    """Read only the turn-actor label; a server without the labels route gives the snapshot."""
+    resp = await server_client.get(
+        f"{_session_url(session_id)}/labels",
+        params={"key": _TURN_ACTOR_LABEL},
+        timeout=10.0,
+    )
+    if resp.status_code in (404, 405):
+        return await _get_session_metadata(server_client, session_id, timeout=10.0)
+    return resp
+
+
+async def _read_session_turn_actor(
+    *,
+    server_client: httpx.AsyncClient,
+    conversation_id: str,
+    label_only: bool = False,
+) -> tuple[bool, str | None]:
+    """
+    Read the session's turn-actor label.
+
+    :param label_only: Read just that label rather than the session snapshot.
+    :returns: ``(False, None)`` when the server could not be read (no response, a 5xx, 408
+        or 429), so the answer is unknown; otherwise ``(True, actor)``, where ``actor`` is
+        ``None`` when the session has no turn-actor label, the server answered without its
+        metadata, or the local client failed (a closed client), as before deferred wakes
+        named their actor.
+    """
     try:
-        resp = await _get_session_metadata(server_client, conversation_id, timeout=10.0)
-    except (httpx.HTTPError, ValueError, RuntimeError):
-        return None
+        resp = (
+            await _get_session_turn_actor_label(server_client, conversation_id)
+            if label_only
+            else await _get_session_metadata(server_client, conversation_id, timeout=10.0)
+        )
+    except httpx.HTTPError:
+        return False, None
+    except (ValueError, RuntimeError):
+        return True, None
+    if resp.status_code >= 500 or resp.status_code in (408, 429):
+        return False, None
     if resp.status_code != 200:
-        return None
+        return True, None
     decoded: object = resp.json()
     payload = _string_object_dict(decoded)
     labels = _string_object_dict(payload.get("labels")) if payload is not None else None
     if labels is None:
-        return None
+        return True, None
     actor = labels.get(_TURN_ACTOR_LABEL)
-    return actor if isinstance(actor, str) and actor else None
+    return True, actor if isinstance(actor, str) and actor else None
+
+
+class DeferredWakeActorUnavailable(RuntimeError):
+    """The session metadata naming a deferred wake's actor could not be read."""
+
+
+# a wake that names no actor runs as the session
+# owner, so a failed turn-actor read is retried and then refuses the deferred work.
+_DEFERRED_WAKE_ACTOR_READ_ATTEMPTS = 3
+_DEFERRED_WAKE_ACTOR_RETRY_DELAY_S = 0.5
+_DEFERRED_WAKE_ACTOR_UNAVAILABLE_MESSAGE = (
+    "couldn't confirm which user this turn runs as (the session's details could not be read); "
+    "try again"
+)
+
+
+async def _deferred_wake_actor(
+    *,
+    caller_user_id: str | None,
+    server_client: httpx.AsyncClient | None,
+    conversation_id: str | None,
+    label_only: bool = False,
+) -> str | None:
+    """
+    Return the actor a deferred wake names.
+
+    The dispatching turn's ``caller_user_id`` is that actor and needs no round trip. Only
+    dispatches without one (the ``/mcp/execute`` path) read the turn-actor label; a session
+    without the label (a single-user session) has no actor to name.
+
+    :raises DeferredWakeActorUnavailable: When the label could not be read after retries.
+    """
+    if caller_user_id is not None:
+        return caller_user_id
+    if server_client is None or conversation_id is None:
+        return None
+    for attempt in range(1, _DEFERRED_WAKE_ACTOR_READ_ATTEMPTS + 1):
+        read, actor = await _read_session_turn_actor(
+            server_client=server_client, conversation_id=conversation_id, label_only=label_only
+        )
+        if read:
+            return actor
+        if attempt < _DEFERRED_WAKE_ACTOR_READ_ATTEMPTS:
+            await asyncio.sleep(_DEFERRED_WAKE_ACTOR_RETRY_DELAY_S * attempt)
+    raise DeferredWakeActorUnavailable(_DEFERRED_WAKE_ACTOR_UNAVAILABLE_MESSAGE)
 
 
 async def _patch_subagent_label(
-    server_client: httpx.AsyncClient, child_session_id: str, key: str, value: str
+    server_client: httpx.AsyncClient,
+    child_session_id: str,
+    key: str,
+    value: str,
+    *,
+    skip_usage: bool = False,
 ) -> str | None:
     """
     Write one runner-owned sub-agent label on a child session.
@@ -1776,14 +2021,23 @@ async def _patch_subagent_label(
     :param child_session_id: Child session id, e.g. ``"conv_abc123"``.
     :param key: Label key, e.g. ``"omnigent.subagent.dispatch_id"``.
     :param value: Label value, e.g. ``"subagent_a1b2c3d4e5f6"``.
+    :param skip_usage: Ask the server to skip the snapshot's spawn-tree usage read.
     :returns: A short failure description, or ``None`` on success.
     """
     try:
-        resp = await server_client.patch(
-            f"{_session_url(child_session_id)}",
-            json={"labels": {key: value}},
-            timeout=30.0,
-        )
+        if skip_usage:
+            resp = await server_client.patch(
+                f"{_session_url(child_session_id)}",
+                params={"include_usage": "false"},
+                json={"labels": {key: value}},
+                timeout=30.0,
+            )
+        else:
+            resp = await server_client.patch(
+                f"{_session_url(child_session_id)}",
+                json={"labels": {key: value}},
+                timeout=30.0,
+            )
     except (httpx.HTTPError, ValueError) as exc:
         return f"{type(exc).__name__}: {exc}"
     if resp.status_code >= 400:
@@ -2012,6 +2266,135 @@ async def _send_to_in_flight_child(
             ),
         }
     )
+
+
+def _own_child_message_target(raw_target: object, conversation_id: str | None) -> str | None:
+    """Return a ``sys_session_message`` target when it is the caller's registered child."""
+    from omnigent.runner import subagent_work as _subagent_work
+
+    try:
+        child_id = normalize_session_id(raw_target)
+    except ValueError:
+        return None
+    parent = _subagent_work._child_session_parents.get(child_id)
+    return child_id if parent is not None and parent.parent_id == conversation_id else None
+
+
+async def _execute_session_message(
+    args: _JsonObject,
+    *,
+    server_client: httpx.AsyncClient | None,
+    conversation_id: str | None,
+) -> str:
+    """
+    Send ``sys_session_message``; a turn it starts in the caller's own child reports back.
+
+    A message to any other session takes the peer path unchanged. For an own child, a
+    report the registry would drop for a turn that began while the send is in flight is
+    held, so the accepted message can deliver it as its reply. Any other answer changes
+    nothing.
+    """
+    from omnigent.runner import subagent_work as _subagent_work
+    from omnigent.runner.session_message import execute_message_tool
+
+    child_id = _own_child_message_target(args.get("session_id"), conversation_id)
+    if child_id is None or server_client is None or conversation_id is None:
+        return await execute_message_tool(args, server_client, conversation_id)
+    hold = _subagent_work.begin_message_send_hold(child_id)
+    try:
+        output = await execute_message_tool(args, server_client, conversation_id)
+        try:
+            result = json.loads(output)
+        except ValueError:
+            result = None
+        # Only an acknowledged message tracks a turn: an unconfirmed one may start none, and
+        # a rejected one was taken by a launch that failed.
+        if isinstance(result, dict) and "delivery" not in result and not result.get("rejected"):
+            await _track_message_turn(
+                child_id, hold, server_client=server_client, conversation_id=conversation_id
+            )
+    finally:
+        # A report still held here stays dropped, as on the peer path.
+        _subagent_work.end_message_send_hold(child_id, hold)
+    return output
+
+
+async def _track_message_turn(
+    child_id: str,
+    hold: MessageSendHold,
+    *,
+    server_client: httpx.AsyncClient,
+    conversation_id: str,
+) -> None:
+    """
+    Track the turn an accepted message to an own child joined or started.
+
+    Reports land on the hold through the reads and the lock wait; nothing awaits
+    from the hold's end to the registration, so no report falls between them.
+    """
+    from omnigent.runner import subagent_work as _subagent_work
+
+    created_by = await _session_turn_actor(
+        server_client=server_client, conversation_id=conversation_id
+    )
+    entry = _subagent_work.get_subagent_work(child_id)
+    wrapper_label = entry.wrapper_label if entry is not None else None
+    if entry is None:
+        # A drained result leaves no entry; read the wrapper a hard stop needs.
+        with contextlib.suppress(httpx.HTTPError, ValueError):
+            snap = await _get_session_metadata(server_client, child_id, timeout=10.0)
+            payload = _string_object_dict(snap.json()) if snap.is_success else None
+            wrapper_label = _session_wrapper_label(payload) if payload is not None else None
+    async with _subagent_work.in_flight_send_lock(child_id):
+        _subagent_work.end_message_send_hold(child_id, hold)
+        current = _subagent_work.get_subagent_work(child_id)
+        parent = _subagent_work._child_session_parents.get(child_id)
+        if (
+            parent is None
+            or (hold.replay is None and hold.unkept_report)
+            or (
+                current is not None
+                and (
+                    not current.delivered
+                    or (hold.replay is None and current.work_id != hold.start_work_id)
+                )
+            )
+        ):
+            # A live dispatch takes the message, a finished one keeps its undelivered
+            # result, one that began during the send already reported, or a report the
+            # send didn't keep may have been this message's turn, or one it joined.
+            return
+        fresh = _subagent_work.register_subagent_work(
+            parent_session_id=conversation_id,
+            child_session_id=child_id,
+            agent=parent.tool,
+            title=parent.session_name,
+            wrapper_label=current.wrapper_label if current is not None else wrapper_label,
+            created_by=created_by,
+        )
+        if hold.replay is not None:
+            # The message's turn ended during the send: deliver its report as the reply,
+            # and let that turn's later reports reach this dispatch.
+            hold.replay()
+            _subagent_work.note_message_turn_ended(child_id, hold.kept_turn, fresh.work_id)
+        else:
+            # Running, as an in-flight send registers, so the launch reaper leaves it.
+            fresh.status = "running"
+            _subagent_work.apply_child_start_evidence(fresh)
+        stamp_error = await _patch_subagent_label(
+            server_client,
+            child_id,
+            _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY,
+            fresh.work_id,
+            skip_usage=True,
+        )
+    if stamp_error is not None:
+        _logger.warning(
+            "messaged sub-agent %s: dispatch-id stamp failed (%s); restart recovery "
+            "for this turn is degraded",
+            child_id,
+            stamp_error,
+        )
 
 
 def _subagent_model_from_args(args: _JsonObject) -> str | None:
@@ -2643,8 +3026,9 @@ def _normalize_subagent_model(
     from omnigent.inference_config import binding_for_harness, load_runtime_inference_config
     from omnigent.models.model_catalog import resolve_model_provider
 
-    # ACP commands own their model namespace, even when provider credentials are shared.
-    if canonicalize_harness(harness) == "acp" or (
+    # ACP commands and the native agy CLI own their model namespaces (agy never
+    # takes a Databricks spelling), even when provider credentials are shared.
+    if canonicalize_harness(harness) in ("acp", "antigravity-native") or (
         harness is not None
         and binding_for_harness(load_runtime_inference_config(), harness) is not None
     ):
@@ -3464,7 +3848,9 @@ async def _send_to_existing_session(
                 ),
             }
         )
-    if is_session_closed(snap_data.get("labels"), snap_data.get("title")):
+    if is_session_closed(
+        snap_data.get("labels"), snap_data.get("title"), conversation_id=target_session_id
+    ):
         return json.dumps(
             {
                 "error": "session_closed",
@@ -3472,8 +3858,10 @@ async def _send_to_existing_session(
                 "message": "target sub-agent session is closed; create a new session to continue.",
             }
         )
-    display_title = title_without_closed_marker(_optional_string(snap_data.get("title")))
-    parsed = _parse_session_title(display_title)
+    display_title = title_without_closed_marker(
+        _optional_string(snap_data.get("title")), conversation_id=target_session_id
+    )
+    parsed = _parse_session_title(display_title, target_session_id)
     # A sys_session_create child keeps its verbatim title and has no
     # sub_agent_name, so when the title does not parse as "<agent>:<title>"
     # the identity comes from the snapshot's agent fields instead.
@@ -3832,6 +4220,32 @@ async def _finalize_created_session(
     return json.dumps(handle)
 
 
+async def _create_waiting_out_rate_limits(
+    send: Callable[[], Awaitable[httpx.Response]],
+) -> httpx.Response:
+    """Send a session create, and again after each 429 while the waits fit the budget.
+
+    Each wait is the server's ``Retry-After`` or a jittered backoff that doubles per 429,
+    whichever is longer.
+
+    :param send: Sends the create once.
+    :returns: The first response that isn't a 429, else the last 429.
+    """
+    deadline = _create_retry_clock() + _CREATE_RATE_LIMIT_BUDGET_S
+    backoff = 0.5
+    while True:
+        response = await send()
+        if response.status_code != 429:
+            return response
+        delay = jittered_retry_delay(
+            response, backoff=backoff, max_delay=deadline - _create_retry_clock()
+        )
+        if delay is None:
+            return response
+        await _create_retry_sleep(delay)
+        backoff = min(backoff * 2, 5.0)
+
+
 async def _execute_session_create(
     args: _JsonObject,
     *,
@@ -4125,26 +4539,38 @@ async def _execute_session_create(
         if project_error is not None:
             return project_error
         create_requested = True
-        if placement in ("managed", "host"):
-            from omnigent.runner.session_requests import post_on_host
 
-            resp = await post_on_host(
-                server_client,
-                endpoint,
-                host_id=host_id,
-                json=body,
-                headers=headers,
-                timeout=_SESSION_CREATE_TIMEOUT,
-            )
-        else:
-            resp = await server_client.post(
+        async def send_create() -> httpx.Response:
+            assert server_client is not None
+            if placement in ("managed", "host"):
+                from omnigent.runner.session_requests import post_on_host
+
+                return await post_on_host(
+                    server_client,
+                    endpoint,
+                    host_id=host_id,
+                    json=body,
+                    headers=headers,
+                    timeout=_SESSION_CREATE_TIMEOUT,
+                )
+            return await server_client.post(
                 endpoint, json=body, headers=headers, timeout=_SESSION_CREATE_TIMEOUT
             )
+
+        resp = await _create_waiting_out_rate_limits(send_create)
     except Exception as exc:  # noqa: BLE001
         if placement != "child" and create_requested:
             return json.dumps(unconfirmed_creation)
         return json.dumps({"error": f"sys_session_create failed: {exc}"})
-    if placement != "child" and (resp.status_code >= 500 or resp.status_code in (408, 429)):
+    if resp.status_code == 429:
+        return json.dumps(
+            {
+                "error": "Session creation was rate limited and not accepted; "
+                "no session was created. Retry later.",
+                "agent_id": agent_id,
+            }
+        )
+    if placement != "child" and (resp.status_code >= 500 or resp.status_code == 408):
         return json.dumps(unconfirmed_creation)
     if placement in ("same_host", "host"):
         from omnigent.runner.session_requests import is_wrong_replica
@@ -5017,6 +5443,7 @@ async def _execute_timer_set(
     *,
     server_client: httpx.AsyncClient | None = None,
     conversation_id: str | None = None,
+    caller_user_id: str | None = None,
 ) -> str:
     """
     Set a timer that wakes this session: on the server when it can save it, else here.
@@ -5034,17 +5461,50 @@ async def _execute_timer_set(
     seconds, repeat, note = validated
     if server_client is None or conversation_id is None:
         return json.dumps({"error": "timer requires server_client and conversation_id"})
-    if seconds < DURABLE_TIMER_MIN_SECONDS:
-        minutes = DURABLE_TIMER_MIN_SECONDS // 60
-        reason = f"timers under {minutes} minutes aren't saved on the server"
+    # The setting turn's actor is resolved before choosing where the timer lives. The server
+    # saves only the session owner's timers, so one set by a collaborator stays in this runner.
+    try:
+        created_by = (
+            await _deferred_wake_actor(
+                caller_user_id=caller_user_id,
+                server_client=server_client,
+                conversation_id=conversation_id,
+                # Every timer pays this read, so it fetches only the label.
+                label_only=True,
+            )
+            if deferred_wake_actor_enabled()
+            else None
+        )
+    except DeferredWakeActorUnavailable as exc:
+        _logger.warning(
+            "sys_timer_set refused in session=%s: %s",
+            conversation_id,
+            exc,
+            extra={"session_id": conversation_id},
+        )
+        return json.dumps({"error": f"The timer was not set: {exc}."})
+    durable_min_seconds = resolve_durable_timer_min_seconds()
+    if seconds < durable_min_seconds:
+        # Whole-minute minima keep the production wording. A shortened test
+        # minimum such as 30 s would otherwise say "under 0 minutes".
+        if durable_min_seconds % 60 == 0:
+            minutes = int(durable_min_seconds) // 60
+            reason = f"timers under {minutes} minutes aren't saved on the server"
+        else:
+            reason = f"timers under {durable_min_seconds:g} seconds aren't saved on the server"
     elif not await _server_saves_timers(server_client):
         reason = "this server doesn't save timers, or couldn't be reached to save it"
     else:
-        saved = await _save_server_timer(server_client, conversation_id, seconds, repeat, note)
+        saved = await _save_server_timer(
+            server_client, conversation_id, seconds, repeat, note, created_by=created_by
+        )
         if "error" in saved or saved.get("durable") is True:
             return json.dumps(saved)
         reason = str(saved.get("reason") or "the server didn't save it")
-    return _set_runner_timer(conversation_id, server_client, seconds, repeat, note, reason)
+    # Every firing of a runner-kept timer is the setting turn's actor's, not the owner's.
+    return _set_runner_timer(
+        conversation_id, server_client, seconds, repeat, note, reason, created_by=created_by
+    )
 
 
 async def _save_server_timer(
@@ -5053,17 +5513,24 @@ async def _save_server_timer(
     seconds: float,
     repeat: bool,
     note: str | None,
+    *,
+    created_by: str | None = None,
 ) -> _JsonObject:
     """
     Ask the server to save the timer.
 
+    :param created_by: Actor whose turn set the timer, if known; the server saves only
+        the session owner's timers.
     :returns: The server's reply: ``durable`` true with the saved timer, or ``durable``
         false with the ``reason`` it keeps none for this session; else ``{"error"}``.
     """
+    body: _JsonObject = {"seconds": seconds, "repeat": repeat, "note": note}
+    if created_by is not None:
+        body["created_by"] = created_by
     try:
         resp = await server_client.post(
             f"{_session_url(conversation_id)}/timers",
-            json={"seconds": seconds, "repeat": repeat, "note": note},
+            json=body,
             timeout=30.0,
         )
         if resp.status_code < 400:
@@ -5071,6 +5538,10 @@ async def _save_server_timer(
     except (httpx.HTTPError, ValueError) as exc:
         # The server may have saved the timer before its reply was lost.
         return {"error": f"sys_timer_set failed ({exc}); the timer may still have been set"}
+    # A server without the created_by field refuses it before saving anything; it can't say
+    # whose timer it is, so this runner keeps it.
+    if created_by is not None and resp.status_code == 400 and "unknown timer fields" in resp.text:
+        return {"durable": False, "reason": "this server can't record who set the timer"}
     error = f"server returned {resp.status_code}"
     if resp.status_code >= 500:
         # A gateway can answer 502 or 504 after the server saved the timer.
@@ -5085,12 +5556,15 @@ def _set_runner_timer(
     repeat: bool,
     note: str | None,
     reason: str,
+    *,
+    created_by: str | None = None,
 ) -> str:
     """
     Start a timer in this runner's memory, which posts its wake to the session.
 
     :param reason: Why the server isn't keeping it, e.g. ``"this server doesn't save
         timers"``; the result's ``warning`` names it.
+    :param created_by: Actor whose turn set the timer; every firing is posted as theirs.
     :returns: JSON with ``timer_id``, ``status``, ``durable`` false and the ``warning``.
     """
     from omnigent.runner import app as _app
@@ -5104,6 +5578,7 @@ def _set_runner_timer(
             repeat=repeat,
             note=note,
             server_client=server_client,
+            created_by=created_by,
         ),
         name=f"timer-{timer_id}",
     )
@@ -5121,6 +5596,11 @@ def _set_runner_timer(
     )
 
 
+# Nobody waits on a timer wake, so it can wait out a rate limit for longer than an
+# interactive request would.
+_TIMER_WAKE_RATE_LIMIT_BUDGET_S = 120.0
+
+
 async def _timer_loop(
     *,
     timer_id: str,
@@ -5129,6 +5609,7 @@ async def _timer_loop(
     repeat: bool,
     note: str | None,
     server_client: httpx.AsyncClient,
+    created_by: str | None = None,
 ) -> None:
     """
     Background loop: sleep then fire timer notifications.
@@ -5139,8 +5620,11 @@ async def _timer_loop(
     :param repeat: Loop indefinitely when True.
     :param note: Optional note echoed in firing text.
     :param server_client: httpx client for persistence.
+    :param created_by: Actor whose turn set the timer. The server attributes each
+        firing to them only while they can still edit the session.
     """
     from omnigent.runner import app as _app
+    from omnigent.runner.subagent_work import DEFERRED_WAKE_ORIGIN, wake_response_not_run
 
     try:
         while True:
@@ -5148,22 +5632,69 @@ async def _timer_loop(
             text = f"[System: timer {timer_id} fired]"
             if note:
                 text += f"\nnote: {note!r}"
+            plain_data: _JsonObject = {
+                "role": "user",
+                "is_meta": True,
+                "content": [{"type": "input_text", "text": text}],
+            }
+            plain_wake: _JsonObject = {"type": "message", "data": plain_data}
+            wake = plain_wake
+            if created_by is not None:
+                # Attributed to the actor who set the timer; the server records the wake as
+                # a notice instead of running it once that actor can no longer edit.
+                wake = {
+                    **plain_wake,
+                    "created_by": created_by,
+                    "data": {**plain_data, "origin": DEFERRED_WAKE_ORIGIN},
+                }
             try:
-                resp = await server_client.post(
-                    f"{_session_url(conversation_id)}/events",
-                    json={
-                        "type": "message",
-                        "data": {
-                            "role": "user",
-                            "is_meta": True,
-                            "content": [{"type": "input_text", "text": text}],
-                        },
-                    },
-                    timeout=30.0,
+                # A rate limiter refuses before the server takes the wake, so it is
+                # safe to wait the limit out and send it again.
+                resp = await wait_out_rate_limits(
+                    lambda wake=wake: server_client.post(
+                        f"{_session_url(conversation_id)}/events", json=wake, timeout=30.0
+                    ),
+                    budget_s=_TIMER_WAKE_RATE_LIMIT_BUDGET_S,
                 )
-                # httpx does not raise on 4xx/5xx by default; treat those
-                # as delivery failures so they share the warning path below.
-                resp.raise_for_status()
+                if resp.status_code == 429:
+                    _logger.error(
+                        "Timer %s fired, but %s stayed rate limited past the retry budget; "
+                        "the wake was not delivered",
+                        timer_id,
+                        conversation_id,
+                        extra={
+                            "session_id": conversation_id,
+                            "timer_id": timer_id,
+                            "fallback_reason": "rate_limited",
+                        },
+                    )
+                else:
+                    if created_by is not None and resp.status_code == 403:
+                        # Only a server that does not accept runner attribution answers 403
+                        # here; deliver the firing unattributed, as before.
+                        _logger.debug(
+                            "Timer %s firing attribution rejected for %s; retrying without actor",
+                            timer_id,
+                            conversation_id,
+                            extra={"session_id": conversation_id},
+                        )
+                        resp = await server_client.post(
+                            f"{_session_url(conversation_id)}/events",
+                            json=plain_wake,
+                            timeout=30.0,
+                        )
+                    # httpx does not raise on 4xx/5xx by default; treat those
+                    # as delivery failures so they share the warning path below.
+                    resp.raise_for_status()
+                    if created_by is not None and wake_response_not_run(resp):
+                        # Every later firing would be recorded as the same notice.
+                        _logger.info(
+                            "Timer %s stopped: the user who set it can no longer edit %s",
+                            timer_id,
+                            conversation_id,
+                            extra={"session_id": conversation_id},
+                        )
+                        break
             except (TimeoutError, httpx.HTTPError, ValueError):
                 _logger.warning(
                     "Timer %s firing persist failed for %s",
@@ -5203,7 +5734,7 @@ async def _execute_timer_cancel(
         return json.dumps({"error": "timer_cancel requires conversation_id"})
     if _app.cancel_timer(conversation_id, timer_id):
         return json.dumps({"timer_id": timer_id, "status": "cancelled"})
-    if server_client is None or not _SCHEDULED_TASK_ID_RE.fullmatch(timer_id):
+    if server_client is None or canonical_scheduled_task_id(timer_id) is None:
         return json.dumps({"timer_id": timer_id, "status": "not_found"})
     try:
         resp = await server_client.delete(
@@ -5307,12 +5838,18 @@ async def _execute_browser_tool(
     *,
     server_client: httpx.AsyncClient | None,
     conversation_id: str | None,
+    agent_spec: object = None,
+    harness: str | None = None,
 ) -> str:
     """
     Runner-local handler for the ``browser_*`` embedded-browser tools.
 
-    Does the blocking round-trip that drives the Omnigent desktop app's
-    embedded browser: POST ``/v1/sessions/{conversation_id}/browser/
+    When ``host_chrome_browser_enabled`` says the session's host Chrome drives the
+    agent's browser tools, the action runs there
+    (``omnigent/runner/chrome_browser_agent.py``).
+
+    Otherwise it does the blocking round-trip that drives the Omnigent desktop
+    app's embedded browser: POST ``/v1/sessions/{conversation_id}/browser/
     action_request`` with ``{action, args}`` (where ``action`` is the
     tool name minus the ``browser_`` prefix) and return the server's JSON
     response as the tool output, preserving screenshots as native images.
@@ -5334,20 +5871,54 @@ async def _execute_browser_tool(
         ``{"url": "https://example.com"}``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: Current session id, e.g. ``"conv_abc123"``.
+    :param agent_spec: The session's agent spec, whose sandbox can rule host Chrome out.
+    :param harness: The harness the session runs; one that can't follow a routing change
+        stays on the desktop app's browser.
     :returns: The server action-result JSON string, or a timeout/error JSON.
     """
     if server_client is None:
         return json.dumps({"error": f"{tool_name} requires server access"})
     if conversation_id is None:
         return json.dumps({"error": f"{tool_name} requires a session id"})
+    from omnigent.runner.chrome_browser_agent import (
+        HOST_CHROME_BROWSER_TOOLS,
+        run_host_chrome_browser_action,
+    )
+    from omnigent.runner.chrome_browser_agent_routing import (
+        host_chrome_browser_enabled,
+        mac_chrome_eligible,
+        session_browser_mode,
+        watch_the_flag,
+    )
+    from omnigent.runner.chrome_browser_agent_watch import watch_generation
+
+    # Taken before the awaits below: an off answer arriving during them refuses the call.
+    admitted = watch_generation()
+
+    # A host-owned Chrome is preferred: the user watches it from any client, with the
+    # host's sign-ins. Tools it doesn't perform keep the desktop fallback.
+    if tool_name in HOST_CHROME_BROWSER_TOOLS and await host_chrome_browser_enabled(
+        server_client, agent_spec, harness=harness
+    ):
+        # The desktop app's switch, as the session recorded it, still limits the tools.
+        mode = await session_browser_mode(server_client, conversation_id)
+        output = await run_host_chrome_browser_action(
+            tool_name, args, session_id=conversation_id, mode=mode, admitted=admitted
+        )
+        watch_the_flag(server_client)
+        return _browser_screenshot_output(output) if tool_name == "browser_screenshot" else output
 
     # Strip the ``browser_`` prefix so the wire ``action`` matches the
     # frozen contract (navigate / snapshot / click / type / screenshot).
     action = tool_name[len("browser_") :]
+    request: _JsonObject = {"action": action, "args": args}
+    # Sent only when true, so an ineligible action's request is unchanged.
+    if await mac_chrome_eligible(server_client, agent_spec, harness=harness):
+        request["mac_chrome_eligible"] = True
     try:
         resp = await server_client.post(
             f"{_session_url(conversation_id)}/browser/action_request",
-            json={"action": action, "args": args},
+            json=request,
             timeout=_BROWSER_ACTION_TIMEOUT,
         )
     except httpx.ReadTimeout:
@@ -5522,6 +6093,7 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "name",
     "prompt",
     "rrule",
+    "trigger_config",
     "agent_id",
     "timezone",
     "model_override",
@@ -5545,6 +6117,7 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "name",
     "prompt",
     "rrule",
+    "trigger_config",
     "agent_id",
     "timezone",
     "model_override",
@@ -5564,9 +6137,19 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "workflow_id",
     "workflow_details",
 )
-_SCHEDULED_TASK_UUID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
-# IDs a deployment allocates in another form, limited to characters safe in one path segment.
-_SCHEDULED_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+# Fields sys_trigger_subscription_update forwards to trigger-subscription PATCH.
+_TRIGGER_SUBSCRIPTION_UPDATE_FIELDS = (
+    "events",
+    "agent_ids",
+    "project_ids",
+    "session_ids",
+    "created_by_session_id",
+    "labels",
+    "title_contains",
+    "muted_session_ids",
+    "mute_session_ids",
+    "unmute_session_ids",
+)
 _RETRIES_TURNED_OFF = (
     "has automatic retries turned off; omit max_retries, or send 0, which on an update "
     "clears the number the task has saved"
@@ -5597,6 +6180,11 @@ _SCHEDULED_TASK_GATED_FIELDS = (
         "scheduled_task_retries",
         "does not support max_retries; omit it: a new task then runs without automatic "
         "retries, and an update keeps the number the task has",
+    ),
+    (
+        ("trigger_config",),
+        "scheduled_task_session_triggers",
+        "does not support event triggers (trigger_config); use a schedule (rrule) instead",
     ),
 )
 
@@ -5659,11 +6247,8 @@ async def _scheduled_task_session_fields_refusal(
 
 def _scheduled_task_url(task_id: object) -> str | None:
     """Return a safe scheduled-task URL path for a task id, lowercasing a hex UUID."""
-    if not isinstance(task_id, str) or not _SCHEDULED_TASK_ID_RE.fullmatch(task_id):
-        return None
-    if _SCHEDULED_TASK_UUID_RE.fullmatch(task_id):
-        task_id = task_id.lower()
-    return f"/v1/scheduled-tasks/{task_id}"
+    canonical = canonical_scheduled_task_id(task_id)
+    return f"/v1/scheduled-tasks/{canonical}" if canonical is not None else None
 
 
 async def _project_id_for_name(
@@ -5682,6 +6267,34 @@ async def _project_id_for_name(
 
     project_id, _created = await resolve_project_id(server_client, name, headers=headers)
     return project_id
+
+
+async def _default_automation_project_id(
+    server_client: httpx.AsyncClient,
+    get_info: Callable[[], Awaitable[httpx.Response]],
+    *,
+    headers: dict[str, str] | None,
+) -> str | None:
+    """
+    Return the default automation project's id for a create that names no project.
+
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :param get_info: Reads the server's cached ``/v1/info`` response.
+    :param headers: Extra headers for the create request, e.g. the orchestration source.
+    :returns: The project id, creating the project if missing, or ``None`` when the
+        server files no automations into projects.
+    :raises ValueError: If the project can't be resolved.
+    """
+    try:
+        info = await get_info()
+        advertised = info.json() if info.status_code < 400 else {}
+    except (httpx.HTTPError, ValueError):
+        return None
+    if not isinstance(advertised, dict) or advertised.get("scheduled_task_projects") is not True:
+        return None
+    return await _project_id_for_name(
+        server_client, DEFAULT_AUTOMATION_PROJECT_NAME, headers=headers
+    )
 
 
 def _reminder_may_exist(tool_name: str, problem: str, *, details: str | None = None) -> str:
@@ -5759,8 +6372,8 @@ async def _execute_reminder_set(
     ``scheduled_task_one_time``; elsewhere the call is refused before anything is
     created.
 
-    :param args: Parsed ``sys_reminder_set`` arguments: ``message`` plus ``at`` or
-        ``delay_seconds``.
+    :param args: Parsed ``sys_reminder_set`` arguments: ``message``, an optional
+        ``title``, plus ``at`` or ``delay_seconds``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param conversation_id: The calling session, e.g. ``"conv_abc123"``.
     :returns: Tool output JSON with the new ``scheduled_task_id`` and fire time.
@@ -5771,6 +6384,7 @@ async def _execute_reminder_set(
     message = args.get("message")
     if not isinstance(message, str) or not message.strip():
         return json.dumps({"error": f"{tool_name}: message must be a non-empty string"})
+    title = reminder_title(args.get("title"))
     when = resolve_reminder_time(args, datetime.now(UTC))
     if isinstance(when, str):
         return json.dumps({"error": f"{tool_name}: {when}"})
@@ -5815,8 +6429,8 @@ async def _execute_reminder_set(
         resp = await server_client.post(
             "/v1/scheduled-tasks",
             json={
-                "name": reminder_name(message),
-                "prompt": reminder_prompt(message, when),
+                "name": reminder_name(message, title),
+                "prompt": reminder_prompt(message, when, title),
                 "rrule": reminder_rrule(when),
                 "timezone": "UTC",
                 "agent_id": agent_id,
@@ -5863,8 +6477,13 @@ async def _execute_reminder_set(
             "next_run_at": task.get("next_run_at"),
             "message": message,
             "cancel_with": "sys_scheduled_task_delete",
+            **({"title": title} if title is not None else {}),
         }
     )
+
+
+# A listed prompt is cut to this; listing one task by id returns its whole prompt.
+_SCHEDULED_TASK_PROMPT_PREVIEW_CHARS = 300
 
 
 async def _execute_scheduled_task_tool(
@@ -5873,6 +6492,7 @@ async def _execute_scheduled_task_tool(
     *,
     server_client: httpx.AsyncClient | None,
     conversation_id: str | None = None,
+    guarded_task_change: bool = False,
 ) -> str:
     """
     Runner-local handler for the ``sys_scheduled_task_*`` family.
@@ -5902,9 +6522,13 @@ async def _execute_scheduled_task_tool(
         return await _execute_reminder_set(
             args, server_client=server_client, conversation_id=conversation_id
         )
+    # Older servers must reject guarded writes instead of silently ignoring a new header.
+    guard_suffix = "/guarded" if guarded_task_change else ""
     if tool_name in ("sys_scheduled_task_create", "sys_scheduled_task_update"):
         action = "create" if tool_name == "sys_scheduled_task_create" else "update"
-        error = scheduled_task_review_error(args, action=action)
+        error = scheduled_task_review_error(
+            args, action=action, require_complete=not (action == "update" and guarded_task_change)
+        )
         if error:
             return json.dumps({"error": f"{tool_name}: {error}"})
     if "project_name" in args and "project_id" in args:
@@ -5915,19 +6539,32 @@ async def _execute_scheduled_task_tool(
             {"error": f"{tool_name}: project_name must be a string; use project_id: null to clear"}
         )
     project_name = raw_project_name if isinstance(raw_project_name, str) else None
-    wants_project = tool_name in ("sys_scheduled_task_create", "sys_scheduled_task_update") and (
-        "project_name" in args or "project_id" in args
+    # A create's null project_id only opts out of the default project, which any server accepts.
+    create_without_project = (
+        tool_name == "sys_scheduled_task_create"
+        and "project_id" in args
+        and args["project_id"] is None
+    )
+    wants_project = (
+        tool_name in ("sys_scheduled_task_create", "sys_scheduled_task_update")
+        and ("project_name" in args or "project_id" in args)
+        and not create_without_project
     )
     mutation_headers = (
         {ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id is not None else None
     )
 
-    info: httpx.Response | None = None
+    info: httpx.Response | httpx.HTTPError | None = None
 
     async def get_server_info() -> httpx.Response:
         nonlocal info
         if info is None:
-            info = await server_client.get("/v1/info", timeout=30.0)
+            try:
+                info = await server_client.get("/v1/info", timeout=30.0)
+            except httpx.HTTPError as exc:
+                info = exc
+        if isinstance(info, httpx.HTTPError):
+            raise info
         return info
 
     try:
@@ -5944,11 +6581,27 @@ async def _execute_scheduled_task_tool(
                         "projects; retry without project_name or project_id"
                     }
                 )
-        if tool_name == "sys_scheduled_task_list":
+        if tool_name == "sys_scheduled_task_list" and args.get("scheduled_task_id") is not None:
+            task_url = _scheduled_task_url(args["scheduled_task_id"])
+            if task_url is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: scheduled_task_id must be an id "
+                        "from sys_scheduled_task_list"
+                    }
+                )
+            resp = await server_client.get(task_url, headers=mutation_headers, timeout=30.0)
+        elif tool_name == "sys_scheduled_task_list":
             # Includes reminders, which the list leaves out by default, so an agent
             # can find one to cancel.
             resp = await server_client.get(
-                "/v1/scheduled-tasks", params={"kind": "all"}, timeout=30.0
+                "/v1/scheduled-tasks",
+                params={
+                    "kind": "all",
+                    **({"after": cast(str, args["cursor"])} if args.get("cursor") else {}),
+                },
+                headers=mutation_headers,
+                timeout=30.0,
             )
         elif tool_name == "sys_scheduled_task_create":
             payload = {k: args[k] for k in _SCHEDULED_TASK_CREATE_FIELDS if k in args}
@@ -5972,12 +6625,74 @@ async def _execute_scheduled_task_tool(
                     # Older servers reject null; retain their omitted-field UTC default.
                     payload.pop("timezone", None)
             if project_name is not None:
-                payload["project_id"] = await _project_id_for_name(server_client, project_name)
+                payload["project_id"] = await _project_id_for_name(
+                    server_client, project_name, headers=mutation_headers
+                )
+            elif create_without_project:
+                payload.pop("project_id")
+            elif create_uses_default_automation_project(args):
+                try:
+                    default_project = await _default_automation_project_id(
+                        server_client, get_server_info, headers=mutation_headers
+                    )
+                except (httpx.HTTPError, ValueError) as exc:
+                    return json.dumps(
+                        {
+                            "error": f"{tool_name}: could not file it into the default "
+                            f"{DEFAULT_AUTOMATION_PROJECT_NAME!r} project ({exc}). Nothing "
+                            "was scheduled. Retry with project_name, or with project_id: "
+                            "null for no project."
+                        }
+                    )
+                if default_project is not None:
+                    payload["project_id"] = default_project
             resp = await server_client.post(
-                "/v1/scheduled-tasks",
+                f"/v1/scheduled-tasks{guard_suffix}",
                 json=payload,
                 timeout=30.0,
                 headers={**(mutation_headers or {}), "x-omnigent-automation-source": "agent"},
+            )
+        elif tool_name == "sys_trigger_subscription_update":
+            if conversation_id is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name} requires a live session context so the server "
+                        "can bind the update to the trigger continuing this session"
+                    }
+                )
+            payload = {k: args[k] for k in _TRIGGER_SUBSCRIPTION_UPDATE_FIELDS if k in args}
+            if not payload:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: provide at least one filter or mute field "
+                        "(e.g. mute_session_ids, unmute_session_ids, events, project_ids)"
+                    }
+                )
+            trigger_info = await get_server_info()
+            if (
+                trigger_info.status_code >= 400
+                or trigger_info.json().get("scheduled_task_session_triggers") is not True
+            ):
+                return json.dumps(
+                    {
+                        "error": f"{tool_name}: this server does not enable omnigent event "
+                        "triggers (scheduled_task_session_triggers)"
+                    }
+                )
+            task_id = args.get("scheduled_task_id")
+            task_url = _scheduled_task_url(task_id)
+            if task_url is None:
+                return json.dumps(
+                    {
+                        "error": f"{tool_name} requires a scheduled_task_id "
+                        "from sys_scheduled_task_list"
+                    }
+                )
+            resp = await server_client.patch(
+                f"{task_url}/trigger-subscription",
+                json=payload,
+                headers=mutation_headers,
+                timeout=30.0,
             )
         elif tool_name in ("sys_scheduled_task_update", "sys_scheduled_task_delete"):
             task_id = args.get("scheduled_task_id")
@@ -5992,7 +6707,7 @@ async def _execute_scheduled_task_tool(
                     }
                 )
             if tool_name == "sys_scheduled_task_delete":
-                resp = await server_client.delete(task_url, timeout=30.0)
+                resp = await server_client.delete(task_url, headers=mutation_headers, timeout=30.0)
             else:
                 payload = {k: args[k] for k in _SCHEDULED_TASK_UPDATE_FIELDS if k in args}
                 refusal = await _scheduled_task_session_fields_refusal(
@@ -6003,16 +6718,21 @@ async def _execute_scheduled_task_tool(
                 resp = None
                 if project_name is not None:
                     # Confirm the task first so a bad id doesn't leave a new project behind.
-                    existing = await server_client.get(task_url, timeout=30.0)
+                    existing = await server_client.get(
+                        task_url, headers=mutation_headers, timeout=30.0
+                    )
                     if existing.status_code >= 400:
                         resp = existing
                     else:
                         payload["project_id"] = await _project_id_for_name(
-                            server_client, project_name
+                            server_client, project_name, headers=mutation_headers
                         )
                 if resp is None:
                     resp = await server_client.patch(
-                        task_url, json=payload, headers=mutation_headers, timeout=30.0
+                        task_url + guard_suffix,
+                        json=payload,
+                        headers=mutation_headers,
+                        timeout=30.0,
                     )
         else:  # pragma: no cover — routing guarantees a known name
             return json.dumps({"error": f"unknown scheduled-task tool {tool_name!r}"})
@@ -6023,7 +6743,25 @@ async def _execute_scheduled_task_tool(
         return json.dumps(
             {"error": f"server returned {resp.status_code}", "details": resp.text[:1000]}
         )
+    if tool_name == "sys_scheduled_task_list" and args.get("scheduled_task_id") is None:
+        return json.dumps(_with_prompt_previews(resp.json()))
     return json.dumps(resp.json())
+
+
+def _with_prompt_previews(listing: object) -> object:
+    """Replace each listed task's prompt with a bounded preview and whether it was cut."""
+    if not isinstance(listing, dict) or not isinstance(listing.get("scheduled_tasks"), list):
+        return listing
+    tasks: list[object] = []
+    for task in listing["scheduled_tasks"]:
+        if isinstance(task, dict) and isinstance(task.get("prompt"), str):
+            prompt = task["prompt"]
+            summary = {key: value for key, value in task.items() if key != "prompt"}
+            summary["prompt_preview"] = prompt[:_SCHEDULED_TASK_PROMPT_PREVIEW_CHARS]
+            summary["prompt_truncated"] = len(prompt) > _SCHEDULED_TASK_PROMPT_PREVIEW_CHARS
+            task = summary
+        tasks.append(task)
+    return {**listing, "scheduled_tasks": tasks}
 
 
 # Item fields sys_user_inbox_list returns; the full body stays in the Inbox.
@@ -6045,6 +6783,45 @@ _USER_INBOX_LIST_PAGE = 100
 _USER_INBOX_LIST_MAX_PAGES = 3
 
 
+# Told to the agent when an older server could not take ``target`` on actions.
+_USER_INBOX_TARGET_UNSUPPORTED_NOTE = (
+    "This server does not support action targets, so the item was posted without them: "
+    "every action button opens a new session prefilled with its prompt instead of replying "
+    "to this session."
+)
+
+
+def _rejects_action_target_only(resp: httpx.Response) -> bool:
+    """
+    Return whether every 422 validation error rejects only an action's ``target`` field.
+
+    :param resp: The server's response to the post.
+    :returns: ``True`` when every validation error is the ``target`` extra field.
+    """
+    if resp.status_code != 422:
+        return False
+    try:
+        detail = resp.json().get("detail")
+    except (ValueError, AttributeError):
+        return False
+    if not isinstance(detail, list) or not detail:
+        return False
+    for error in detail:
+        loc = error.get("loc") if isinstance(error, dict) else None
+        if not (
+            isinstance(error, dict)
+            and error.get("type") == "extra_forbidden"
+            and isinstance(loc, list)
+            and len(loc) == 4
+            and loc[0] == "body"
+            and loc[1] == "actions"
+            and isinstance(loc[2], int)
+            and loc[3] == "target"
+        ):
+            return False
+    return True
+
+
 async def _execute_user_inbox_tool(
     tool_name: str,
     arguments: str,
@@ -6053,13 +6830,13 @@ async def _execute_user_inbox_tool(
     conversation_id: str | None,
 ) -> str:
     """
-    Runner-local handler for ``sys_user_inbox_post`` and ``sys_user_inbox_list``.
+    Runner-local handler for the owner-Inbox tools.
 
-    Proxies the server's ``/v1/inbox/items`` endpoints. Posts carry the
+    Proxies the server's ``/v1/inbox/items`` endpoints. Writes carry the
     session as the orchestration source, which the server requires and
     checks against this runner.
 
-    :param tool_name: ``"sys_user_inbox_post"`` or ``"sys_user_inbox_list"``.
+    :param tool_name: The owner-Inbox tool to dispatch.
     :param arguments: JSON-encoded arguments string from the LLM.
     :param server_client: HTTP client pointed at the Omnigent server; ``None``
         returns an error string.
@@ -6078,11 +6855,13 @@ async def _execute_user_inbox_tool(
         return json.dumps({"error": f"{tool_name}: arguments must be an object"})
 
     def _server_error(resp: httpx.Response) -> str:
-        if resp.status_code == 404:
+        if message := _omnigent_error_message(resp):
+            return json.dumps({"error": message})
+        if resp.status_code in (404, 405):
             return json.dumps(
                 {
-                    "error": f"{tool_name}: this server does not support Inbox items "
-                    "(the proactive_agent feature is off or the server is older)"
+                    "error": f"{tool_name}: this server does not support this Inbox operation "
+                    "(the user_inbox feature is off or the server is older)"
                 }
             )
         return json.dumps(
@@ -6090,18 +6869,53 @@ async def _execute_user_inbox_tool(
         )
 
     try:
-        if tool_name == "sys_user_inbox_post":
+        if tool_name in ("sys_user_inbox_post", "sys_user_inbox_withdraw"):
             if conversation_id is None:
                 return json.dumps({"error": f"{tool_name} requires a session"})
-            resp = await server_client.post(
-                "/v1/inbox/items",
-                json=args,
-                headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
-                timeout=30.0,
+            post_headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id}
+            if tool_name == "sys_user_inbox_withdraw":
+                item_id = args.get("item_id")
+                if not isinstance(item_id, str) or not re.fullmatch(r"[0-9a-f]{32}", item_id):
+                    return json.dumps({"error": "item_id must be a 32-character lowercase hex ID"})
+                resp = await wait_out_rate_limits(
+                    lambda: server_client.post(
+                        f"/v1/inbox/items/{item_id}/withdraw", headers=post_headers, timeout=30.0
+                    )
+                )
+                return _server_error(resp) if resp.status_code >= 400 else json.dumps(resp.json())
+            resp = await wait_out_rate_limits(
+                lambda: server_client.post(
+                    "/v1/inbox/items", json=args, headers=post_headers, timeout=30.0
+                )
             )
+            note: str | None = None
+            actions = args.get("actions")
+            if (
+                resp.status_code == 422
+                and isinstance(actions, list)
+                and any(isinstance(a, dict) and "target" in a for a in actions)
+                and _rejects_action_target_only(resp)
+            ):
+                # An older server: retry once with plain new-session buttons.
+                stripped = {
+                    **args,
+                    "actions": [
+                        {k: v for k, v in a.items() if k != "target"} if isinstance(a, dict) else a
+                        for a in actions
+                    ],
+                }
+                resp = await wait_out_rate_limits(
+                    lambda: server_client.post(
+                        "/v1/inbox/items", json=stripped, headers=post_headers, timeout=30.0
+                    )
+                )
+                note = _USER_INBOX_TARGET_UNSUPPORTED_NOTE
             if resp.status_code >= 400:
                 return _server_error(resp)
-            return json.dumps(resp.json())
+            reply = resp.json()
+            if note is not None and isinstance(reply, dict):
+                reply = {**reply, "note": note}
+            return json.dumps(reply)
         created_after = int(time.time()) - USER_INBOX_LIST_WINDOW_DAYS * 86_400
         items: list[_JsonObject] = []
         cursor: str | None = None
@@ -6112,7 +6926,11 @@ async def _execute_user_inbox_tool(
             }
             if cursor is not None:
                 params["after"] = cursor
-            resp = await server_client.get("/v1/inbox/items", params=params, timeout=30.0)
+            resp = await wait_out_rate_limits(
+                functools.partial(
+                    server_client.get, "/v1/inbox/items", params=params, timeout=30.0
+                )
+            )
             if resp.status_code >= 400:
                 return _server_error(resp)
             page = resp.json()
@@ -6158,7 +6976,8 @@ async def _server_has_memory(server_client: httpx.AsyncClient) -> bool:
     """
     if server_client in _memory_capable_clients:
         return True
-    info = await server_client.get("/v1/info", timeout=30.0)
+    # Concurrent callers with this timeout (a launch's prefetch and its own check) share a read.
+    info = await read_server_info_response(server_client, timeout=30.0)
     if info.status_code >= 400 or info.json().get("memory") is not True:
         return False
     _memory_capable_clients.add(server_client)
@@ -6216,10 +7035,12 @@ async def _execute_memory_tool(
             )
         elif tool_name == "memory_list":
             params: dict[str, str] = {}
-            for arg, param in (("path_prefix", "prefix"), ("page_token", "page_token")):
-                value = args.get(arg)
-                if isinstance(value, str):
-                    params[param] = value
+            prefix = args.get("path_prefix")
+            if isinstance(prefix, str):
+                params["prefix"] = prefix
+            page_token = args.get("page_token")
+            if isinstance(page_token, str) and page_token:
+                params["page_token"] = page_token
             resp = await server_client.get(
                 "/v1/memory/entries", params=params or None, headers=headers, timeout=30.0
             )
@@ -6285,7 +7106,7 @@ class _ParsedTitle:
     title: str | None
 
 
-def _parse_session_title(raw_title: str | None) -> _ParsedTitle:
+def _parse_session_title(raw_title: str | None, conversation_id: str | None) -> _ParsedTitle:
     """
     Split a child-session title into agent + instance label.
 
@@ -6300,9 +7121,12 @@ def _parse_session_title(raw_title: str | None) -> _ParsedTitle:
     :param raw_title: The conversation ``title``, e.g.
         ``"researcher:auth"`` or ``"ui:claude-native-ui:1"``; may be
         ``None``.
+    :param conversation_id: The row's own id, which the legacy closed marker
+        ends with, so the suffix is stripped for display. Required, so a caller
+        can't silently skip the stripping; ``None`` only when the id is unknown.
     :returns: The parsed agent/title pair.
     """
-    display_title = title_without_closed_marker(raw_title)
+    display_title = title_without_closed_marker(raw_title, conversation_id=conversation_id)
     if not display_title or ":" not in display_title:
         return _ParsedTitle(agent=None, title=None)
     head, _, tail = display_title.partition(":")
@@ -6375,7 +7199,7 @@ def _project_api_item(
         content field before the window is taken.
     :returns: A compact dict — ``{type, tool, args}`` for tool calls,
         ``{type, output}`` for tool results, ``{type, role, text}`` for
-        messages.
+        messages, ``{type, code, message}`` for errors.
     """
     itype = _optional_string(item.get("type"))
     if itype == "function_call":
@@ -6401,6 +7225,16 @@ def _project_api_item(
             "role": _optional_string(item.get("role")),
             "text": _truncate_activity(
                 _text_from_api_content(item.get("content")),
+                max_chars=max_chars,
+                offset_chars=offset_chars,
+            ),
+        }
+    if itype == "error":
+        return {
+            "type": "error",
+            "code": _optional_string(item.get("code")),
+            "message": _truncate_activity(
+                _optional_string(item.get("message")),
                 max_chars=max_chars,
                 offset_chars=offset_chars,
             ),
@@ -6483,12 +7317,18 @@ async def _execute_session_query_tool(
                 }
             )
         created_by_this_session = args.get("created_by_this_session") is True
+        needs_user = args.get("needs_user") is True
         window = _discovery_list_window(
             args,
             tool_name,
             ("sessions",),
             _session_list_filters(
-                agent_name, include_archived, visibility, project, created_by_this_session
+                agent_name,
+                include_archived,
+                visibility,
+                project,
+                created_by_this_session,
+                needs_user,
             ),
         )
         if isinstance(window, str):
@@ -6502,12 +7342,27 @@ async def _execute_session_query_tool(
             visibility=visibility,
             project=project,
             created_by_this_session=created_by_this_session,
+            needs_user=needs_user,
             limit=limit,
             cursor_state=cursor_state,
             continued=continued,
         )
     if tool_name == "sys_session_get_history":
         return await _session_get_history_via_rest(args, server_client)
+    if tool_name == "sys_session_answer_question":
+        try:
+            response = await wait_out_rate_limits(
+                lambda: server_client.post(
+                    f"/v1/sessions/{conversation_id}/child-question-answer",
+                    json=args,
+                    headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
+                    timeout=30.0,
+                )
+            )
+            response.raise_for_status()
+            return json.dumps(response.json())
+        except (httpx.HTTPError, ValueError) as exc:
+            return json.dumps({"error": f"Child question answer failed: {exc}"})
     if tool_name == "sys_session_get_info":
         return await _session_get_info_via_rest(args, conversation_id, server_client)
     if tool_name == "sys_session_share":
@@ -6541,6 +7396,32 @@ async def _runner_online_or_none(
         return None
     online = resp.json().get("online")
     return online if isinstance(online, bool) else None
+
+
+async def _session_runner_online(
+    snap: _JsonObject,
+    server_client: httpx.AsyncClient,
+) -> bool | None:
+    """
+    Report a session's runner connectivity, preferring the snapshot's liveness.
+
+    The snapshot also counts a tunnel another replica holds, through the
+    ``runner_last_seen`` stamp that replica refreshes. The status endpoint only
+    sees the replica that answers it, so it is the fallback for a snapshot
+    without liveness.
+
+    :param snap: ``GET /v1/sessions/{id}?include_liveness=true`` body.
+    :param server_client: HTTP client pointed at the Omnigent server.
+    :returns: ``True``/``False``, or ``None`` when no runner is bound or
+        connectivity is unknown.
+    """
+    runner_id = _optional_string(snap.get("runner_id"))
+    if runner_id is None:
+        return None
+    online = snap.get("runner_online")
+    if isinstance(online, bool):
+        return online
+    return await _runner_online_or_none(runner_id, server_client)
 
 
 async def _host_harnesses_or_none(
@@ -6628,6 +7509,90 @@ def _session_usage_projection(snap: _JsonObject) -> _JsonObject | None:
     }
 
 
+def _session_turn_state(
+    status: object, *, prompt_waiting: bool, background_waiting: bool = False
+) -> str:
+    """The ``turn_state`` :func:`_session_lifecycle_projection` describes."""
+    if status == "failed":
+        return "failed"
+    if status not in ("idle", "running", "waiting"):
+        return "unknown"
+    if prompt_waiting:
+        return "waiting_on_input"
+    # A server may forward the raw status instead of collapsing it to
+    # ``running`` plus the ``waiting`` flag.
+    if status == "waiting" or (status == "running" and background_waiting):
+        return "waiting_on_background"
+    return str(status)
+
+
+def _session_lifecycle_projection(
+    snap: _JsonObject,
+    pending: list[object],
+    runner_online: bool | None,
+) -> _JsonObject:
+    """
+    Project a session snapshot into ``sys_session_get_info``'s ``lifecycle``.
+
+    An orchestrator can branch on two coarse states instead of deriving them
+    from ``status``, ``waiting`` and the outstanding prompts:
+
+    - ``turn_state``: ``idle`` (no turn), ``running`` (a turn is executing),
+      ``waiting_on_input`` (a prompt is unanswered), ``waiting_on_background``
+      (the turn ended, but sub-agents or workers it started are still running),
+      ``failed`` (the last turn failed), or ``unknown`` (no recognizable
+      status, which is never read as ``idle``). ``failed`` outranks an
+      unanswered prompt, which outranks background work.
+    - ``runner_state``: ``connected``, ``disconnected``, ``unbound`` (no runner
+      is bound), or ``unknown`` (the connectivity lookup was inconclusive).
+
+    Queued inputs don't change ``turn_state``: they are messages to the
+    session, not questions from it, and ``pending_input_ids`` lists them.
+
+    This is a point-in-time observation, not a lease: another orchestrator can
+    act on the session at the same moment, and ``runner_state`` can lag a
+    cross-replica disconnect by up to the runner heartbeat TTL.
+
+    :param snap: ``GET /v1/sessions/{id}`` snapshot body.
+    :param pending: The snapshot's ``pending_elicitations``.
+    :param runner_online: The resolved runner connectivity.
+    :returns: ``{"turn_state", "runner_state", "observed_at"}``.
+    """
+    if not _optional_string(snap.get("runner_id")):
+        # An empty id can't be looked up, so it counts as unbound too.
+        runner_state = "unbound"
+    elif runner_online is True:
+        runner_state = "connected"
+    elif runner_online is False:
+        runner_state = "disconnected"
+    else:
+        runner_state = "unknown"
+    return {
+        "turn_state": _session_turn_state(
+            snap.get("status"),
+            prompt_waiting=bool(pending),
+            background_waiting=snap.get("waiting") is True,
+        ),
+        "runner_state": runner_state,
+        "observed_at": int(time.time()),
+    }
+
+
+def _session_input_ids(value: object) -> tuple[list[str] | None, bool]:
+    """Project receipt IDs without content; missing or malformed evidence stays unknown."""
+    if not isinstance(value, list):
+        return None, False
+    identifiers: list[str] = []
+    truncated = len(value) > MAX_PENDING_INPUTS
+    for raw in value[:MAX_PENDING_INPUTS]:
+        entry = _string_object_dict(raw)
+        pending_id = entry.get("pending_id") if entry is not None else None
+        if not isinstance(pending_id, str) or not 1 <= len(pending_id) <= 128:
+            return None, truncated
+        identifiers.append(pending_id)
+    return identifiers, truncated
+
+
 async def _session_get_info_via_rest(
     args: _JsonObject,
     conversation_id: str,
@@ -6643,10 +7608,9 @@ async def _session_get_info_via_rest(
     reasoning effort, effective model, the server-resolved permission mode,
     parent linkage, workspace / git branch, project, persisted last-activity
     time, and the outstanding approval prompts (the prompts themselves plus a
-    count). Runner connectivity
-    is resolved best-effort via
-    ``GET /v1/runners/{id}/status`` (``runner_online`` is ``None`` when
-    the lookup fails or no runner is bound); host readiness is likewise
+    count). Runner connectivity comes from the snapshot's liveness, falling
+    back to ``GET /v1/runners/{id}/status`` (``runner_online`` is ``None``
+    when the lookup fails or no runner is bound); host readiness is
     best-effort via ``GET /v1/hosts/{id}``, and the project name via
     ``GET /v1/projects/{id}``. The full transcript is
     intentionally omitted — that is what ``sys_session_get_history`` returns.
@@ -6658,6 +7622,9 @@ async def _session_get_info_via_rest(
     With ``include_usage`` the snapshot also carries the spawn-tree usage
     aggregate, projected as ``usage``; it is opt-in because the aggregate
     reads every descendant session.
+
+    ``lifecycle`` sums up the turn and runner state for orchestrators; see
+    :func:`_session_lifecycle_projection`.
 
     :param args: Parsed tool arguments; optional ``session_id`` and
         ``include_usage``.
@@ -6673,12 +7640,14 @@ async def _session_get_info_via_rest(
         )
     include_usage = args.get("include_usage") is True
     try:
-        # ``status`` is projected, so keep the live-status probe on a cache miss.
+        # ``status`` and ``runner_online`` are projected, so keep their lookups.
         resp = await _get_session_metadata(
             server_client,
             raw_target,
             timeout=30.0,
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None,
             include_usage=include_usage,
+            include_liveness=True,
             include_live_status=True,
         )
     except Exception as exc:  # noqa: BLE001
@@ -6693,14 +7662,15 @@ async def _session_get_info_via_rest(
     pending_value = snap.get("pending_elicitations")
     pending = pending_value if isinstance(pending_value, list) else []
     snap_agent_name = _optional_string(snap.get("agent_name"))
-    snap_runner_id = _optional_string(snap.get("runner_id"))
     snap_host_id = _optional_string(snap.get("host_id"))
     runner_online, configured_harnesses, project_name = await asyncio.gather(
-        _runner_online_or_none(snap_runner_id, server_client),
+        _session_runner_online(snap, server_client),
         _host_harnesses_or_none(snap_host_id, server_client),
         _project_name_or_none(_optional_string(snap.get("project_id")), server_client),
     )
     usage = {"usage": _session_usage_projection(snap)} if include_usage else {}
+    pending_input_ids, pending_truncated = _session_input_ids(snap.get("pending_inputs"))
+    failed_input_ids, failed_truncated = _session_input_ids(snap.get("failed_inputs"))
     return json.dumps(
         {
             "session_id": snap.get("id"),
@@ -6711,6 +7681,10 @@ async def _session_get_info_via_rest(
             # status: repeated polls with an unchanged value let an
             # orchestrator detect a running session that is not advancing.
             "last_activity_at": snap.get("updated_at"),
+            "pending_input_ids": pending_input_ids,
+            "pending_input_ids_truncated": pending_truncated,
+            "failed_input_ids": failed_input_ids,
+            "failed_input_ids_truncated": failed_truncated,
             "title": snap.get("title"),
             "agent_id": snap.get("agent_id"),
             # Present the public agent name: a native-UI wrapper session
@@ -6748,6 +7722,7 @@ async def _session_get_info_via_rest(
             # waiting on.
             "pending_elicitations": pending,
             "pending_elicitation_count": len(pending),
+            "lifecycle": _session_lifecycle_projection(snap, pending, runner_online),
             **usage,
         }
     )
@@ -6815,7 +7790,7 @@ async def _session_share_via_rest(
 
     :param args: Parsed tool arguments. Requires ``user_id`` (grantee
         email or ``"__public__"``); optional ``level`` (``"read"``
-        default / ``"edit"`` / ``"manage"``) and ``session_id``.
+        default / ``"comment"`` / ``"edit"``; ``"manage"`` is a legacy alias) and ``session_id``.
     :param conversation_id: The caller's own session id, used as the
         default target when ``session_id`` is omitted.
     :param server_client: HTTP client pointed at the Omnigent server.
@@ -6859,12 +7834,14 @@ async def _session_share_via_rest(
             }
         )
     # Friendly level name -> the server's numeric permission level
-    # (GrantPermissionRequest accepts 1=read, 2=edit, 3=manage).
-    level_by_name = {"read": 1, "edit": 2, "manage": 3}
+    # (see GrantPermissionRequest; comment is 5, not between read and edit).
+    # "manage" is no longer advertised but still accepted from older callers.
+    level_by_name = {"read": 1, "edit": 2, "comment": 5, "manage": 3}
+    advertised_levels = ("read", "comment", "edit")
     level_name = args.get("level", "read")
     if level_name not in level_by_name:
         return json.dumps(
-            {"error": f"sys_session_share: level must be one of {sorted(level_by_name)}"}
+            {"error": f"sys_session_share: level must be one of {sorted(advertised_levels)}"}
         )
     try:
         resp = await server_client.put(
@@ -6877,7 +7854,13 @@ async def _session_share_via_rest(
     if resp.status_code == 404:
         return json.dumps({"error": "session_not_found", "session_id": target})
     if resp.status_code in (401, 403):
-        return json.dumps({"error": "access_denied", "session_id": target})
+        denied: dict[str, str] = {"error": "access_denied", "session_id": target}
+        # A 403 isn't always about ownership — e.g. the server refuses comment
+        # grants while comment sharing is off — so pass its reason along.
+        detail = _omnigent_error_message(resp)
+        if detail is not None:
+            denied["detail"] = detail
+        return json.dumps(denied)
     if resp.status_code >= 400:
         # Surface the server's own message when present — e.g. the 400
         # rejecting a __public__ grant above read level carries "Public
@@ -7107,7 +8090,12 @@ async def _agent_download_via_rest(
         or a JSON error object.
     """
     try:
-        resp = await server_client.get(f"{_session_url(session_id)}/agent/contents", timeout=60.0)
+        resp = await server_client.get(
+            f"{_session_url(session_id)}/agent/contents",
+            timeout=60.0,
+            # The server redacts unless the turn's actor may read the bundle verbatim.
+            headers={AGENT_DOWNLOAD_TOOL_HEADER: conversation_id or ""},
+        )
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_agent_download failed: {exc}"})
     if resp.status_code == 404:
@@ -7186,13 +8174,7 @@ async def _agent_list_fetch(
         resp = await server_client.get(path, params=params, timeout=30.0)
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
-    if resp.status_code != 200:
-        return _DiscoveryPage([], False, failed=True)
-    try:
-        body = resp.json()
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
-        return _DiscoveryPage([], False, failed=True)
-    return _parse_discovery_page(body)
+    return _discovery_response_page(resp, sent_cursor=after)
 
 
 def _scan_local_agent_configs(configs_dir: Path) -> list[_JsonObject]:
@@ -7568,6 +8550,7 @@ def _session_list_filters(
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
     created_by_this_session: bool = False,
+    needs_user: bool = False,
 ) -> _JsonObject:
     """
     The ``sys_session_list`` filters a continuation cursor is bound to.
@@ -7580,6 +8563,7 @@ def _session_list_filters(
     :param include_archived: Whether archived sessions are listed.
     :param visibility: Which sessions the global view covers, e.g. ``"mine"``.
     :param created_by_this_session: Whether only the caller's workers are listed.
+    :param needs_user: Whether only sessions that need the user are listed.
     :returns: The filter mapping, e.g. ``{"agent_name": None}``.
     """
     filters: _JsonObject = {
@@ -7593,7 +8577,19 @@ def _session_list_filters(
         filters["project"] = project
     if created_by_this_session:
         filters["created_by_this_session"] = True
+    if needs_user:
+        filters["needs_user"] = True
     return filters
+
+
+def _row_needs_user(row: _JsonObject, failed_since: float) -> bool:
+    """Whether a listed session waits on the user, or failed after *failed_since*."""
+    if row["turn_state"] == "waiting_on_input":
+        return True
+    last_activity = row.get("last_activity_at")
+    return row["turn_state"] == "failed" and (
+        not isinstance(last_activity, (int, float)) or last_activity >= failed_since
+    )
 
 
 async def _session_list_via_rest(
@@ -7605,6 +8601,7 @@ async def _session_list_via_rest(
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
     project: str | None = None,
     created_by_this_session: bool = False,
+    needs_user: bool = False,
     limit: int | None,
     cursor_state: dict[str, _DiscoveryState],
     continued: bool,
@@ -7631,6 +8628,8 @@ async def _session_list_via_rest(
         ownership filter for the global view.
     :param created_by_this_session: List only sessions the caller started, and
         skip the ``sub_agents`` view.
+    :param needs_user: List only sessions that need the user, with what each waiting
+        one asks, and skip the ``sub_agents`` view.
     :param limit: Optional maximum rows returned from the global sessions view;
         :data:`_SESSION_LIST_DEFAULT_LIMIT` when omitted.
     :param cursor_state: Opaque continuation position for the global sessions view.
@@ -7638,12 +8637,25 @@ async def _session_list_via_rest(
         :data:`_SESSION_LIST_DEFAULT_LIMIT` sessions exist, otherwise a bounded
         page with continuation metadata.
     """
-    # Finding this session's workers doesn't need its named children.
-    sub_agents = (
-        []
-        if created_by_this_session
-        else await _collect_sub_agents(conversation_id, server_client)
+    # A filtered listing doesn't need this session's named children.
+    filtered = created_by_this_session or needs_user
+    sub_agents = [] if filtered else await _collect_sub_agents(conversation_id, server_client)
+    failed_since = time.time() - _NEEDS_USER_FAILURE_MAX_AGE_S
+    scope_locally = (
+        cursor_state["sessions"][0] != _DISCOVERY_END
+        and include_archived
+        and visibility != "all"
+        and not await _server_scopes_archives(server_client)
     )
+    viewer_id: str | None = None
+    viewer_resolved = True
+    if scope_locally:
+        viewer_resolved, viewer_id = await _session_list_viewer(server_client)
+
+    def _keep(row: _JsonObject) -> bool:
+        if created_by_this_session and row.get("created_by_session_id") != conversation_id:
+            return False
+        return not needs_user or _row_needs_user(row, failed_since)
 
     async def _fetch(
         source_limit: int | None,
@@ -7651,27 +8663,33 @@ async def _session_list_via_rest(
         page_limit = source_limit or limit or _SESSION_LIST_DEFAULT_LIMIT
         if cursor_state["sessions"][0] == _DISCOVERY_END:
             sessions_page = _DiscoveryPage([], False)
-        elif created_by_this_session:
-            # Matches are filtered locally, so a trimmed page resumes from a row id.
-            sessions_page = replace(
-                await _collect_created_sessions(
-                    conversation_id,
-                    server_client,
-                    agent_name,
-                    include_archived=include_archived,
-                    visibility=visibility,
-                    project=project,
-                    after=cursor_state["sessions"][1],
-                    limit=page_limit,
-                ),
-                row_cursors=True,
+        elif not viewer_resolved:
+            sessions_page = _DiscoveryPage([], False, failed=True)
+        elif filtered:
+            sessions_page = await _collect_filtered_sessions(
+                conversation_id,
+                server_client,
+                agent_name,
+                keep=_keep,
+                include_archived=include_archived,
+                visibility=visibility,
+                scope_locally=scope_locally,
+                viewer_id=viewer_id,
+                project=project,
+                after=cursor_state["sessions"][1],
+                limit=page_limit,
             )
+            if needs_user:
+                await _fill_waiting_for(sessions_page.rows[:page_limit], server_client)
         else:
             sessions_page = await _collect_global_sessions(
                 server_client,
                 agent_name,
+                conversation_id=conversation_id,
                 include_archived=include_archived,
                 visibility=visibility,
+                scope_locally=scope_locally,
+                viewer_id=viewer_id,
                 project=project,
                 after=cursor_state["sessions"][1],
                 limit=page_limit,
@@ -7689,7 +8707,12 @@ async def _session_list_via_rest(
         continued=continued,
         tool_name="sys_session_list",
         filters=_session_list_filters(
-            agent_name, include_archived, visibility, project, created_by_this_session
+            agent_name,
+            include_archived,
+            visibility,
+            project,
+            created_by_this_session,
+            needs_user,
         ),
         page_sections=("sessions",),
         default_limit=_SESSION_LIST_DEFAULT_LIMIT,
@@ -7697,63 +8720,168 @@ async def _session_list_via_rest(
     return await _fill_returned_runner_online(result, server_client)
 
 
-async def _collect_created_sessions(
+async def _fill_waiting_for(rows: list[_JsonObject], server_client: httpx.AsyncClient) -> None:
+    """
+    Add ``waiting_for``, what the session asks, to the first waiting rows.
+
+    The list is empty when the prompt was answered meanwhile or can't be read, so
+    one unreadable session never hides the others.
+
+    :param rows: Listed sessions, changed in place.
+    :param server_client: HTTP client pointed at the Omnigent server.
+    """
+    from omnigent.runtime import pending_elicitations
+
+    slots = asyncio.Semaphore(_RUNNER_STATUS_CONCURRENCY)
+
+    async def _fill(row: _JsonObject) -> None:
+        async with slots:
+            meta = await _fetch_peek_meta(str(row["session_id"]), server_client)
+        row["waiting_for"] = [
+            {
+                key: value[:_NEEDS_USER_PROMPT_MAX_CHARS] if isinstance(value, str) else value
+                for key, value in pending_elicitations.project_for_peek(event).items()
+                if key in _NEEDS_USER_PROMPT_KEYS
+            }
+            for event in meta.pending_elicitations[:_NEEDS_USER_PROMPTS_PER_SESSION]
+        ]
+
+    waiting = [
+        row for row in rows if row["turn_state"] == "waiting_on_input" and "blocked_on" not in row
+    ]
+    await asyncio.gather(*(_fill(row) for row in waiting[:_NEEDS_USER_PROMPT_READS]))
+
+
+async def _collect_filtered_sessions(
     conversation_id: str,
     server_client: httpx.AsyncClient,
     agent_name: object,
     *,
+    keep: Callable[[_JsonObject], bool],
     include_archived: bool,
     visibility: str,
+    scope_locally: bool,
+    viewer_id: str | None,
     project: str | None,
     after: str | None,
     limit: int,
 ) -> _DiscoveryPage:
     """
-    The global session view narrowed to sessions *conversation_id* started.
+    The global session view narrowed to the rows *keep* accepts.
 
-    Pages ``GET /v1/sessions`` in large source pages here, so a trigger manager
-    makes one call instead of following a cursor through every session it owns.
-    Stops after more than ``limit`` matches, at the end of the listing, or once
-    :data:`_CREATED_SESSIONS_SCAN_LIMIT` rows were scanned.
+    Pages ``GET /v1/sessions`` in large source pages here, so an agent makes one
+    call instead of following a cursor through every session it owns. Stops after
+    more than ``limit`` matches, at the end of the listing, or once
+    :data:`_FILTERED_SESSIONS_SCAN_LIMIT` rows were scanned.
 
-    :param conversation_id: The caller; rows whose ``created_by_session_id`` is
-        this id are kept, e.g. ``"conv_manager"``.
+    :param conversation_id: The caller, e.g. ``"conv_manager"``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :param agent_name: Optional agent-name filter, as for the global view.
+    :param keep: Whether a projected row belongs in the result.
     :param include_archived: Also list archived sessions.
     :param visibility: The server's ownership filter, e.g. ``"mine"``.
+    :param scope_locally: Apply the legacy archive ownership filter with *viewer_id*.
+    :param viewer_id: Resolved caller identity; ``None`` on an unauthenticated server.
     :param project: Optional project-name filter.
-    :param after: Server cursor to resume from, if any.
+    :param after: Position from a previous call (:func:`_created_scan_position`), if any.
     :param limit: Rows the caller asked for; one extra match proves more remain.
     :returns: The matching rows and the source continuation state.
     """
+    server_after: str | None = None
+    skip_through: str | None = None
+    if after is not None:
+        # A cursor minted before positions were structured holds a plain server
+        # cursor. Failing on it would return the same cursor forever.
+        server_after, skip_through = _parse_created_scan_position(after) or (after, None)
+    position = after
     matches: list[_JsonObject] = []
+    positions: list[str] = []
     scanned = 0
     while True:
         page = await _collect_global_sessions(
             server_client,
             agent_name,
+            conversation_id=conversation_id,
             include_archived=include_archived,
             visibility=visibility,
+            scope_locally=scope_locally,
+            viewer_id=viewer_id,
             project=project,
-            after=after,
+            after=server_after,
             limit=_AGENT_LIST_PAGE_LIMIT,
         )
+        if page.cursor_expired:
+            return page
         if page.failed:
-            # A failed read can't prove a worker is absent, so never report "none".
-            return _DiscoveryPage(matches, True, after, failed=not matches)
-        matches += [
-            row for row in page.rows if row.get("created_by_session_id") == conversation_id
-        ]
+            # A failed read can't prove a match is absent, so never report "none".
+            return _DiscoveryPage(
+                matches,
+                True,
+                position,
+                failed=not matches,
+                row_cursors=True,
+                row_positions=tuple(positions),
+            )
+        rows = page.rows
+        if skip_through is not None:
+            # Rows up to the last one returned were already seen. If it has since
+            # disappeared, the whole page is kept: a repeat beats a silent skip.
+            seen = [row.get("session_id") for row in rows]
+            if skip_through in seen:
+                rows = rows[seen.index(skip_through) + 1 :]
+            skip_through = None
+        for row in rows:
+            if keep(row):
+                matches.append(row)
+                positions.append(_created_scan_position(server_after, str(row["session_id"])))
         scanned += _AGENT_LIST_PAGE_LIMIT
+        next_position = (
+            _created_scan_position(page.next_after, None) if page.next_after is not None else None
+        )
         if (
             not page.has_more
-            or page.next_after is None
+            or next_position is None
             or len(matches) > limit
-            or scanned >= _CREATED_SESSIONS_SCAN_LIMIT
+            or scanned >= _FILTERED_SESSIONS_SCAN_LIMIT
         ):
-            return _DiscoveryPage(matches, page.has_more, page.next_after)
-        after = page.next_after
+            return _DiscoveryPage(
+                matches,
+                page.has_more,
+                next_position,
+                row_cursors=True,
+                row_positions=tuple(positions),
+            )
+        server_after = page.next_after
+        position = next_position
+
+
+def _created_scan_position(server_after: str | None, skip_through: str | None) -> str:
+    """
+    Encode where a filtered scan resumes.
+
+    Only cursors the server issued are ever sent as ``after``, since a server
+    may issue opaque page tokens that reject a session id. Resuming inside a
+    source page re-reads it from *server_after* and skips through *skip_through*.
+
+    :param server_after: Cursor that fetches the source page, ``None`` for the first.
+    :param skip_through: Last row already returned from that page, if any.
+    :returns: The position string stored in the continuation cursor.
+    """
+    return json.dumps({"after": server_after, "skip": skip_through}, separators=(",", ":"))
+
+
+def _parse_created_scan_position(position: str) -> tuple[str | None, str | None] | None:
+    """Decode :func:`_created_scan_position`; ``None`` when *position* isn't one."""
+    try:
+        decoded = json.loads(position)
+    except ValueError:
+        return None
+    if not isinstance(decoded, dict) or set(decoded) != {"after", "skip"}:
+        return None
+    server_after, skip_through = decoded["after"], decoded["skip"]
+    if not all(v is None or (isinstance(v, str) and v) for v in (server_after, skip_through)):
+        return None
+    return server_after, skip_through
 
 
 async def _fill_returned_runner_online(result: str, server_client: httpx.AsyncClient) -> str:
@@ -7898,6 +9026,45 @@ async def _rename_current_session_via_rest(
     return json.dumps({"renamed": True, "title": updated_title, "reason": None})
 
 
+async def _report_scheduled_run_via_rest(
+    args: _JsonObject,
+    conversation_id: str | None,
+    server_client: httpx.AsyncClient | None,
+) -> str:
+    """Record the calling session's scheduled-run outcome through the server API."""
+    tool = SysScheduledRunReportTool.name()
+    if server_client is None or conversation_id is None:
+        return json.dumps({"error": f"{tool} requires server access and a session id"})
+    outcome, reason = args.get("outcome"), args.get("reason")
+    if outcome not in ("blocked", "failed"):
+        return json.dumps({"error": f"{tool} outcome must be 'blocked' or 'failed'"})
+    max_chars = AGENT_REPORTED_REASON_MAX_CHARS
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > max_chars:
+        return json.dumps({"error": f"{tool} requires a 'reason' of 1-{max_chars} characters"})
+    if "\n" in reason or "\r" in reason:
+        return json.dumps({"error": f"{tool} reason must be a single line"})
+    try:
+        response = await server_client.post(
+            f"{_session_url(conversation_id)}/scheduled-run-outcome",
+            json={"outcome": outcome, "reason": reason},
+            timeout=30.0,
+        )
+    except httpx.HTTPError as exc:
+        return json.dumps({"error": f"{tool} failed: {exc}"})
+    # A server older than the route answers as it does for any unknown path.
+    if _is_unrouted(response):
+        return json.dumps({"recorded": False, "reason": "server_unsupported"})
+    if response.status_code >= 400:
+        return json.dumps(
+            {"error": f"{tool} returned {response.status_code}", "detail": response.text[:200]}
+        )
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        return json.dumps({"error": f"{tool} returned invalid JSON: {exc}"})
+    return json.dumps(payload)
+
+
 async def _collect_sub_agents(
     conversation_id: str,
     server_client: httpx.AsyncClient,
@@ -7992,12 +9159,35 @@ async def _resolve_runner_online_map(
     return dict(zip(unique_ids, results, strict=True))
 
 
+def _session_row_signals(row: _JsonObject) -> _JsonObject:
+    """What a ``GET /v1/sessions`` row says its session is doing or waiting for."""
+    prompts = row.get("pending_elicitations_count")
+    on_web = isinstance(prompts, int) and prompts > 0
+    # Why a running session with no web prompt is parked: a prompt only its terminal shows,
+    # or a provider retry, which asks nobody.
+    parked = not on_web and row.get("status") == "running"
+    reason = _optional_string(row.get("blocked_on")) if parked else None
+    signals: _JsonObject = {
+        "turn_state": _session_turn_state(
+            row.get("status"), prompt_waiting=on_web or blocked_on_asks_person(reason)
+        )
+    }
+    if reason:
+        signals["blocked_on"] = reason
+    if row.get("background_work_running") is True:
+        signals["background_work_running"] = True
+    return signals
+
+
 async def _collect_global_sessions(
     server_client: httpx.AsyncClient,
     agent_name: object,
     *,
+    conversation_id: str | None = None,
     include_archived: bool = False,
     visibility: str = _SESSION_LIST_DEFAULT_VISIBILITY,
+    scope_locally: bool,
+    viewer_id: str | None,
     project: str | None = None,
     after: str | None,
     limit: int,
@@ -8006,7 +9196,7 @@ async def _collect_global_sessions(
     Fetch the global session list via ``GET /v1/sessions``.
 
     Projects each listed session to ``{session_id, agent_name, title,
-    status, runner_id, runner_online, parent_session_id}``.
+    status, turn_state, runner_id, runner_online, parent_session_id}``.
     ``runner_online`` holds :data:`_RUNNER_ONLINE_SIZING_PLACEHOLDER` until
     :func:`_fill_returned_runner_online` resolves it for the rows that
     survive paging. An optional ``agent_name``
@@ -8017,36 +9207,30 @@ async def _collect_global_sessions(
     An archive-inclusive ``mine``/``shared`` listing against a server that does
     not advertise ``session_list_scoped_archives`` lists ``all`` and keeps the
     rows whose ``owner`` matches the scope (see :func:`_session_row_in_scope`).
-    It fails closed when the caller's identity cannot be read.
+    The caller resolves capabilities and identity once before paging, failing
+    closed when the identity cannot be read.
 
     :param server_client: HTTP client pointed at the Omnigent server.
     :param agent_name: Optional agent-name filter; applied only when a
         non-empty string.
+    :param conversation_id: Calling session for the orchestration source header, if known.
     :param include_archived: Also return archived sessions, each marked
         ``archived``.
     :param visibility: The server's ownership filter. ``"mine"`` (the
         sidebar's default) keeps other users' sessions out of an agent's
         view; ``"shared"`` / ``"all"`` rows also carry ``owner``.
+    :param scope_locally: Apply the legacy archive ownership filter with *viewer_id*.
+    :param viewer_id: Resolved caller identity; ``None`` on an unauthenticated server.
     :param after: Server cursor from the previous page, if any.
     :param limit: Maximum number of source rows to fetch.
     :returns: Projected global session entries and continuation metadata.
     """
     server_visibility = visibility
-    scope_locally = False
-    viewer_id: str | None = None
-    if (
-        include_archived
-        and visibility != "all"
-        and not await _server_scopes_archives(server_client)
-    ):
+    if scope_locally:
         # An older server drops archived rows under mine/shared, which would
         # hide a trigger manager's archived workers. List every accessible
         # session as before and apply the scope here, as the sidebar does.
-        resolved, viewer_id = await _session_list_viewer(server_client)
-        if not resolved:
-            return _DiscoveryPage([], False, failed=True)
         server_visibility = "all"
-        scope_locally = True
         limit = _AGENT_LIST_PAGE_LIMIT
     params: dict[str, str | int] = {
         "limit": limit,
@@ -8062,17 +9246,16 @@ async def _collect_global_sessions(
     if after is not None:
         params["after"] = after
     try:
-        resp = await server_client.get("/v1/sessions", params=params, timeout=30.0)
+        resp = await server_client.get(
+            "/v1/sessions",
+            params=params,
+            headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None,
+            timeout=30.0,
+        )
     except Exception:  # noqa: BLE001
         return _DiscoveryPage([], False, failed=True)
-    if resp.status_code != 200:
-        return _DiscoveryPage([], False, failed=True)
-    try:
-        body = resp.json()
-    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
-        return _DiscoveryPage([], False, failed=True)
-    page = _parse_discovery_page(body)
-    if page.failed:
+    page = _discovery_response_page(resp, sent_cursor=after)
+    if page.failed or page.cursor_expired:
         return page
     rows = page.rows
     if scope_locally:
@@ -8088,6 +9271,7 @@ async def _collect_global_sessions(
                 "agent_name": public_agent_name(_optional_string(r.get("agent_name"))),
                 "title": r.get("title"),
                 "status": r.get("status"),
+                **_session_row_signals(r),
                 "runner_id": r.get("runner_id"),
                 "runner_online": _RUNNER_ONLINE_SIZING_PLACEHOLDER,
                 "parent_session_id": r.get("parent_session_id"),
@@ -8210,7 +9394,11 @@ def _child_rows_to_entries(
     for row in rows:
         title = _optional_string(row.get("title"))
         labels = _string_mapping(row.get("labels"))
-        if not title or ":" not in title or is_session_closed(labels, title):
+        if (
+            not title
+            or ":" not in title
+            or is_session_closed(labels, title, conversation_id=_optional_string(row.get("id")))
+        ):
             continue
         entries.append(
             {
@@ -8459,10 +9647,12 @@ async def _session_close_via_rest(
     )
     if scope_error is not None:
         return scope_error
-    parsed = _parse_session_title(_optional_string(target_snap.get("title")))
+    parsed = _parse_session_title(_optional_string(target_snap.get("title")), target_id)
     if parsed.agent is None or parsed.title is None:
         return json.dumps({"error": "session_not_a_sub_agent", "conversation_id": target_id})
-    new_title = f"{parsed.agent}:{parsed.title}{_CLOSED_TITLE_INFIX}{target_id}"
+    # The server's own id spelling, so every reader finds this row's suffix.
+    canonical_id = _optional_string(target_snap.get("id")) or target_id
+    new_title = f"{parsed.agent}:{parsed.title}{_CLOSED_TITLE_INFIX}{canonical_id}"
     try:
         patch = await server_client.patch(
             f"{_session_url(target_id)}",
@@ -8531,14 +9721,12 @@ async def _fetch_peek_meta(
     """
     try:
         snap = await _get_session_metadata(server_client, target_id, timeout=30.0)
+        body = _string_object_dict(snap.json()) if snap.status_code == 200 else None
     except Exception:  # noqa: BLE001
-        return _PeekMeta(agent=None, title=None, pending_elicitations=[])
-    if snap.status_code != 200:
-        return _PeekMeta(agent=None, title=None, pending_elicitations=[])
-    body = _string_object_dict(snap.json())
+        body = None
     if body is None:
         return _PeekMeta(agent=None, title=None, pending_elicitations=[])
-    parsed = _parse_session_title(_optional_string(body.get("title")))
+    parsed = _parse_session_title(_optional_string(body.get("title")), target_id)
     raw_pending = body.get("pending_elicitations")
     pending = _json_object_list(raw_pending)
     return _PeekMeta(agent=parsed.agent, title=parsed.title, pending_elicitations=pending)
@@ -8566,10 +9754,14 @@ async def execute_tool(
     filesystem_registry: FilesystemRegistry | None = None,
     effective_harness: str | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
+    request_compaction: Callable[[str], _JsonObject] | None = None,
     call_id: str | None = None,
     invocation_id: str | None = None,
     caller_user_id: str | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
+    watch_approval_checked: bool = False,
+    guarded_task_change: bool = False,
+    session_inboxes: Mapping[str, asyncio.Queue[_JsonObject]] | None = None,
 ) -> str:
     """
     Execute a tool and return the output string.
@@ -8600,6 +9792,8 @@ async def execute_tool(
     :param wake_on_async_result: Callback a ``sys_call_async`` background
         task invokes after queueing its completed or failed result, so the
         runner can wake a session that is no longer in a turn.
+    :param request_compaction: Queue compaction for the calling session once its
+        current turn finishes; unavailable when the runner cannot schedule it.
     :param call_id: The harness's tool call ID, when the caller has one; the
         journal tools key their writes on it.
     :param invocation_id: The harness's output item ID for this call (see
@@ -8618,6 +9812,10 @@ async def execute_tool(
     if error is not None:
         return json.dumps({"error": error})
     assert args is not None
+    if tool_name == FACTORY_IMAGE_UPLOAD_TOOL:
+        if not all(args.get(key) for key in ("factory_project_id", "factory_ticket_id")):
+            return "Error: factory_project_id and factory_ticket_id must be provided together"
+        tool_name = UploadFileTool.name()
     # MCP dispatch resolves the target against the spec inside the MCP
     # manager; every other branch is gated on the spec's granted surface.
     if mcp_manager is None:
@@ -8722,6 +9920,7 @@ async def execute_tool(
                 effective_harness=effective_harness,
                 wake_on_async_result=wake_on_async_result,
                 session_workspace=session_workspace,
+                caller_user_id=caller_user_id,
             )
         elif tool_name in _SUBAGENT_TOOLS:
             output = await _execute_subagent_tool(
@@ -8735,9 +9934,9 @@ async def execute_tool(
         elif tool_name in _LIST_MODELS_TOOLS:
             output = await _execute_list_models_tool(agent_spec=agent_spec)
         elif tool_name == SysSessionMessageTool.name():
-            from omnigent.runner.session_message import execute_message_tool
-
-            output = await execute_message_tool(args, server_client, conversation_id)
+            output = await _execute_session_message(
+                args, server_client=server_client, conversation_id=conversation_id
+            )
         elif tool_name == SysSessionLinkPrTool.name():
             from omnigent.runner.session_link_pr import execute_link_pr_tool
 
@@ -8766,12 +9965,23 @@ async def execute_tool(
             )
         elif tool_name in _UI_TOOLS:
             output = await _open_file_via_rest(args, conversation_id, server_client)
-        elif tool_name in _SESSION_SELF_WRITE_TOOLS:
+        elif tool_name == SysSessionCompactTool.name():
+            if args:
+                output = json.dumps({"error": "sys_session_compact takes no arguments"})
+            elif not conversation_id:
+                output = json.dumps({"error": "sys_session_compact requires a session id"})
+            elif request_compaction is None:
+                output = json.dumps({"error": "sys_session_compact is unavailable on this runner"})
+            else:
+                output = json.dumps(request_compaction(conversation_id))
+        elif tool_name == SysSessionRenameTool.name():
             output = await _rename_current_session_via_rest(
                 args,
                 conversation_id,
                 server_client,
             )
+        elif tool_name == SysScheduledRunReportTool.name():
+            output = await _report_scheduled_run_via_rest(args, conversation_id, server_client)
         elif tool_name in _SESSION_QUERY_TOOLS:
             output = await _execute_session_query_tool(
                 tool_name,
@@ -8837,11 +10047,31 @@ async def execute_tool(
                     args,
                     server_client=server_client,
                     conversation_id=conversation_id,
+                    caller_user_id=caller_user_id,
                 )
             else:
                 output = await _execute_timer_cancel(
                     args,
                     server_client=server_client,
+                    conversation_id=conversation_id,
+                )
+        elif tool_name in _WATCH_TOOLS:
+            from omnigent.runner.watch import execute_watch_cancel, execute_watch_set
+
+            if tool_name == "sys_watch_set":
+                output = await execute_watch_set(
+                    args,
+                    server_client=server_client,
+                    conversation_id=conversation_id,
+                    runner_workspace=runner_workspace,
+                    agent_spec=agent_spec,
+                    session_inbox=session_inbox,
+                    session_inboxes=session_inboxes,
+                    watch_approval_checked=watch_approval_checked,
+                )
+            else:
+                output = await execute_watch_cancel(
+                    args,
                     conversation_id=conversation_id,
                 )
         elif tool_name in _TASK_LIFECYCLE_TOOLS:
@@ -8858,6 +10088,10 @@ async def execute_tool(
                 agent_spec=agent_spec,
                 runner_workspace=runner_workspace,
                 workflows_enabled=await server_workflows_enabled(server_client),
+                session_triggers_enabled=await server_session_triggers_enabled(server_client),
+                session_skills=(
+                    latest_session_skills(conversation_id) if conversation_id else frozenset()
+                ),
             )
         elif tool_name in _COMMENT_TOOLS:
             output = await _execute_comment_tool(
@@ -8886,6 +10120,7 @@ async def execute_tool(
             output = await _execute_scheduled_task_tool(
                 tool_name,
                 arguments,
+                guarded_task_change=guarded_task_change,
                 server_client=server_client,
                 conversation_id=conversation_id,
             )
@@ -8927,6 +10162,12 @@ async def execute_tool(
                 args,
                 server_client=server_client,
                 conversation_id=conversation_id,
+                agent_spec=agent_spec,
+                harness=(
+                    _effective_harness_name(agent_spec, effective_harness)
+                    if agent_spec is not None
+                    else effective_harness
+                ),
             )
         elif _is_spec_local_python_tool(tool_name, agent_spec):
             output = await _execute_local_python_tool(
@@ -9810,6 +11051,30 @@ async def _execute_file_tool(
     files_path = f"{_session_url(conversation_id)}/resources/files"
 
     if tool_name == UploadFileTool.name():
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+        from omnigent.runner.github_images import _sniff
+        from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
+
+        factory_upload = any(key in args for key in ("factory_project_id", "factory_ticket_id"))
+        if not factory_upload and agent_spec is not None and not agent_spec.tool_groups.files:
+            return "Error: A Factory destination is required; session uploads are disabled"
+        if factory_upload:
+            if not all(args.get(key) for key in ("factory_project_id", "factory_ticket_id")):
+                return "Error: factory_project_id and factory_ticket_id must be provided together"
+            if agent_spec is None or not any(
+                server.name == FACTORY_MCP_SERVICE and server.transport == "registry"
+                for server in agent_spec.mcp_servers
+            ):
+                return (
+                    "Error: Factory ticket attachments require this session's "
+                    "Factory tool selection"
+                )
+            try:
+                project = _route_identifier(args["factory_project_id"], "Project")
+                ticket = _route_identifier(args["factory_ticket_id"], "Ticket")
+            except ValueError as exc:
+                return f"Error: {exc}"
+            files_path = f"/v1/projects/{project}/tickets/{ticket}/attachments"
         path = args.get("path")
         if not isinstance(path, str) or not path:
             return "Error: sys_files_upload failed: empty path"
@@ -9831,15 +11096,46 @@ async def _execute_file_tool(
         filename = resolved.name
         try:
             with safe_open(resolved, workspace) as f:
-                content = f.read()
+                content = f.read(MAX_ATTACHMENT_UPLOAD_BYTES + 1) if factory_upload else f.read()
+            if factory_upload and len(content) > MAX_ATTACHMENT_UPLOAD_BYTES:
+                return (
+                    "Error: Attachment exceeds the "
+                    f"{MAX_ATTACHMENT_UPLOAD_BYTES // (1024 * 1024)} MB limit"
+                )
+            guessed_type = mimetypes.guess_type(filename)[0] or ""
+            image_upload = factory_upload and (
+                _sniff(content) is not None or guessed_type.startswith("image/")
+            )
+            if image_upload:
+                files_path += "/images/v1"
             resp = await server_client.post(
                 files_path,
                 files={"file": (filename, content)},
+                data={"image_only": "true"} if image_upload else None,
+                headers={ORCHESTRATION_SOURCE_HEADER: conversation_id} if factory_upload else None,
                 timeout=60.0,
             )
             if resp.status_code in (200, 201):
                 data = resp.json()
+                if factory_upload:
+                    label = re.sub(r"[\\\[\]\r\n]", " ", data["filename"])
+                    label = re.sub(r"([`*_<>~|#&])", r"\\\1", label).strip() or "Attachment"
+                    return json.dumps(
+                        {
+                            "file_id": data["id"],
+                            "url": data["url"],
+                            "markdown": f"{'!' if image_upload else ''}[{label}]({data['url']})",
+                        }
+                    )
                 return json.dumps({"file_id": data.get("id"), "filename": filename})
+            if factory_upload:
+                if resp.status_code == 404:
+                    upload_kind = "image uploads" if image_upload else "attachments"
+                    return (
+                        f"Error: Server does not support agent {upload_kind}, "
+                        "or the Factory ticket is unavailable (404)"
+                    )
+                return f"Error: Factory attachment upload returned {resp.status_code}: {resp.text}"
             return f"Error: upload returned {resp.status_code}"
         except Exception as exc:  # noqa: BLE001
             return f"Error: sys_files_upload failed: {exc}"
@@ -10183,6 +11479,7 @@ async def _execute_async_inbox_tool(
     effective_harness: str | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
+    caller_user_id: str | None = None,
 ) -> str:
     """
     Runner-local dispatch for async inbox tools.
@@ -10219,6 +11516,27 @@ async def _execute_async_inbox_tool(
         )
 
     if tool_name == SysCallAsyncTool.name():
+        # the task's result wake names the actor of
+        # the turn dispatching it, resolved now, while that turn is running. A dispatch the
+        # actor can't be resolved for is refused before a handle promises a wake.
+        dispatch_actor: str | None = None
+        if deferred_wake_actor_enabled():
+            try:
+                dispatch_actor = await _deferred_wake_actor(
+                    caller_user_id=caller_user_id,
+                    server_client=server_client,
+                    conversation_id=conversation_id,
+                )
+            except DeferredWakeActorUnavailable as exc:
+                target = args.get("tool")
+                _logger.warning(
+                    "sys_call_async refused for %s in session=%s: %s",
+                    target,
+                    conversation_id,
+                    exc,
+                    extra={"session_id": conversation_id},
+                )
+                return f"Error: sys_call_async did not start {target}: {exc}."
         return _spawn_async_tool(
             args,
             session_inbox=session_inbox,
@@ -10238,6 +11556,7 @@ async def _execute_async_inbox_tool(
             effective_harness=effective_harness,
             wake_on_async_result=wake_on_async_result,
             session_workspace=session_workspace,
+            dispatch_actor=dispatch_actor,
         )
 
     if tool_name == SysCancelAsyncTool.name():
@@ -10603,6 +11922,9 @@ async def _cleanup_drained_subagent_work(
         return
     from omnigent.runner import subagent_work as _subagent_work
 
+    # A refused turn's retry was never the child's dispatch: its receipt would erase one.
+    if _subagent_work.forget_refused_retry(work_id, payload.get("status")):
+        return
     entry = _subagent_work.get_subagent_work(child_id)
     if entry is not None and entry.work_id == work_id and entry.launch_timed_out:
         return
@@ -10654,6 +11976,16 @@ async def _drain_inbox(
                 )
                 items.append(f"[System: malformed terminal_idle inbox item ignored — {exc}]")
             continue
+        if payload.get("type") == "child_question":
+            from omnigent.runtime import child_questions_stamp
+
+            deadline = payload.get("parent_deadline")
+            if isinstance(deadline, (int, float)) and deadline > time.time():
+                if child_questions_stamp():
+                    items.append(json.dumps(payload))
+                else:
+                    retry_payloads.append(payload)
+            continue
         evaluation = await _evaluate_subagent_inbox_output(
             payload,
             server_client=server_client,
@@ -10664,8 +11996,17 @@ async def _drain_inbox(
             retry_payloads.append(payload)
         else:
             await _cleanup_drained_subagent_work(evaluation.payload, server_client=server_client)
+    from omnigent.runner import subagent_work as _subagent_work
+
     for payload in retry_payloads:
-        inbox.put_nowait(payload)
+        bounded_put(
+            inbox,
+            payload,
+            cap=INBOX_CAP,
+            what="sub-agent inbox",
+            session_id=conversation_id,
+            on_evict=_subagent_work.release_evicted_subagent_completion,
+        )
     return "\n\n".join(items) if items else "Inbox is empty — no completed tasks."
 
 
@@ -10751,6 +12092,7 @@ def _spawn_async_tool(
     effective_harness: str | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
+    dispatch_actor: str | None = None,
 ) -> str:
     """
     Spawn a tool as a background asyncio.Task.
@@ -10775,6 +12117,8 @@ def _spawn_async_tool(
         Cancelled results are not reported: whoever cancelled is not waiting.
     :param session_workspace: The session's own workspace, forwarded to
         ``execute_tool`` for file tools.
+    :param dispatch_actor: Actor the result wake names, e.g. ``"alice@example.com"``;
+        ``None`` posts it without one.
     :returns: JSON handle string with canonical ``handle_id``,
         plus compatibility ``task_id`` (identical value; remove in 0.8.0),
         ``tool_name``, ``status``, and ``message``. Prefer
@@ -10789,6 +12133,8 @@ def _spawn_async_tool(
         return 'Error: sys_call_async requires string "args" argument'
     if target_tool == SysCallAsyncTool.name():
         return "Error: sys_call_async cannot dispatch itself"
+    if target_tool == SysSessionCompactTool.name():
+        return "Error: call sys_session_compact directly so compaction follows the current turn"
     if session_inbox is None or session_async_tasks is None:
         return "Error: async inbox not initialized for this session"
     if mcp_manager is None:
@@ -10799,14 +12145,26 @@ def _spawn_async_tool(
     handle_id = f"handle_{uuid.uuid4().hex[:12]}"
     cancel_event = asyncio.Event()
 
+    from omnigent.runner import subagent_work as _subagent_work
+
     def _report(status: str, output: str) -> None:
-        session_inbox.put_nowait(
-            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output}
+        bounded_put(
+            session_inbox,
+            {"handle_id": handle_id, "tool_name": target_tool, "status": status, "output": output},
+            cap=INBOX_CAP,
+            what="sub-agent inbox",
+            session_id=conversation_id,
+            on_evict=_subagent_work.release_evicted_subagent_completion,
         )
         if status == "cancelled" or wake_on_async_result is None or conversation_id is None:
             return
         try:
-            wake_on_async_result(conversation_id, handle_id, target_tool, status)
+            if dispatch_actor is not None:
+                wake_on_async_result(
+                    conversation_id, handle_id, target_tool, status, created_by=dispatch_actor
+                )
+            else:
+                wake_on_async_result(conversation_id, handle_id, target_tool, status)
         except Exception:
             _logger.exception("async tool %s result wake failed", target_tool)
 
@@ -11311,6 +12669,8 @@ def _execute_skill_tool(
     agent_spec: AgentSpec | None,
     runner_workspace: Path | None,
     workflows_enabled: bool = False,
+    session_triggers_enabled: bool = False,
+    session_skills: frozenset[str] = frozenset(),
 ) -> str:
     """
     Runner-local handler for ``load_skill`` and ``read_skill_file``.
@@ -11326,6 +12686,8 @@ def _execute_skill_tool(
         host-scope skill discovery.
     :param workflows_enabled: Whether the server enables workflow skills; the
         others, such as ``space``, follow the spec's tool groups.
+    :param session_skills: The skills the server offers this session, such as
+        ``setup-project`` for a Factory project's Lead.
     :returns: Tool output string.
     """
     from omnigent.spec.skill_sources import framework_skills
@@ -11348,7 +12710,12 @@ def _execute_skill_tool(
         agent_root=runner_workspace,
         skills_filter=skills_filter,
         fallback_skills=(
-            framework_skills(agent_spec, workflows_enabled=workflows_enabled)
+            framework_skills(
+                agent_spec,
+                workflows_enabled=workflows_enabled,
+                session_triggers_enabled=session_triggers_enabled,
+                session_skills=session_skills,
+            )
             if isinstance(agent_spec, AgentSpec)
             else []
         ),

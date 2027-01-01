@@ -2613,3 +2613,59 @@ def test_wrap_launcher_argv_never_binds_the_filesystem_root(tmp_path: Path) -> N
         assert ("/", "/") not in _bind_triples(argv, op), (
             f"{op} / / re-exposes the whole host inside the sandbox"
         )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_relative_grant_uses_checked_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    switch = "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED"
+    if enabled:
+        monkeypatch.delenv(switch, raising=False)
+    else:
+        monkeypatch.setenv(switch, "0")
+    work = tmp_path / "work"
+    outside = tmp_path / "outside"
+    work.mkdir()
+    outside.mkdir()
+    link = work / "grant"
+    link.symlink_to(outside, target_is_directory=True)
+    original = bwrap_sandbox._resolve_root
+
+    def resolve_then_replace(cwd: Path, root: str) -> Path:
+        resolved = original(cwd, root)
+        link.unlink()
+        link.mkdir()
+        return resolved
+
+    monkeypatch.setattr(bwrap_sandbox, "_resolve_root", resolve_then_replace)
+    assert _resolve_grant(work, "grant") == (work / "grant" if enabled else outside)
+
+
+@pytest.mark.parametrize("switch", [None, "0"])
+def test_grant_resolution_accepts_ordinary_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: str | None
+) -> None:
+    variable = "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED"
+    if switch is None:
+        monkeypatch.delenv(variable, raising=False)
+    else:
+        monkeypatch.setenv(variable, switch)
+    work = tmp_path / "work"
+    outside = tmp_path / "outside"
+    (work / "inner").mkdir(parents=True)
+    outside.mkdir()
+    (work / "alias").symlink_to(work / "inner", target_is_directory=True)
+    assert _resolve_grant(work, ".") == work
+    assert _resolve_grant(work, "inner") == work / "inner"
+    assert _resolve_grant(work, "alias") == work / "inner"
+    assert _resolve_grant(work, "missing/dir") == work / "missing" / "dir"
+    assert _resolve_grant(work, str(outside)) == outside
+    assert _resolve_grant(work, "../outside") == outside
+
+
+def test_the_grant_resolution_switch_reaches_spawned_runners() -> None:
+    """The runner resolves bwrap grants, so the host-set switch must pass the env filter."""
+    from omnigent.host import connect
+
+    assert "OMNIGENT_BWRAP_SINGLE_GRANT_RESOLUTION_ENABLED" in connect._RUNNER_ENV_ALLOWLIST

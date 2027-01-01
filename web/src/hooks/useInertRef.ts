@@ -4,11 +4,12 @@
 import {
   type Ref,
   type RefCallback,
-  useCallback,
   useInsertionEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
 } from "react";
+import { composeRefs } from "@/lib/composeRefs";
 
 /**
  * Build a ref callback that toggles the element's `inert` attribute.
@@ -58,15 +59,13 @@ export function useInertRef<T extends HTMLElement>(
     document.addEventListener("focusin", onFocusIn, true);
     return () => document.removeEventListener("focusin", onFocusIn, true);
   }, [keepFocusOut]);
-  return useCallback(
-    (element: T | null) => {
-      elementRef.current = element;
-      if (typeof forwardRef === "function") forwardRef(element);
-      else if (forwardRef) forwardRef.current = element;
-      // Covers an element that mounts while `inert` is unchanged.
-      element?.toggleAttribute("inert", inertRef.current);
-      if (keepFocusOutRef.current) blurInside(element);
-    },
+  return useMemo(
+    () =>
+      composeRefs(elementRef, forwardRef, (element) => {
+        // Covers an element that mounts while `inert` is unchanged.
+        element?.toggleAttribute("inert", inertRef.current);
+        if (keepFocusOutRef.current) blurInside(element);
+      }),
     [forwardRef],
   );
 }

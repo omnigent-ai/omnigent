@@ -25,6 +25,36 @@ PROFILE = {
 }
 
 
+@pytest.mark.parametrize("profiled", [False, True], ids=["ordinary", "profiled"])
+def test_binding_host_compare_precedes_profile_work_even_for_unregistered_hosts(store, profiled):
+    """A stale host pin must refuse even when profile affinity would allow rebinding."""
+    from uuid import uuid4
+
+    from tests._helpers.statements import recorded_statements
+
+    previous, replacement = uuid4().hex, uuid4().hex
+    conv = store.create_conversation(host_id=previous, workspace="/previous")
+
+    def bind(expected):
+        if profiled:
+            return store.bind_profiled_host(
+                conv.id, replacement, "/replacement", PROFILE, expected_host_id=expected
+            )
+        return store.set_host_id(conv.id, replacement, "/replacement", expected_host_id=expected)
+
+    with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+        with pytest.raises(ValueError, match="binding changed"):
+            bind(replacement)
+    assert store.get_conversation(conv.id) == conv
+    assert not any("conversation_labels" in sql for sql in statements)
+    bind(previous)
+    bound = store.get_conversation(conv.id)
+    assert (bound.host_id, bound.workspace) == (replacement, "/replacement")
+    assert SandboxProfileStore(store).get_session_snapshot(conv.id) == (
+        PROFILE if profiled else None
+    )
+
+
 def _seed_host_history(store, host_id: str, count: int) -> None:
     from uuid import uuid4
 
@@ -110,6 +140,29 @@ def test_host_recovery_has_a_fixed_work_bound_and_skips_ordinary_hosts(store, mo
                 if reads_host_page:
                     assert "ix_conversation_metadata_host_id" in plan
     hydrate.assert_not_called()
+
+
+def test_profile_host_checks_reuse_the_host_row_the_caller_loaded(store, monkeypatch):
+    from unittest.mock import Mock
+    from uuid import uuid4
+
+    from omnigent.server.sandbox_profiles import SandboxProfileCatalog
+    from omnigent.stores.host_store import HostStore
+
+    host_id = uuid4().hex
+    hosts = HostStore(store.storage_location)
+    hosts.upsert_on_connect(host_id, "ordinary", "alice")
+    host = hosts.get_host(host_id)
+    catalog = SandboxProfileCatalog(store, None, hosts)
+    lookup = Mock(wraps=hosts.get_host)
+    monkeypatch.setattr(hosts, "get_host", lookup)
+
+    catalog.require_session_host("conv_" + "a" * 32, host_id, bind=False, host=host)
+    assert catalog.get_host_snapshot(host_id, host=host) is None
+    lookup.assert_not_called()
+
+    catalog.require_session_host("conv_" + "a" * 32, host_id, bind=False)
+    assert lookup.call_count == 1
 
 
 def test_host_recovery_reads_saved_profiles_past_the_first_page(store):

@@ -15,6 +15,7 @@ import math
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -86,6 +87,11 @@ from omnigent.process_logging import (
     process_log_dir_reference,
 )
 from omnigent.remote_launch import REMOTE_LAUNCH_MESSAGE
+from omnigent.server_rejection import (
+    ServerRejectionError,
+    send_waiting_out_rate_limits,
+    server_rejection,
+)
 from omnigent.session_host import set_session_host
 from omnigent.spec import load as load_spec
 from omnigent.spec._omnigent_compat import OMNIGENT_EXECUTOR_TYPE
@@ -643,6 +649,17 @@ def run_attach(
     # session's host runner is online; attach never launches one. The same
     # snapshot gives the agent name + harness for an honest banner.
     info = _attach_session_info(base_url=base_url, conversation_id=conversation_id)
+    native_agent = native_coding_agent_for_wrapper_label(info.wrapper_label)
+    if native_agent is not None:
+        raise _server_setup_error(
+            f"Session {conversation_id} on {display_server_url(base_url)} runs in "
+            f"the {native_agent.display_name} terminal wrapper. `attach` only joins a "
+            "session as a co-drive client and won't start that wrapper, because it "
+            "would make this machine a host for the server (letting it read your "
+            "files and launch runners here). To resume it on this machine, run "
+            f"`{cli_invocation()} {native_agent.key} --server {base_url} "
+            f"--resume {conversation_id}`."
+        )
     if not info.runner_online:
         raise click.ClickException(
             f"Session {conversation_id} has no online runner on "
@@ -1159,11 +1176,15 @@ def _chat_with_server(
     # into the native wrapper carrying ``--server`` through. Without
     # this, the REPL renders an empty chat on top of a
     # session whose state lives in a tmux terminal it can't see.
-    if resume_conversation_id is not None and _redirect_native_resume_if_needed(
-        base_url=base_url,
-        conversation_id=resume_conversation_id,
-        auto_open_conversation=auto_open_conversation,
-        progress=progress,
+    if (
+        resume_conversation_id is not None
+        and not attach_only
+        and _redirect_native_resume_if_needed(
+            base_url=base_url,
+            conversation_id=resume_conversation_id,
+            auto_open_conversation=auto_open_conversation,
+            progress=progress,
+        )
     ):
         return
 
@@ -1343,7 +1364,7 @@ def _finish_native_redirect_progress(
     )
 
 
-def _server_get(url: str, **kwargs: Any) -> httpx.Response:
+def _server_get(url: str, *, wait_out_rate_limits: bool = False, **kwargs: Any) -> httpx.Response:
     """
     ``httpx.get`` that never routes a loopback target through the env proxy.
 
@@ -1355,11 +1376,16 @@ def _server_get(url: str, **kwargs: Any) -> httpx.Response:
     keep httpx's default proxy handling.
 
     :param url: Absolute request URL, e.g. ``"http://127.0.0.1:6767/v1/info"``.
+    :param wait_out_rate_limits: Wait out a 429 and send again, as the CLI's other
+        clients do, until the retry budget is spent. For lookups a command needs
+        before it can go on; polls keep their own pace.
     :param kwargs: Extra ``httpx.get`` keyword arguments.
     :returns: The HTTP response.
     """
     if is_loopback_url(url):
         kwargs["trust_env"] = False
+    if wait_out_rate_limits:
+        return send_waiting_out_rate_limits(lambda: httpx.get(url, **kwargs), method="GET")
     return httpx.get(url, **kwargs)
 
 
@@ -1371,9 +1397,9 @@ def _wrapper_label_for_conversation(
     """
     Return a conversation's wrapper label, if it can be read.
 
-    Single-shot ``GET /v1/sessions/{id}`` against *base_url*, inspecting
-    the response's ``labels.omnigent.wrapper`` field. ``None`` on any
-    transport / parse error so a flaky server doesn't silently misroute
+    ``GET /v1/sessions/{id}`` against *base_url* (waiting out a 429),
+    inspecting the response's ``labels.omnigent.wrapper`` field. ``None`` on
+    any transport / parse error so a flaky server doesn't silently misroute
     the resume — the caller falls back to the normal Omnigent REPL path and
     surfaces a clear failure there.
 
@@ -1381,12 +1407,15 @@ def _wrapper_label_for_conversation(
     :param conversation_id: Omnigent conversation id,
         e.g. ``"conv_abc123"``.
     :returns: Wrapper label value, or ``None``.
+    :raises ServerRejectionError: If the server still rate limits the lookup once
+        the retry budget is spent, or the user is banned.
     """
     try:
         resp = _server_get(
             f"{base_url}/v1/sessions/{conversation_id}",
             headers=_remote_headers(server_url=base_url, host_id=None),
             timeout=10.0,
+            wait_out_rate_limits=True,
         )
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         logger.warning(
@@ -1396,6 +1425,9 @@ def _wrapper_label_for_conversation(
             exc,
         )
         return None
+    if (rejection := server_rejection(resp)) is not None:
+        # Guessing "no wrapper" here could resume a native session on the wrong surface.
+        raise ServerRejectionError(rejection)
     if resp.status_code != 200:
         logger.warning(
             "wrapper-label probe got %s for %s on %s; treating as no wrapper",
@@ -1444,6 +1476,7 @@ class _AttachSessionInfo:
     runner_online: bool
     agent_name: str | None
     harness: str | None
+    wrapper_label: str | None = None
 
 
 def _attach_session_info(
@@ -1464,11 +1497,13 @@ def _attach_session_info(
     because that endpoint intentionally reports other users' runners as
     offline, while attach must support cross-user co-drive on shared sessions.
     A missing/unreachable session yields all-empty facts and the caller fails
-    loud.
+    loud. A 429 is waited out first.
 
     :param base_url: Omnigent server base URL, e.g. ``"http://127.0.0.1:6767"``.
     :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
-    :returns: The session facts; ``runner_online=False`` on any failure.
+    :returns: The session facts; ``runner_online=False`` on any other failure.
+    :raises ServerRejectionError: If the server still rate limits the lookup once
+        the retry budget is spent, or the user is banned.
     """
     empty = _AttachSessionInfo(runner_online=False, agent_name=None, harness=None)
     try:
@@ -1476,10 +1511,14 @@ def _attach_session_info(
             f"{base_url}/v1/sessions/{conversation_id}",
             headers=_remote_headers(server_url=base_url, host_id=None),
             timeout=10.0,
+            wait_out_rate_limits=True,
         )
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         logger.warning("session probe failed for %s on %s: %s", conversation_id, base_url, exc)
         return empty
+    if (rejection := server_rejection(resp)) is not None:
+        # Empty facts would read as an offline host and send the user to reconnect it.
+        raise ServerRejectionError(rejection)
     if resp.status_code != 200:
         return empty
     try:
@@ -1510,10 +1549,15 @@ def _attach_session_info(
         runner_online = True
     agent_name = body.get("agent_name")
     harness = body.get("harness")
+    labels = body.get("labels")
+    wrapper_label = (
+        labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) if isinstance(labels, dict) else None
+    )
     return _AttachSessionInfo(
         runner_online=runner_online,
         agent_name=agent_name if isinstance(agent_name, str) and agent_name else None,
         harness=harness if isinstance(harness, str) and harness else None,
+        wrapper_label=wrapper_label if isinstance(wrapper_label, str) else None,
     )
 
 
@@ -1555,6 +1599,7 @@ def _discovery_get(
             headers=_remote_headers(server_url=base_url, host_id=None),
             params=params,
             timeout=10.0,
+            wait_out_rate_limits=True,
         )
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError, httpx.InvalidURL) as exc:
         # No connection was ever established — a stale/unreachable server URL
@@ -2427,12 +2472,13 @@ def _chat_local(
             raise click.ClickException(str(exc)) from exc
         agent_name = agent_spec.name or _fallback_label(spec_path)
         all_skills = _merge_host_skills(agent_spec, spec_path)
-        port = _find_free_port()
-        server = _start_local_server(
-            spec_path,
-            port,
-            ephemeral=ephemeral,
-        )
+        with (
+            socket.create_server(("127.0.0.1", 0))
+            if os.name == "posix"
+            else contextlib.nullcontext()
+        ) as listener:
+            port = int(listener.getsockname()[1]) if listener is not None else _find_free_port()
+            server = _start_local_server(spec_path, port, ephemeral=ephemeral, listener=listener)
 
         try:
             _wait_for_server(port, server)
@@ -2500,12 +2546,13 @@ def _run_local_headless_prompt(
         _validate_agent_spec(spec_path)
 
         agent_name = _extract_agent_name(spec_path)
-        port = _find_free_port()
-        server = _start_local_server(
-            spec_path,
-            port,
-            ephemeral=ephemeral,
-        )
+        with (
+            socket.create_server(("127.0.0.1", 0))
+            if os.name == "posix"
+            else contextlib.nullcontext()
+        ) as listener:
+            port = int(listener.getsockname()[1]) if listener is not None else _find_free_port()
+            server = _start_local_server(spec_path, port, ephemeral=ephemeral, listener=listener)
 
         try:
             _wait_for_server(port, server)
@@ -2676,10 +2723,21 @@ async def _query_sessions_once(
         else:
             agent = agent or await _resolve_remote_agent(client, agent_name)
             harness = agent.harness
-        runner_id = await client.sessions.resolve_online_runner(
-            harness=harness,
-            canonicalize=lambda name: canonicalize_harness(name) or name,
-        )
+        resumed_host_id = getattr(resumed, "host_id", None)
+        resumed_runner_id = getattr(resumed, "runner_id", None)
+        if (
+            resumed_host_id
+            and resumed_runner_id
+            and await client.sessions.host_online(resumed_host_id)
+        ):
+            # The session's host is online and owns its runner: post to it, as the web does.
+            # The server holds the turn while the runner reconnects, or relaunches it.
+            runner_id = resumed_runner_id
+        else:
+            runner_id = await client.sessions.resolve_online_runner(
+                harness=harness,
+                canonicalize=lambda name: canonicalize_harness(name) or name,
+            )
         if runner_id is None and agent is not None:
             # No runner yet: have the server launch one on this machine's host.
             try:
@@ -2708,7 +2766,8 @@ async def _query_sessions_once(
         )
     elif resume_conversation_id is not None:
         bound = resumed or await client.sessions.get(resume_conversation_id)
-        await client.sessions.bind_runner(resume_conversation_id, runner_id=runner_id)
+        if getattr(bound, "runner_id", None) != runner_id:
+            await client.sessions.bind_runner(resume_conversation_id, runner_id=runner_id)
     else:
         # Record CLI cwd so the Web UI can show "ran locally in
         # <workspace>" for one-shot sessions; an adopted runner's session
@@ -3983,6 +4042,7 @@ def _start_local_server(
     port: int,
     *,
     ephemeral: bool = False,
+    listener: socket.socket | None = None,
 ) -> LocalServer:
     """
     Launch a local Omnigent server.
@@ -4012,6 +4072,7 @@ def _start_local_server(
         ``~/.omnigent`` location. Used for ``--no-session``
         runs and for tests that want isolation between
         invocations.
+    :param listener: An already-owned listener to transfer to the server.
     :returns: The server handle bundling the subprocess and
         the path to its captured stdout/stderr log file.
     """
@@ -4033,6 +4094,7 @@ def _start_local_server(
     # explicit close beats GC ordering for fd lifetime management.
     from omnigent.cli import _start_cli_runner_process
     from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.server_listener import spawn_server_process
 
     # Generate a binding token and derive the runner_id from it.
     # Both the server and runner receive the token so the server's
@@ -4090,7 +4152,7 @@ def _start_local_server(
 
     try:
         with child_logging_popen_kwargs(child_env) as logging_kwargs:
-            server_proc: subprocess.Popen[bytes] = subprocess.Popen(
+            server_proc: subprocess.Popen[bytes] = spawn_server_process(
                 [
                     sys.executable,
                     "-P",
@@ -4108,6 +4170,7 @@ def _start_local_server(
                     "--agent",
                     str(agent_path),
                 ],
+                listener=listener,
                 env=child_env,
                 stdout=log_fh,
                 stderr=log_fh,

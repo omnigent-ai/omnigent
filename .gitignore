@@ -4,6 +4,11 @@
 !.github/
 !.github/**
 .github/**/.*/
+# Agent-neutral skills, read by Codex and other agents. Entries in
+# .claude/skills/ may be symlinks to skills here.
+!.agents/
+!.agents/**
+.agents/**/.*/
 
 .venv/
 build/

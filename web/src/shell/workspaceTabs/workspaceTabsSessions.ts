@@ -9,13 +9,14 @@ import { recordRecentWorkspaceFile } from "@/lib/recentWorkspaceFiles";
 import { toast } from "sonner";
 
 import type { FilePosition } from "@/shell/FileViewerContext";
+import type { CommentSelectionRequest } from "@/shell/commentSelectionHandoff";
 import { citedFilePosition } from "@/shell/filePositionState";
 import { reviewMembership, settledShownReview } from "@/lib/reviewFileLinks";
 import { browseLocationChanges } from "@/shell/filesPane/browseLocations";
 import { sessionChoiceCount } from "@/lib/workingCopyComparisons";
 
 import { type OpenOptions, samePlace } from "./planOpen";
-import { pullRequestTabPlace } from "./pullRequestSubpage";
+import { foldPullRequestSubpage, pullRequestTabPlace } from "./pullRequestSubpage";
 import type { LineRange, TabId, WorkspaceLink, WorkspacePlace } from "./workspacePlace";
 import { isUnknownTab } from "./workspaceTab";
 import {
@@ -45,6 +46,8 @@ export type LeaveGuard = () => Promise<"leave" | "cancel">;
  */
 export interface FileNavigationRequest {
   position?: FilePosition;
+  /** A selection made in another view, to start a comment on in this file. */
+  commentSelection?: CommentSelectionRequest;
 }
 
 export interface WorkspaceTabsSession {
@@ -281,19 +284,23 @@ export async function openWorkspaceFile(
 }
 
 /**
- * Open a place view's link. A file or review it lands on takes the link's cited lines as a
- * fresh request, or none, so an earlier request there never comes back.
+ * Open a place view's link. A file or review it lands on takes `request`, else the link's
+ * cited lines, as a fresh request, or none, so an earlier request there never comes back.
  */
 export async function openWorkspaceLink(
   sessionId: string,
   link: WorkspaceLink,
   options: OpenOptions,
+  request?: FileNavigationRequest,
 ): Promise<OpenResult> {
   const session = workspaceTabsSession(sessionId);
   const result = await session.store.open(link, options);
   const { place } = link;
   if (result.ok && (place.kind === "files" || place.kind === "changes")) {
-    session.setFileRequest(result.tabId, place.line ? { position: linePosition(place.line) } : {});
+    session.setFileRequest(
+      result.tabId,
+      request ?? (place.line ? { position: linePosition(place.line) } : {}),
+    );
   }
   return result;
 }
@@ -428,12 +435,13 @@ export async function showWorkspacePullRequests(
     { place },
     { opener: "user", disposition: "focus", keepSelection: background },
   );
-  // Its tab kept the sub-view it was left on; asked for its Overview, it steps back to it.
-  if (target.kind === "pull" && target.overview && result.ok && !result.created) {
-    const shown = store.findTab(result.tabId);
-    if (shown?.place.kind === "pull" && shown.place.view !== "summary") {
-      await store.navigate(result.tabId, place);
-    }
+  if (target.kind !== "pull" || !result.ok || result.created) return result;
+  // Its tab kept the sub-view it was left on. Asked for its Overview, or a link names a section
+  // such as its Files, it moves there; a link to the PR itself leaves it be.
+  const shown = store.findTab(result.tabId);
+  const asked = target.overview ? "summary" : foldPullRequestSubpage(target.url).view;
+  if (shown?.place.kind === "pull" && asked !== undefined && shown.place.view !== asked) {
+    await store.navigate(result.tabId, place);
   }
   return result;
 }

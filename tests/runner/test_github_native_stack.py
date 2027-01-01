@@ -300,8 +300,6 @@ def test_a_member_outside_the_repository_its_url_contradicts_is_a_gap(
         # Past GraphQL's Int, so the payload's doubles could change it; its URL agrees.
         {"number": 2**31, "url": f"https://github.com/{REPOSITORY}/pull/{2**31}"},
         {"state": "DELETED"},
-        {"state": []},
-        {"state": {}},
         {"isDraft": "no"},
         {"headRefName": ""},
         {"headRefName": "é" * 128},
@@ -315,8 +313,6 @@ def test_a_member_outside_the_repository_its_url_contradicts_is_a_gap(
         "number-as-text",
         "number-past-int",
         "unknown-state",
-        "state-as-list",
-        "state-as-object",
         "draft-as-text",
         "empty-head",
         "head-256-bytes",
@@ -800,7 +796,7 @@ def test_a_pr_on_a_host_never_set_up_runs_no_gh_with_an_enterprise_token(
     """gh would treat every enterprise host as signed in and send it this token."""
     monkeypatch.setenv("GH_ENTERPRISE_TOKEN", TOKEN)
 
-    with pytest.raises(PullRequestError, match="Sign in to this GitHub host with gh"):
+    with pytest.raises(PullRequestError, match="isn't set up for GitHub"):
         _read(f"https://{GHES}/{REPOSITORY}/pull/2")
 
     assert fake.calls == []

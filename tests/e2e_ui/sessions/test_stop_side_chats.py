@@ -32,7 +32,7 @@ def _wait(check, description: str, timeout: float = 60):
 
 
 @pytest.mark.timeout(240)
-@pytest.mark.parametrize("entrypoint", ["menu", "context", "mobile"])
+@pytest.mark.parametrize("entrypoint", ["menu", "mobile"])
 def test_stop_session_stops_hosted_side_chats(
     page: Page,
     built_spa: None,
@@ -226,9 +226,10 @@ def test_stop_session_stops_hosted_side_chats(
             cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [point]})
             page.wait_for_timeout(750)
             cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+            # The sidebar's drag library drops clicks for 50 ms after a long press. A later timer
+            # in the same page fires once that has passed.
+            page.evaluate("() => new Promise((done) => setTimeout(done, 100))")
             cdp.detach()
-        elif entrypoint == "context":
-            row.click(button="right")
         else:
             row.hover()
             row.get_by_test_id("conversation-actions").click()

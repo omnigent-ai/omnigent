@@ -51,9 +51,12 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
 )
 from omnigent.host.workspace_git import runner, working_copy
 from omnigent.host.workspace_git.working_copy import (
+    UnlistedFile,
     list_working_copy_changes,
+    parse_raw_diff,
     read_base_file,
     resolve_working_copy_base,
+    unrepresentable_names,
 )
 from tests.host.test_workspace_git_runner import _git, _repository
 
@@ -223,13 +226,13 @@ async def test_a_slow_filesystem_never_stalls_the_event_loop(
     for index in range(4):
         _write(root / f"tracked{index}.txt", "y\n")
         _write(root / f"untracked{index}.txt", "new\n")
-    real_lstat_beneath = working_copy._lstat_beneath
+    real_lstat_beneath = working_copy.lstat_beneath
 
     def slow_lstat_beneath(directory: Path, path: str) -> os.stat_result | None:
         time.sleep(0.1)
         return real_lstat_beneath(directory, path)
 
-    monkeypatch.setattr(working_copy, "_lstat_beneath", slow_lstat_beneath)
+    monkeypatch.setattr(working_copy, "lstat_beneath", slow_lstat_beneath)
     longest_stall = 0.0
 
     async def tick() -> None:
@@ -532,6 +535,153 @@ async def test_untracked_files_follow_gits_ignore_rules_as_they_change(tmp_path:
     response = await _changes(root)
     assert _paths(response) == [".gitignore", "build-link", "dangling", "tracked.log"]
     assert _file(response, ".gitignore").status == CHANGE_STATUS_MODIFIED
+
+
+def _untracked_cache_was_read(trace: Path) -> bool:
+    """Whether a traced Git child served untracked files from the index's untracked cache."""
+    events = [json.loads(line) for line in trace.read_text().splitlines() if line.strip()]
+    return any(
+        event["event"] == "data" and event.get("key") == "node-creation" for event in events
+    )
+
+
+async def test_untracked_files_come_from_gits_untracked_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At the repository top the listing reads the cache a plain ``git status`` wrote.
+
+    git only consults the cache for a whole-tree status in its default untracked
+    mode; ``ls-files --others`` or a pathspec walks every directory instead.
+    """
+    root = _repository(tmp_path / "repo")
+    _write(root / "src" / "tracked.txt", "a\n")
+    _commit(root, "c1")
+    _write(root / "src" / "new.txt", "new\n")
+    _git(root, "config", "core.untrackedCache", "true")
+    _git(root, "status", "--porcelain")
+    trace = tmp_path / "trace.jsonl"
+    monkeypatch.setitem(runner.test_environment, "GIT_TRACE2_EVENT", str(trace))
+    # The cache's counters sit below the event target's default nesting of two regions.
+    monkeypatch.setitem(runner.test_environment, "GIT_TRACE2_EVENT_NESTING", "10")
+
+    response = await _changes(root)
+
+    assert _unavailable_problem(response) is None
+    assert _paths(response) == ["src/new.txt"]
+    assert _untracked_cache_was_read(trace)
+
+
+def _others_pathspecs(trace: Path) -> list[list[str]]:
+    """The pathspecs of each traced ``ls-files --others`` child."""
+    events = [json.loads(line) for line in trace.read_text().splitlines() if line.strip()]
+    return [
+        event["argv"][event["argv"].index("--") + 1 :]
+        for event in events
+        if event["event"] == "start" and "--others" in event["argv"]
+    ]
+
+
+@pytest.mark.parametrize(
+    ("expansion_cap", "byte_budget", "named", "below_top"),
+    [
+        (1000, 64 * 1024, True, False),
+        (1, 64 * 1024, False, False),
+        (1000, 8, False, False),
+        (1000, 64 * 1024, False, True),
+    ],
+    ids=["top-named", "top-past-the-count", "top-past-the-bytes", "subdirectory"],
+)
+async def test_new_directories_list_each_untracked_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    expansion_cap: int,
+    byte_budget: int,
+    named: bool,
+    below_top: bool,
+) -> None:
+    """Files in brand-new directories are listed one by one, wherever the workspace is.
+
+    git's default untracked mode reports such a directory once, as ``dir/``; the
+    listing names those directories to ``ls-files``, or, past the count or the
+    argument bytes, lists the whole workspace's untracked files.
+    """
+    root = _repository(tmp_path / "repo")
+    workspace = root / "w s" if below_top else root
+    _write(workspace / "tracked.txt", "a\n")
+    _write(root / "outside.txt", "a\n")
+    _commit(root, "c1")
+    _write(workspace / "top.txt", "top\n")
+    _write(workspace / "new dir" / "ünï" / "x" / "f g.txt", "deep\n")
+    _write(workspace / "new dir" / "second.txt", "second\n")
+    _write(workspace / "other" / "third.txt", "third\n")
+    # Names that are pathspec magic unless Git reads pathspecs literally.
+    _write(workspace / ":(glob)x" / "magic.txt", "magic\n")
+    _write(workspace / "star*" / "wild.txt", "wild\n")
+    if below_top:
+        _write(root / "elsewhere" / "skip.txt", "outside the workspace\n")
+    monkeypatch.setattr(working_copy, "_MAXIMUM_EXPANDED_DIRECTORIES", expansion_cap)
+    monkeypatch.setattr(working_copy, "_MAXIMUM_EXPANDED_BYTES", byte_budget, raising=False)
+    trace = tmp_path / "trace.jsonl"
+    monkeypatch.setitem(runner.test_environment, "GIT_TRACE2_EVENT", str(trace))
+
+    response = await _changes(workspace)
+
+    assert _unavailable_problem(response) is None
+    assert _paths(response) == [
+        ":(glob)x/magic.txt",
+        "new dir/second.txt",
+        "new dir/ünï/x/f g.txt",
+        "other/third.txt",
+        "star*/wild.txt",
+        "top.txt",
+    ]
+    assert all(entry.status == CHANGE_STATUS_ADDED for entry in response.files)
+    # At the top, naming the directories is what saves the whole-workspace walk;
+    # below it the workspace is listed once, as git can't use its cache there.
+    expected = [":(glob)x/", "new dir/", "other/", "star*/"] if named else ["."]
+    assert [sorted(pathspecs) for pathspecs in _others_pathspecs(trace)] == [expected]
+    events = [json.loads(line) for line in trace.read_text().splitlines() if line.strip()]
+    ran_status = any(e["event"] == "start" and "status" in e["argv"] for e in events)
+    assert ran_status is not below_top
+
+
+async def test_a_new_directory_whose_name_is_not_utf8_is_counted_not_listed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its name never goes on a command line; the workspace listing counts it, as before."""
+    root = _repository(tmp_path / "repo")
+    try:
+        bad = root / os.fsdecode(b"bad-\xff")
+        bad.mkdir()
+    except OSError:
+        pytest.skip("this filesystem refuses names that aren't UTF-8")
+    (bad / "a.txt").write_text("x\n")
+    _write(root / "new" / "good.txt", "x\n")
+    trace = tmp_path / "trace.jsonl"
+    monkeypatch.setitem(runner.test_environment, "GIT_TRACE2_EVENT", str(trace))
+
+    response = await _changes(root)
+
+    assert _unavailable_problem(response) is None
+    assert _paths(response) == ["new/good.txt"]
+    assert response.unrepresentable_names == 1
+    assert _others_pathspecs(trace) == [["."]]
+
+
+@pytest.mark.parametrize("workspace_name", ["newproj", "newa/newb"])
+async def test_a_workspace_git_has_not_seen_lists_every_file_in_it(
+    tmp_path: Path, workspace_name: str
+) -> None:
+    """git reports such a workspace as one ``?? <workspace>/``, the workspace itself."""
+    root = _repository(tmp_path / "repo")
+    workspace = root / workspace_name
+    _write(workspace / "a.txt", "a\n")
+    _write(workspace / "d" / "b.txt", "b\n")
+
+    response = await _changes(workspace)
+
+    assert _unavailable_problem(response) is None
+    assert _paths(response) == ["a.txt", "d/b.txt"]
 
 
 async def test_a_nested_repository_makes_the_comparison_unavailable(tmp_path: Path) -> None:
@@ -1142,6 +1292,7 @@ async def test_listed_paths_outside_the_workspace_are_dropped(
         {
             "--raw": f":100644 100644 {zero} {zero} M\\0../sibling.txt\\0",
             "--others": "../sibling.txt\\0/etc/hosts\\0",
+            "--porcelain": "?? ../sibling.txt\\0?? /etc/hosts\\0?? ../outside/\\0",
         },
     )
 
@@ -1168,3 +1319,19 @@ def test_working_metadata_never_reads_through_a_symlinked_directory(tmp_path: Pa
     # A link itself is described by its own lstat, not its target's.
     link = working_copy.working_metadata(root, "link")
     assert link is not None and link.size == len("inside/file.txt")
+
+
+def test_the_listing_keeps_the_names_it_leaves_out_and_counts_only_the_unreadable() -> None:
+    """A name that isn't UTF-8 is counted for the reader; a crafted `..` name is only kept."""
+    blob = "1" * 40
+    added = f":000000 100644 {'0' * 40} {blob} A".encode()
+    output = b"\0".join([added, b"x/../big.txt", added, b"raw-\xff.txt", added, b"ok.txt", b""])
+
+    entries, unlisted = parse_raw_diff(output, committed_head=True)
+
+    assert [entry.path for entry in entries] == ["ok.txt"]
+    assert unlisted == [
+        UnlistedFile(name=b"x/../big.txt", objects=(blob,), leaves_folder=True),
+        UnlistedFile(name=b"raw-\xff.txt", objects=(blob,)),
+    ]
+    assert unrepresentable_names(unlisted) == 1

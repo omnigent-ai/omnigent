@@ -827,24 +827,86 @@ def _row_to_item(line_no: int, row: dict[str, object]) -> KimiWireItem | None:
     return None
 
 
-def read_kimi_wire_items(wire_path: Path, last_line: int) -> list[KimiWireItem]:
-    """Parse wire-log lines beyond *last_line* into the stable shared contract.
+@dataclass(frozen=True)
+class KimiWireRead:
+    """One read of a wire log: the items past a line, and what the read couldn't use.
 
-    The wire log is append-only JSONL, so a line count is a stable high-water
-    mark. Non-JSON / unrecognized lines advance the cursor without emitting.
-    Invalid UTF-8 (a torn concurrent write) is replace-decoded rather than
-    raised — a persistently malformed file must not crash-loop the supervisor.
+    ``undecodable`` counts non-blank lines that aren't JSON objects; ``invalid_utf8``
+    counts lines that aren't valid UTF-8. ``complete`` is False when the final line is a
+    torn write that never became a row. ``os_error`` is set when the file can't be read.
+    ``byte_limit_reached`` is True when a byte limit ended the read before the file's end.
+    """
+
+    items: list[KimiWireItem]
+    undecodable: int = 0
+    invalid_utf8: int = 0
+    complete: bool = True
+    os_error: OSError | None = None
+    byte_limit_reached: bool = False
+
+
+def _invalid_utf8_lines(raw: bytes) -> int:
+    """How many newline-separated lines of ``raw`` aren't valid UTF-8, a torn last line aside."""
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    else:
+        return 0
+    pieces = raw.split(b"\n")
+    if not raw.endswith(b"\n"):
+        pieces.pop()
+    return sum(1 for piece in pieces if not _valid_utf8(piece))
+
+
+def _valid_utf8(piece: bytes) -> bool:
+    try:
+        piece.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def read_kimi_wire_result(
+    wire_path: Path,
+    last_line: int,
+    *,
+    byte_offset: int = 0,
+    first_line: int = 0,
+    byte_limit: int | None = None,
+) -> KimiWireRead:
+    """Parse wire-log lines beyond *last_line*, reporting what the read couldn't use.
+
+    The wire log is append-only JSONL, so a line count is a stable high-water mark.
+    Non-JSON / unrecognized lines advance the cursor without emitting. Invalid UTF-8 (a
+    torn concurrent write) is replace-decoded rather than raised — a persistently
+    malformed file must not crash-loop the supervisor. With *byte_offset*, a line start,
+    only the log from there on is read, and its first line is line *first_line*. With
+    *byte_limit*, the read stops before the first line that ends past that many bytes
+    from where it starts.
     """
     try:
-        text = wire_path.read_bytes().decode("utf-8", errors="replace")
+        if byte_offset or byte_limit is not None:
+            with wire_path.open("rb") as handle:
+                handle.seek(byte_offset)
+                raw = handle.read() if byte_limit is None else handle.read(byte_limit + 1)
+        else:
+            raw = wire_path.read_bytes()
     except OSError as exc:
         _warn_once(
             f"wire-unreadable:{wire_path}", "kimi forwarder: cannot read %s: %s", wire_path, exc
         )
-        return []
+        return KimiWireRead(items=[], os_error=exc)
+    byte_limit_reached = byte_limit is not None and len(raw) > byte_limit
+    if byte_limit_reached:
+        raw = raw[: raw.rfind(b"\n", 0, byte_limit) + 1]
+    text = raw.decode("utf-8", errors="replace")
+    terminated = raw.endswith(b"\n")
     lines = text.splitlines()
     items: list[KimiWireItem] = []
-    for idx in range(last_line, len(lines)):
+    undecodable = 0
+    complete = True
+    for idx in range(max(last_line - first_line, 0), len(lines)):
         line = lines[idx].strip()
         if not line:
             continue
@@ -854,21 +916,48 @@ def read_kimi_wire_items(wire_path: Path, last_line: int) -> list[KimiWireItem]:
                 row = json.loads(line)
             except ValueError:
                 row = None
+        if isinstance(row, dict) and not isinstance(row.get("type"), str):
+            # A row without a string type isn't any wire event: malformed.
+            undecodable += 1
+            continue
+        if isinstance(row, dict) and row.get("type") == "turn.prompt":
+            origin = row.get("origin")
+            if isinstance(origin, dict) and not isinstance(origin.get("kind"), str):
+                # Without a string origin kind the prompt's author is unknown: malformed.
+                undecodable += 1
         if not isinstance(row, dict):
+            if idx == len(lines) - 1 and not terminated:
+                # A write still in progress: its row isn't complete, so it isn't a record.
+                complete = False
+            else:
+                undecodable += 1
             # Torn write / non-JSON noise: skip, but keep the diagnostic.
             _warn_once(
                 f"wire-badrow:{wire_path}",
                 "kimi forwarder: skipping unparseable wire row(s) in %s "
                 "(first: line %d; further rows logged at debug)",
                 wire_path,
-                idx + 1,
+                first_line + idx + 1,
             )
-            _logger.debug("kimi forwarder: unparseable wire row %d: %.200s", idx + 1, line)
+            _logger.debug(
+                "kimi forwarder: unparseable wire row %d: %.200s", first_line + idx + 1, line
+            )
             continue
-        item = _row_to_item(idx, row)
+        item = _row_to_item(first_line + idx, row)
         if item is not None:
             items.append(item)
-    return items
+    return KimiWireRead(
+        items=items,
+        undecodable=undecodable,
+        invalid_utf8=_invalid_utf8_lines(raw),
+        complete=complete,
+        byte_limit_reached=byte_limit_reached,
+    )
+
+
+def read_kimi_wire_items(wire_path: Path, last_line: int) -> list[KimiWireItem]:
+    """The items :func:`read_kimi_wire_result` finds past *last_line*."""
+    return read_kimi_wire_result(wire_path, last_line).items
 
 
 _read_new_items = read_kimi_wire_items
@@ -1525,8 +1614,8 @@ async def forward_kimi_wire_to_session(
     # Id of the last terminal edge POSTed, persisted so a restart or wire
     # replay never double-fires the same edge at the server.
     last_edge_id = state.last_edge_id if state is not None else None
-    # Terminal status of an edge the server permanently rejected (poison-drop):
-    # the fallback close posts THIS status so a failed turn isn't closed idle.
+    # Retain an undelivered terminal edge for fallback closes, including after
+    # poison drop. Keep the persisted field names compatible with older state.
     dropped_edge_status = state.dropped_edge_status if state is not None else None
     dropped_edge_output = state.dropped_edge_output if state is not None else ""
     # Per-turn discriminator for fallback edge ids (see _ForwardState).
@@ -1611,8 +1700,8 @@ async def forward_kimi_wire_to_session(
             """Post the terminal edge for a turn that will write no more wire rows."""
             nonlocal turn_open, last_assistant_text, tools_in_flight, last_edge_id, post_backoff
             nonlocal dropped_edge_status, dropped_edge_output, edge_failing_since, last_edge_alert
-            # A wire edge the server permanently rejected already told us how
-            # this turn ended; the fallback must not soften a failure to idle.
+            # An undelivered wire edge already told us how this turn ended;
+            # the fallback must not soften a failure to idle.
             status = dropped_edge_status or status
             # Turn+line anchored id: a restart retrying this fallback dedupes
             # against the already-posted edge (turn_seq and last_line persist
@@ -1890,6 +1979,12 @@ async def forward_kimi_wire_to_session(
                         usage_sync.note_turn_boundary()
                         _advance_past(item)
                         continue
+                    if item.kind in ("turn_end", "turn_failed"):
+                        # Fallbacks must retain the known outcome during retries,
+                        # even before the edge reaches the poison-drop limit.
+                        dropped_edge_status = "idle" if item.kind == "turn_end" else "failed"
+                        dropped_edge_output = item.text
+                        _persist()
                     try:
                         if item.kind == "usage":
                             # Accumulate only; delivery happens in the per-poll
@@ -1977,13 +2072,6 @@ async def forward_kimi_wire_to_session(
                                     exc,
                                 )
                                 if item.kind in ("turn_end", "turn_failed"):
-                                    # The turn's true terminal status is known;
-                                    # hand it to the fallback close instead of
-                                    # letting quiescence report idle.
-                                    dropped_edge_status = (
-                                        "idle" if item.kind == "turn_end" else "failed"
-                                    )
-                                    dropped_edge_output = item.text
                                     tools_in_flight = 0
                                     usage_sync.note_turn_boundary()
                                 poison_id, poison_attempts = None, 0

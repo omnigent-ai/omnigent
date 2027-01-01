@@ -175,7 +175,7 @@ describe("pull request tab", () => {
   it("shows the session's list of pull requests in its own tab, not this one", () => {
     expect(allPullRequestsChosen()).toEqual({
       type: "open",
-      link: { place: { kind: "pulls" } },
+      link: { place: { kind: "pulls", chosen: true } },
       options: { opener: "user", disposition: "focus" },
     });
   });

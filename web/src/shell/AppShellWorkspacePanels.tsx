@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { ContentSearchPanel } from "./ContentSearchPanel";
@@ -7,10 +8,9 @@ import { FilesPanelDrawer } from "./FilesPanelDrawer";
 import type { ChangedSort } from "./FlatFileList";
 import { InlineTerminalsSection } from "./InlineTerminalsSection";
 import { MobilePanelDrawer } from "./MobilePanelDrawer";
-import { PullRequestPanel } from "./PullRequestPanel";
+import { PullRequestPanel, SessionDescendantRuns } from "./lazyWorkspaceViews";
 import { SubagentsPanel } from "./SubagentsPanel";
 import { TasksPanel } from "./TasksPanel";
-import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TerminalsPanel } from "./TerminalsPanel";
 
 export interface AppShellWorkspacePanelsProps {
@@ -48,6 +48,8 @@ export interface AppShellWorkspacePanelsProps {
   setContentSearchPanelOpen: (open: boolean) => void;
   openContentSearchResult: (path: string, options?: OpenFileOptions) => void;
   setMobileFileTarget: (element: HTMLDivElement | null) => void;
+  /** Session is read-only by its labels (e.g. a sub-agent), whatever the grant. */
+  structurallyReadOnly?: boolean;
 }
 
 /**
@@ -55,7 +57,7 @@ export interface AppShellWorkspacePanelsProps {
  * chat+workspace group: the desktop push panels and the mobile drawers for
  * rail tabs that have no push panel of their own.
  */
-export function AppShellWorkspacePanels({
+export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
   conversationId,
   terminalFirst,
   panelOpen,
@@ -90,6 +92,7 @@ export function AppShellWorkspacePanels({
   setContentSearchPanelOpen,
   openContentSearchResult,
   setMobileFileTarget,
+  structurallyReadOnly = false,
 }: AppShellWorkspacePanelsProps) {
   return (
     <>
@@ -106,7 +109,7 @@ export function AppShellWorkspacePanels({
           fluid={panelOpen}
           // Non-owners attach read-only: a shared PTY can't attribute
           // input per-user, so only the owner may type (server-enforced).
-          readOnly={!isOwnerLevel(permissionLevel)}
+          readOnly={!isOwnerLevel(permissionLevel) || structurallyReadOnly}
           onClose={() => setPanelInitialKey(null)}
         />
       )}
@@ -156,7 +159,7 @@ export function AppShellWorkspacePanels({
             onExpand={openTerminalsPanel}
             // Mobile has no tab strip "+" menu, so the drawer carries
             // the "+ New shell" create row.
-            showNewShell
+            showNewShell={isOwnerLevel(permissionLevel) && !structurallyReadOnly}
           />
         </MobilePanelDrawer>
       )}
@@ -211,4 +214,4 @@ export function AppShellWorkspacePanels({
       <div ref={setMobileFileTarget} className="md:hidden" />
     </>
   );
-}
+});

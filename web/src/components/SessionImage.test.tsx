@@ -69,6 +69,8 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
+  // Also drop queued answers a test left unread, so they don't reach the next test.
+  authenticatedFetch.mockReset();
   vi.restoreAllMocks();
   isAndroidShell.mockReturnValue(false);
 });
@@ -98,6 +100,96 @@ describe("SessionImage (standalone, no host fetcher)", () => {
       "src",
       "/v1/sessions/a/files/gone/content",
     );
+  });
+
+  it("reloads an image the rate limiter refused once the page's recovery gets it through", async () => {
+    // The browser loads the <img> itself, so one authenticated read learns it was a 429;
+    // the page's rate-limit recovery then reads it again and the image loads again.
+    const { runRateLimitRecoveries } = await import("@/lib/throttleWindow");
+    authenticatedFetch
+      .mockResolvedValueOnce(new Response(null, { status: 429 }))
+      .mockResolvedValueOnce(new Response("x", { status: 200 }));
+    render(<SessionImage path="/v1/sessions/a/files/x/content" alt="diagram" />);
+    fireEvent.error(screen.getByRole("img", { name: "diagram" }));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+      "src",
+      "/v1/sessions/a/files/x/content",
+    );
+
+    expect(await runRateLimitRecoveries()).toBe(false);
+    await waitFor(() =>
+      expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+        "src",
+        "/v1/sessions/a/files/x/content?reload=1",
+      ),
+    );
+    // Loaded, so the recovery has nothing left to retry.
+    await runRateLimitRecoveries();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves an image that failed for another reason as it is", async () => {
+    const { runRateLimitRecoveries } = await import("@/lib/throttleWindow");
+    authenticatedFetch.mockResolvedValue(new Response(null, { status: 404 }));
+    render(<SessionImage path="/v1/sessions/a/files/gone/content" alt="diagram" />);
+    fireEvent.error(screen.getByRole("img", { name: "diagram" }));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(1));
+
+    await runRateLimitRecoveries();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+      "src",
+      "/v1/sessions/a/files/gone/content",
+    );
+  });
+
+  it("loads a readable image once more, then leaves one that still fails as it is", async () => {
+    // A readable answer may mean the limit lifted between the image's refused load and
+    // its read, so it loads once more; failing again after that, it doesn't decode.
+    const { runRateLimitRecoveries } = await import("@/lib/throttleWindow");
+    authenticatedFetch.mockResolvedValue(new Response("x", { status: 200 }));
+    render(<SessionImage path="/v1/sessions/a/files/x/content" alt="diagram" />);
+    fireEvent.error(screen.getByRole("img", { name: "diagram" }));
+    await waitFor(() =>
+      expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+        "src",
+        "/v1/sessions/a/files/x/content?reload=1",
+      ),
+    );
+
+    fireEvent.error(screen.getByRole("img", { name: "diagram" }));
+    await waitFor(() => expect(authenticatedFetch).toHaveBeenCalledTimes(2));
+    await runRateLimitRecoveries();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("img", { name: "diagram" })).toHaveAttribute(
+      "src",
+      "/v1/sessions/a/files/x/content?reload=1",
+    );
+  });
+
+  it("leaves nothing behind when a refused image goes away before its read answers", async () => {
+    const { runRateLimitRecoveries } = await import("@/lib/throttleWindow");
+    let answer!: (res: Response) => void;
+    authenticatedFetch.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        answer = resolve;
+      }),
+    );
+    const { unmount } = render(
+      <SessionImage path="/v1/sessions/a/files/x/content" alt="diagram" />,
+    );
+    fireEvent.error(screen.getByRole("img", { name: "diagram" }));
+    unmount();
+    answer(new Response(null, { status: 429 }));
+    // Let the read's answer reach the component, as it would after the page moved on.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+
+    // The image is gone, so the page's recovery has nothing of it to read again.
+    await runRateLimitRecoveries();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the image while the path is unresolved", () => {

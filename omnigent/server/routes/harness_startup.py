@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.host.frames import CAP_HARNESS_STARTUP, HostHarnessStartupFrame, encode_host_frame
@@ -13,6 +13,7 @@ from omnigent.host.harness_startup import SUPPORTED_HARNESSES, HarnessStartup
 from omnigent.server.auth import AuthProvider
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._host_access import HostAccessCheck
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.stores.host_store import HostStore
 
@@ -26,7 +27,7 @@ def create_harness_startup_router(
     auth_provider: AuthProvider | None = None,
 ) -> APIRouter:
     """Build the launch settings route, mounted under /v1."""
-    router = APIRouter()
+    router = APIRouter(dependencies=[Depends(HostAccessCheck(auth_provider))])
 
     @router.get("/hosts/{host_id}/harnesses/{harness}/startup")
     async def get_harness_startup(request: Request, host_id: str, harness: str) -> HarnessStartup:

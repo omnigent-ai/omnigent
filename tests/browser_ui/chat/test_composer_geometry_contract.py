@@ -478,6 +478,71 @@ def test_mention_tokens_overlay_the_textarea_text(
         assert mirror[edge] == pytest.approx(field[edge], abs=TOLERANCE)
 
 
+_QUOTED_PASSAGE = " ".join(
+    f"Passage sentence {index} runs long enough to truncate in the quote card."
+    for index in range(4)
+)
+# The card is whichever element paints the quote's left accent border.
+_REPLY_QUOTE_PARTS = """row => {
+    const rect = element => {
+        const {x, y, width, height} = element.getBoundingClientRect();
+        return {x, y, width, height};
+    };
+    const card = [row, ...row.querySelectorAll('*')].find(
+        element => parseFloat(getComputedStyle(element).borderLeftWidth) > 0);
+    return {
+        card: rect(card),
+        preview: rect(row.querySelector('blockquote span')),
+        remove: rect(row.querySelector('[aria-label="Remove quote"]')),
+    };
+}"""
+
+
+@pytest.mark.parametrize("engine", ["textarea", "codemirror"])
+def test_reply_quote_dismiss_sits_centered_inside_its_card(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    engine: str,
+) -> None:
+    chat = chat_session_contract
+    seed_items(
+        chat,
+        [
+            message_item("quote-assistant", "assistant", _QUOTED_PASSAGE, response_id="quote"),
+            message_item("quote-user", "user", "Share a passage", response_id="quote"),
+        ],
+    )
+    if engine == "codemirror":
+        chat.contract.json(
+            "/v1/info", {"single_user": True, "features": {"chat_composer_codemirror": True}}
+        )
+    open_live(page, chat, DESKTOP)
+    if engine == "codemirror":
+        expect(page.get_by_label("Message the agent")).to_have_class(
+            re.compile(r"\bcm-content\b"), timeout=30_000
+        )
+    passage = page.locator('[data-role="assistant"]').get_by_text(_QUOTED_PASSAGE, exact=True)
+    passage.evaluate(
+        """element => {
+            const range = document.createRange();
+            range.selectNodeContents(element);
+            window.getSelection().removeAllRanges();
+            window.getSelection().addRange(range);
+            document.dispatchEvent(new Event("selectionchange"));
+        }"""
+    )
+    page.get_by_role("button", name="Reply", exact=True).click()
+    quote = page.get_by_test_id("composer-reply-quote")
+    expect(quote).to_have_count(1)
+    expect(quote.get_by_role("button", name="Remove quote")).to_be_visible()
+    parts = quote.evaluate(_REPLY_QUOTE_PARTS)
+    card, remove = parts["card"], parts["remove"]
+    assert card["x"] <= remove["x"], parts
+    assert right_inset(card, remove) >= 0, parts
+    assert_same_vertical_center(card, remove)
+    assert_no_overlap(parts["preview"], remove)
+
+
 @pytest.mark.parametrize("surface", ["landing", "live"])
 @pytest.mark.parametrize("viewport", [PHONE, DESKTOP], ids=["phone", "desktop"])
 def test_picker_rows_follow_the_row_grid(
@@ -531,7 +596,7 @@ def test_picker_rows_follow_the_row_grid(
         selected_model="opus[1m]",
     )
     chat.update_session(
-        labels={"omnigent.wrapper": "claude-code-native-ui"}, reasoning_effort="high"
+        labels={"omnigent.wrapper": "claude-code-native-ui"}, reasoning_effort="medium"
     )
     _surface(page, chat, surface, viewport)
     if surface == "landing":
@@ -553,8 +618,7 @@ def test_picker_rows_follow_the_row_grid(
             summaries[1]["x"] + summaries[1]["width"], abs=TOLERANCE
         )
     else:
-        # The session picker has one config row; its submenu holds the model and
-        # effort rows, which share one grid across the section break.
+        # Model rows share a grid, with the effort stops arranged horizontally below.
         page.get_by_test_id("composer-config-gear").click()
         page.get_by_test_id("composer-agent-edit").click()
         submenu = page.get_by_test_id("composer-agent-config-menu")
@@ -566,16 +630,29 @@ def test_picker_rows_follow_the_row_grid(
         model_rows = submenu.get_by_test_id("composer-agent-models").get_by_role(
             "menuitemcheckbox"
         )
-        effort_rows = submenu.get_by_test_id("composer-agent-efforts").get_by_role(
-            "menuitemcheckbox"
-        )
         model_boxes = [box(model_rows.nth(index)) for index in range(model_rows.count())]
-        effort_boxes = [box(effort_rows.nth(index)) for index in range(effort_rows.count())]
-        assert len(model_boxes) >= 2 and len(effort_boxes) >= 2
+        assert len(model_boxes) >= 2
         assert_row_grid(model_boxes)
-        assert_row_grid(effort_boxes)
-        for key in ("x", "width", "height"):
-            assert effort_boxes[0][key] == pytest.approx(model_boxes[0][key], abs=TOLERANCE)
+        efforts = submenu.get_by_test_id("composer-agent-efforts")
+        thumb = efforts.get_by_role("slider")
+        expect(thumb).to_be_in_viewport()
+        expect(thumb).to_have_attribute("aria-valuetext", "Medium")
+        fill = box(efforts.locator('[data-slot="effort-fill"]'))
+        handle = box(thumb)
+        assert fill["x"] + fill["width"] == pytest.approx(handle["x"] + handle["width"] / 2, abs=1)
+        stops = [box(stop) for stop in efforts.get_by_role("menuitemcheckbox").all()]
+        assert len(stops) >= 2
+        if viewport == PHONE:
+            rail = box(efforts.locator(".composer-effort-slider"))
+            for target in [rail, *stops]:
+                assert target["width"] >= 44 and target["height"] >= 44
+            selected_stop = box(efforts.get_by_role("menuitemcheckbox", checked=True))
+            assert selected_stop["x"] + selected_stop["width"] / 2 == pytest.approx(
+                handle["x"] + handle["width"] / 2, abs=1
+            )
+        for left, right in pairwise(stops):
+            assert right["x"] > left["x"]
+            assert right["y"] == pytest.approx(left["y"], abs=TOLERANCE)
     if surface == "landing":
         menu = page.locator(".composer-agent-menu").first
         smart_routing = page.get_by_test_id("new-chat-landing-harness-smart-routing")
@@ -838,6 +915,33 @@ def test_chat_width_scales_while_prose_remains_readable(
         page.mouse.up()
         page.wait_for_function(
             "document.querySelector('.chat-conversation-content').clientWidth < 1024"
+        )
+        for marker in ("Responsive prose width marker.", "Responsive table width marker."):
+            paragraph = page.get_by_text(marker, exact=False)
+            assert box(paragraph)["width"] == pytest.approx(80 * widths["ch"], abs=TOLERANCE)
+
+        # Between 64rem and 67.5rem of pane the column's centered padding still
+        # starves its content box below 64rem, so prose must stay on 80ch —
+        # a pane-width query any narrower would widen prose here.
+        pane_box = box(page.locator('[class~="@container/chat"]'))
+        target_low, target_high = 1032, 1072
+        for _ in range(5):
+            pane_width = page.evaluate(
+                "document.querySelector('.chat-conversation-content').clientWidth"
+            )
+            if target_low <= pane_width <= target_high:
+                break
+            handle = box(workspace.get_by_label("Resize panel"))
+            x, y = handle["x"] + handle["width"] / 2, handle["y"] + handle["height"] / 2
+            page.mouse.move(x, y)
+            page.mouse.down()
+            page.mouse.move(pane_box["x"] + (target_low + target_high) / 2, y, steps=10)
+            page.mouse.up()
+            page.wait_for_timeout(150)
+        assert (
+            target_low
+            <= page.evaluate("document.querySelector('.chat-conversation-content').clientWidth")
+            <= target_high
         )
         for marker in ("Responsive prose width marker.", "Responsive table width marker."):
             paragraph = page.get_by_text(marker, exact=False)
@@ -1531,6 +1635,10 @@ def test_scrollbar_thumb_drags_by_touch(
     open_live(page, chat, {"width": 1200, "height": 1280})
     tag_scroller(page)
     expect(page.get_by_test_id("transcript-scrollbar-thumb")).to_be_visible()
+    # The first drag over rows replaces their estimated heights with measured ones, which
+    # shrinks the scroll range under it. Warm them up so both drags travel the same range.
+    park_at_bottom(page)
+    drag_thumb_with_mouse(page, -200)
     bottom = park_at_bottom(page)
     drag_thumb_with_mouse(page, -200)
     mouse_delta = bottom["scrollTop"] - scroll_state(page)["scrollTop"]
