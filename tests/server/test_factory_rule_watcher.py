@@ -216,7 +216,13 @@ async def test_the_owner_saves_one_rule_per_source_whose_watcher_runs_beside_the
     other = replace(rule, request_key="save-3", events=["pr_opened"])
     with pytest.raises(OmnigentError, match="already has a rule for that source"):
         save_rule(
-            factory, factory.project(project), other, ("unused", ()), ManagerPlacement(), ALICE
+            factory,
+            factory.project(project),
+            other,
+            ("unused", ()),
+            ManagerPlacement(),
+            None,
+            ALICE,
         )
     assert [item.id for item in rules.list_by_project(project).items] == [rule.id]
     assert [watcher.id for watcher in watchers(app)] == [task.id]
@@ -410,7 +416,13 @@ async def test_a_jira_rule_is_refused_by_repair_and_by_a_second_save(make: Any) 
     other = replace(rule, request_key="jira-2", events=["assignee_changed"])
     with pytest.raises(OmnigentError, match="already has a rule for that source"):
         save_rule(
-            factory, factory.project(project), other, ("unused", ()), ManagerPlacement(), ALICE
+            factory,
+            factory.project(project),
+            other,
+            ("unused", ()),
+            ManagerPlacement(),
+            None,
+            ALICE,
         )
 
 
@@ -533,7 +545,7 @@ async def test_a_team_managers_rule_changes_act_as_its_owner_with_accounts(
 ) -> None:
     """A Manager's request carries their own account, so their changes to the owner's rule
     watcher run in the owner's account scope and are recorded as theirs. Their new rule is the
-    owner's, its watcher prepared on the team's host, where this server refuses to fire it."""
+    owner's, its watcher prepared on the team's host, where this server leaves it paused."""
     from tests.factory.test_beta_usage import _events
 
     auth, accounts, headers = _accounts(db_uri)
@@ -549,10 +561,11 @@ async def test_a_team_managers_rule_changes_act_as_its_owner_with_accounts(
     tasks, url, bob = app.state.scheduled_task_store, _rules(project, rule.id), headers(BOB)
     # A Manager reads the owner's full view.
     assert (await client.get(url, headers=bob)).json() == (await client.get(url)).json()
+    # Resume keeps a team's watcher paused until it runs as its team.
     for action, state in (("pause", "paused"), ("resume", "active")):
         changed = await client.post(f"{url}/{action}", headers=bob)
         assert changed.status_code == 200, changed.text
-        assert (changed.json()["desired_state"], tasks.get(task.id).state) == (state, state)
+        assert (changed.json()["desired_state"], tasks.get(task.id).state) == (state, "paused")
         assert changed.json()["can_manage"] is True
     settings = {"allow_lead_reply": False, "ask_ticket_link": False}
     assert (await client.post(url + "/repair", headers=bob)).status_code == 200
@@ -573,9 +586,8 @@ async def test_a_team_managers_rule_changes_act_as_its_owner_with_accounts(
     events = _events(app.state.factory, project)
     added_by = sorted(event["user_id"] for event in events if event["name"] == "connection.added")
     assert added_by == [ALICE, BOB]
-    # This server prepares a team's watcher but doesn't run it; the deployment does.
-    delivered, run = await _fire(app, watcher)
-    assert delivered == [] and run.error_code == "team_execution_unavailable"
+    # This server prepares a team's watcher but leaves it paused; the deployment runs it.
+    assert watcher.state == "paused" and tasks.list_runs(watcher.id) == ([], None)
 
 
 @pytest.mark.asyncio

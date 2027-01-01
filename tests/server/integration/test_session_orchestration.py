@@ -363,7 +363,7 @@ async def test_shared_factory_project_messages_keep_the_turn_author(
             assert (
                 "needs Editor access"
                 if source_cap in {"destination-read", "created-read"}
-                else "Only the project owner"
+                else "Only a Manager in person"
             ) in result
         stored = app.state.factory.tickets.get_ticket(target.project_id, ticket.json()["id"])
         assert stored is not None
