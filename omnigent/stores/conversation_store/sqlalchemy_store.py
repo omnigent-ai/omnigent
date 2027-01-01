@@ -5211,14 +5211,24 @@ class SqlAlchemyConversationStore(ConversationStore):
         an empty range, coalesced to ``0.0``.
         """
         if bounded_store_reads_p2_enabled():
+            import math
+
             workspace_id = current_workspace_id()
+            dialect_name = self._engine.dialect.name
             page_size = 500
+            max_scan_rows = 10_000
+            examined = 0
             release_shared_read_session(self._engine)
-            total_cost = 0.0
+            values: list[float] = []
             after_day: str | None = None
             while True:
+                page_limit = min(page_size, max_scan_rows - examined + 1)
                 stmt = (
-                    select(SqlUserDailyCost.day_utc, SqlUserDailyCost.cost_usd)
+                    select(
+                        SqlUserDailyCost.day_utc,
+                        SqlUserDailyCost.cost_usd,
+                        func.length(SqlUserDailyCost.day_utc).label("day_len"),
+                    )
                     .with_hint(SqlUserDailyCost, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
                     .where(
                         SqlUserDailyCost.workspace_id == workspace_id,
@@ -5228,17 +5238,29 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if after_day is None:
                     stmt = stmt.where(SqlUserDailyCost.day_utc >= since_day_utc)
                 else:
-                    stmt = stmt.where(SqlUserDailyCost.day_utc > after_day)
-                stmt = stmt.order_by(SqlUserDailyCost.day_utc.asc()).limit(page_size)
+                    stmt = stmt.where(
+                        keyset_after(dialect_name, (SqlUserDailyCost.day_utc,), (after_day,))
+                    )
+                stmt = stmt.order_by(SqlUserDailyCost.day_utc.asc()).limit(page_limit)
                 with self._unshared_session("sum_daily_cost") as session:
                     page = list(session.execute(stmt).all())
+                examined += len(page)
+                if examined > max_scan_rows:
+                    raise OmnigentError(
+                        "Too many daily cost buckets to sum",
+                        code=ErrorCode.CONFLICT,
+                    )
                 for row in page:
-                    if len(row.day_utc) == 10 and row.cost_usd is not None:
-                        total_cost += float(row.cost_usd)
-                if len(page) < page_size:
+                    if row.day_len == 10 and row.cost_usd is not None:
+                        values.append(float(row.cost_usd))
+                if len(page) < page_limit:
                     break
                 after_day = page[-1].day_utc
-            return total_cost
+            # Match SQL aggregate precision and NULL-coalescing (+inf + -inf -> 0.0).
+            if any(math.isinf(v) for v in values):
+                raw_total = sum(values)
+                return 0.0 if math.isnan(raw_total) else raw_total
+            return math.fsum(values)
 
         with self._session("sum_daily_cost") as session:
             total = session.execute(

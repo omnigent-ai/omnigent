@@ -15700,11 +15700,12 @@ def test_sum_daily_cost_sql_budget_mysql_hint_and_sqlite_plan(
         assert "sum(" in sql.lower() and "length(" in sql.lower()
         assert "LIMIT" not in sql.upper() and "FORCE INDEX" not in sql.upper()
     for sql in [sql for sql, _ in pages] + mysql_sql[1:]:
-        assert "sum(" not in sql.lower() and "length(" not in sql.lower()
+        assert "sum(" not in sql.lower()
+        assert "length(" not in sql.lower().split("where", 1)[1]
         assert "LIMIT" in sql.upper()
     assert all("FORCE INDEX (PRIMARY)" in sql for sql in mysql_sql[1:])
     assert "day_utc >= " in mysql_sql[1]
-    assert "day_utc > " in mysql_sql[2]
+    assert "day_utc > " in mysql_sql[2] or "day_utc) > (" in mysql_sql[2]
     with store._engine.connect() as conn:
         for sql, params in pages:
             plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
