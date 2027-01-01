@@ -2999,7 +2999,7 @@ async def test_a_bound_connected_watcher_poll_runs_the_same_statements(make: Any
 
 
 # Queries one link's view runs with its watcher, by the watcher's team, excluding PRAGMAs.
-LINK_VIEW_STATEMENTS = {None: 18, "team-a": 15}
+LINK_VIEW_STATEMENTS = {None: 16, "team-a": 13}
 
 
 @pytest.mark.asyncio
