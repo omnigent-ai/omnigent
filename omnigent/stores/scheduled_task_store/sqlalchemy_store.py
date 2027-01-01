@@ -324,8 +324,44 @@ def _rate_limited_tries_before(
         dialect_name = session.bind.dialect.name if session.bind is not None else ""
         # D1 caps binds at 100 (workspace_id + task_id + error_code + <=97 trigger keys).
         chunk_size = 97 if dialect_name == "cloudflare_d1" else 200
-        bounded_limited: set[str] = set()
-        for key_chunk in batched(earlier, chunk_size):
+        if current:
+            # Discover candidate run IDs in bounded chunks, then lock in primary-key order.
+            candidate_ids: set[str] = set()
+            for key_chunk in batched(sorted(set(earlier)), chunk_size):
+                stmt = (
+                    select(SqlScheduledTaskRun.id)
+                    .with_hint(
+                        SqlScheduledTaskRun,
+                        "FORCE INDEX (uq_scheduled_task_runs_occurrence)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlScheduledTaskRun.workspace_id == run.workspace_id,
+                        SqlScheduledTaskRun.scheduled_task_id == run.scheduled_task_id,
+                        SqlScheduledTaskRun.trigger_key.in_(key_chunk),
+                        SqlScheduledTaskRun.error_code == RATE_LIMITED_STARTUP_ERROR_CODE,
+                    )
+                )
+                candidate_ids.update(session.scalars(stmt))
+            pk_chunk_size = 98 if dialect_name == "cloudflare_d1" else 200
+            bounded_limited: set[str] = set()
+            for id_chunk in batched(sorted(candidate_ids), pk_chunk_size):
+                lock_stmt = (
+                    select(SqlScheduledTaskRun.trigger_key)
+                    .with_hint(SqlScheduledTaskRun, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(
+                        SqlScheduledTaskRun.workspace_id == run.workspace_id,
+                        SqlScheduledTaskRun.id.in_(id_chunk),
+                        SqlScheduledTaskRun.error_code == RATE_LIMITED_STARTUP_ERROR_CODE,
+                    )
+                    .order_by(asc(SqlScheduledTaskRun.id))
+                    .with_for_update()
+                )
+                bounded_limited.update(k for k in session.scalars(lock_stmt) if k is not None)
+            return len(bounded_limited), earlier[-1] in bounded_limited
+
+        bounded_limited = set()
+        for key_chunk in batched(sorted(set(earlier)), chunk_size):
             stmt = (
                 select(SqlScheduledTaskRun.trigger_key)
                 .with_hint(
@@ -340,8 +376,6 @@ def _rate_limited_tries_before(
                     SqlScheduledTaskRun.error_code == RATE_LIMITED_STARTUP_ERROR_CODE,
                 )
             )
-            if current:
-                stmt = stmt.with_for_update()
             bounded_limited.update(k for k in session.scalars(stmt) if k is not None)
         return len(bounded_limited), earlier[-1] in bounded_limited
 

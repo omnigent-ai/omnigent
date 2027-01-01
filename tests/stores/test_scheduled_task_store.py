@@ -5883,7 +5883,10 @@ def test_rate_limited_tries_and_claim_pending_run_parity(
             assert all(
                 sql.lstrip().startswith("SELECT") and "FORCE INDEX" not in sql for sql in off_sql
             )
-            assert len(on_sql) == (attempt + 199) // 200
+            expected_on_reads = (attempt + 199) // 200
+            if current and expected_count > 0:
+                expected_on_reads += (expected_count + 199) // 200
+            assert len(on_sql) == expected_on_reads
 
     if previous_limited or attempt - expected_count <= max_retries:
         expected = replace(
@@ -5962,12 +5965,18 @@ def test_rate_limited_tries_mysql_hint_and_sqlite_plan(
             for sql in mysql_sql:
                 if bounded:
                     assert "FORCE INDEX (uq_scheduled_task_runs_occurrence)" in sql
+                    assert "FOR UPDATE" not in sql
                 else:
                     assert "FORCE INDEX" not in sql
-                assert ("FOR UPDATE" in sql) == current
+                    assert ("FOR UPDATE" in sql) == current
             if store._engine.dialect.name != "sqlite":
                 continue
-            chunks = [earlier[:200], earlier[200:400], earlier[400:]] if bounded else [earlier]
+            sorted_earlier = sorted(set(earlier))
+            chunks = (
+                [sorted_earlier[:200], sorted_earlier[200:400], sorted_earlier[400:]]
+                if bounded
+                else [earlier]
+            )
             with store._engine.connect() as connection:
                 for (sql, params), chunk in zip(reads, chunks, strict=True):
                     assert "FORCE INDEX" not in sql
@@ -6060,5 +6069,15 @@ def test_rate_limited_tries_d1_raw_bind_budget(
             engine.dispose()
 
     assert off == on == (4, True)
-    assert [len(params) for params in reads] == [100, 11]
-    assert [params[2:-1] for params in reads] == [earlier[:97], earlier[97:]]
+    sorted_earlier = sorted(set(earlier))
+    if current:
+        # 2 occurrence-index discovery chunks ([100, 11] binds) + 1 PK-ordered FOR UPDATE lock
+        # pass (workspace_id + 4 IDs + error_code = 6 binds).
+        assert [len(params) for params in reads] == [100, 11, 6]
+        assert [params[2:-1] for params in reads[:2]] == [
+            sorted_earlier[:97],
+            sorted_earlier[97:],
+        ]
+    else:
+        assert [len(params) for params in reads] == [100, 11]
+        assert [params[2:-1] for params in reads] == [sorted_earlier[:97], sorted_earlier[97:]]
