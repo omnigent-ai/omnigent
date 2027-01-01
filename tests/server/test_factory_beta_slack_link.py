@@ -793,7 +793,8 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
     watcher = app.state.scheduled_task_store.get(doc.payload["manager_task_id"])
     assert (watcher.owner_team, watcher.user_id) == ("team-a", ALICE)
     # Preparing the session checks the team host as fire does, so the watcher runs there.
-    assert linked.json()["manager_state"] == "active"
+    # Until it runs as its team, it reads as needing repair.
+    assert linked.json()["manager_state"] == "needs_repair"
     assert watcher.host_id == team_host
 
     # A retry for the linked channel fails the same way and leaves the link and claim alone.
@@ -914,7 +915,7 @@ async def test_a_team_managers_link_needs_the_bot_in_its_channel(
     assert checked == [(project, CHANNEL)]
     # A Manager's list shows the owner's full watcher row; an Editor's stays reduced.
     [full] = (await client.get(_links(project))).json()["data"]
-    assert full["manager_state"] == "active"
+    assert full["manager_state"] == "needs_repair"
     assert {"manager_task_id", "desired_state"} <= full.keys()
     assert (await client.get(_links(project), headers=BOB_HEADERS)).json()["data"] == [full]
     carol = {"X-Forwarded-Email": CAROL}
@@ -1394,8 +1395,8 @@ async def test_a_team_managers_watcher_changes_act_as_its_owner_with_accounts(
 ) -> None:
     """A Manager's request carries their own account, so their changes to the owner's watcher
     run in the owner's account scope and are recorded as theirs, and a watcher that isn't the
-    owner's is refused first. Their new watcher is the owner's, prepared on the team's host,
-    where this server refuses to fire it."""
+    team's is refused first. Their new watcher is the owner's, prepared on the team's host,
+    where this server leaves it paused."""
     from omnigent.db.db_models import SqlScheduledTask
 
     auth, accounts, headers = _accounts(db_uri)
@@ -1412,25 +1413,26 @@ async def test_a_team_managers_watcher_changes_act_as_its_owner_with_accounts(
     tasks, task_id = app.state.scheduled_task_store, doc.payload["manager_task_id"]
     share_project(db_uri, project, BOB, LEVEL_MANAGE)
     link, bob = f"{_links(project)}/{binding['id']}", headers(BOB)
+    # Resume keeps a team's watcher paused until it runs as its team.
     for action, state in (("pause", "paused"), ("resume", "active")):
         changed = await client.post(f"{link}/{action}", headers=bob)
         assert changed.status_code == 200, changed.text
-        assert (changed.json()["desired_state"], tasks.get(task_id).state) == (state, state)
+        assert (changed.json()["desired_state"], tasks.get(task_id).state) == (state, "paused")
 
-    def generation(value: str | None) -> None:
+    def team(value: str) -> None:
         with tasks._engine.begin() as connection:
             connection.execute(
                 sa.update(SqlScheduledTask)
                 .where(SqlScheduledTask.id == task_id)
-                .values(account_generation=value)
+                .values(owner_team=value)
             )
 
-    # A watcher from an earlier registration isn't the owner's, so Pause changes nothing.
-    current, before = tasks.get(task_id).account_generation, _stored(app, project)
-    generation("an-earlier-registration")
+    # Another team's watcher isn't this team's, so Pause changes nothing.
+    before = _stored(app, project)
+    team("team-b")
     assert (await client.post(f"{link}/pause", headers=bob)).status_code == 409
     assert _stored(app, project) == before
-    generation(current)
+    team("team-a")
     # A Manager's Repair replaces the owner's watcher. A failed one leaves its watcher to
     # retire, which the next one does first.
     rebuilt = await client.post(f"{link}/repair", headers=bob)
@@ -1450,8 +1452,8 @@ async def test_a_team_managers_watcher_changes_act_as_its_owner_with_accounts(
     relinked = await client.post(_links(project), json={"channel_id": CHANNEL}, headers=bob)
     assert relinked.status_code == 200, relinked.text
     found = relinked.json()
-    assert (found["linked_by"], found["manager_state"]) == (BOB, "active")
-    assert found["manager_reason"] == "Team execution is not available yet."
+    assert (found["linked_by"], found["manager_state"]) == (BOB, "needs_repair")
+    assert found.get("manager_reason") is None, found
     # The Manager's watcher is the owner's, prepared on the team's host the principal owns.
     team = app.state.factory.factory_team(None)
     watcher = tasks.get(found["manager_task_id"])
@@ -1470,10 +1472,8 @@ async def test_a_team_managers_watcher_changes_act_as_its_owner_with_accounts(
         ("created", watcher.id),
     ]
     assert [actors[(f"manager_{change}", task)] for change, task in changes] == [BOB] * 6
-    # This server prepares a team's watcher but doesn't run it; the deployment does.
-    delivered, run = await _fire(app, watcher)
-    assert delivered == [] and run.error_code == "team_execution_unavailable"
-    assert run.error == "Team execution is not available yet."
+    # This server prepares a team's watcher but leaves it paused; the deployment runs it.
+    assert watcher.state == "paused" and tasks.list_runs(watcher.id) == ([], None)
 
 
 @pytest.mark.asyncio

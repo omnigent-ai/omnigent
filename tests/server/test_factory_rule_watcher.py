@@ -389,7 +389,7 @@ async def test_a_single_user_servers_rule_is_saved_under_its_local_owner(make: A
     assert response.status_code == 200, response.text
     record = app.state.factory.project(project)
     rule = ConnectionRuleStore(app.state.factory.beta).get(project, response.json()["id"])
-    assert record.user_id is None and connection_owner(record) == RESERVED_USER_LOCAL
+    assert record.user_id is None and connection_owner(record).id == RESERVED_USER_LOCAL
     assert (rule.account_ref.principal_user_id, rule.created_by) == (RESERVED_USER_LOCAL,) * 2
 
 

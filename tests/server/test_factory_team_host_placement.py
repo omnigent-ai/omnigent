@@ -444,7 +444,8 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
     if kind == "slack_link":
         saved = await _link(client, project)
         assert saved.status_code == 200, saved.text
-        assert saved.json()["manager_state"] == "active"
+        # Until it runs as its team, a team's watcher reads as needing repair.
+        assert saved.json()["manager_state"] == ("needs_repair" if team else "active")
         task = app.state.scheduled_task_store.get(saved.json()["manager_task_id"])
         # A team's watcher uses no person's own Slack account; a personal one keeps it.
         assert task.mcp_services == (() if team else ("slack",))
@@ -454,8 +455,9 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
         assert saved.json()["desired_state"] == "active"
         [task] = watchers(app)
     owner_team = "team-a" if team else None
+    # Its watcher stays paused, since this server never runs a team's watcher.
     assert (task.state, task.host_id, task.user_id, task.owner_team) == (
-        "active",
+        "paused" if team else "active",
         host,
         ALICE,
         owner_team,
@@ -467,6 +469,9 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
     prompts: list[str] = []
     tunnel.stats.clear()
     calls.clear()
+    if team:
+        # Even made active by hand, a team task's fire is refused.
+        task = app.state.scheduled_task_store.update(task.id, state="active")
     delivered, run = await _fire(app, task, prompts=prompts)
     if team:
         # A team task's fire stops before it reads its team or asks its host anything.

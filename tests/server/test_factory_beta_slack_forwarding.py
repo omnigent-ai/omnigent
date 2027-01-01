@@ -252,6 +252,7 @@ async def _private(env: Any, session: str) -> None:
         ("unshared", 2),
         ("missing-session", 0),
         ("wrong-owner", 2),
+        ("team-task", 0),
         ("foreign-project", 0),
     ],
 )
@@ -307,14 +308,16 @@ async def test_binding_security_and_read_budget(manager: Any, condition: str, re
         )
     elif condition == "project-deleted":
         assert env.factory._project_store.delete(env.project, user_id=ALICE)
-    elif condition == "wrong-owner":
+    elif condition in {"wrong-owner", "team-task"}:
         from omnigent.db.db_models import SqlScheduledTask
 
+        # A team's task is no person's, its creator's included.
+        owner = {"user_id": BOB} if condition == "wrong-owner" else {"owner_team": "team"}
         with get_or_create_engine(env.db_uri).begin() as connection:
             connection.execute(
                 sa.update(SqlScheduledTask)
                 .where(SqlScheduledTask.id == env.task_id)
-                .values(user_id=BOB)
+                .values(**owner)
             )
     elif condition.endswith("share"):
         user = RESERVED_USER_PUBLIC if condition == "public-share" else BOB

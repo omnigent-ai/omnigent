@@ -4960,6 +4960,26 @@ async def test_other_users_task_is_not_visible(
     listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers("bob@example.com"))
     assert listed.json()["scheduled_tasks"] == []
 
+    # A team's task is no person's, its creator's included.
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlScheduledTask
+    from omnigent.db.utils import get_or_create_engine
+
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlScheduledTask)
+            .where(SqlScheduledTask.id == task_id)
+            .values(owner_team="team")
+        )
+    path = f"/v1/scheduled-tasks/{task_id}"
+    for user in ("alice@example.com", "bob@example.com"):
+        for method, route in (("GET", path), ("GET", f"{path}/runs"), ("POST", f"{path}/run")):
+            response = await auth_client.request(method, route, headers=_headers(user))
+            assert response.status_code == 404, (user, route, response.text)
+        listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers(user))
+        assert listed.json()["scheduled_tasks"] == []
+
 
 _INVALID_TIMEZONES = ["Not/A_Timezone", "", "../UTC", "America"]
 
