@@ -3360,9 +3360,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             return self._child_conversation_ids_by_parent(ap_sess, parent_conversation_ids)
 
     def _child_conversation_ids_by_parent(
-        self, ap_sess: Session, parent_conversation_ids: list[str]
+        self,
+        ap_sess: Session,
+        parent_conversation_ids: list[str],
+        *,
+        force_bounded: bool = False,
     ) -> dict[str, list[str]]:
-        if bounded_store_reads_enabled():
+        if force_bounded or bounded_store_reads_enabled():
             return self._child_conversation_ids_by_parent_paged(
                 lambda: nullcontext(ap_sess), parent_conversation_ids
             )
@@ -12102,16 +12106,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             subtree_ids = [conversation_id]
             seen_ids = {conversation_id}
             level_ids = [conversation_id]
+            bounded_p1 = bounded_store_reads_p1_enabled()
             while level_ids:
-                if bounded_store_reads_p1_enabled() and not bounded_store_reads_enabled():
-                    parent_chunk = 99 if self._conv_engine.dialect.name == "cloudflare_d1" else 200
-                    children_by_parent: dict[str, list[str]] = {}
-                    for parent_batch in batched(level_ids, parent_chunk):
-                        children_by_parent.update(
-                            self._child_conversation_ids_by_parent(ap_sess, list(parent_batch))
-                        )
-                else:
-                    children_by_parent = self._child_conversation_ids_by_parent(ap_sess, level_ids)
+                children_by_parent = self._child_conversation_ids_by_parent(
+                    ap_sess, level_ids, force_bounded=bounded_p1
+                )
                 level_ids = [
                     child_id
                     for child_ids in children_by_parent.values()
@@ -12123,15 +12122,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Keep origin capture in the same snapshot as the existing subtree deletion.
             deleted_labels: dict[str, dict[str, str]] = {}
             retained_tasks: dict[str, str] = {}
-            if bounded_store_reads_p1_enabled():
+            if bounded_p1:
                 workspace_id = current_workspace_id()
                 conv_dialect = self._conv_engine.dialect.name
+                sorted_subtree_ids = sorted(subtree_ids)
                 # Capture origin/identity labels in bounded PK chunks.
                 if notify_deleted:
                     label_batch = (
                         97 if conv_dialect == "cloudflare_d1" else _DELETE_LABEL_BATCH_SIZE
                     )
-                    for label_ids in batched(subtree_ids, label_batch):
+                    for label_ids in batched(sorted_subtree_ids, label_batch):
                         label_rows = ap_sess.execute(
                             select(
                                 SqlConversationLabel.conversation_id,
@@ -12161,7 +12161,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                                     ] = value
                 else:
                     origin_batch = 98 if conv_dialect == "cloudflare_d1" else 200
-                    for label_ids in batched(subtree_ids, origin_batch):
+                    for label_ids in batched(sorted_subtree_ids, origin_batch):
                         origin_task_ids = ap_sess.scalars(
                             select(SqlConversationLabel.value)
                             .with_hint(
@@ -12181,15 +12181,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                                     continued_sandbox_host_id(task_id, workspace_id)
                                 ] = task_id
 
-                # Delete FTS in bounded chunks (<=99 on D1, <=200 elsewhere).
-                fts_chunk = 99 if conv_dialect == "cloudflare_d1" else 200
-                for fts_ids in batched(subtree_ids, fts_chunk):
-                    delete_fts_by_conversation_ids(ap_sess, list(fts_ids))
+                # Keep existing FTS delete on non-D1 (conversation_id is UNINDEXED in FTS5,
+                # so repeated chunks would repeat full FTS scans); only chunk on D1 for bind cap.
+                if conv_dialect == "cloudflare_d1":
+                    for fts_ids in batched(sorted_subtree_ids, 99):
+                        delete_fts_by_conversation_ids(ap_sess, list(fts_ids))
+                else:
+                    delete_fts_by_conversation_ids(ap_sess, sorted_subtree_ids)
 
-                # Drain conversation_items by exact primary key in bounded batches.
+                # Drain conversation_items by exact primary key in bounded batches using
+                # current locking reads (FOR UPDATE) so MySQL REPEATABLE READ never loops
+                # on a concurrently deleted snapshot row.
                 # D1: workspace_id + conv_id + 48*(id, created_at) = 98 <= 100 binds.
                 item_batch = 48 if conv_dialect == "cloudflare_d1" else 200
-                for cid in subtree_ids:
+                for cid in sorted_subtree_ids:
                     while True:
                         item_keys = list(
                             ap_sess.execute(
@@ -12208,6 +12213,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                                     SqlConversationItem.created_at.asc(),
                                 )
                                 .limit(item_batch)
+                                .with_for_update()
                             ).all()
                         )
                         if not item_keys:
@@ -12227,9 +12233,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                             )
                         )
 
-                # Delete non-root conversation rows by PK in bounded batches, then root.
+                # Delete non-root conversation rows sorted by PK in bounded batches, then root.
                 conv_chunk = 99 if conv_dialect == "cloudflare_d1" else 200
-                non_root_ids = [cid for cid in subtree_ids if cid != conversation_id]
+                non_root_ids = [cid for cid in sorted_subtree_ids if cid != conversation_id]
                 for conv_ids in batched(non_root_ids, conv_chunk):
                     ap_sess.execute(
                         delete(SqlConversation)
@@ -12244,9 +12250,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 # and flush every conversation first so a waiting writer finds none.
                 ap_sess.flush()
 
-                # Drain conversation_labels by exact primary key in bounded batches.
+                # Drain conversation_labels by exact primary key using current locking reads
+                # (FOR UPDATE) so failure labels committed while waiting on the parent lock
+                # are visible and never orphaned on MySQL REPEATABLE READ.
                 label_del_batch = 98 if conv_dialect == "cloudflare_d1" else 200
-                for cid in subtree_ids:
+                for cid in sorted_subtree_ids:
                     while True:
                         label_keys = list(
                             ap_sess.scalars(
@@ -12262,6 +12270,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 )
                                 .order_by(SqlConversationLabel.key.asc())
                                 .limit(label_del_batch)
+                                .with_for_update()
                             ).all()
                         )
                         if not label_keys:

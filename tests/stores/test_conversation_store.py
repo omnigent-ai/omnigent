@@ -15756,13 +15756,10 @@ async def test_delete_conversation_bounded_parity(
             assert len(statements) == budget[size], statements
             assert all("/*+ INDEX(" not in sql and "FORCE INDEX" not in sql for sql in statements)
         elif size:
-            # SQLite visits children by descending rowid, placing the grandchild's parent last.
-            discovery = [
-                len(params) - 1
-                for sql, params in captured
-                if "conversations.parent_conversation_id IN" in sql
+            # P1 always uses bounded paged child discovery (no unbounded parent_id IN).
+            assert not [
+                sql for sql, _ in captured if "conversations.parent_conversation_id IN" in sql
             ]
-            assert discovery == ([1, 200, 18, 1] if size > 1 else [1])
             item_batches, label_batches, child_batches, root_deletes = [], [], [], []
             for sql, params in captured:
                 if sql.startswith("DELETE FROM conversation_items "):
@@ -15878,13 +15875,7 @@ async def test_delete_conversation_bounded_d1_bind_limit(
         with serving_features(flags):
             assert await store.delete_conversation(root, run_delete_hooks=run_delete_hooks)
         assert not [(sql, count) for sql, count in requests if count > 100]
-        if not bounded_discovery:
-            # One workspace bind plus 1 root, then 99 and 6 sibling IDs.
-            assert [
-                count
-                for sql, count in requests
-                if "conversations.parent_conversation_id IN" in sql
-            ] == [2, 100, 7]
+        assert not [sql for sql, _ in requests if "conversations.parent_conversation_id IN" in sql]
         assert [len(batch) for batch in notifications] == ([106] if run_delete_hooks else [])
         for table, counts in (
             ("conversation_items", [98, 26]),
