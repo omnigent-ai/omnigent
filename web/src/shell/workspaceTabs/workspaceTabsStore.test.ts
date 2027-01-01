@@ -1618,19 +1618,6 @@ describe("the sidebar's last tab", () => {
     expect(save.mock.calls.length).toBe(saves);
   });
 
-  it("closes an only New tab on its shells page, landing on a plain New tab", async () => {
-    const shells: WorkspaceTab = {
-      id: "N",
-      place: { kind: "new", app: "terminal" },
-      openedBy: "user",
-    };
-    const { store } = makeStore({ initial: initial([shells], "N") });
-    expect(isOnlyEmptyNewTab(store.tabs())).toBe(false);
-    expect(await store.close("N")).toEqual({ ok: true });
-    onlyNewTab(store);
-    expect(store.selectedTabId()).not.toBe("N");
-  });
-
   it("doesn't take an only tab it can't read for an empty New tab", () => {
     const unknown = parseSessionState({
       tabs: [{ id: "U", place: { kind: "from-a-newer-app" }, openedBy: "user" }],
@@ -1787,11 +1774,8 @@ describe("Switch app: a New tab in a closed tab's place", () => {
     expect(newTabPageRefusal(pulls)).toBeUndefined();
   });
 
-  it("says why a New tab, even on its shells page, or a shell or side chat can't", () => {
+  it("says why a New tab, shell or side chat can't", () => {
     expect(newTabPageRefusal(tab({ kind: "new" }))).toBe(SHOWS_NEW_TAB_PAGE_REASON);
-    expect(newTabPageRefusal(tab({ kind: "new", app: "terminal" }))).toBe(
-      SHOWS_NEW_TAB_PAGE_REASON,
-    );
     const key = "k";
     expect(newTabPageRefusal(tab({ kind: "terminal", key }, { kind: "terminal", key }))).toBe(
       "That tab shows a shell.",

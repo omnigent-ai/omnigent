@@ -24,8 +24,8 @@ export interface ExplicitRange {
 export type PullRequestView = "summary" | "comments" | "commits" | "changes";
 
 export type WorkspacePlace =
-  /** The new-tab page; `app: "terminal"` has the shell chooser open. */
-  | { kind: "new"; app?: "terminal" }
+  /** The new-tab page. */
+  | { kind: "new" }
   /** The Files tree, or a file in it. */
   | { kind: "files"; path?: string; line?: LineRange; comment?: string }
   /**

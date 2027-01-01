@@ -10,7 +10,6 @@ describe("placeTitle", () => {
     [WorkspacePlace, Parameters<typeof placeTitle>[1], Partial<ReturnType<typeof placeTitle>>]
   >([
     [{ kind: "new" }, {}, { label: "New tab", icon: "new" }],
-    [{ kind: "new", app: "terminal" }, {}, { label: "New shell" }],
     [
       { kind: "files" },
       { workspaceRoot: "/repo" },

@@ -849,45 +849,56 @@ export function QuickPick<Value>({
 
   const renderCard = (row: QuickPickItemRow<Value>, index: number) => {
     const { item } = row;
-    const { key, ...props } = optionProps(row, index);
+    const { key, onPointerMove, ...props } = optionProps(row, index);
     return (
       <div
         key={key}
-        {...props}
-        data-layout="card"
+        role="presentation"
+        onPointerMove={onPointerMove}
+        onPointerDown={onPointerMove}
         className={cn(
-          "@container/card flex cursor-pointer items-start gap-2.5 rounded-lg border border-border bg-muted/30 p-2.5 text-ui select-none",
-          "data-active:border-ring/50 data-active:bg-muted data-active:text-foreground",
-          item.disabledReason && "cursor-default opacity-50",
+          "@container/card flex rounded-lg border border-border bg-muted/30 text-ui select-none",
+          "has-[[data-active]]:border-ring/50 has-[[data-active]]:bg-muted has-[[data-active]]:text-foreground",
+          item.disabledReason && "opacity-50",
         )}
       >
-        {item.icon && (
-          <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-foreground [&_svg]:size-4">
-            {item.icon}
-          </span>
-        )}
-        <span className="flex min-w-0 flex-1 flex-col">
-          <span className="flex items-center gap-1.5">
-            <span data-slot="quick-pick-label" className="min-w-0 truncate font-medium">
-              {item.label}
+        <div
+          {...props}
+          data-layout="card"
+          className={cn(
+            "flex min-w-0 flex-1 cursor-pointer items-start gap-2.5 p-2.5",
+            item.disabledReason && "cursor-default",
+          )}
+        >
+          {item.icon && (
+            <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-muted text-foreground [&_svg]:size-4">
+              {item.icon}
             </span>
-            {/* A tight card keeps its name whole; ⌘K and the menus still show the chord. */}
-            {item.shortcut && (
-              <CompactShortcutKeys
-                keys={item.shortcut}
-                className="ml-auto hidden shrink-0 @[13rem]/card:flex"
-              />
-            )}
+          )}
+          <span className="flex min-w-0 flex-1 flex-col">
+            <span className="flex items-center gap-1.5">
+              <span data-slot="quick-pick-label" className="min-w-0 truncate font-medium">
+                {item.label}
+              </span>
+              {/* A tight card keeps its name whole; ⌘K and the menus still show the chord. */}
+              {item.shortcut && (
+                <CompactShortcutKeys
+                  keys={item.shortcut}
+                  className="ml-auto hidden shrink-0 @[13rem]/card:flex"
+                />
+              )}
+            </span>
+            {/* Two lines are kept for every hint, so the cards in a line match. */}
+            <span
+              data-slot={item.disabledReason ? "quick-pick-disabled-reason" : undefined}
+              title={item.disabledReason ?? item.description}
+              className="line-clamp-2 min-h-[2lh] text-xs text-muted-foreground"
+            >
+              {item.disabledReason ?? item.description}
+            </span>
           </span>
-          {/* Two lines are kept for every hint, so the cards in a line match. */}
-          <span
-            data-slot={item.disabledReason ? "quick-pick-disabled-reason" : undefined}
-            title={item.disabledReason ?? item.description}
-            className="line-clamp-2 min-h-[2lh] text-xs text-muted-foreground"
-          >
-            {item.disabledReason ?? item.description}
-          </span>
-        </span>
+        </div>
+        {item.cardTrailing}
       </div>
     );
   };
@@ -1035,7 +1046,8 @@ export function QuickPick<Value>({
             {item.icon ? (
               <span
                 className={cn(
-                  "flex size-4 shrink-0 items-center justify-center self-center text-muted-foreground [&_svg]:size-4",
+                  "flex shrink-0 items-center justify-center self-center text-muted-foreground [&_svg]:size-4",
+                  item.iconTile ? "size-7 rounded-md bg-muted" : "size-4",
                   item.destructive && "text-destructive",
                 )}
               >
@@ -1276,14 +1288,14 @@ export function QuickPick<Value>({
                     {section.heading && renderHeading(section.heading, headingId)}
                     {runsOf(section.rows, cardsShown).map((run) =>
                       run.cards ? (
-                        // Cards flow two to a line where the list is wide enough; arrows keep reading order.
+                        // Cards flow across the available width; arrows keep reading order.
                         <div
                           key={run.rows[0].row.key}
                           role="presentation"
                           data-slot="quick-pick-cards"
                           className="@container/cards"
                         >
-                          <div className="grid grid-cols-1 gap-1 p-0.5 @[22rem]/cards:grid-cols-2">
+                          <div className="grid grid-cols-1 gap-1 p-0.5 @[22rem]/cards:grid-cols-2 @[45rem]/cards:grid-cols-3">
                             {run.rows.map(({ row, index }) => renderCard(row, index))}
                           </div>
                         </div>

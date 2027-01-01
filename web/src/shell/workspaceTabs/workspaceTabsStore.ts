@@ -111,16 +111,13 @@ export function newTabPageRefusal(tab: WorkspaceTab): string | undefined {
 
 /**
  * The strip holds only an empty New tab, the sidebar's resting state: it can't close,
- * and a reopened or restored tab takes its place. A New tab on its shells page is not empty.
+ * and a reopened or restored tab takes its place.
  */
 export function isOnlyEmptyNewTab(tabs: readonly WorkspaceTabRecord[], tabId?: TabId): boolean {
   if (tabs.length !== 1) return false;
   const [only] = tabs;
   return (
-    !isUnknownTab(only) &&
-    only.place.kind === "new" &&
-    only.place.app === undefined &&
-    (tabId === undefined || only.id === tabId)
+    !isUnknownTab(only) && only.place.kind === "new" && (tabId === undefined || only.id === tabId)
   );
 }
 

@@ -18,9 +18,12 @@ function refusal(text: string): string {
 const PR = "https://github.com/o/r/pull/12";
 
 describe("parseWorkspaceLink / formatWorkspaceLink", () => {
+  it("opens legacy shell chooser links on the New tab page", () => {
+    expect(parsed("omnigent://new?app=terminal")).toEqual({ place: { kind: "new" } });
+  });
+
   const canonical: [string, WorkspaceLink][] = [
     ["omnigent://new", { place: { kind: "new" } }],
-    ["omnigent://new?app=terminal", { place: { kind: "new", app: "terminal" } }],
     ["omnigent://files", { place: { kind: "files" } }],
     [
       "omnigent://files?path=src/a.ts&line=12-20&column=4&comment=c1",

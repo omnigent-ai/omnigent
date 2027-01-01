@@ -22,6 +22,8 @@ export interface QuickPickItem<Value = unknown> {
   /** Section heading label; items sharing one appear together in source order. */
   group?: string;
   icon?: ReactNode;
+  /** Show the row icon on a muted tile. */
+  iconTile?: boolean;
   /** Quiet trailing text, such as a setting's current value. */
   detail?: string;
   /** Quiet trailing content, such as a badge or an agent name. */
@@ -48,9 +50,11 @@ export interface QuickPickItem<Value = unknown> {
   leadsSources?: boolean;
   /**
    * `card`, without a query, shows the item as a card (icon, label and shortcut, then the
-   * description as a hint), two to a line when there's room; with a query it's a plain row.
+   * description as a hint), in a responsive grid; with a query it's a plain row.
    */
   layout?: "card";
+  /** Interactive content beside a card, outside its option. */
+  cardTrailing?: ReactNode;
   /**
    * Buttons beside the row, outside its option, shown while it's hovered or active, such as
    * Close. The pointer clicks them; the keyboard runs one by its `chord` on the active row.

@@ -59,6 +59,26 @@ afterEach(() => {
 });
 
 describe("workspace tab storage", () => {
+  it("restores a legacy shell chooser tab as a New tab", () => {
+    const saved = {
+      ...state,
+      tabs: [{ id: "n", place: { kind: "new", app: "terminal" }, openedBy: "user" }],
+      selectedTabId: "n",
+      timeline: [],
+      cursor: -1,
+      closed: [],
+    };
+    window.localStorage.setItem(
+      WORKSPACE_TABS_STORAGE_KEY,
+      JSON.stringify({ version: 1, sessions: [{ id: "s1", ...saved }] }),
+    );
+    const restored = readWorkspaceTabsSession("s1");
+    expect(restored.status === "saved" && restored.state.tabs[0]).toMatchObject({
+      place: { kind: "new" },
+    });
+    expect(restored.status === "saved" && restored.state.tabs[0]).not.toHaveProperty("place.app");
+  });
+
   it("restores what it saved", () => {
     const saved: WorkspaceTabsSessionState = {
       ...state,
