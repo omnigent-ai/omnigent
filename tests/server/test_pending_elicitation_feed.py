@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+from collections.abc import AsyncIterator, Mapping
 from typing import Any
 
 import httpx
@@ -16,7 +17,9 @@ from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes._sessions.helpers import _publish_elicitation_request_to_ancestors
 from omnigent.server.routes.sessions import routes_elicitations
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server.scheduled.test_fire import FakeHostRegistry
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
@@ -140,7 +143,7 @@ async def test_an_unexpected_failure_is_reported_on_its_own_verdict(
 
     # A runner fault can't be provoked through the test app, so the resolver
     # fails for one prompt to stand in for it.
-    async def resolve(session_id: str, data: Mapping[str, Any], *args: Any, **kwargs: Any) -> Any:
+    async def resolve(session_id: str, data: dict[str, Any], *args: Any, **kwargs: Any) -> Any:
         if data["elicitation_id"] == "elicit_child":
             raise RuntimeError("runner went away")
         return await real_resolve(session_id, data, *args, **kwargs)
@@ -302,6 +305,89 @@ async def test_a_page_of_long_prompts_stops_at_its_size_budget_and_continues(
     assert all(len(page.content) < 300 * 1024 for page in pages)
     first = pages[0].json()["data"][0]["summary"]
     assert first["prompt"] == "x" * routes_elicitations.PENDING_FEED_PROMPT_MAX_CHARS
+
+
+async def test_a_prompt_with_an_oversized_id_never_breaks_the_cursor(
+    client: httpx.AsyncClient, tree: tuple[str, str, str]
+) -> None:
+    root, _child, _grandchild = tree
+    _park(root, "elicit_a")
+    _park(root, "elicit_b" + "x" * 5000)
+    _park(root, "elicit_c")
+
+    first, cursor = _pages(await client.get(f"/v1/sessions/{root}/pending-elicitations?limit=1"))
+    assert cursor is not None
+    rest, end = _pages(
+        await client.get(f"/v1/sessions/{root}/pending-elicitations?limit=5&cursor={cursor}")
+    )
+
+    # The oversized one is left out and the feed continues past it.
+    assert first + rest == [(root, "elicit_a"), (root, "elicit_c")]
+    assert end is None
+
+
+async def test_an_oversized_bulk_answer_is_refused_before_any_verdict_is_delivered(
+    client: httpx.AsyncClient, tree: tuple[str, str, str]
+) -> None:
+    root, _child, _grandchild = tree
+    _park(root, "elicit_root")
+    answer = {
+        "session_id": root,
+        "elicitation_id": "elicit_root",
+        "action": "accept",
+        "content": {"note": "x" * (routes_elicitations.BULK_ANSWER_MAX_BYTES + 1)},
+    }
+    body = json.dumps({"answers": [answer]}).encode()
+
+    async def chunks() -> AsyncIterator[bytes]:
+        for offset in range(0, len(body), 16 * 1024):
+            yield body[offset : offset + 16 * 1024]
+
+    url = f"/v1/sessions/{root}/pending-elicitations/answers"
+    whole = await client.post(url, content=body, headers={"content-type": "application/json"})
+    chunked = await client.post(
+        url, content=chunks(), headers={"content-type": "application/json"}
+    )
+
+    assert (whole.status_code, chunked.status_code) == (413, 413)
+    assert pending_elicitations.identity_for(root, "elicit_root") is not None
+
+
+ELSEWHERE_HOST_ID = "e1" * 16
+
+
+async def test_a_tree_served_by_another_replica_sends_the_caller_there(
+    app: FastAPI, client: httpx.AsyncClient, tree: tuple[str, str, str], db_uri: str
+) -> None:
+    root, _child, grandchild = tree
+    store = session_live_state.conversation_store()
+    assert store is not None
+    # The root is bound to a host that is live but tunnels into another replica;
+    # the grandchild inherits that host.
+    app.state.host_store = HostStore(db_uri)
+    app.state.host_store.upsert_on_connect(ELSEWHERE_HOST_ID, "elsewhere-laptop", "local")
+    app.state.host_registry = FakeHostRegistry(set())
+    store.set_host_id(root, ELSEWHERE_HOST_ID, workspace="/work")
+    _park_in_tree(grandchild, "elicit_grandchild")
+
+    feed = await client.get(f"/v1/sessions/{grandchild}/pending-elicitations")
+    answered = await client.post(
+        f"/v1/sessions/{grandchild}/pending-elicitations/answers",
+        json={
+            "answers": [
+                {
+                    "session_id": grandchild,
+                    "elicitation_id": "elicit_grandchild",
+                    "action": "accept",
+                }
+            ]
+        },
+    )
+
+    for response in (feed, answered):
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "wrong_replica"
+    assert pending_elicitations.identity_for(grandchild, "elicit_grandchild") is not None
 
 
 async def test_sessions_outside_the_view_never_stall_the_feed(

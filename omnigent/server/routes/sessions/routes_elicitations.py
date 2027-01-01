@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import json
+from itertools import islice
 from typing import Any, Literal
 
 from fastapi import (
@@ -14,12 +15,13 @@ from fastapi import (
     Query,
     Request,
 )
-from pydantic import BaseModel, Field
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, Field, ValidationError
 from starlette.responses import JSONResponse
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.runner.routing import RunnerRouter
+from omnigent.runner.routing import ROUTING_LABEL_KEYS, RunnerRouter
 from omnigent.runtime import (
     pending_elicitations,
 )
@@ -60,6 +62,7 @@ from omnigent.server.routes._sessions.helpers import (
 from omnigent.server.routes._sessions.orchestration import (
     _resolve_elicitation,
 )
+from omnigent.server.routes.sessions.routes_events import _raise_if_runner_on_another_replica
 from omnigent.server.schemas import (
     ElicitationResult,
 )
@@ -80,6 +83,9 @@ CHILD_QUESTION_ANSWER_MAX_BYTES = 32 * 1024
 # Upper bound on one bulk answer, so a single request cannot hold a worker
 # for an unbounded number of sequential verdict deliveries.
 BULK_ANSWER_MAX_ITEMS = 100
+# Upper bound on one bulk answer's body, enforced while it streams in, so an
+# oversized batch is refused before the event loop decodes it.
+BULK_ANSWER_MAX_BYTES = 256 * 1024
 # Default and largest page of the pending-prompt feed.
 PENDING_FEED_DEFAULT_LIMIT = 100
 PENDING_FEED_MAX_LIMIT = 500
@@ -97,6 +103,12 @@ PENDING_FEED_PROMPT_MAX_CHARS = 1000
 PENDING_FEED_FIELDS_MAX = 16
 PENDING_FEED_FIELD_MAX_CHARS = 100
 PENDING_FEED_PAGE_MAX_CHARS = 256 * 1024
+PENDING_FEED_QUESTIONS_MAX = 4
+PENDING_FEED_OPTIONS_MAX = 8
+# Prompt ids are opaque and never shortened; a prompt with a longer one is left
+# out of the feed (it is still answered on its own session), so every item and
+# every cursor the feed hands out stays small.
+PENDING_FEED_ID_MAX_CHARS = 512
 
 AnswerOutcome = Literal["answered", "already_answered", "resolved", "not_pending"]
 
@@ -192,17 +204,59 @@ class PendingElicitationList(BaseModel):
     next_cursor: str | None = None
 
 
+def _bounded_text(value: object, limit: int) -> str | None:
+    return value[:limit] if isinstance(value, str) else None
+
+
 def _prompt_summary(event: dict[str, Any]) -> dict[str, Any]:
-    """A bounded summary of one stored prompt event."""
-    summary = pending_elicitations.project_for_peek(event)
-    prompt = summary.get("prompt")
-    summary["prompt"] = prompt[:PENDING_FEED_PROMPT_MAX_CHARS] if isinstance(prompt, str) else None
-    if "fields" in summary:
+    """
+    A bounded summary of one stored prompt event.
+
+    Shaped like :func:`pending_elicitations.project_for_peek`'s item, but every
+    list is cut while it is read, so a huge form or question costs no more than
+    a small one.
+    """
+    params = event.get("params")
+    params = params if isinstance(params, dict) else {}
+    summary: dict[str, Any] = {
+        "type": "pending_elicitation",
+        "elicitation_id": event.get("elicitation_id"),
+        "prompt": _bounded_text(params.get("message"), PENDING_FEED_PROMPT_MAX_CHARS),
+    }
+    schema = params.get("requestedSchema")
+    properties = schema.get("properties") if isinstance(schema, dict) else None
+    if isinstance(properties, dict) and properties:
         summary["fields"] = [
             str(name)[:PENDING_FEED_FIELD_MAX_CHARS]
-            for name in summary["fields"][:PENDING_FEED_FIELDS_MAX]
+            for name in islice(properties, PENDING_FEED_FIELDS_MAX)
         ]
+    ask = params.get("ask_user_question")
+    questions = ask.get("questions") if isinstance(ask, dict) else None
+    preview = params.get("content_preview")
+    if isinstance(questions, list):
+        summary["questions"] = [
+            {
+                "question": question["question"][:PENDING_FEED_PROMPT_MAX_CHARS],
+                "options": _option_labels(question.get("options")),
+            }
+            for question in questions[:PENDING_FEED_QUESTIONS_MAX]
+            if isinstance(question, dict) and isinstance(question.get("question"), str)
+        ]
+    elif isinstance(preview, str) and preview:
+        summary["preview"] = preview[:PENDING_FEED_PROMPT_MAX_CHARS]
     return summary
+
+
+def _option_labels(options: object) -> list[str]:
+    """A question's first option labels; only that many options are examined."""
+    if not isinstance(options, list):
+        return []
+    labels = (
+        option.get("label")
+        for option in options[:PENDING_FEED_OPTIONS_MAX]
+        if isinstance(option, dict)
+    )
+    return [label[:PENDING_FEED_FIELD_MAX_CHARS] for label in labels if isinstance(label, str)]
 
 
 def _encode_feed_cursor(session_id: str, elicitation_id: str | None) -> str:
@@ -262,6 +316,8 @@ def _collect_pending_prompts(
             session_id, after=after, limit=limit - len(items)
         )
         for event in events:
+            if len(event["elicitation_id"]) > PENDING_FEED_ID_MAX_CHARS:
+                continue
             summary = _prompt_summary(event)
             size = len(json.dumps(summary, default=str))
             if items and used_chars + size > PENDING_FEED_PAGE_MAX_CHARS:
@@ -575,13 +631,25 @@ def register_elicitations_routes(
     async def _answerable_session(request: Request, session_id: str) -> Conversation:
         user_id = _get_user_id(request, auth_provider)
         access = await _require_access_and_level(
-            user_id, session_id, ELICITATION_RESOLVE_LEVEL, permission_store, conversation_store
+            user_id,
+            session_id,
+            ELICITATION_RESOLVE_LEVEL,
+            permission_store,
+            conversation_store,
+            label_keys=ROUTING_LABEL_KEYS,
         )
         conv = access.conversation
         if conv is None:
-            conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+            conv = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id, label_keys=ROUTING_LABEL_KEYS
+            )
             if conv is None:
                 raise _session_not_found()
+        # This server's index is only authoritative where the session's runner
+        # tunnels in, so send the caller to that replica before reading it.
+        await _raise_if_runner_on_another_replica(
+            conv, request.app.state, conversation_store, label_keys=ROUTING_LABEL_KEYS
+        )
         return conv
 
     @router.get(
@@ -594,7 +662,7 @@ def register_elicitations_routes(
         session_id: str,
         descendants: bool = False,
         limit: int = Query(PENDING_FEED_DEFAULT_LIMIT, ge=1, le=PENDING_FEED_MAX_LIMIT),
-        cursor: str | None = Query(None, max_length=2048),
+        cursor: str | None = Query(None, max_length=4096),
     ) -> PendingElicitationList:
         """
         List a session's pending prompts without reading the whole session.
@@ -642,9 +710,7 @@ def register_elicitations_routes(
         include_in_schema=False,
         response_model=BulkAnswerResponse,
     )
-    async def answer_pending_elicitations(
-        request: Request, session_id: str, body: BulkAnswerRequest
-    ) -> BulkAnswerResponse:
+    async def answer_pending_elicitations(request: Request, session_id: str) -> BulkAnswerResponse:
         """
         Answer several of a session tree's pending prompts, each as if answered on its own.
 
@@ -658,11 +724,24 @@ def register_elicitations_routes(
         doesn't hold reports ``"not_pending"`` without delivery. A refused or
         failed verdict is reported in its result and does not stop the others.
 
+        The body is a :class:`BulkAnswerRequest` of at most
+        :data:`BULK_ANSWER_MAX_ITEMS` verdicts and :data:`BULK_ANSWER_MAX_BYTES`,
+        read with that bound before it is decoded.
+
         :param session_id: Session whose tree the prompts belong to.
-        :param body: The verdicts, at most :data:`BULK_ANSWER_MAX_ITEMS`.
         :returns: One result per verdict, in request order.
+        :raises HTTPException: 413 when the body is too large.
+        :raises WrongReplicaError: When the session's runner is on another
+            replica, before any verdict is delivered.
         """
         user_id = _get_user_id(request, auth_provider)
+        payload = await read_preference_payload(
+            request, BULK_ANSWER_MAX_BYTES, action="Bulk answer"
+        )
+        try:
+            body = BulkAnswerRequest.model_validate_json(payload)
+        except ValidationError as exc:
+            raise RequestValidationError(exc.errors()) from exc
         conv = await _answerable_session(request, session_id)
         others = sorted({item.session_id for item in body.answers} - {session_id, conv.id})
         in_tree: set[str] = set()
@@ -715,7 +794,7 @@ def register_elicitations_routes(
                         retryable=(
                             exc.fields["retryable"]
                             if isinstance(exc.fields.get("retryable"), bool)
-                            else None
+                            else (True if exc.code == ErrorCode.WRONG_REPLICA else None)
                         ),
                     )
                 )
