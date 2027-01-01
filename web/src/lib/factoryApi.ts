@@ -641,8 +641,9 @@ export interface SlackLink extends ReplySettingsView {
   created_manager_task_id?: string | null;
   desired_state?: "active" | "paused";
   manager_operation_pending?: boolean;
-  manager_state?: "active" | "paused" | "starting" | "needs_repair" | "lead_not_started";
-  manager_reason?: string;
+  /** The watcher's health, as a rule's; only a caller who may manage the link gets action and
+   * reason, and older servers send none. */
+  health?: { state: string; action?: WatcherAction | null; reason?: string | null };
   manager_recovery?: SlackManagerRecovery;
   id: string;
   channel_id: string;

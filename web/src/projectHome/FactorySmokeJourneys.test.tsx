@@ -103,6 +103,10 @@ const REPLIES = {
   post_as_bot: false,
   post_as_bot_available: false,
 };
+// A Slack link's health as its manager reads it.
+const HEALTHY = { state: "healthy", action: null, reason: null } as const;
+const PAUSED = { ...HEALTHY, state: "paused" } as const;
+const NEEDS_REPAIR = { state: "needs_repair", action: "repair_watcher", reason: null } as const;
 const PERSON = "reader@example.com";
 const PR = "https://github.com/example/repo/pull/7";
 const INFO = {
@@ -677,7 +681,7 @@ function serve({
           manager_task_id: "watcher-task",
           created_manager_task_id: "watcher-task",
           desired_state: "active",
-          manager_state: "active",
+          health: HEALTHY,
           ...REPLIES,
         };
         state.links.push(link);
@@ -696,7 +700,10 @@ function serve({
               manager_task_id: "repaired-watcher",
               created_manager_task_id: "repaired-watcher",
               desired_state: link.desired_state ?? "active",
-              manager_state: link.desired_state === "paused" ? "paused" : "lead_not_started",
+              health:
+                link.desired_state === "paused"
+                  ? PAUSED
+                  : { ...HEALTHY, state: "lead_not_started", action: "delivery_recovery" },
             }
           : link,
       );
@@ -707,7 +714,9 @@ function serve({
       const id = parts.at(-2);
       const desired = parts.at(-1) === "pause" ? "paused" : "active";
       state.links = state.links.map((link) =>
-        link.id === id ? { ...link, desired_state: desired, manager_state: desired } : link,
+        link.id === id
+          ? { ...link, desired_state: desired, health: desired === "paused" ? PAUSED : HEALTHY }
+          : link,
       );
       return json(state.links.find((link) => link.id === id));
     }
@@ -5325,7 +5334,7 @@ it.each([true, false])(
     fireEvent.click(within(slack).getByRole("button", { name: "Resume C0EXAMPLE" }));
     await within(slack).findByRole("button", { name: "Pause C0EXAMPLE" });
     Object.assign(server.links[0], {
-      manager_state: "needs_repair",
+      health: NEEDS_REPAIR,
       post_as_bot: true,
       post_as_bot_available: false,
     });
@@ -5370,8 +5379,8 @@ it.each([true, false])("falls back to owner-only Slack management, owner=%s", as
     links: [
       {
         ...slackLink("channel-link", "C0EXAMPLE", null),
-        desired_state: "active",
-        manager_state: "needs_repair",
+        // As the server sends it: only a manager gets the action.
+        health: owner ? NEEDS_REPAIR : { state: "needs_repair" },
       },
     ],
   });
@@ -5472,6 +5481,7 @@ function slackLink(id: string, channelId: string, name: string | null): SlackLin
     channel_name: name,
     linked_by: "owner@example.com",
     linked_at: 1,
+    desired_state: "active",
     ...REPLIES,
   };
 }
@@ -5483,7 +5493,7 @@ it("saves Slack reply settings and shows what the server stored", async () => {
     links: [
       {
         ...slackLink("channel-link", "C0123ABCD", "project-updates"),
-        manager_state: "active",
+        health: HEALTHY,
         ask_ticket_link: true,
         post_as_bot: true,
         post_as_bot_available: true,
@@ -5562,7 +5572,7 @@ it("repairs failed provisioning without losing Pause", async () => {
     manager_task_id: "original-task",
     created_manager_task_id: "original-task",
     desired_state: "paused" as const,
-    manager_state: "needs_repair" as const,
+    health: NEEDS_REPAIR,
   };
   const server = serve({ links: [current], repairFails: true });
   mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
@@ -5590,9 +5600,7 @@ describe("Slack manager replica routing", () => {
     const recorded = serve({
       routingRefusals: 1,
       links:
-        action === "repair"
-          ? [{ ...slackLink("one", "C0FIRST", null), manager_state: "needs_repair" }]
-          : [],
+        action === "repair" ? [{ ...slackLink("one", "C0FIRST", null), health: NEEDS_REPAIR }] : [],
     }).calls;
     mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
     await openSlackConnections();
@@ -6343,7 +6351,7 @@ it.each(["slack", "jira"] as const)(
     if (provider === "slack") {
       server.missingLinks = false;
       const link = slackLink("unknown", "C0DEMO", "unknown");
-      Object.assign(link, { manager_state: "future_state" });
+      Object.assign(link, { desired_state: "future_state", health: { state: "future_health" } });
       server.links = [link];
     } else {
       server.ruleFailureAfter = undefined;
@@ -6370,7 +6378,7 @@ it.each(["slack", "jira"] as const)(
 
 it("hides unknown rule codes and uses the shared repair sentence for Slack", async () => {
   const server = serve({
-    links: [{ ...slackLink("repair", "C0DEMO", "demo"), manager_state: "needs_repair" }],
+    links: [{ ...slackLink("repair", "C0DEMO", "demo"), health: NEEDS_REPAIR }],
   });
   const rule = connectionRule("jira");
   rule.desired_state = "future_state";
@@ -6392,7 +6400,7 @@ it("hides unknown rule codes and uses the shared repair sentence for Slack", asy
       name: "Open",
     }),
   );
-  expect(await screen.findByText("Needs repair")).toBeVisible();
+  expect(await screen.findByText("Active · Needs repair")).toBeVisible();
   expect(
     screen.getByText("Connect a host, then repair the watcher. Repair keeps it paused or active."),
   ).toBeVisible();

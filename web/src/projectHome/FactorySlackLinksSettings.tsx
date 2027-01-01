@@ -26,8 +26,6 @@ import {
   setSlackWatcherPaused,
   unlinkSlackChannel,
   writeErrorMessage,
-  type SlackLink,
-  type WatcherAction,
   type FactorySettings,
   type SlackLinkInput,
   type SlackManagerRecovery,
@@ -208,7 +206,7 @@ function EnabledSlackLinksSettings({
     refetchOnWindowFocus: false,
     refetchInterval: (query) =>
       query.state.data?.pages.some((page) =>
-        page.data.some((link) => link.manager_state === "starting"),
+        page.data.some((link) => link.health?.state === "starting"),
       )
         ? 15000
         : false,
@@ -287,18 +285,19 @@ function EnabledSlackLinksSettings({
         label="Slack connections"
         rows={currentLinks.map((current) => {
           const label = current.channel_name ? `#${current.channel_name}` : current.channel_id;
-          const status = slackConnectionStatus(current, canManage);
           return (
             <ConnectionRow
               key={current.id}
               label={label}
-              {...status}
+              state={current.desired_state ?? "unknown"}
+              health={current.health?.state}
+              action={current.health?.action}
               actions={
                 canManage && (
                   <WatcherActions
                     label={label}
                     desiredState={current.desired_state}
-                    action={status.action}
+                    action={current.health?.action}
                     pending={{
                       desiredState: desiredState.isPending,
                       repair: repair.isPending,
@@ -318,7 +317,7 @@ function EnabledSlackLinksSettings({
               </p>
               <WatcherDetails
                 canManage={canManage}
-                reason={current.manager_reason}
+                reason={current.health?.reason}
                 taskId={current.manager_task_id}
               >
                 {current.manager_recovery && <RepairNotice recovery={current.manager_recovery} />}
@@ -420,21 +419,6 @@ function EnabledSlackLinksSettings({
       )}
     </section>
   );
-}
-
-/** Slack still reports manager state instead of separate watcher health. */
-function slackConnectionStatus(link: SlackLink, canManage: boolean) {
-  return {
-    state: link.desired_state ?? link.manager_state ?? "unknown",
-    health:
-      link.manager_state === "active" || link.manager_state === "paused"
-        ? "healthy"
-        : link.manager_state,
-    action:
-      canManage && link.manager_state === "needs_repair"
-        ? ("repair_watcher" as WatcherAction)
-        : undefined,
-  };
 }
 
 /** A link conflict's message, with the holding project's name linked when the server says which. */
