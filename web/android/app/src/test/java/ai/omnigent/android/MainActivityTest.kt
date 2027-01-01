@@ -1389,7 +1389,7 @@ class MainActivityTest {
     @Test
     fun `Databricks App connecting uncovers only a committed foreign sign-in page`() {
         ServerStore(ApplicationProvider.getApplicationContext())
-            .connect("https://myapp.databricksapps.com")
+            .connect("https://databricksapps.com")
         val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
         val webView = activity.webView()
         val loginUrl = "https://login.databricks.com/sign-in"
@@ -1440,10 +1440,10 @@ class MainActivityTest {
     @Test
     fun `Databricks App stalled load reaches slow and Retry stays covered until commit`() {
         ServerStore(ApplicationProvider.getApplicationContext())
-            .connect("https://myapp.databricksapps.com")
+            .connect("https://databricksapps.com")
         val activity = Robolectric.buildActivity(MainActivity::class.java).setup().get()
         val webView = activity.webView()
-        val page = "https://myapp.databricksapps.com/"
+        val page = "https://databricksapps.com/"
 
         assertTrue(
             activity.declared<ConnectionStatus?>("connectionStatus") is ConnectionStatus.Connecting,
@@ -2399,7 +2399,7 @@ class MainActivityTest {
                 "public-client",
                 URI("https://login.databricks.com/mobile-redirect"),
             )
-        private val rootUri = URI("https://dbc-123.cloud.databricks.com/omnigent?o=42")
+        private val rootUri = URI("https://databricks.com/omnigent?o=42")
         val root =
             DatabricksWebContext(
                 config,
@@ -2408,7 +2408,7 @@ class MainActivityTest {
             )
         val page =
             root.navigatingTo(
-                URI("https://dbc-123.cloud.databricks.com/omnigent/c/my-page?o=42"),
+                URI("https://databricks.com/omnigent/c/my-page?o=42"),
             )
         private val cookies = mutableMapOf<String, String>()
         val profile =
@@ -2448,7 +2448,7 @@ class MainActivityTest {
                 "access",
                 "refresh",
                 Long.MAX_VALUE,
-                DatabricksOAuthIssuer(URI("https://dbc-123.cloud.databricks.com/oidc")),
+                DatabricksOAuthIssuer(URI("https://databricks.com/oidc")),
             )
         val session =
             DatabricksWebSession(
@@ -2457,7 +2457,7 @@ class MainActivityTest {
                     SessionCookie(
                         "DBAUTH",
                         "session",
-                        "dbc-123.cloud.databricks.com",
+                        "databricks.com",
                         "/",
                         true,
                         true,
@@ -2467,7 +2467,7 @@ class MainActivityTest {
                         "DBAUTH=session; Path=/; Secure; HttpOnly",
                     ),
                 ),
-                setOf("https://dbc-123.cloud.databricks.com"),
+                setOf("https://databricks.com"),
                 config,
                 "42",
             )
