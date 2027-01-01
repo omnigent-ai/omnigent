@@ -63,10 +63,12 @@ def _delete_rows_returning_orphans(
     """Delete *rows* (or a session's rows in bounded batches) and return orphaned blob keys."""
     workspace_id = current_workspace_id()
     if session_id is not None and batch_limit is not None:
+        dialect_name = session.bind.dialect.name if session.bind is not None else ""
         blob_keys: set[str] = set()
+        after_cursor: tuple[int, str] | None = None
         while True:
             stmt = (
-                select(SqlFile.id, SqlFile.blob_key)
+                select(SqlFile.id, SqlFile.blob_key, SqlFile.created_at)
                 .with_hint(
                     SqlFile,
                     "FORCE INDEX (ix_files_session_id_created_at)",
@@ -79,12 +81,16 @@ def _delete_rows_returning_orphans(
                 .order_by(asc(SqlFile.created_at), asc(SqlFile.id))
                 .limit(batch_limit)
             )
+            if after_cursor is not None:
+                stmt = stmt.where(
+                    keyset_after(dialect_name, (SqlFile.created_at, SqlFile.id), after_cursor)
+                )
             with query_name_scope("omnigent.file_store.list_session_files_for_delete"):
                 batch = list(session.execute(stmt).all())
             if not batch:
                 break
-            file_ids = [row_id for row_id, _ in batch]
-            for row_id, blob_key in batch:
+            file_ids = sorted(row_id for row_id, _, _ in batch)
+            for row_id, blob_key, _ in batch:
                 blob_keys.add(blob_key if blob_key is not None else row_id)
             session.execute(
                 delete(SqlFile)
@@ -96,6 +102,7 @@ def _delete_rows_returning_orphans(
             )
             if len(batch) < batch_limit:
                 break
+            after_cursor = (batch[-1][2], batch[-1][0])
         session.flush()
     else:
         blob_keys = {_effective_blob_key(row) for row in rows}

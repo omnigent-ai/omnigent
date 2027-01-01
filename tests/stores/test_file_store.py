@@ -727,7 +727,8 @@ def test_delete_all_for_session_mysql_hints(
         return
 
     assert read.startswith(
-        "SELECT files.id, files.blob_key FROM files FORCE INDEX (ix_files_session_id_created_at)"
+        "SELECT files.id, files.blob_key, files.created_at FROM files "
+        "FORCE INDEX (ix_files_session_id_created_at)"
     )
     assert "ORDER BY files.created_at ASC, files.id ASC LIMIT" in read
     assert "FORCE INDEX" not in probe
