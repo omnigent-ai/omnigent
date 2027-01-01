@@ -929,7 +929,7 @@ it.each(
         });
         expect(link.classList.contains("pl-8")).toBe(ordinaryLink.classList.contains("pl-8"));
         expect(link.classList.contains("pl-8")).toBe(otherProjectLink.classList.contains("pl-8"));
-        expect(row.parentElement!.classList.contains("pl-6")).toBe(showHarness);
+        expect(row.parentElement).toHaveClass("pl-6");
         expect(otherProjectLink.closest("ul")).toHaveClass("pl-6");
         expect(link).toHaveClass("px-2");
         expect(ordinaryLink).toHaveClass("px-2");
@@ -1063,12 +1063,12 @@ it.each([true, false])(
       expect(within(folder).queryByText("Team idle")).toBeNull();
       expect(within(folder).queryByText("Team blocked-idle")).toBeNull();
       expect(within(folder).queryByText("Team retired")).toBeNull();
-      // Ordinary projects retain their indentation; Factory rows start at the Lead's avatar.
+      // Shared Factory and ordinary project folders use the same indentation.
       fireEvent.click(
         screen.getByRole("button", { name: own.name }).querySelector("[data-section-toggle]")!,
       );
       const ownedFolder = screen.getByRole("button", { name: own.name }).closest("section")!;
-      expect(lead.closest("ul")).not.toHaveClass("pl-6");
+      expect(lead.closest("ul")).toHaveClass("pl-6");
       await waitFor(() => expect(ownedFolder.querySelector(".pl-6")).not.toBeNull());
     } else {
       await within(folder).findByText("Loaded awaiting role");
