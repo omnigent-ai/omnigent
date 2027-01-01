@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -299,6 +300,12 @@ async def _check_session_management(page, session_id: str, width: int, info: dic
             await route.fulfill(status=204)
 
     await page.route(f"**/v1/sessions/{session_id}/agent/mcp-servers**", change_selection)
+
+    async def late_info(route):
+        await asyncio.sleep(1.5)
+        await route.fulfill(json=info)
+
+    await page.route("**/v1/info", late_info)
     for enabled in (True, False):
         info["enabled_connections"] = ["mcp"] if enabled else []
         await page.reload()
