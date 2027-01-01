@@ -295,7 +295,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             loaded_hosts=loaded_hosts if include_sessions else None,
         )
         result["lead_session_controls"] = True
-        conversations = factory_for(request, caller.project.user_id).conversation_store
+        factory = factory_for(request, caller.project.user_id)
+        conversations = factory.conversation_store
         loaded_sessions: dict[str, Conversation | None] = {}
         label_keys: tuple[str, ...] = (
             FACTORY_STARTED_BY_LABEL_KEY,
@@ -305,24 +306,40 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         )
         if include_sessions:
             label_keys = tuple(dict.fromkeys((*label_keys, *_ROSTER_SESSION_LABEL_KEYS)))
+        active_ids = list(
+            dict.fromkeys(
+                item["active_session_id"] for item in result["data"] if item["active_session_id"]
+            )
+        )
+        if conversations is not None and active_ids:
+            sessions = await asyncio.to_thread(
+                conversations.get_conversations, active_ids, label_keys=label_keys
+            )
+            loaded_sessions = {session_id: sessions.get(session_id) for session_id in active_ids}
         for item in result["data"]:
-            if item["is_lead"] and item["active_session_id"] and conversations is not None:
-                session = await asyncio.to_thread(
-                    conversations.get_conversation,
-                    item["active_session_id"],
-                    label_keys=label_keys,
+            active_id = item["active_session_id"]
+            if active_id and conversations is not None:
+                session = loaded_sessions.get(active_id)
+                stopped = (
+                    session is None
+                    or session.archived
+                    or is_session_closed(session.labels, session.title, conversation_id=session.id)
                 )
-                loaded_sessions[item["active_session_id"]] = session
+                if session is None:
+                    await asyncio.to_thread(
+                        factory.identities.release_active_session,
+                        caller.project.id,
+                        item["id"],
+                        active_id,
+                    )
+                if stopped:
+                    item["active_session_id"] = None
                 if (
-                    session is not None
+                    item["is_lead"]
+                    and session is not None
                     and session.project_id == caller.project.id
                     and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == LEAD_IDENTITY_UUID
                 ):
-                    stopped = session.archived or is_session_closed(
-                        session.labels, session.title, conversation_id=session.id
-                    )
-                    if stopped:
-                        item["active_session_id"] = None
                     if caller.level >= LEVEL_MANAGE:
                         key = (
                             FACTORY_STOPPED_BY_LABEL_KEY

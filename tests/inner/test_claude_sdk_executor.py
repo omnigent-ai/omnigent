@@ -2633,15 +2633,21 @@ class TestGatewayModelVocabulary(unittest.TestCase):
     def test_settings_payload_carries_helper_and_rewrites(self):
         from omnigent.inner.claude_sdk_executor import _claude_settings_payload
 
-        self.assertIsNone(_claude_settings_payload(None, {}))
+        self.assertEqual(
+            json.loads(_claude_settings_payload(None, {})), {"autoCompactEnabled": True}
+        )
         self.assertEqual(
             json.loads(_claude_settings_payload("printf tok", {"claude-opus-4-8": "gw-opus"})),
-            {"apiKeyHelper": "printf tok", "modelOverrides": {"claude-opus-4-8": "gw-opus"}},
+            {
+                "autoCompactEnabled": True,
+                "apiKeyHelper": "printf tok",
+                "modelOverrides": {"claude-opus-4-8": "gw-opus"},
+            },
         )
         # No credential helper, but a gateway that still needs the rewrites.
         self.assertEqual(
             json.loads(_claude_settings_payload(None, {"claude-opus-4-8": "gw-opus"})),
-            {"modelOverrides": {"claude-opus-4-8": "gw-opus"}},
+            {"autoCompactEnabled": True, "modelOverrides": {"claude-opus-4-8": "gw-opus"}},
         )
         # The connector opt-out rides alongside gateway settings, or alone.
         self.assertEqual(
@@ -2653,6 +2659,7 @@ class TestGatewayModelVocabulary(unittest.TestCase):
                 )
             ),
             {
+                "autoCompactEnabled": True,
                 "apiKeyHelper": "printf tok",
                 "modelOverrides": {"claude-opus-4-8": "gw-opus"},
                 "disableClaudeAiConnectors": True,
@@ -2660,7 +2667,7 @@ class TestGatewayModelVocabulary(unittest.TestCase):
         )
         self.assertEqual(
             json.loads(_claude_settings_payload(None, {}, disable_claude_ai_connectors=True)),
-            {"disableClaudeAiConnectors": True},
+            {"autoCompactEnabled": True, "disableClaudeAiConnectors": True},
         )
 
 
@@ -3462,6 +3469,13 @@ class TestHermeticLaunchConnectorOptOut(unittest.TestCase):
                 options = self._capture_launch_options(skills_filter)
                 self.assertNotIn("disableClaudeAiConnectors", self._launch_settings(options))
                 self.assertNotIn("ENABLE_CLAUDEAI_MCP_SERVERS", self._launch_env(options))
+
+    def test_launch_keeps_automatic_compaction_on_over_user_setting(self):
+        """A user's autoCompactEnabled: false is read from the settings files the CLI loads."""
+        options = self._capture_launch_options("all")
+
+        self.assertIsNone(options.setting_sources)
+        self.assertIs(self._launch_settings(options).get("autoCompactEnabled"), True)
 
 
 # ---------------------------------------------------------------------------

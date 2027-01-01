@@ -7,6 +7,9 @@ next activity digest can show the same short explanation.
 
 - `missed-role` shows a System line for a confirmed miss to a mentioned role or the Reviewer.
 - `router-digest` includes that line in the usual background digest.
+- `priority-digest` names priority changes, for example `priority: none → Urgent`
+  (then High, Medium, Low, or none), with the same meaning in chat cards.
+  See [ticket priority](./factory-ticket-priority.md).
 - `expired-role` shows a System line when an event expires before reaching a role it named.
 - `hourly-limit` allows one line per ticket, role and reason in each UTC hour.
 

@@ -78,6 +78,26 @@ async def test_post_forwards_the_body_with_the_source_session() -> None:
     assert call["headers"] == {ORCHESTRATION_SOURCE_HEADER: "conv_source"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("item_id", ["a" * 32, "../items", None])
+async def test_withdraw_validates_the_id_and_sends_the_source(item_id: str | None) -> None:
+    payload = {"item": {"id": item_id}, "withdrawn": True}
+    client = _RecordingClient(_Resp(payload))
+    out = await execute_tool(
+        tool_name="sys_user_inbox_withdraw",
+        arguments=json.dumps({"item_id": item_id}),
+        server_client=client,
+        conversation_id="conv_source",
+    )
+    if item_id != "a" * 32:
+        assert "item_id must be" in json.loads(out)["error"] and not client.calls
+        return
+    assert json.loads(out) == payload
+    (call,) = client.calls
+    assert (call["verb"], call["url"]) == ("POST", f"/v1/inbox/items/{item_id}/withdraw")
+    assert call["headers"] == {ORCHESTRATION_SOURCE_HEADER: "conv_source"}
+
+
 def _target_422() -> _Resp:
     """FastAPI's stock body from a server that forbids the unknown ``target`` field."""
     return _Resp(
@@ -199,18 +219,25 @@ async def test_a_second_target_422_is_returned_not_retried_again() -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "message"),
-    [(403, "server returned 403"), (404, "does not support Inbox items")],
-    ids=["rejected", "unsupported-server"],
+    ("status", "body", "message"),
+    [
+        (403, {}, "server returned 403"),
+        (404, {"error": {"message": "Inbox item not found"}}, "Inbox item not found"),
+        (404, {}, "does not support this Inbox operation"),
+        (405, {}, "does not support this Inbox operation"),
+        (400, {"error": {"message": "Try again later"}}, "Try again later"),
+    ],
 )
 @pytest.mark.asyncio
-async def test_server_errors_become_tool_errors(status: int, message: str) -> None:
-    for tool_name in ("sys_user_inbox_post", "sys_user_inbox_list"):
-        client = _RecordingClient(_Resp({"detail": "no"}, status_code=status))
+async def test_server_errors_become_tool_errors(status: int, body: dict, message: str) -> None:
+    for tool_name in _USER_INBOX_TOOLS:
+        client = _RecordingClient(_Resp(body, status_code=status))
 
         out = await execute_tool(
             tool_name=tool_name,
-            arguments="{}",
+            arguments=json.dumps({"item_id": "a" * 32})
+            if tool_name == "sys_user_inbox_withdraw"
+            else "{}",
             server_client=client,
             conversation_id="conv_source",
         )

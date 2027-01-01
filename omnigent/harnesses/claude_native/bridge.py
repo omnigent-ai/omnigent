@@ -158,6 +158,10 @@ _INJECTION_CANCEL_EVENT: ContextVar[threading.Event | None] = ContextVar(
 _INJECTION_LOCKS_GUARD = threading.Lock()
 _INJECTION_LOCKS: dict[str, threading.Lock] = {}
 _INJECTION_LOCK_POLL_INTERVAL_S = 0.1
+# Each write of a bridge's permission-hook file starts a new generation, so a refresh
+# that began earlier cannot replace a newer launch's or refresh's credentials.
+_PERMISSION_HOOK_PUBLISH_LOCK = threading.Lock()
+_PERMISSION_HOOK_GENERATIONS: dict[str, int] = {}
 _InjectionFunction = TypeVar("_InjectionFunction", bound=Callable[..., Any])
 
 BRIDGE_DIR_ENV_VAR = "HARNESS_CLAUDE_NATIVE_BRIDGE_DIR"
@@ -166,8 +170,12 @@ BRIDGE_ID_LABEL_KEY = bridge_labels.CLAUDE_NATIVE_BRIDGE_ID_LABEL_KEY
 RESUME_COPY_MARKER_SUFFIX = ".omnigent-resume-copy"
 
 
+def _bridge_key(bridge_dir: Path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(bridge_dir)))
+
+
 def _bridge_injection_lock(bridge_dir: Path) -> threading.Lock:
-    key = os.path.normcase(os.path.abspath(os.fspath(bridge_dir)))
+    key = _bridge_key(bridge_dir)
     with _INJECTION_LOCKS_GUARD:
         return _INJECTION_LOCKS.setdefault(key, threading.Lock())
 
@@ -460,8 +468,11 @@ _COMPOSER_CLEAR_MAX_ROUNDS = 3
 # Footer rows Claude Code draws under the input box (mode hints, status line).
 _SCROLLED_DRAFT_MAX_FOOTER_ROWS = 4
 # Label Claude Code 2.1.332 puts on the opening rule of a height-capped input box
-# whose draft has scrolled past its top, e.g. "─── ↑ 6 more ───".
-_SCROLLED_BOX_LABEL_RE = re.compile(r"↑ \d+ more")
+# whose draft has scrolled past its top, e.g. "─── ↑ 6 more ───", with a titled
+# session's title kept on the same rule: "─── ↑ 6 more ──── my session ─".
+_SCROLLED_BOX_LABEL_RE = re.compile(
+    rf"↑ \d+ more(?: [{_TITLED_RULE_EDGE_GLYPHS}]+ [^{_BOX_RULE_GLYPHS}]*[^\s{_BOX_RULE_GLYPHS}])?"
+)
 # How long to wait for the pasted draft to visibly land in Claude's
 # input box before sending the submit Enter. Claude Code coalesces
 # rapid stdin bursts into a paste, so an Enter sent while the TUI is
@@ -554,6 +565,9 @@ _MODE_CYCLE_MAX_PRESSES = 8
 # Wait for the footer to repaint after a shift+tab before reading it.
 _MODE_FOOTER_SETTLE_TIMEOUT_S = 2.0
 _MODE_FOOTER_POLL_INTERVAL_S = 0.1
+# Claude Code replaces the mode row for eight seconds after a large paste.
+_PASTE_EXPAND_HINT = "paste again to expand"
+_PASTE_EXPAND_HINT_DURATION_S = 8.0
 # Footer Claude Code's interactive ``/model`` picker renders while it is open.
 # Omnigent never drives that picker — it switches with ``/model <id>`` — but a
 # picker the person opened by hand covers the input box, so an injection would
@@ -592,6 +606,8 @@ _SCROLLED_DRAFT_SURFACE = "a draft taller than the terminal"
 # ("Esc to cancel", "Esc/Enter/Space to close"), possibly wrapped between words.
 # Escape cannot clear a screen with neither this nor a composer, e.g. a launch wrapper's output.
 _ESCAPE_DISMISS_HINT = re.compile(r"\b(?:\w+/)*Esc(?:/\w+)*\s+to\s+\w", re.IGNORECASE)
+# Headline of Claude Code's question whether to add a directory to the session.
+_ADDED_DIRECTORY_HEADLINE = "Adding a new directory"
 # Headlines of startup dialogs whose "Esc to cancel" quits Claude Code rather
 # than closing the dialog (2.1.299: the settings error exits 1, the folder-trust
 # question exits 0; 2.1.326: the --add-dir trust question exits 1). Only the
@@ -602,7 +618,7 @@ _ESCAPE_QUITS_DIALOG_HEADLINES = (
     "Do you trust the files in this folder",
     "Trust this folder?",
     "Trust this repository?",
-    "Adding a new directory",
+    _ADDED_DIRECTORY_HEADLINE,
 )
 # Titles of the confirmation dialog Claude Code pops when a switch invalidates
 # the prompt cache — one component, titled for what is being switched. It only
@@ -810,10 +826,48 @@ class ClaudeTerminalDialog(RuntimeError):
     """
 
     code = "claude_terminal_dialog_open"
+    # Card headline and next step, when the refusal knows better than its code's default.
+    title: str | None = None
+    remediation: str | None = None
 
     def __init__(self, message: str, *, awaits_answer: bool = False) -> None:
         super().__init__(message)
         self.awaits_answer = awaits_answer
+
+
+class ClaudeAddDirectoryPrompt(ClaudeTerminalDialog):
+    """
+    Claude Code asks whether to add a directory to the session, and only the person may answer.
+
+    Omnigent never answers or dismisses it: either choice decides what Claude Code may
+    read and run, and in some versions Escape or "No, exit" quits Claude Code. Nothing
+    was typed, so the message is held until the dialog closes.
+
+    :param message: Human-readable refusal, ending with the pane tail.
+    :param directory: The directory the prompt names, e.g. ``"/tmp"``, or ``None``
+        when the pane does not show it.
+    :param options: The prompt's choices as drawn, e.g.
+        ``("No, start without it", "Yes, add it")``; empty when none were read.
+    """
+
+    def __init__(self, message: str, *, directory: str | None, options: tuple[str, ...]) -> None:
+        super().__init__(message, awaits_answer=True)
+        self.directory = directory
+        self.options = options
+        subject = directory or "a directory"
+        choices = " or ".join(f'"{option}"' for option in options) or "an option"
+        self.title = f"Claude Code is asking whether to add {subject}"
+        self.remediation = (
+            f"Open Claude Code's terminal and choose {choices}, then resend your message."
+        )
+        # Some versions offer "No, exit", which quits Claude Code instead of continuing.
+        exit_choice = next((option for option in options if "exit" in option.lower()), None)
+        unless_exit = f', unless "{exit_choice}" quits Claude Code' if exit_choice else ""
+        self.waiting_message = (
+            f"Claude Code is asking in its terminal whether to add {subject} to this "
+            f"session. Omnigent won't answer for you: open the terminal and choose "
+            f"{choices}. Your message will be sent once you answer{unless_exit}."
+        )
 
 
 class ClaudeInputBoxOccupied(ClaudeTerminalDialog):
@@ -2659,24 +2713,54 @@ def read_permission_hook_config(bridge_dir: Path) -> _JsonObject:
     return payload if isinstance(payload, dict) else {}
 
 
+def permission_hook_generation(bridge_dir: Path) -> int:
+    """Current write generation of a bridge's permission-hook file.
+
+    Lock-free so the event loop never waits behind a write stuck on a hung filesystem.
+
+    :param bridge_dir: Native Claude bridge directory.
+    :returns: A counter that increases on every write of the hook file.
+    """
+    return _PERMISSION_HOOK_GENERATIONS.get(_bridge_key(bridge_dir), 0)
+
+
+def _publish_permission_hook_config(
+    bridge_dir: Path, payload: _JsonObject, *, expected_generation: int | None = None
+) -> bool:
+    """Write the hook file unless a newer write happened since *expected_generation*."""
+    key = _bridge_key(bridge_dir)
+    with _PERMISSION_HOOK_PUBLISH_LOCK:
+        generation = _PERMISSION_HOOK_GENERATIONS.get(key, 0)
+        if expected_generation is not None and generation != expected_generation:
+            return False
+        _write_json_file(bridge_dir / _PERMISSION_HOOK_FILE, payload)
+        _PERMISSION_HOOK_GENERATIONS[key] = generation + 1
+    return True
+
+
 def update_permission_hook_auth_headers(
     bridge_dir: Path,
     headers: dict[str, str],
+    *,
+    expected_generation: int | None = None,
 ) -> bool:
     """Atomically replace the permission hook's server auth headers.
 
     :param bridge_dir: Native Claude bridge directory.
     :param headers: Fresh server request headers.
+    :param expected_generation: :func:`permission_hook_generation` read when the
+        refresh began; a newer write since then wins and this update is dropped.
+        ``None`` always writes.
     :returns: ``True`` when the hook config existed and was updated.
     """
-    path = bridge_dir / _PERMISSION_HOOK_FILE
-    payload = _read_json_file(path)
+    payload = _read_json_file(bridge_dir / _PERMISSION_HOOK_FILE)
     if not payload:
         return False
     payload["ap_auth_headers"] = dict(headers)
     payload["updated_at"] = time.time()
-    _write_json_file(path, payload)
-    return True
+    return _publish_permission_hook_config(
+        bridge_dir, payload, expected_generation=expected_generation
+    )
 
 
 def build_mcp_config(bridge_dir: Path, *, python_executable: str | None = None) -> _JsonObject:
@@ -3128,8 +3212,8 @@ def build_hook_settings(
     if turn_routing:
         hooks["UserPromptSubmit"].append({"hooks": [_claude_route_turn_hook(bridge_dir, python)]})
     if ap_server_url:
-        _write_json_file(
-            bridge_dir / _PERMISSION_HOOK_FILE,
+        _publish_permission_hook_config(
+            bridge_dir,
             {
                 "ap_server_url": ap_server_url,
                 "ap_auth_headers": ap_auth_headers or {},
@@ -5569,17 +5653,16 @@ def _merge_disallowed_tools(args: list[str], extra: tuple[str, ...]) -> list[str
     return args
 
 
-# Transcript roots of sandboxed sessions. The runner, which every relay and forwarder
-# read runs in, holds them in memory; ``prepare_bridge_dir`` sets the entry before any
-# reader starts. Readers in other host processes, such as the native executor, use an
-# owner-only record the runner writes beside the bridge folders, never inside one, so
-# the sandboxed session can neither reach nor remove it. A record that exists but
-# can't be read refuses every transcript read; no record means unsandboxed.
+# Pins and launch markers live outside the child-writable bridge. A separate
+# marker preserves sandbox provenance if the pin file is lost.
 _TRANSCRIPT_ROOT_RECORD_DIR_NAME = "transcript-roots"
+_SANDBOXED_TRANSCRIPT_MARKER_DIR_NAME = "sandboxed"
 # A root that matches no path, used when a sandboxed session's record is unreadable.
 _REFUSED_TRANSCRIPT_ROOT = Path(os.sep, "\x00refused-transcript-root")
 # Records a sandboxed session whose own transcript folder is not known yet.
 REFUSE_TRANSCRIPT_READS = _REFUSED_TRANSCRIPT_ROOT
+# An observed sandbox record whose durable marker still needs confirmation.
+_UNPRESERVED_TRANSCRIPT_ROOT = Path(os.sep, "\x00unpreserved-transcript-root")
 
 
 class PinnedTranscriptRoot(Path):
@@ -5600,10 +5683,14 @@ class PinnedTranscriptRoot(Path):
         self.resolved = resolved
         self.device = device
         self.inode = inode
+        # Whether this session has logged that its root became unusable.
+        self.reported_unusable = False
 
 
 _SANDBOXED_TRANSCRIPT_ROOTS: dict[str, Path | None] = {}
 _TRANSCRIPT_ROOT_RECORDS: dict[str, tuple[tuple[int, int, int], PinnedTranscriptRoot]] = {}
+# A presence hint only: absence and ordinary-session authority are never cached.
+_TRANSCRIPT_ROOT_RECORD_FOLDERS: set[Path] = set()
 _SANDBOXED_TRANSCRIPT_ROOTS_LOCK = threading.Lock()
 _TRANSCRIPT_READ_CYCLE_ROOTS: ContextVar[Mapping[str, Path | None] | None] = ContextVar(
     "claude_transcript_read_cycle_roots", default=None
@@ -5616,6 +5703,39 @@ def _transcript_root_key(bridge_dir: Path) -> str:
 
 def _transcript_root_record(bridge_dir: Path) -> Path:
     return bridge_dir.parent / _TRANSCRIPT_ROOT_RECORD_DIR_NAME / bridge_dir.name
+
+
+def _sandboxed_transcript_marker(bridge_dir: Path) -> Path:
+    return (
+        _transcript_root_record(bridge_dir).parent
+        / _SANDBOXED_TRANSCRIPT_MARKER_DIR_NAME
+        / bridge_dir.name
+    )
+
+
+def _has_sandboxed_transcript_marker(bridge_dir: Path) -> bool | None:
+    """Return marker presence, or ``None`` when its metadata cannot be read."""
+    try:
+        os.lstat(_sandboxed_transcript_marker(bridge_dir))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    # Successful observation is provenance; a lookup error is only uncertainty.
+    key = _transcript_root_key(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        if _SANDBOXED_TRANSCRIPT_ROOTS.get(key) in (None, _UNPRESERVED_TRANSCRIPT_ROOT):
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = REFUSE_TRANSCRIPT_READS
+    return True
+
+
+def _mark_sandboxed_transcripts(bridge_dir: Path) -> None:
+    """Persist provenance before a pin; independent readers can outlive bridge cleanup."""
+    _write_json_file(_sandboxed_transcript_marker(bridge_dir), {})
+    key = _transcript_root_key(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        if _SANDBOXED_TRANSCRIPT_ROOTS.get(key) in (None, _UNPRESERVED_TRANSCRIPT_ROOT):
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = REFUSE_TRANSCRIPT_READS
 
 
 def _open_directory_chain(path: Path) -> int:
@@ -5727,11 +5847,11 @@ def _pin_transcript_root(
 
 def transcript_root_records_writable(bridge_dir: Path, write_grants: Iterable[Path]) -> bool:
     """
-    Whether any sandbox write grant reaches the folder of transcript-root records.
+    Whether a sandbox write grant reaches transcript pins or sandbox launch markers.
 
     :param bridge_dir: Bridge directory path.
     :param write_grants: The sandbox's writable folders and files, absolute.
-    :returns: ``True`` when a grant is that folder, one of its parents, or inside it.
+    :returns: ``True`` when a grant overlaps the records folder or anything below it.
     """
     records = os.path.realpath(_transcript_root_record(bridge_dir).parent)
     for grant in write_grants:
@@ -5763,19 +5883,28 @@ def set_sandboxed_transcript_root(
     :raises ValueError: When *root* is not an absolute path.
     :raises RuntimeError: When *root* is reached through a symlink outside *write_roots*,
         or is not a real directory.
+    :raises OSError: When launch metadata cannot be published or cleared safely.
     """
     if root is not None and not root.is_absolute():
         raise ValueError("a sandboxed transcript root must be absolute")
     record = _transcript_root_record(bridge_dir)
+    key = _transcript_root_key(bridge_dir)
+    # Failed preparation must not retain an earlier launch's unrestricted reads.
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        _TRANSCRIPT_ROOT_RECORDS.pop(key, None)
+        _SANDBOXED_TRANSCRIPT_ROOTS[key] = REFUSE_TRANSCRIPT_READS
     trusted: Path | None = None
     if root is None:
         record.unlink(missing_ok=True)
-    elif root == REFUSE_TRANSCRIPT_READS:
+        _sandboxed_transcript_marker(bridge_dir).unlink(missing_ok=True)
+    else:
+        _mark_sandboxed_transcripts(bridge_dir)
+    if root == REFUSE_TRANSCRIPT_READS:
         trusted = REFUSE_TRANSCRIPT_READS
         _ensure_secure_dir(record.parent)
         # A record without a root reads as one that refuses every read.
         _write_json_file(record, {})
-    else:
+    elif root is not None:
         path, resolved, device, inode = _pin_transcript_root(
             root, write_roots, masked_roots, allow_hidden
         )
@@ -5785,20 +5914,45 @@ def set_sandboxed_transcript_root(
             record, {"root": path, "resolved": resolved, "device": device, "inode": inode}
         )
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
-        _SANDBOXED_TRANSCRIPT_ROOTS[_transcript_root_key(bridge_dir)] = trusted
+        _SANDBOXED_TRANSCRIPT_ROOTS[key] = trusted
 
 
 def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
-    """Read the owner-only record; ``None`` only when there is none at all."""
+    """Resolve a pin; a sandbox launch whose pin is lost refuses every read."""
     record = _transcript_root_record(bridge_dir)
+    key = _transcript_root_key(bridge_dir)
+    owner = os.getuid() if hasattr(os, "getuid") else None
+    folder = None
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        known_folder = record.parent in _TRANSCRIPT_ROOT_RECORD_FOLDERS
     try:
+        if not known_folder:
+            # One failed probe proves neither the pin nor its nested marker exists.
+            folder = os.lstat(record.parent)
+            if (
+                not stat.S_ISDIR(folder.st_mode)
+                or (owner is not None and folder.st_uid != owner)
+                or stat.S_IMODE(folder.st_mode) & 0o077
+            ):
+                return _REFUSED_TRANSCRIPT_ROOT
+            with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+                _TRANSCRIPT_ROOT_RECORD_FOLDERS.add(record.parent)
         status = os.lstat(record)
-        folder = os.lstat(record.parent)
+        if folder is None:
+            folder = os.lstat(record.parent)
     except FileNotFoundError:
+        with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+            known_root = _SANDBOXED_TRANSCRIPT_ROOTS.get(key)
+            had_pin = key in _TRANSCRIPT_ROOT_RECORDS
+        if known_root is not None or had_pin:
+            return _REFUSED_TRANSCRIPT_ROOT
+        if (known_folder or folder is not None) and _has_sandboxed_transcript_marker(
+            bridge_dir
+        ) is not False:
+            return _REFUSED_TRANSCRIPT_ROOT
         return None
     except OSError:
         return _REFUSED_TRANSCRIPT_ROOT
-    owner = os.getuid() if hasattr(os, "getuid") else None
     if (
         not stat.S_ISREG(status.st_mode)
         or not stat.S_ISDIR(folder.st_mode)
@@ -5807,12 +5961,30 @@ def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
         or stat.S_IMODE(folder.st_mode) & 0o077
     ):
         return _REFUSED_TRANSCRIPT_ROOT
+    # Preserve evidence from older launchers before serving their first read.
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        known_root = _SANDBOXED_TRANSCRIPT_ROOTS.get(key)
+        known = (
+            known_root is not None and known_root != _UNPRESERVED_TRANSCRIPT_ROOT
+        ) or key in _TRANSCRIPT_ROOT_RECORDS
+        # A trusted record remains sandbox evidence even if its contents refuse reads.
+        if known_root is None:
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = _UNPRESERVED_TRANSCRIPT_ROOT
+    if not known:
+        marker = _has_sandboxed_transcript_marker(bridge_dir)
+        if marker is None:
+            return _REFUSED_TRANSCRIPT_ROOT
+        if not marker:
+            try:
+                _mark_sandboxed_transcripts(bridge_dir)
+            except (OSError, RuntimeError):
+                return _REFUSED_TRANSCRIPT_ROOT
     identity = (status.st_ino, status.st_mtime_ns, status.st_size)
-    key = _transcript_root_key(bridge_dir)
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
         cached = _TRANSCRIPT_ROOT_RECORDS.get(key)
-    if cached is not None and cached[0] == identity:
-        return cached[1]
+        if cached is not None and cached[0] == identity:
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = cached[1]
+            return cached[1]
     try:
         data = _read_json_file(record)
     except (OSError, ValueError):
@@ -5833,14 +6005,22 @@ def _read_transcript_root_record(bridge_dir: Path) -> Path | None:
     pinned = PinnedTranscriptRoot(raw, resolved=resolved, device=device, inode=inode)
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
         _TRANSCRIPT_ROOT_RECORDS[key] = (identity, pinned)
+        _SANDBOXED_TRANSCRIPT_ROOTS[key] = pinned
     return pinned
 
 
 @contextlib.contextmanager
 def transcript_read_cycle(bridge_dir: Path) -> Iterator[None]:
-    """Share one trusted root snapshot with this cycle's readers and child scans."""
+    """Refresh the durable pin once, then share it with this cycle's readers and scans."""
     key = _transcript_root_key(bridge_dir)
-    root = sandboxed_transcript_root(bridge_dir)
+    root = _read_transcript_root_record(bridge_dir)
+    with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
+        # Refresh known provenance without turning transient errors into provenance.
+        if root is not None and _SANDBOXED_TRANSCRIPT_ROOTS.get(key) not in (
+            None,
+            _UNPRESERVED_TRANSCRIPT_ROOT,
+        ):
+            _SANDBOXED_TRANSCRIPT_ROOTS[key] = root
     token = _TRANSCRIPT_READ_CYCLE_ROOTS.set(
         {**(_TRANSCRIPT_READ_CYCLE_ROOTS.get() or {}), key: root}
     )
@@ -5864,8 +6044,10 @@ def sandboxed_transcript_root(bridge_dir: Path) -> Path | None:
     if cycle_roots is not None and key in cycle_roots:
         return cycle_roots[key]
     with _SANDBOXED_TRANSCRIPT_ROOTS_LOCK:
-        if key in _SANDBOXED_TRANSCRIPT_ROOTS:
-            return _SANDBOXED_TRANSCRIPT_ROOTS[key]
+        root = _SANDBOXED_TRANSCRIPT_ROOTS.get(key)
+        if root is not None:
+            return root
+    # Another process can reuse a prepared ordinary bridge for a sandbox launch.
     return _read_transcript_root_record(bridge_dir)
 
 
@@ -5879,6 +6061,32 @@ def _pinned_root(root: Path) -> tuple[str, str, int, int] | None:
     ):
         return None
     return os.path.normpath(str(root)), root.resolved, root.device, root.inode
+
+
+def _report_unusable_root(root: Path | None) -> None:
+    """After a refused read, warn once per session if its pinned root itself is unusable."""
+    if not isinstance(root, PinnedTranscriptRoot) or root.reported_unusable:
+        return
+    pin = _pinned_root(root)
+    if pin is None:
+        return
+    _trusted, resolved, device, inode = pin
+    try:
+        descriptor = os.open(resolved, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            anchor = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+        if (anchor.st_dev, anchor.st_ino) == (device, inode):
+            return
+    except OSError:
+        pass
+    root.reported_unusable = True
+    _logger.warning(
+        "Sandboxed Claude transcript root %s is gone, replaced or unreadable; this session's "
+        "transcript is not delivered until it is relaunched",
+        root,
+    )
 
 
 def _under(path: str, base: str) -> bool:
@@ -5976,6 +6184,22 @@ def open_transcript(path: str | Path, root: Path | None) -> BinaryIO:
         os.close(descriptor)
         raise
     return os.fdopen(descriptor, "rb")
+
+
+def stat_transcript(path: str | Path, root: Path | None) -> os.stat_result:
+    """
+    Stat a transcript, on a handle :func:`open_transcript` confined when *root* is set.
+
+    :param path: Transcript path to stat.
+    :param root: The session's recorded root, or ``None`` when unsandboxed, which stats
+        the path as before.
+    :returns: The file's status.
+    :raises OSError: As ``os.stat`` raises, or as :func:`open_transcript` refuses the path.
+    """
+    if root is None:
+        return os.stat(path)
+    with open_transcript(path, root) as handle:
+        return os.fstat(handle.fileno())
 
 
 def open_transcript_directory(directory: str | Path, root: Path) -> int:
@@ -7748,6 +7972,7 @@ def _read_complete_jsonl_records(
                     )
                 )
     except FileNotFoundError as exc:
+        _report_unusable_root(transcript_root)
         return _JsonlReadResult(
             line_cursor=start_line,
             byte_offset=byte_offset,
@@ -7758,6 +7983,7 @@ def _read_complete_jsonl_records(
         if transcript_root is None:
             raise
         # A confined read that fails for any reason reads as missing.
+        _report_unusable_root(transcript_root)
         return _JsonlReadResult(
             line_cursor=start_line, byte_offset=byte_offset, records=[], os_error=exc
         )
@@ -8898,28 +9124,34 @@ def _permission_mode_from_pane(pane: str) -> str | None:
         e.g. ``"auto"``, or ``None`` when no footer is visible (the
         pane is mid-repaint, or the mode is one with no footer).
     """
-    lines = [line for line in pane.splitlines() if line.strip()]
-    rules = _composer_frame_rule_indices(lines)
-    # The live input box is drawn from column 0; an indented frame is model text.
-    if any(_box_rule_start(lines[idx]) != 0 for idx in rules):
-        return None
-    if len(rules) >= 2:
-        opening, closing = rules[-2], rules[-1]
-        if closing <= opening + 1 or lines[opening + 1][:1] not in _COMPOSER_MODE_GLYPHS:
-            return None
-    elif len(rules) == 1:
-        if _scrolled_draft_rows(lines, rules) is None:
-            return None
-        closing = rules[0]
-    else:
-        return None
-    for line in lines[closing + 1 :]:
-        if _is_box_rule(line):
-            break
+    for line in _permission_footer_rows(pane):
         match = _PERMISSION_MODE_ROW_RE.match(line)
         if match is not None:
             return _PERMISSION_MODE_BY_FOOTER[match.group("footer")]
     return None
+
+
+def _permission_footer_rows(pane: str) -> Iterator[str]:
+    """Yield only the rows below Claude's live input box."""
+    lines = [line for line in pane.splitlines() if line.strip()]
+    rules = _composer_frame_rule_indices(lines)
+    # The live input box is drawn from column 0; an indented frame is model text.
+    if any(_box_rule_start(lines[idx]) != 0 for idx in rules):
+        return
+    if len(rules) >= 2:
+        opening, closing = rules[-2], rules[-1]
+        if closing <= opening + 1 or lines[opening + 1][:1] not in _COMPOSER_MODE_GLYPHS:
+            return
+    elif len(rules) == 1:
+        if _scrolled_draft_rows(lines, rules) is None:
+            return
+        closing = rules[0]
+    else:
+        return
+    for line in lines[closing + 1 :]:
+        if _is_box_rule(line):
+            break
+        yield line
 
 
 # Claude Code's spinner row while it retries a request, its error cut to the pane
@@ -9205,9 +9437,11 @@ def _read_settled_permission_mode(
         read, where there is nothing to change from).
     :returns: The rendered mode, or ``None`` if none appeared — or the
         footer never moved off *previous* — before
-        :data:`_MODE_FOOTER_SETTLE_TIMEOUT_S`.
+        :data:`_MODE_FOOTER_SETTLE_TIMEOUT_S`, allowing for the paste hint
+        on the initial read.
     """
     deadline = time.monotonic() + _MODE_FOOTER_SETTLE_TIMEOUT_S
+    can_wait_for_paste = previous is None
     while True:
         pane = _capture_pane(socket_path, tmux_target)
         if auto_mode_billing_notice_visible(pane):
@@ -9216,8 +9450,16 @@ def _read_settled_permission_mode(
         mode = _permission_mode_from_pane(pane)
         if mode is not None and mode != previous:
             return mode
+        # Wait out the hint once, before the first key. A missing or stale
+        # footer after a key still means the switch is unconfirmed.
+        if (
+            can_wait_for_paste
+            and _PASTE_EXPAND_HINT in pane
+            and any(line.strip() == _PASTE_EXPAND_HINT for line in _permission_footer_rows(pane))
+        ):
+            deadline += _PASTE_EXPAND_HINT_DURATION_S
+            can_wait_for_paste = False
         if time.monotonic() >= deadline:
-            # Without a confirmed repaint the current mode is unknown.
             return None
         time.sleep(_MODE_FOOTER_POLL_INTERVAL_S)
 
@@ -10981,9 +11223,13 @@ def _box_rule_start(line: str) -> int | None:
         if start != 1 or trail > _OVERFLOWED_LABEL_MAX_TRAIL:
             return None
         label, start = f" {label}", 0
+    # A scrolled box's count and the session title share one rule, split by a run of glyphs.
+    padded = label.startswith(" ") and label.endswith(" ")
+    if lead >= 1 and padded and _SCROLLED_BOX_LABEL_RE.fullmatch(label.strip()):
+        return start
     if any(ch in _BOX_RULE_CHARS for ch in label):
         return None
-    if label.startswith(" ") and label.endswith(" ") and label.strip():
+    if padded and label.strip():
         return start
     return None
 
@@ -11158,6 +11404,18 @@ def terminal_failure_tail(message: str) -> str:
     return f"{prefix}{tail}" if prefix else ""
 
 
+def _terminal_dialog_region(pane: str) -> list[str]:
+    """
+    Return the non-blank rows below the last box rule, or the pane tail when none is drawn.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: The rows a dialog occupies, headline first.
+    """
+    lines = [line for line in pane.splitlines() if line.strip()]
+    last_rule = max((i for i, line in enumerate(lines) if _is_box_rule(line)), default=None)
+    return lines[last_rule + 1 :] if last_rule is not None else lines[-_DIALOG_SCAN_TAIL_LINES:]
+
+
 def _terminal_dialog_headline(pane: str) -> str | None:
     """
     Name the dialog holding Claude Code's terminal, or ``None``.
@@ -11181,9 +11439,7 @@ def _terminal_dialog_headline(pane: str) -> str | None:
         _composer_row(pane) is not None and not _dialog_controls_below_composer(pane)
     ):
         return None
-    lines = [line for line in pane.splitlines() if line.strip()]
-    last_rule = max((i for i, line in enumerate(lines) if _is_box_rule(line)), default=None)
-    region = lines[last_rule + 1 :] if last_rule is not None else lines[-_DIALOG_SCAN_TAIL_LINES:]
+    region = _terminal_dialog_region(pane)
     footer = next((line for line in reversed(region) if _DIALOG_FOOTER_RE.search(line)), None)
     if footer is None:
         return None
@@ -11193,6 +11449,74 @@ def _terminal_dialog_headline(pane: str) -> str | None:
     if not has_selector and "press enter" not in footer.lower():
         return None
     return " ".join(region[0].strip().strip("│").split())[:120]
+
+
+def _dialog_choices(region: list[str]) -> tuple[str, ...]:
+    """
+    Read every choice of a dialog's ``❯`` list, whichever one is selected.
+
+    Choices are the rows next to the selected one whose text starts in its text
+    column; the paragraph and footer start further left.
+
+    :param region: Dialog rows from :func:`_terminal_dialog_region`.
+    :returns: The choices as drawn without numbering, e.g.
+        ``("No, start without it", "Yes, add it")``; empty when nothing is selected.
+    """
+    selected = next(
+        (i for i, row in enumerate(region) if row.lstrip("│ ").startswith(_CLAUDE_PROMPT_GLYPH)),
+        None,
+    )
+    if selected is None:
+        return ()
+    row = region[selected]
+    after_glyph = row.index(_CLAUDE_PROMPT_GLYPH) + len(_CLAUDE_PROMPT_GLYPH)
+    column = len(row) - len(row[after_glyph:].lstrip())
+
+    def is_choice(line: str) -> bool:
+        return (
+            not line[:column].strip("│ ")
+            and bool(line[column : column + 1].strip())
+            and not _DIALOG_FOOTER_RE.search(line)
+        )
+
+    first = selected
+    while first > 0 and is_choice(region[first - 1]):
+        first -= 1
+    last = selected
+    while last + 1 < len(region) and is_choice(region[last + 1]):
+        last += 1
+    return tuple(
+        re.sub(r"^\d+\.\s*", "", line[column:].strip().rstrip("│").strip())
+        for line in region[first : last + 1]
+    )
+
+
+def _added_directory_refusal(pane: str) -> ClaudeAddDirectoryPrompt | None:
+    """
+    Describe Claude Code's add-directory question on *pane*, or return ``None``.
+
+    The question is a dialog :func:`_terminal_dialog_headline` names: its headline,
+    the directory on the same or the next row, a paragraph, then the choices.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: The refusal naming the directory and choices, or ``None`` when no
+        add-directory question holds the terminal.
+    """
+    headline = _terminal_dialog_headline(pane)
+    if headline is None or not headline.startswith(_ADDED_DIRECTORY_HEADLINE):
+        return None
+    region = _terminal_dialog_region(pane)
+    rows = [" ".join(row.strip().strip("│").split()) for row in region[:2]]
+    directory = rows[0][len(_ADDED_DIRECTORY_HEADLINE) :].strip(" :")
+    if not directory and len(rows) > 1:
+        directory = rows[1]
+    return ClaudeAddDirectoryPrompt(
+        f"Claude Code is waiting for an answer in its terminal ({headline}), so the "
+        "message was not delivered. Open the terminal, choose whether to add the "
+        "directory, then resend your message." + _format_terminal_failure_tail(pane),
+        directory=directory[:200] or None,
+        options=_dialog_choices(region),
+    )
 
 
 def _wait_for_claude_prompt_ready(
@@ -11341,6 +11665,10 @@ def _wait_for_claude_prompt_ready(
                         "Open the terminal, dismiss it, then retry.",
                         surface=surface,
                     )
+                # The reclaim hands back a dialog Escape would quit as an overlay.
+                added_directory = _added_directory_refusal(_capture_pane(socket_path, tmux_target))
+                if added_directory is not None:
+                    raise added_directory
                 raise ClaudeTerminalDialog(
                     f"Claude Code's input box is occupied by {surface}, so nothing was sent. "
                     "Open the terminal, dismiss it, then retry."
@@ -11353,7 +11681,7 @@ def _wait_for_claude_prompt_ready(
         # repaint artifact. Fail now rather than stalling to the cap.
         headline = None if billing_notice else _terminal_dialog_headline(pane)
         if headline is not None and headline == dialog_headline:
-            raise ClaudeTerminalDialog(
+            raise _added_directory_refusal(pane) or ClaudeTerminalDialog(
                 f"Claude Code is waiting for an answer in its terminal ({headline}), "
                 "so the message was not delivered. Open the terminal, answer the "
                 "prompt, then resend your message." + _format_terminal_failure_tail(pane),
