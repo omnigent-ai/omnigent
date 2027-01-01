@@ -459,8 +459,20 @@ def create_projects_router(
             saved_prompt = current.config.get(PROJECT_SYSTEM_PROMPT_KEY) if current else None
             if body.config.get(PROJECT_SYSTEM_PROMPT_KEY) != saved_prompt:
                 raise OmnigentError(AGENT_SYSTEM_PROMPT_REFUSAL, code=ErrorCode.FORBIDDEN)
+        runtime_changed = (
+            body.config is None
+            or current is None
+            or not factory_on
+            or factory_project_runtime_target(body.config)
+            != factory_project_runtime_target(current.config)
+        )
         host_id = (body.config or {}).get("host_id")
-        if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
+        if (
+            isinstance(host_id, str)
+            and host_id.strip()
+            and host_id != SANDBOX_HOST_CHOICE
+            and (manager is None or runtime_changed)
+        ):
             await check_request_host(
                 request, manager.principal_id if manager is not None else user_id, host_id
             )
@@ -469,9 +481,6 @@ def create_projects_router(
             if manager is not None:
                 await asyncio.to_thread(_require_project_agent, request, current, body.config)
             settings = current.config.get("factory")
-            runtime_changed = factory_project_runtime_target(
-                body.config
-            ) != factory_project_runtime_target(current.config)
             if runtime_changed and isinstance(settings, dict) and settings.get("enabled") is True:
                 await _validate_factory_runtime(request, owner_id, body.config)
             expected_runtime_config = current.config

@@ -18,6 +18,7 @@ from fastapi import FastAPI, HTTPException, Request
 
 from omnigent.db.db_models import ConversationBase, OmnigentBase
 from omnigent.db.utils import builtin_agent_id, get_or_create_engine
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -780,6 +781,180 @@ async def test_non_owner_manager_host_choices(
                     if row == "identity-clear"
                     else OTHER_HOST
                 )
+
+
+@pytest.mark.parametrize(
+    ("row", "changed"),
+    [
+        ("project", None),
+        ("identity", None),
+        ("project", "host_id"),
+        ("project", "host_type"),
+        ("identity", "host_id"),
+        ("identity", "workspace"),
+        ("identity", "use_worktree"),
+        ("identity", "base_branch"),
+    ],
+)
+async def test_non_owner_manager_placement_resends(
+    client_for: Any, db_uri: str, tmp_path: Path, row: str, changed: str | None
+) -> None:
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    app = client._transport.app
+    project_id, identity_id = await identities._project_with_identity(
+        client, db_uri, factory_on=True
+    )
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.get(project_id, user_id=OWNER)
+    assert project is not None
+    config = {**project.config, "host_type": "external", "host_id": HOST, "workspace": "/work"}
+    project = projects.update(project_id, user_id=OWNER, config=config)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
+    app.state.factory.factory_team = lambda _project: FactoryTeam("project-group", OWNER, HOST)
+    identity_store = SqlAlchemyProjectIdentityStore(db_uri)
+    overrides = {
+        "host_id": HOST,
+        "workspace": "/work",
+        "use_worktree": True,
+        "base_branch": "main",
+    }
+    identity_store.update_identity(
+        project_id, identity_id, actor_user_id=OWNER, session_overrides=overrides
+    )
+    placement = dict(config if row == "project" else overrides)
+    if changed is not None:
+        placement[changed] = {
+            "host_id": OTHER_HOST,
+            "host_type": None,
+            "workspace": "/another",
+            "use_worktree": False,
+            "base_branch": "next",
+        }[changed]
+    url = f"/v1/projects/{project_id}"
+    payload = {"name": "Renamed project", "config": placement}
+    if row == "identity":
+        url += f"/identities/{identity_id}"
+        payload = {"session_overrides": {**placement, "model": "updated-model"}}
+    observed: list[tuple[str | None, str]] = []
+
+    async def check(request: Request, user_id: str | None, host_id: str) -> None:
+        observed.append((user_id, host_id))
+        assert not [sql for sql in statements if is_write_statement(sql)]
+        assert not [sql for sql in statements if "FROM hosts" in sql]
+        await _refuse(request, user_id, host_id)
+
+    app.state.request_host_check = check
+    async with _host_peers(app) as frames:
+        before = _snapshot(db_uri)
+        artifacts = _artifacts(tmp_path / "artifacts")
+        with recorded_statements(db_uri) as statements:
+            response = await client.patch(
+                url, json=payload, headers={"X-Forwarded-Email": identities.BOB}
+            )
+        assert not frames
+        if changed is None:
+            assert response.status_code == 200, response.text
+            assert observed == []
+            if row == "project":
+                saved = projects.get(project_id, user_id=OWNER)
+                assert saved is not None and saved.name == "Renamed project"
+                assert saved.config == config
+            else:
+                role = identity_store.get_identity(project_id, identity_id)
+                assert role is not None
+                assert role.session_overrides == {**overrides, "model": "updated-model"}
+        else:
+            assert response.status_code == 418, response.text
+            assert observed == [(identities.BOB, OTHER_HOST if changed == "host_id" else HOST)]
+            assert _snapshot(db_uri) == before
+            assert _artifacts(tmp_path / "artifacts") == artifacts
+            assert not [sql for sql in statements if is_write_statement(sql)]
+
+
+async def test_non_owner_manager_identity_resend_conflicts_after_owner_edit(
+    client_for: Any, db_uri: str, tmp_path: Path
+) -> None:
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    app = client._transport.app
+    project_id, identity_id = await identities._project_with_identity(
+        client, db_uri, factory_on=True
+    )
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=OWNER)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
+    identity_store = SqlAlchemyProjectIdentityStore(db_uri)
+    overrides = {"host_id": HOST, "workspace": "/work", "harness": "claude-sdk"}
+    identity_store.update_identity(
+        project_id, identity_id, actor_user_id=OWNER, session_overrides=overrides
+    )
+    before: dict[str, list[Any]] = {}
+
+    def placement_after_owner_edit(_project: Any) -> FactoryTeam:
+        # This deployment lookup runs after the route compares the saved placement.
+        identity_store.update_identity(
+            project_id,
+            identity_id,
+            actor_user_id=OWNER,
+            session_overrides={**overrides, "host_id": OTHER_HOST},
+        )
+        before.update(_snapshot(db_uri))
+        return FactoryTeam("project-group", OWNER, HOST)
+
+    app.state.factory.factory_team = placement_after_owner_edit
+    observed: list[tuple[str | None, str]] = []
+
+    async def check(request: Request, user_id: str | None, host_id: str) -> None:
+        observed.append((user_id, host_id))
+        await _refuse(request, user_id, host_id)
+
+    app.state.request_host_check = check
+    artifacts = _artifacts(tmp_path / "artifacts")
+    response = await client.patch(
+        f"/v1/projects/{project_id}/identities/{identity_id}",
+        json={"session_overrides": {**overrides, "model": "updated-model"}},
+        headers={"X-Forwarded-Email": identities.BOB},
+    )
+    assert response.status_code == 409, response.text
+    assert observed == []
+    assert before and _snapshot(db_uri) == before
+    assert _artifacts(tmp_path / "artifacts") == artifacts
+    saved = identity_store.get_identity(project_id, identity_id)
+    assert saved is not None and saved.session_overrides == {**overrides, "host_id": OTHER_HOST}
+
+
+async def test_project_resend_conditional_write_keeps_owner_edit(
+    client_for: Any, db_uri: str
+) -> None:
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    project_id, _identity_id = await identities._project_with_identity(
+        client, db_uri, factory_on=True
+    )
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.get(project_id, user_id=OWNER)
+    assert project is not None
+    checked = {**project.config, "host_id": HOST, "workspace": "/work"}
+    projects.update(project_id, user_id=OWNER, config=checked)
+    owners = {**checked, "host_id": OTHER_HOST}
+    projects.update(project_id, user_id=OWNER, config=owners)
+    before = _snapshot(db_uri)
+    with recorded_statements(db_uri) as statements:
+        with pytest.raises(OmnigentError) as error:
+            projects.update(
+                project_id,
+                user_id=OWNER,
+                name="Stale rename",
+                config=checked,
+                expected_runtime_config=checked,
+            )
+    assert error.value.code == ErrorCode.CONFLICT
+    assert _snapshot(db_uri) == before
+    assert not [sql for sql in statements if is_write_statement(sql)]
+    saved = projects.get(project_id, user_id=OWNER)
+    assert saved is not None and saved.config == owners and saved.name == project.name
 
 
 async def test_session_placement_refusals(client_for: Any, db_uri: str, tmp_path: Path) -> None:

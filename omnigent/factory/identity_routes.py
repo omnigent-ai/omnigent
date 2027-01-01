@@ -32,7 +32,7 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import LIVE_IDENTITY_LABEL_KEYS, _live_for
-from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE
+from omnigent.factory.session_overlay import _PLACEMENT_KEYS, SANDBOX_HOST_CHOICE
 from omnigent.factory.ticket_card_status import _agent_state, _readable
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
@@ -422,9 +422,25 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         roles' names and instructions; other edits to the Lead, router and Reviewer need
         a Manager in person.
         """
-        host_id = (body.session_overrides or {}).get("host_id")
+        overrides = body.session_overrides or {}
+        host_id = overrides.get("host_id")
+        validated_overrides = None
         if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
-            await check_request_host(request, caller.principal_id, host_id)
+            if not caller.is_owner:
+                factory = factory_for(request, caller.project.user_id)
+                current = await asyncio.to_thread(
+                    factory.identities.get_identity, caller.project.id, identity_id
+                )
+                if current is not None and {
+                    key: value for key, value in overrides.items() if key in _PLACEMENT_KEYS
+                } == {
+                    key: value
+                    for key, value in current.session_overrides.items()
+                    if key in _PLACEMENT_KEYS
+                }:
+                    validated_overrides = current.session_overrides
+            if validated_overrides is None:
+                await check_request_host(request, caller.principal_id, host_id)
         changes = {
             key: value
             for key, value in body.model_dump(exclude_unset=True).items()
@@ -436,6 +452,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             identities.update_identity,
             identity_id,
             launch_request=request,
+            validated_overrides=validated_overrides,
             **changes,
         )
         if "name" in changes or "instructions" in changes:
