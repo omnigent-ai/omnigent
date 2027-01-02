@@ -311,6 +311,7 @@ export function FlatFileList({
   sort,
   conversationId,
   runnerWentOffline = false,
+  workspaceOffline = false,
   scrollParentRef,
 }: {
   files: WorkspaceChangedFile[] | undefined;
@@ -331,6 +332,8 @@ export function FlatFileList({
    * false and we fall through to the normal empty state instead.
    */
   runnerWentOffline?: boolean;
+  /** Liveness says nothing can serve the workspace, so its reads are off. */
+  workspaceOffline?: boolean;
   /**
    * The scroll container the list lives in (FilesPanel's `<section>`), which
    * rows are windowed against. When omitted (tests, stories), the list
@@ -368,6 +371,8 @@ export function FlatFileList({
             .filter((group) => group.files.length > 0),
     [sortedGroups, normalizedSearchQuery],
   );
+  // Say why nothing is listed rather than "Loading…" or "No changes".
+  if (files === undefined && workspaceOffline) return <RunnerAsleepHint />;
   if (isLoading) {
     return <p className="px-2 py-1 text-muted-foreground text-sm">Loading…</p>;
   }
