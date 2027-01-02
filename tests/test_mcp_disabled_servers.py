@@ -551,6 +551,56 @@ def test_claude_strict_refuses_url_admissions_with_allowlisted_remote_servers(
     assert "deniedMcpServers" not in result
 
 
+@pytest.mark.timeout(5, method="signal")
+@pytest.mark.parametrize("reader", ["denials", "servers", "bypass"])
+@pytest.mark.parametrize("file_kind", ["pipe", "oversized"])
+def test_claude_settings_reject_blocking_files(claude_project, reader, file_kind, caplog):
+    # Real pipes and oversized JSON catch launch stalls that ordinary settings fixtures hide.
+    from omnigent import mcp_disabled_servers as policy
+    from omnigent.harnesses.claude_native.bridge import _preaccept_settings_bypass
+    from omnigent.mcp_inheritance import McpInheritance
+
+    path = (
+        claude_project / ".mcp.json"
+        if reader == "servers"
+        else claude_project.parent / "claude-config/settings.json"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if file_kind == "pipe":
+        os.mkfifo(path)
+    else:
+        path.write_text(
+            json.dumps(
+                {
+                    "permissions": {"defaultMode": "bypassPermissions"},
+                    "mcpServers": {"kept": {"type": "http", "url": "https://mcp.example.com"}},
+                }
+            )
+            + " " * (1024 * 1024)
+        )
+    inheritance = McpInheritance(inherit=False, allow=frozenset({"kept"}))
+    if reader == "denials":
+        with pytest.raises(McpStrictModeError, match="ValueError") as raised:
+            policy._claude_inherited_denials(
+                claude_project, inheritance, "claude-native", None, None, ()
+            )
+        assert raised.value.path == path
+    elif reader == "servers":
+        assert policy._claude_allowlisted_servers(claude_project, inheritance, None, [], ()) == []
+        assert "reason=ValueError" in caplog.text
+    else:
+        settings = {}
+        assert not _preaccept_settings_bypass(
+            settings,
+            cwd=claude_project,
+            env=os.environ,
+            claude_args=(),
+            settings_path=claude_project / "invocation.json",
+            setting_sources=None,
+        )
+        assert "skipDangerousModePermissionPrompt" not in settings
+
+
 def test_claude_strict_logs_unreadable_server_configs(claude_project, caplog):
     """An unreadable ``.mcp.json`` hides allowlisted transports, so it is logged."""
     write_mcp_inheritance({"inherit": False, "allow": ["kept"]})
