@@ -1508,6 +1508,7 @@ def create_scheduled_tasks_router(
         loaded_session: Conversation | None = None,
         loaded_agent: Agent | None = None,
         load_session: Callable[[str], Conversation | None] | None = None,
+        fresh: bool = False,
     ) -> AutomationDecisionInput | None:
         factory = getattr(request.app.state, "factory", None)
         if harmless or factory is None:
@@ -1531,10 +1532,13 @@ def create_scheduled_tasks_router(
                     if not resolved:
                         raise OmnigentError(APPROVAL_SKIP_ERROR, code=ErrorCode.INVALID_INPUT)
                     if project_id is not None:
-                        ordinary = request.scope.get("agent_scope_ordinary_projects", {}).get(
-                            project_id
+                        classified = (
+                            {} if fresh else request.scope.get("agent_scope_ordinary_projects", {})
                         )
-                        if ordinary is None:
+                        if project_id in classified:
+                            # None is a project this request already found missing.
+                            ordinary = classified[project_id] is True
+                        else:
                             # A filing whose project row is gone can't prove it's ordinary.
                             filed = factory.project(project_id, refresh_gate=False)
                             ordinary = filed is not None and not factory_config_enabled(
@@ -3976,6 +3980,8 @@ def create_scheduled_tasks_router(
                         body.model_dump(exclude_unset=True), locked
                     ),
                     load_session=load_locked_session,
+                    # The owner may have changed the project's config since the first check.
+                    fresh=True,
                 )
             if shared_target_guard is not None:
                 shared_target_guard(locked)

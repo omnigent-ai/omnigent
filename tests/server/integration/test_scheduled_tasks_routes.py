@@ -1753,6 +1753,107 @@ async def test_agent_made_automation_skip_mode_follows_its_projects_factory(
         assert saved is not None and saved.permission_mode == mode
 
 
+async def test_a_skip_mode_from_a_deleted_project_is_refused_without_reading_it_again(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A project the request already found missing is refused without reading it again."""
+    import re
+
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+
+    from tests.server.routes.test_factory_identity_sessions import _project_with_identity
+
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automations_v2,factory"}
+    )
+    auth_app.state.one_time_automations_enabled = True
+    project_id, _ = await _project_with_identity(auth_client, db_uri, factory_on=True)
+    source, agent_headers = _factory_project_agent(auth_app, db_uri, project_id)
+    assert SqlAlchemyProjectStore(db_uri).delete(project_id, user_id="alice@example.com")
+    project_key = bytes.fromhex(project_id)
+    project_reads: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        # SQLite binds the id as bytes, as a memoryview.
+        named = any(
+            isinstance(p, (bytes, memoryview)) and bytes(p) == project_key for p in parameters
+        )
+        if re.search(r"\bFROM projects\b", statement) and named:
+            project_reads.append(statement)
+
+    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
+    event.listen(Engine, "before_cursor_execute", record)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
+            response = await agent.post(
+                "/v1/scheduled-tasks",
+                json={
+                    **_continuing_one_time_automation(source),
+                    "permission_mode": "bypassPermissions",
+                },
+                headers=agent_headers,
+            )
+    finally:
+        event.remove(Engine, "before_cursor_execute", record)
+    assert response.status_code == 400, response.text
+    assert "An agent can't set an automation to a mode that skips approval" in response.text
+    assert auth_app.state.scheduled_task_store.list(owner_user_id="alice@example.com") == []
+    # The agent scope reads it twice before the route; the skip check adds none.
+    assert len(project_reads) == 2, project_reads
+
+
+async def test_a_project_turning_factory_on_mid_update_refuses_the_skip_mode(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The check under the task's lock reads the project again, so a Factory config the owner
+    turned on after the first check refuses the skip mode."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from tests.server.routes.test_factory_identity_sessions import HEADERS, _project_with_identity
+
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "automations_v2,factory"}
+    )
+    auth_app.state.one_time_automations_enabled = True
+    project_id, _ = await _project_with_identity(auth_client, db_uri, factory_on=False)
+    source, agent_headers = _factory_project_agent(auth_app, db_uri, project_id)
+    tasks = auth_app.state.scheduled_task_store
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_continuing_one_time_automation(source), headers=HEADERS
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    before = tasks.get(task_id)
+
+    # Runs after the first mode check and before the task's lock.
+    real_guard = scheduled_tasks_routes.agent_shared_target_guard
+    turned_on: list[bool] = []
+
+    def turn_factory_on_first(*args: Any, **kwargs: Any) -> Any:
+        if not turned_on:
+            turned_on.append(True)
+            SqlAlchemyFactorySettingsStore(db_uri).update(
+                project_id, actor_user_id="alice@example.com", changes={"enabled": True}
+            )
+        return real_guard(*args, **kwargs)
+
+    monkeypatch.setattr(scheduled_tasks_routes, "agent_shared_target_guard", turn_factory_on_first)
+    transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
+        response = await agent.patch(
+            f"/v1/scheduled-tasks/{task_id}",
+            json={"permission_mode": "bypassPermissions"},
+            headers=agent_headers,
+        )
+    assert turned_on == [True]
+    assert response.status_code == 400, response.text
+    assert "An agent can't set an automation to a mode that skips approval" in response.text
+    assert tasks.get(task_id) == before
+
+
 @pytest.mark.parametrize("auth_app", ["policies"], indirect=True)
 @pytest.mark.parametrize(
     "caller,resend_mode,collections,expected_status",
