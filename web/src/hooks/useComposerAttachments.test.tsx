@@ -202,6 +202,21 @@ describe("useComposerAttachments", () => {
     expect(result.current.files).toEqual([]);
   });
 
+  it("releases and reclaims files without reporting a removal or repeating a file", () => {
+    const onRemoved = vi.fn();
+    const [notes, shot] = [textFile(), pngFile()];
+    const { result } = renderHook(() =>
+      useComposerAttachments({ initialFiles: [notes, shot], onRemoved }),
+    );
+
+    act(() => result.current.releaseFiles([notes]));
+    expect(result.current.files).toEqual([shot]);
+
+    act(() => result.current.reclaimFiles([notes, shot]));
+    expect(result.current.files).toEqual([shot, notes]);
+    expect(onRemoved).not.toHaveBeenCalled();
+  });
+
   it("onPaste attaches clipboard files and claims the event without inserting text", () => {
     const { result } = renderHook(() => useComposerAttachments());
     const { event, preventDefault, target } = pasteEvent({
@@ -325,6 +340,8 @@ describe("useComposerAttachments", () => {
 
     expect(result.current.addFiles).toBe(before.addFiles);
     expect(result.current.removeFile).toBe(before.removeFile);
+    expect(result.current.releaseFiles).toBe(before.releaseFiles);
+    expect(result.current.reclaimFiles).toBe(before.reclaimFiles);
     expect(result.current.replaceFiles).toBe(before.replaceFiles);
     expect(result.current.restoreFiles).toBe(before.restoreFiles);
     expect(result.current.onPaste).toBe(before.onPaste);

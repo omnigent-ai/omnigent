@@ -3265,6 +3265,8 @@ function ComposerImpl(
     attachmentError,
     addFiles,
     removeFile,
+    releaseFiles,
+    reclaimFiles,
     replaceFiles,
     restoreFiles,
     onPaste,
@@ -3695,6 +3697,7 @@ function ComposerImpl(
     textareaRef,
     isMobile,
     segments: [draft.text, ...draft.quotes.map((quote) => quote.before)],
+    chipFiles: { release: releaseFiles, reclaim: reclaimFiles },
   });
 
   // Depends on mentionedItems (from the hook above), so it's computed here.

@@ -56,6 +56,10 @@ export interface ComposerAttachmentsApi {
   addFiles: (incoming: File[]) => void;
   /** Drop one file by index and clear the rejection notice. */
   removeFile: (index: number) => void;
+  /** Take out the files of deleted chips, without reporting a removal: undo may bring them back. */
+  releaseFiles: (released: readonly File[]) => void;
+  /** Put back released files as they are, when undo or redo restores their chips. */
+  reclaimFiles: (reclaimed: readonly File[]) => void;
   /**
    * Validating wholesale replacement: the list becomes the accepted files
    * and the rejections become the notice. For input of unknown provenance.
@@ -156,6 +160,14 @@ export function useComposerAttachments({
     onRemovedRef.current?.(removed);
   }, []);
 
+  const releaseFiles = useCallback((released: readonly File[]) => {
+    setFiles((prev) => prev.filter((file) => !released.includes(file)));
+  }, []);
+
+  const reclaimFiles = useCallback((reclaimed: readonly File[]) => {
+    setFiles((prev) => [...prev, ...reclaimed.filter((file) => !prev.includes(file))]);
+  }, []);
+
   const replaceFiles = useCallback(
     (incoming: File[]) => setFiles(nameIncoming(validateIncoming(incoming))),
     [validateIncoming, nameIncoming],
@@ -233,6 +245,8 @@ export function useComposerAttachments({
     accept,
     addFiles,
     removeFile,
+    releaseFiles,
+    reclaimFiles,
     replaceFiles,
     restoreFiles,
     onPaste,
