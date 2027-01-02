@@ -52,6 +52,7 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.routes import sessions as sessions_route
+from omnigent.server.routes._sessions.helpers import _RunnerForwardResult
 from tests.budgets import budget
 from tests.server.helpers import create_session_for_agent as _create_session
 from tests.server.helpers import create_test_agent, start_session_stream_collector
@@ -2678,6 +2679,150 @@ async def test_permission_hook_verdict_during_gap_honored_on_repark(
     # "allow" proves the gap verdict was honored; an empty body here
     # would mean the tombstone was dropped and the click lost.
     assert body["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+    pending_elicitations.reset_for_tests()
+
+
+_PICKER_QUESTIONS = [
+    {
+        "question": "Which option?",
+        "header": "Choice",
+        "options": [{"label": "Alpha"}, {"label": "Bravo"}],
+        "multiSelect": False,
+    }
+]
+_PICKER_ANSWERED = _RunnerForwardResult(status_code=200, body='{"outcome": "answered"}')
+_PICKER_REFUSED = _RunnerForwardResult(
+    status_code=409, body='{"error": "claude_native_question_not_answerable"}'
+)
+
+
+@pytest.mark.parametrize(
+    ("action", "runner_reply", "expect_forward"),
+    [
+        ("accept", _PICKER_ANSWERED, True),
+        (
+            "accept",
+            _RunnerForwardResult(
+                status_code=409, body='{"error": "claude_native_question_hook_waiting"}'
+            ),
+            True,
+        ),
+        ("accept", None, True),
+        ("decline", _PICKER_REFUSED, False),
+    ],
+    ids=["picker-answered", "hook-waiting", "old-or-unreachable-runner", "decline"],
+)
+async def test_gap_question_answer_is_sent_to_claude_codes_picker(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    held_repark_grace: asyncio.Event,
+    action: str,
+    runner_reply: _RunnerForwardResult | None,
+    expect_forward: bool,
+) -> None:
+    """
+    An ``AskUserQuestion`` answer with no hook parked goes to Claude Code's picker.
+
+    The verdict is still kept for a retrying hook, so a runner that could not
+    confirm the picker, or that predates the event, loses nothing.
+    """
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions import orchestration
+
+    forwarded: list[dict[str, Any]] = []
+
+    async def record_forward(
+        _session_id: str, _router: object, event: dict[str, Any], **_kwargs: object
+    ) -> _RunnerForwardResult | None:
+        forwarded.append(event)
+        return runner_reply
+
+    monkeypatch.setattr(orchestration, "_forward_session_change_to_runner", record_forward)
+    monkeypatch.setattr(sessions_route, "_poll_request_disconnect", AsyncMock(return_value=None))
+    pending_elicitations.reset_for_tests()
+    agent = await create_test_agent(client, "test-gap-question-picker")
+    session_id = await _create_session(client, agent["id"])
+    payload = {
+        **(await _claude_permission_payload(tool_name="AskUserQuestion")),
+        "tool_input": {"questions": _PICKER_QUESTIONS},
+        "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
+    }
+    first = await client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    assert first.content == b"", first.text
+    await asyncio.wait_for(held_repark_grace.wait(), timeout=budget(5.0))
+
+    answer = {"Which option?": "Bravo"} if action == "accept" else None
+    verdict = await _post_approval(client, session_id, _REATTACH_ELICITATION_ID, action, answer)
+
+    assert verdict.status_code == 202, verdict.text
+    assert forwarded == (
+        [
+            {
+                "type": "claude_native_question_answer",
+                "elicitation_id": _REATTACH_ELICITATION_ID,
+                "questions": _PICKER_QUESTIONS,
+                "answers": {"Which option?": "Bravo"},
+            }
+        ]
+        if expect_forward
+        else []
+    )
+    assert pending_elicitations.count_for(session_id) == 0
+    retry = await client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    decision = retry.json()["hookSpecificOutput"]["decision"]
+    assert decision["behavior"] == ("allow" if action == "accept" else "deny")
+    pending_elicitations.reset_for_tests()
+
+
+async def test_gap_question_answer_the_picker_refuses_stays_unsent(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    held_repark_grace: asyncio.Event,
+) -> None:
+    """
+    A picker that cannot take the answer leaves the card open for a retry.
+
+    Keeping the verdict would report it submitted while Claude Code never sees it.
+    """
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions import orchestration
+
+    replies = [_PICKER_REFUSED, _PICKER_ANSWERED]
+    forwarded: list[dict[str, Any]] = []
+
+    async def record_forward(
+        _session_id: str, _router: object, event: dict[str, Any], **_kwargs: object
+    ) -> _RunnerForwardResult:
+        forwarded.append(event)
+        return replies[len(forwarded) - 1]
+
+    monkeypatch.setattr(orchestration, "_forward_session_change_to_runner", record_forward)
+    monkeypatch.setattr(sessions_route, "_poll_request_disconnect", AsyncMock(return_value=None))
+    pending_elicitations.reset_for_tests()
+    agent = await create_test_agent(client, "test-gap-question-refused")
+    session_id = await _create_session(client, agent["id"])
+    payload = {
+        **(await _claude_permission_payload(tool_name="AskUserQuestion")),
+        "tool_input": {"questions": _PICKER_QUESTIONS},
+        "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
+    }
+    first = await client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    assert first.content == b"", first.text
+    await asyncio.wait_for(held_repark_grace.wait(), timeout=budget(5.0))
+    answer = {"Which option?": "Bravo"}
+
+    refused = await _post_approval(client, session_id, _REATTACH_ELICITATION_ID, "accept", answer)
+
+    assert refused.status_code == 409, refused.text
+    assert "Answer the question in the session's terminal" in refused.text
+    assert _REATTACH_ELICITATION_ID not in _harness_pre_resolved_elicitations
+    assert pending_elicitations.count_for(session_id) == 1
+
+    retried = await _post_approval(client, session_id, _REATTACH_ELICITATION_ID, "accept", answer)
+
+    assert retried.status_code == 202, retried.text
+    assert len(forwarded) == 2
+    assert pending_elicitations.count_for(session_id) == 0
     pending_elicitations.reset_for_tests()
 
 

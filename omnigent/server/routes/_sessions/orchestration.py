@@ -355,6 +355,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
 # primitives) live in _sessions.helpers.
 from omnigent.server.routes._sessions.helpers import (
     _PER_PROMPT_ELICITATION_ID_RE,
+    _TUI_INJECT_FORWARD_TIMEOUT_S,
     SessionLiveness,
     _antigravity_subagent_labels_from_body,
     _antigravity_subagent_title,
@@ -3798,6 +3799,54 @@ async def _resolve_elicitation(
             await to_thread_joined(claim.__exit__, None, None, None)
 
 
+async def _claude_picker_refused_answer(
+    session_id: str,
+    elicitation_id: str,
+    data: dict[str, Any],
+    pending_event: dict[str, Any] | None,
+    runner_router: RunnerRouter | None,
+) -> bool:
+    """
+    Enter an ``AskUserQuestion`` answer in Claude Code's picker when no hook took it.
+
+    The runner types only into the picker for this exact question, and only
+    while no permission hook is parked to receive the verdict itself.
+
+    :returns: Whether the runner reported that the picker cannot take this answer.
+    """
+    params = pending_event.get("params") if pending_event is not None else None
+    ask = params.get("ask_user_question") if isinstance(params, dict) else None
+    questions = ask.get("questions") if isinstance(ask, dict) else None
+    answers = data.get("content")
+    if (
+        not _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id)
+        or data.get("action") != "accept"
+        or not isinstance(questions, list)
+        or not isinstance(answers, dict)
+        or not answers
+    ):
+        return False
+    event = {
+        "type": "claude_native_question_answer",
+        "elicitation_id": elicitation_id,
+        "questions": questions,
+        "answers": answers,
+    }
+    try:
+        result = await _forward_session_change_to_runner(
+            session_id, runner_router, event, timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S
+        )
+    except OmnigentError:
+        return False
+    if result is None or result.status_code != 409:
+        return False
+    try:
+        body = json.loads(result.body)
+    except ValueError:
+        return False
+    return isinstance(body, dict) and body.get("error") == "claude_native_question_not_answerable"
+
+
 async def _resolve_elicitation_impl(
     session_id: str,
     data: dict[str, Any],
@@ -4050,15 +4099,15 @@ async def _resolve_elicitation_impl(
                 # tombstone with the question's params: a later, different
                 # question that reuses this id must not inherit the verdict.
                 gap_fingerprint: str | None = None
-                pending_event = (
+                gap_event = (
                     question_event
                     if question_event is not None
                     else pending_elicitations.identity_for(session_id, elicitation_id)
                 )
-                if pending_event is not None:
+                if gap_event is not None:
                     try:
                         gap_fingerprint = _harness_elicitation_request_fingerprint(
-                            ElicitationRequestParams.model_validate(pending_event.get("params"))
+                            ElicitationRequestParams.model_validate(gap_event.get("params"))
                         )
                     except ValidationError:
                         gap_fingerprint = None
@@ -4072,6 +4121,23 @@ async def _resolve_elicitation_impl(
                 )
                 _harness_pre_resolved_elicitations[elicitation_id] = written_tombstone
                 _prune_pre_resolved_harness_elicitations()
+                # A hook that exited leaves Claude Code's own picker waiting for this answer.
+                if (
+                    question_claim is None
+                    and await _claude_picker_refused_answer(
+                        session_id, elicitation_id, data, gap_event, runner_router
+                    )
+                    # A hook that re-parked meanwhile already took the verdict.
+                    and _harness_pre_resolved_elicitations.get(elicitation_id) is written_tombstone
+                ):
+                    _discard_pre_resolved_harness_elicitation(
+                        session_id, elicitation_id, written_tombstone
+                    )
+                    raise OmnigentError(
+                        "Claude Code stopped waiting for this answer here. "
+                        "Answer the question in the session's terminal.",
+                        code=ErrorCode.CONFLICT,
+                    )
         if question_claim is not None:
             # A tombstone is not delivery: keep the human card until the runner confirms.
             if not verdict_delivered_to_hook and not runner_forwarded:

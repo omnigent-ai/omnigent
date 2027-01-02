@@ -688,6 +688,121 @@ async def test_events_run_in_background_on_non_native_session_is_204_noop(
     assert resp.status_code == 204, resp.text
 
 
+_PICKER_QUESTIONS = [
+    {
+        "question": "Which option?",
+        "multiSelect": False,
+        "options": [{"label": "Alpha"}, {"label": "Bravo"}],
+    }
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "expected_status", "expected_body"),
+    [
+        ("answered", 200, {"outcome": "answered"}),
+        ("unconfirmed", 200, {"outcome": "unconfirmed"}),
+        ("hook_waiting", 409, {"error": "claude_native_question_hook_waiting"}),
+        ("not_answerable", 409, {"error": "claude_native_question_not_answerable"}),
+        (RuntimeError("tmux target is not advertised"), 503, None),
+        (OSError("gone"), 503, None),
+    ],
+)
+async def test_events_question_answer_on_claude_native_reports_the_picker_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: str | Exception,
+    expected_status: int,
+    expected_body: dict[str, str] | None,
+) -> None:
+    """
+    ``claude_native_question_answer`` answers the session's own picker.
+
+    A 409 tells the server nothing reached the pane, so it can keep or refuse the
+    verdict; 200 means keys were sent, confirmed or not.
+    """
+    session_id = "5a9e1c3b7d2f4e6a8b0c1d2e3f4a5b6c"
+    answers = {"Which option?": "Bravo"}
+    captured: list[tuple[Path, Any, Any]] = []
+
+    def _fake_answer(bridge_dir: Path, *, questions: Any, answers: Any) -> str:
+        """Record the target pane, or fail as the bridge would."""
+        captured.append((bridge_dir, questions, answers))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(claude_native_bridge, "answer_question_dialog", _fake_answer)
+    app, _ = await _build_app_for_spec(_harness_spec("claude-native"))
+
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={"session_id": session_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "claude_native_question_answer",
+                "elicitation_id": "elicit_claude_0123456789abcdef0123456789abcdef",
+                "questions": _PICKER_QUESTIONS,
+                "answers": answers,
+            },
+        )
+
+    assert resp.status_code == expected_status, resp.text
+    assert captured == [(bridge_dir_for_conversation_id(session_id), _PICKER_QUESTIONS, answers)]
+    if expected_body is not None:
+        assert resp.json() == expected_body
+    else:
+        assert resp.json()["error"] == "claude_native_question_send_failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("harness", "body", "expected_status"),
+    [
+        ("claude-native", {"questions": _PICKER_QUESTIONS, "answers": ["Bravo"]}, 400),
+        ("claude-native", {"answers": {"Which option?": "Bravo"}}, 400),
+        (
+            "codex-native",
+            {"questions": _PICKER_QUESTIONS, "answers": {"Which option?": "Bravo"}},
+            204,
+        ),
+    ],
+    ids=["answers-not-an-object", "questions-missing", "other-harness"],
+)
+async def test_events_question_answer_leaves_the_pane_alone(
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    body: dict[str, Any],
+    expected_status: int,
+) -> None:
+    """A malformed answer is rejected and other harnesses have no picker to answer."""
+
+    def _fail_answer(bridge_dir: Path, *, questions: Any, answers: Any) -> str:
+        """Fail the test if the request reaches the pane."""
+        raise AssertionError("the picker must not be answered")
+
+    monkeypatch.setattr(claude_native_bridge, "answer_question_dialog", _fail_answer)
+    app, _ = await _build_app_for_spec(_harness_spec(harness))
+    session_id = "6b0a2d4c8e3f5a7b9c1d2e3f4a5b6c7d"
+
+    async with _runner_client(app) as client:
+        create_resp = await client.post(
+            "/v1/sessions",
+            json={"session_id": session_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+        )
+        assert create_resp.status_code == 201, create_resp.text
+        resp = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "claude_native_question_answer", **body},
+        )
+
+    assert resp.status_code == expected_status, resp.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error_type", [RuntimeError, OSError])
 async def test_events_compact_on_native_session_returns_503_when_bridge_not_ready(
