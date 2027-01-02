@@ -50,8 +50,8 @@ on:
       - ".github/workflows/server-compat.yml"
 
 concurrency:
-  group: backcompat-${{ github.workflow }}-${{ github.sha }}
-  cancel-in-progress: true
+  group: backcompat-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read

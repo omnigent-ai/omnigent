@@ -29,8 +29,8 @@ env:
   PIP_INDEX_URL: https://pypi.org/simple
 
 concurrency:
-  group: lint-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: lint-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # Security precondition gate: untrusted PRs are held until the scan passes

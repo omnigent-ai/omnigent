@@ -51,7 +51,7 @@ concurrency:
         || github.event.pull_request.number
         || github.event.workflow_run.event == 'pull_request' && format('run-{0}', github.run_id)
         || 'main' }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'pull_request_target' }}
 
 defaults:
   run:
