@@ -9,11 +9,13 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
 from tests.e2e.conftest import (
     configure_mock_llm,
     create_runner_bound_session,
     get_mock_requests,
+    live_runner_binding_token,
     poll_session_until_terminal,
     register_inline_agent,
     send_user_message_to_session,
@@ -57,9 +59,11 @@ def test_browser_action_request_fails_fast_without_renderer(
     )
 
     start = time.monotonic()
+    # The request stands in for the agent's browser tool, so it comes from the bound runner.
     response = http_client.post(
         f"/v1/sessions/{session_id}/browser/action_request",
         json={"action": "navigate", "args": {"url": "https://example.com"}},
+        headers={RUNNER_TUNNEL_TOKEN_HEADER: live_runner_binding_token(live_runner_id)},
         timeout=10.0,
     )
     elapsed = time.monotonic() - start

@@ -32,11 +32,18 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runtime import session_stream
 from omnigent.server.routes import sessions as sessions_routes
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.helpers import create_test_agent
 
 pytestmark = pytest.mark.asyncio
+
+# The runner bound to every test session. Its tunnel token is the only caller
+# allowed to request browser actions.
+RUNNER_TOKEN = "bridge-test-runner-token"
+RUNNER_HEADERS = {RUNNER_TUNNEL_TOKEN_HEADER: RUNNER_TOKEN}
 
 
 # ── Helpers ──────────────────────────────────────────────────────
@@ -64,14 +71,19 @@ def _clean_browser_registries() -> Any:
 
 async def _create_session(
     client: httpx.AsyncClient,
+    db_uri: str,
     agent_id: str,
     *,
     user: str | None = None,
 ) -> str:
-    """Create a minimal session and return its id."""
+    """Create a minimal session bound to the test runner, and return its id."""
     headers = {"X-Forwarded-Email": user} if user is not None else None
     resp = await client.post("/v1/sessions", json={"agent_id": agent_id}, headers=headers)
     assert resp.status_code == 201, f"create failed: {resp.status_code} {resp.text}"
+    session_id = resp.json()["id"]
+    assert SqlAlchemyConversationStore(db_uri).set_runner_id(
+        session_id, token_bound_runner_id(RUNNER_TOKEN)
+    )
     return resp.json()["id"]
 
 
@@ -129,6 +141,7 @@ async def _park_action_request(
         client.post(
             f"/v1/sessions/{session_id}/browser/action_request",
             json={"action": action, "args": args or {"url": "https://example.com"}},
+            headers=RUNNER_HEADERS,
         )
     )
     event = await drain
@@ -141,13 +154,13 @@ async def _park_action_request(
 # ── request/result round-trip ────────────────────────────────────
 
 
-async def test_action_request_resolves_on_result(client: httpx.AsyncClient) -> None:
+async def test_action_request_resolves_on_result(client: httpx.AsyncClient, db_uri: str) -> None:
     """
     A claimed result resolves the parked Future: the request POST returns
     the renderer's result JSON — the core happy path.
     """
     agent = await create_test_agent(client, "test-browser-roundtrip")
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_session(client, db_uri, agent["id"])
     request_task, action_id = await _park_action_request(client, session_id, action="navigate")
 
     claim = await client.post(f"/v1/sessions/{session_id}/browser/action_claim/{action_id}")
@@ -169,14 +182,16 @@ async def test_action_request_resolves_on_result(client: httpx.AsyncClient) -> N
 # ── atomic claim lease ───────────────────────────────────────────
 
 
-async def test_two_concurrent_claims_exactly_one_winner(client: httpx.AsyncClient) -> None:
+async def test_two_concurrent_claims_exactly_one_winner(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
     """
     Two renderers claiming the same action concurrently → exactly one
     ``{claimed: true}``. Guards the atomic check-and-set against double
     execution via session-stream fan-out.
     """
     agent = await create_test_agent(client, "test-browser-claim-race")
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_session(client, db_uri, agent["id"])
     request_task, action_id = await _park_action_request(client, session_id)
 
     try:
@@ -201,6 +216,7 @@ async def test_two_concurrent_claims_exactly_one_winner(client: httpx.AsyncClien
 
 async def test_concurrent_claims_winner_token_is_the_stored_token(
     client: httpx.AsyncClient,
+    db_uri: str,
 ) -> None:
     """
     Two concurrent claims on one action → exactly one winner, and the
@@ -210,7 +226,7 @@ async def test_concurrent_claims_winner_token_is_the_stored_token(
     the winner's token can never be clobbered by the racer.
     """
     agent = await create_test_agent(client, "test-browser-claim-stored-token")
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_session(client, db_uri, agent["id"])
     request_task, action_id = await _park_action_request(client, session_id)
 
     try:
@@ -236,10 +252,12 @@ async def test_concurrent_claims_winner_token_is_the_stored_token(
         await asyncio.gather(request_task, return_exceptions=True)
 
 
-async def test_claim_unknown_action_returns_not_claimed(client: httpx.AsyncClient) -> None:
+async def test_claim_unknown_action_returns_not_claimed(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
     """Claiming an unknown / already-resolved action → ``{claimed: false}``."""
     agent = await create_test_agent(client, "test-browser-claim-unknown")
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_session(client, db_uri, agent["id"])
     claim = await client.post(
         f"/v1/sessions/{session_id}/browser/action_claim/baction_does_not_exist"
     )
@@ -258,10 +276,10 @@ def _keep_action_claimable(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("_keep_action_claimable")
-async def test_result_without_token_rejected(client: httpx.AsyncClient) -> None:
+async def test_result_without_token_rejected(client: httpx.AsyncClient, db_uri: str) -> None:
     """A result with no claim_token is rejected (403); Future stays parked."""
     agent = await create_test_agent(client, "test-browser-no-token")
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_session(client, db_uri, agent["id"])
     request_task, action_id = await _park_action_request(client, session_id)
 
     try:
@@ -285,10 +303,10 @@ async def test_result_without_token_rejected(client: httpx.AsyncClient) -> None:
 
 
 @pytest.mark.usefixtures("_keep_action_claimable")
-async def test_result_wrong_token_rejected(client: httpx.AsyncClient) -> None:
+async def test_result_wrong_token_rejected(client: httpx.AsyncClient, db_uri: str) -> None:
     """A result with a mismatched claim_token is rejected (403)."""
     agent = await create_test_agent(client, "test-browser-wrong-token")
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_session(client, db_uri, agent["id"])
     request_task, action_id = await _park_action_request(client, session_id)
 
     try:
@@ -310,14 +328,14 @@ async def test_result_wrong_token_rejected(client: httpx.AsyncClient) -> None:
 
 
 @pytest.mark.usefixtures("_keep_action_claimable")
-async def test_result_wrong_session_rejected(client: httpx.AsyncClient) -> None:
+async def test_result_wrong_session_rejected(client: httpx.AsyncClient, db_uri: str) -> None:
     """
     A result delivered under a DIFFERENT session is rejected even with a
     valid token minted under the owning session — the owner guard.
     """
     agent = await create_test_agent(client, "test-browser-wrong-session")
-    session_a = await _create_session(client, agent["id"])
-    session_b = await _create_session(client, agent["id"])
+    session_a = await _create_session(client, db_uri, agent["id"])
+    session_b = await _create_session(client, db_uri, agent["id"])
     request_task, action_id = await _park_action_request(client, session_a)
 
     try:
@@ -338,13 +356,13 @@ async def test_result_wrong_session_rejected(client: httpx.AsyncClient) -> None:
         await asyncio.gather(request_task, return_exceptions=True)
 
 
-async def test_second_result_after_done_is_noop(client: httpx.AsyncClient) -> None:
+async def test_second_result_after_done_is_noop(client: httpx.AsyncClient, db_uri: str) -> None:
     """
     A second result after the Future is already resolved → ``{resolved:
     false}`` and no exception (the ``future.done()`` guard).
     """
     agent = await create_test_agent(client, "test-browser-double-result")
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_session(client, db_uri, agent["id"])
     request_task, action_id = await _park_action_request(client, session_id)
 
     claim = await client.post(f"/v1/sessions/{session_id}/browser/action_claim/{action_id}")
@@ -375,6 +393,7 @@ async def test_second_result_after_done_is_noop(client: httpx.AsyncClient) -> No
 
 async def test_unclaimed_subscriber_fails_after_claim_grace_and_cleans_registry(
     client: httpx.AsyncClient,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
@@ -386,7 +405,7 @@ async def test_unclaimed_subscriber_fails_after_claim_grace_and_cleans_registry(
     monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_CLAIM_GRACE_S", 0.05)
 
     agent = await create_test_agent(client, "test-browser-timeout")
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_session(client, db_uri, agent["id"])
 
     # Subscribe a renderer that observes the request but never resolves it.
     subscribed = asyncio.Event()
@@ -396,6 +415,7 @@ async def test_unclaimed_subscriber_fails_after_claim_grace_and_cleans_registry(
         resp = await client.post(
             f"/v1/sessions/{session_id}/browser/action_request",
             json={"action": "snapshot", "args": {}},
+            headers=RUNNER_HEADERS,
         )
         await drain  # the event was published before the await elapsed
     finally:
@@ -414,13 +434,14 @@ async def test_unclaimed_subscriber_fails_after_claim_grace_and_cleans_registry(
 
 async def test_claimed_renderer_uses_result_timeout(
     client: httpx.AsyncClient,
+    db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A renderer that claims but never answers gets the normal result timeout."""
     monkeypatch.setattr(sessions_routes, "_BROWSER_ACTION_AWAIT_S", 0.05)
 
     agent = await create_test_agent(client, "test-browser-claimed-timeout")
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_session(client, db_uri, agent["id"])
     request_task, action_id = await _park_action_request(client, session_id, action="snapshot")
 
     claim = await client.post(f"/v1/sessions/{session_id}/browser/action_claim/{action_id}")
@@ -436,7 +457,9 @@ async def test_claimed_renderer_uses_result_timeout(
     assert sessions_routes._browser_action_claims == {}
 
 
-async def test_request_without_subscriber_fails_fast(client: httpx.AsyncClient) -> None:
+async def test_request_without_subscriber_fails_fast(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
     """
     With NO subscriber on the session stream, the request route returns
     the timeout-error JSON immediately — it must not hold the runner's
@@ -446,7 +469,7 @@ async def test_request_without_subscriber_fails_fast(client: httpx.AsyncClient) 
     import time
 
     agent = await create_test_agent(client, "test-browser-fail-fast")
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_session(client, db_uri, agent["id"])
 
     # NOTE: the full 30 s await budget is deliberately NOT shrunk here —
     # a regression that re-awaits with no subscriber makes this test take
@@ -455,6 +478,7 @@ async def test_request_without_subscriber_fails_fast(client: httpx.AsyncClient) 
     resp = await client.post(
         f"/v1/sessions/{session_id}/browser/action_request",
         json={"action": "navigate", "args": {"url": "https://example.com"}},
+        headers=RUNNER_HEADERS,
     )
     elapsed = time.monotonic() - start
 
@@ -472,13 +496,14 @@ async def test_request_without_subscriber_fails_fast(client: httpx.AsyncClient) 
     assert sessions_routes._browser_action_claims == {}
 
 
-async def test_action_request_rejects_empty_action(client: httpx.AsyncClient) -> None:
+async def test_action_request_rejects_empty_action(client: httpx.AsyncClient, db_uri: str) -> None:
     """A request with a missing / empty ``action`` is rejected (400)."""
     agent = await create_test_agent(client, "test-browser-empty-action")
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_session(client, db_uri, agent["id"])
     resp = await client.post(
         f"/v1/sessions/{session_id}/browser/action_request",
         json={"action": "", "args": {}},
+        headers=RUNNER_HEADERS,
     )
     assert resp.status_code == 400, resp.text
 
@@ -486,13 +511,15 @@ async def test_action_request_rejects_empty_action(client: httpx.AsyncClient) ->
 # ── cross-user gate ──────────────────────────────────────────────
 
 
-async def test_action_request_cross_user_forbidden(auth_client: httpx.AsyncClient) -> None:
+async def test_action_request_cross_user_forbidden(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
     """
     A non-owner cannot reach the action_request route when auth is active
     — the ``LEVEL_EDIT`` gate fences the bridge just like elicitation.
     """
     agent = await create_test_agent(auth_client, user="alice@example.com")
-    session_id = await _create_session(auth_client, agent["id"], user="alice@example.com")
+    session_id = await _create_session(auth_client, db_uri, agent["id"], user="alice@example.com")
 
     resp = await auth_client.post(
         f"/v1/sessions/{session_id}/browser/action_request",
@@ -504,7 +531,7 @@ async def test_action_request_cross_user_forbidden(auth_client: httpx.AsyncClien
 
 @pytest.mark.parametrize("adapter", ["codex", "native", "claude-sdk"])
 async def test_browser_screenshot_reaches_adapters_and_replay_as_image(
-    client: httpx.AsyncClient, adapter: str
+    client: httpx.AsyncClient, db_uri: str, adapter: str
 ) -> None:
     """A claimed renderer screenshot retains its pixels and metadata past dispatch."""
     import json
@@ -514,7 +541,9 @@ async def test_browser_screenshot_reaches_adapters_and_replay_as_image(
     from tests._image_fixtures import _TINY_PNG_BASE64
 
     agent = await create_test_agent(client, "test-browser-image")
-    session_id = await _create_session(client, agent["id"])
+    session_id = await _create_session(client, db_uri, agent["id"])
+    # The runner's server client carries its tunnel token on every call, as in production.
+    client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = RUNNER_TOKEN
     subscribed = asyncio.Event()
     drain = asyncio.create_task(_drain_until_action_request(session_id, subscribed=subscribed))
     await subscribed.wait()

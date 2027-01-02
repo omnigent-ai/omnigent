@@ -180,7 +180,10 @@ async function startDesignBackend(tmpDir) {
     };
     const otherSessionId = await createSession();
     const sessionId = await createSession();
-    return { serverUrl, sessionId, otherSessionId, mockUrl, close };
+    // Browser action requests come from the session's bound runner, so tests that stand in
+    // for the agent's browser tool send this runner's tunnel token.
+    const runnerHeaders = { "X-Omnigent-Runner-Tunnel-Token": bindingToken };
+    return { serverUrl, sessionId, otherSessionId, mockUrl, runnerHeaders, close };
   } catch (error) {
     await close();
     throw error;
