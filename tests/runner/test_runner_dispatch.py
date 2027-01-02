@@ -11237,6 +11237,7 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
                     "agent_id": "ag_xyz",
                     "agent_name": "researcher",
                     "status": "running",
+                    "blocked_on": "permission prompt",
                     "archived": archived,
                     "created_at": 1,
                     "updated_at": 84,
@@ -11288,6 +11289,7 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     info = json.loads(output)
     assert info["session_id"] == "conv_target"
     assert info["status"] == "running"
+    assert info["blocked_on"] == "permission prompt"
     assert info["archived"] is archived
     assert info["last_activity_at"] == 84
     assert info["title"] == "auth flow"
@@ -11386,6 +11388,8 @@ async def test_sys_session_get_info_reports_snapshot_runner_liveness(
 
     info = json.loads(output)
     assert info["runner_online"] is expected
+    # The snapshot names no terminal dialog, so the reply reports none.
+    assert info["blocked_on"] is None
     assert info["lifecycle"]["runner_state"] == ("connected" if expected else "disconnected")
     assert len(status_calls) == (1 if snapshot_liveness is None else 0)
 
@@ -11409,6 +11413,31 @@ async def test_sys_session_get_info_reports_snapshot_runner_liveness(
         pytest.param({"status": "waiting"}, 0, "waiting_on_background", id="raw-waiting"),
         pytest.param({"status": "waiting"}, 1, "waiting_on_input", id="raw-waiting-with-prompt"),
         pytest.param({"status": "failed"}, 1, "failed", id="failure-outranks-prompt"),
+        # Only the terminal shows this prompt, so nothing is pending on the web.
+        pytest.param(
+            {"status": "running", "blocked_on": "permission prompt"},
+            0,
+            "waiting_on_input",
+            id="terminal-prompt",
+        ),
+        pytest.param(
+            {"status": "running", "blocked_on": "Retrying (attempt 2): 429 slow down"},
+            0,
+            "running",
+            id="provider-retry-still-works",
+        ),
+        pytest.param(
+            {"status": "running", "waiting": True, "blocked_on": "permission prompt"},
+            0,
+            "waiting_on_input",
+            id="terminal-prompt-outranks-background",
+        ),
+        pytest.param(
+            {"status": "waiting", "blocked_on": "input needed"},
+            0,
+            "waiting_on_input",
+            id="raw-waiting-terminal-prompt",
+        ),
         pytest.param({}, 0, "unknown", id="missing-status"),
         pytest.param({"status": None}, 0, "unknown", id="null-status"),
         pytest.param({"status": "launching"}, 0, "unknown", id="unrecognized-status"),

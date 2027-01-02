@@ -7558,6 +7558,10 @@ def _session_lifecycle_projection(
     :param runner_online: The resolved runner connectivity.
     :returns: ``{"turn_state", "runner_state", "observed_at"}``.
     """
+    blocked_on = snap.get("blocked_on")
+    if not pending and blocked_on_asks_person(blocked_on):
+        # Only the terminal shows this prompt, or another server process holds its card.
+        pending = [blocked_on]
     if not _optional_string(snap.get("runner_id")):
         # An empty id can't be looked up, so it counts as unbound too.
         runner_state = "unbound"
@@ -7675,6 +7679,8 @@ async def _session_get_info_via_rest(
         {
             "session_id": snap.get("id"),
             "status": snap.get("status"),
+            # Why the agent is parked on a prompt; null when it isn't.
+            "blocked_on": _optional_string(snap.get("blocked_on")),
             # An archived session refuses messages from other sessions until unarchived.
             "archived": snap.get("archived"),
             # Persisted conversation activity is distinct from lifecycle
