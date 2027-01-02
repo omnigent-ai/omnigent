@@ -4615,6 +4615,18 @@ function ConversationList({
     ...(sections.shared.length > 0 || sharedListOnly ? ["Shared"] : []),
     ...(sharedListOnly ? [] : (sessionGroups?.map((g) => g.title) ?? ["Chats"])),
   ];
+  // Rows the expanded list sections show. A page can add none (its sessions may all be
+  // pinned or filed in folders), so Load more keeps going until this grows.
+  const shownListRows = [
+    { title: "Shared", conversations: sections.shared },
+    ...(sessionGroups ?? [{ title: "Chats", conversations: sections.sessions }]),
+  ].reduce(
+    (count, section) =>
+      effectiveCollapsedSections.includes(section.title)
+        ? count
+        : count + section.conversations.length,
+    0,
+  );
   const emptyMessage = searchQuery ? "No matching conversations" : "No sessions";
 
   // List header controls and row props, shared by the Shared, single "Sessions"
@@ -5017,6 +5029,7 @@ function ConversationList({
                       isFetching={isFetchingNextPage}
                       fetchMore={fetchNextPage}
                       scrollRoot={scrollContainerRef}
+                      shownCount={shownListRows}
                     />
                   )}
                 </>
@@ -5335,6 +5348,7 @@ function ConversationList({
                       isFetching={isFetchingNextPage}
                       fetchMore={fetchNextPage}
                       scrollRoot={scrollContainerRef}
+                      shownCount={shownListRows}
                     />
                   )}
                 </>
