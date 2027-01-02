@@ -12,11 +12,12 @@ Engine selection
 Engines are looked up by name in a small registry
 (:func:`register_engine`), selected via ``OMNIGENT_DICTATION_ENGINE``:
 
-- unset (default) — the sherpa-onnx engine. Requires the ``dictation``
-  extra (``pip install omnigent[dictation]``) and a streaming transducer
-  model on disk; both are checked lazily so the base install carries no
-  new dependencies.
-- ``sherpa`` — the same engine, named explicitly.
+- Unset or ``gguf`` (default) — native transcribe.cpp inference with NumPy.
+  Set ``OMNIGENT_TRANSCRIBE_LIBRARY`` to the shared library and
+  ``OMNIGENT_DICTATION_MODEL_DIR`` to a GGUF file or directory
+  (default ``~/.omnigent/models/dictation/cohere``).
+- ``sherpa`` — the sherpa-onnx streaming engine. Requires the ``dictation``
+  extra (``pip install omnigent[dictation]``) and a streaming transducer model.
 - ``remote`` — relays takes to a dictation worker on another machine
   (``OMNIGENT_DICTATION_REMOTE_URL``), so a small main server can borrow
   a beefier LAN box's CPU. Falls back to the local sherpa engine (when
@@ -50,8 +51,8 @@ thread-safe, so every recognizer/punctuation call holds the engine's
 ``threading.Lock``; callers run them via ``asyncio.to_thread`` to keep
 the event loop responsive.
 
-Model layout
-------------
+Sherpa model layout
+-------------------
 
 ======================================  ==========================================
 Env var                                 Default
@@ -94,11 +95,12 @@ MAX_STREAMS_ENV = "OMNIGENT_DICTATION_MAX_STREAMS"
 REMOTE_URL_ENV = "OMNIGENT_DICTATION_REMOTE_URL"
 
 #: Built-in engine names. The default (empty ``OMNIGENT_DICTATION_ENGINE``)
-#: resolves to the sherpa engine.
+#: resolves to the GGUF engine.
 ENGINE_SHERPA = "sherpa"
+ENGINE_GGUF = "gguf"
 ENGINE_FAKE = "fake"
 ENGINE_REMOTE = "remote"
-_DEFAULT_ENGINE = ENGINE_SHERPA
+_DEFAULT_ENGINE = ENGINE_GGUF
 
 #: Worker handshake budget: covers a cold model load on the worker side.
 _REMOTE_READY_TIMEOUT_S = 30.0
@@ -285,7 +287,7 @@ def _sherpa_available() -> tuple[bool, str | None]:
 
 
 def _selected_engine_name() -> str:
-    """Resolve the configured engine name (default: sherpa)."""
+    """Resolve the configured engine name (default: gguf)."""
     return os.environ.get(ENGINE_ENV, "").strip() or _DEFAULT_ENGINE
 
 
@@ -713,13 +715,25 @@ class _FakeStream:
         self.closed = True
 
 
-# Built-in engines register themselves at import. The sherpa factory is
-# lazy (weights load on first take), so importing this module costs no
-# model RAM.
+def _gguf_available() -> tuple[bool, str | None]:
+    from omnigent.server.dictation_gguf import gguf_available
+
+    return gguf_available()
+
+
+def _build_gguf_engine() -> DictationEngine:
+    from omnigent.server.dictation_gguf import GgufDictationEngine, gguf_model_path
+
+    return GgufDictationEngine(gguf_model_path())
+
+
+# Built-in engines register themselves at import. The sherpa and GGUF
+# factories load weights lazily on the first take.
 register_engine(
     ENGINE_SHERPA,
     lambda: SherpaDictationEngine(_asr_dir(), _punct_dir()),
     available=_sherpa_available,
 )
+register_engine(ENGINE_GGUF, _build_gguf_engine, available=_gguf_available)
 register_engine(ENGINE_REMOTE, _build_remote_engine, available=_remote_available)
 register_engine(ENGINE_FAKE, FakeDictationEngine)

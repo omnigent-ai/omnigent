@@ -12,6 +12,7 @@ Run it wherever the models live::
 
     pip install omnigent[dictation]
     scripts/fetch-dictation-models.sh
+    export OMNIGENT_DICTATION_ENGINE=sherpa
     python -m omnigent.server.dictation_worker --host 0.0.0.0 --port 8100
 
 Then start the main server pointed at it::

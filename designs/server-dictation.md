@@ -11,8 +11,7 @@ button renders nothing (or "Dictation unavailable") in those environments —
 audio in the client and transcribe it on the Omnigent server.
 
 This design adds that path: a streaming speech-to-text WebSocket on the
-server, backed by a local [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
-model (CPU, no cloud, no per-request cost), with the mic button falling back
+server, backed by a local speech recognition model (CPU, no cloud, no per-request cost), with the mic button falling back
 to it whenever Web Speech is unavailable.
 
 ## Goals
@@ -72,7 +71,7 @@ register_engine("fake", FakeDictationEngine)
 Adding an engine (Whisper, Parakeet, a hosted API) is one `register_engine`
 call with a factory and an optional availability probe — no edits to
 `get_engine` or `engine_availability`. Third-party engines register
-themselves on import. The default (unset env var) is `sherpa`.
+themselves on import. The default (unset env var) is `gguf`.
 
 `SherpaDictationEngine` implements the protocol with a process-wide
 `OnlineRecognizer` (streaming transducer: `encoder/decoder/joiner + tokens`)
@@ -94,13 +93,19 @@ connections (default 2, `OMNIGENT_DICTATION_MAX_STREAMS`).
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `OMNIGENT_DICTATION_MODEL_DIR` | `~/.omnigent/models/dictation/asr` | dir containing `encoder*.onnx`, `decoder*.onnx`, `joiner*.onnx`, `tokens.txt` |
+| `OMNIGENT_DICTATION_MODEL_DIR` | `~/.omnigent/models/dictation/cohere` | GGUF file or directory. Sherpa defaults to `~/.omnigent/models/dictation/asr` containing `encoder*.onnx`, `decoder*.onnx`, `joiner*.onnx`, `tokens.txt` |
 | `OMNIGENT_DICTATION_PUNCT_DIR` | `~/.omnigent/models/dictation/punct` | optional online-punctuation model dir (`model*.onnx` + `bpe.vocab`) |
 | `OMNIGENT_DICTATION_MAX_STREAMS` | `2` | concurrent dictation WebSockets |
-| `OMNIGENT_DICTATION_ENGINE` | unset (`sherpa`) | engine to use by registered name (`sherpa`, `remote`, `fake`) |
+| `OMNIGENT_DICTATION_ENGINE` | unset (`gguf`) | engine to use by registered name (`gguf`, `sherpa`, `remote`, `fake`) |
 | `OMNIGENT_DICTATION_REMOTE_URL` | unset | worker stream URL for the `remote` engine, e.g. `ws://venus:8100/v1/dictation/stream` |
 
-`scripts/fetch-dictation-models.sh` downloads a known-good pair (streaming
+The default engine requires NumPy, a transcribe.cpp shared library and a GGUF
+speech model. Set `OMNIGENT_TRANSCRIBE_LIBRARY` to the library path or install
+it under `~/.omnigent/lib/`. Place the Cohere Transcribe 2 Nano GGUF file in
+the default model directory or set `OMNIGENT_DICTATION_MODEL_DIR` to its path.
+
+For existing Sherpa installations, set `OMNIGENT_DICTATION_ENGINE=sherpa`.
+`scripts/fetch-dictation-models.sh` downloads the Sherpa pair (streaming
 Nemotron 0.6 B int8 + English online punctuation, both Apache-2.0 upstream)
 into the default locations. Availability is computed lazily and cached:
 extra installed **and** ASR model dir populated.
@@ -148,7 +153,7 @@ to a trusted LAN/VPN only):
 
 ```
 pip install omnigent[dictation] && scripts/fetch-dictation-models.sh
-python -m omnigent.server.dictation_worker --host 0.0.0.0 --port 8100
+OMNIGENT_DICTATION_ENGINE=sherpa python -m omnigent.server.dictation_worker --host 0.0.0.0 --port 8100
 ```
 
 Then select the `remote` engine on the main server via env vars — no CLI
