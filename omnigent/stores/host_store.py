@@ -50,6 +50,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
 from omnigent.server.feature_flags import (
     bounded_store_reads_enabled,
+    bounded_store_reads_p2_enabled,
     managed_resume_single_flight_enabled,
     rotation_moves_scheduled_tasks_enabled,
 )
@@ -370,6 +371,43 @@ def require_room_for_pinned_task(session: Session, host_id: str) -> None:
     """
     if not rotation_moves_scheduled_tasks_enabled():
         return
+    if bounded_store_reads_p2_enabled():
+        workspace_id = current_workspace_id()
+        dialect_name = session.bind.dialect.name if session.bind is not None else ""
+        page_cap = 500
+        pinned = 0
+        after_id: str | None = None
+        while pinned < HOST_PINNED_TASK_LIMIT:
+            page_limit = min(page_cap, HOST_PINNED_TASK_LIMIT - pinned)
+            stmt = (
+                select(SqlScheduledTask.id)
+                .with_hint(
+                    SqlScheduledTask,
+                    "FORCE INDEX (ix_scheduled_tasks_host_id)",
+                    dialect_name="mysql",
+                )
+                .where(
+                    SqlScheduledTask.workspace_id == workspace_id,
+                    SqlScheduledTask.host_id == host_id,
+                )
+                .order_by(SqlScheduledTask.id.asc())
+                .limit(page_limit)
+            )
+            if after_id is not None:
+                stmt = stmt.where(keyset_after(dialect_name, (SqlScheduledTask.id,), (after_id,)))
+            page = list(session.scalars(stmt).all())
+            pinned += len(page)
+            if len(page) < page_limit:
+                break
+            after_id = page[-1]
+        if pinned >= HOST_PINNED_TASK_LIMIT:
+            raise OmnigentError(
+                f"This host already has the maximum of {HOST_PINNED_TASK_LIMIT:,} "
+                "scheduled tasks pinned to it",
+                code=ErrorCode.CONFLICT,
+            )
+        return
+
     pinned_ids = (
         select(SqlScheduledTask.id)
         .where(
