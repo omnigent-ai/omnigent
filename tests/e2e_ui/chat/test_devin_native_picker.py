@@ -299,12 +299,20 @@ async def _drive(base_url: str, session_id: str, *, initially_ready: bool) -> No
                 page.get_by_test_id("new-chat-landing-agent-effort-xhigh")
             ).to_have_attribute("data-state", "checked")
 
+            await page.evaluate(
+                """() => {
+                  const original = window.setTimeout.bind(window);
+                  window.setTimeout = (callback, delay, ...rest) =>
+                    original(callback, delay || 200, ...rest);
+                }"""
+            )
             await _close_entry_models(page)
             await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
                 "aria-expanded", "false"
             )
             # The closed menu hands focus back late, which would close a menu reopened before that.
             await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_be_focused()
+            await page.wait_for_function("!document.querySelector('[role=menu]')")
             await page.get_by_test_id("new-chat-landing-agent-select").press("ArrowDown")
             await page.get_by_test_id("new-chat-landing-agent-ag_claude_e2e").click()
             await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
