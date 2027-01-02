@@ -15648,3 +15648,431 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("size", [0, 1, 499, 500, 501, 1050])
+def test_fork_conversation_p1_full_pages(
+    conversation_store: SqlAlchemyConversationStore, size: int
+) -> None:
+    store = conversation_store
+    source = store.create_conversation()
+    # A pending last row must advance the cursor even though it isn't copied.
+    pending = {1, 247, 498, 499, 501, 999, 1048}
+    messages = [
+        _user_message(str(i), PENDING_INPUT_RESPONSE_ID if i in pending else f"turn-{i // 2}")
+        for i in range(size)
+    ]
+    original = store.append(source.id, messages) if messages else []
+    expected = [
+        item.model_dump(exclude={"id"}) for i, item in enumerate(original) if i not in pending
+    ]
+    assert _stored_positions(store, source.id) == list(range(size))
+
+    with serving_features(set()) as active:
+        for bounded in (False, True):
+            if bounded:
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+            with _capture_sql_with_params(store._conv_engine) as captured:
+                fork = store.fork_conversation(source.id)
+            pages = [
+                (sql, params) for sql, params in captured if "FROM conversation_items " in sql
+            ]
+            assert len(pages) == (size // 500 + 1 if bounded else 1)
+            for index, (sql, params) in enumerate(pages):
+                assert "ORDER BY conversation_items.position ASC" in sql
+                assert _extract_sql_limits(sql, params) == ([500] if bounded else [])
+                assert bool(re.search(r"conversation_items\.position\)? >", sql)) == (index > 0)
+            copied = store.list_items(fork.id, limit=size + 1).data
+            assert [item.model_dump(exclude={"id"}) for item in copied] == expected
+            assert _stored_positions(store, fork.id) == list(range(len(expected)))
+            assert _stored_next_position(store, fork.id) == len(expected)
+            assert {item.id for item in copied}.isdisjoint(item.id for item in original)
+
+
+@pytest.mark.parametrize("truncated", [False, True], ids=["full-tail", "truncated"])
+def test_fork_conversation_p1_response_pages(
+    conversation_store: SqlAlchemyConversationStore, truncated: bool
+) -> None:
+    from omnigent.stores.conversation_store import FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
+
+    store = conversation_store
+    source = store.create_conversation()
+    store.set_external_session_id(source.id, "native-source")
+    # Put the maximum position inside either ID page, never at its end.
+    offset = 550 if truncated else 50
+    messages = [_user_message("prefix", "earlier")]
+    for i in range(600):
+        item = _user_message(f"part-{i}", "target")
+        item.stable_id = f"{(offset - i - 1) % 600 + 1:032x}"
+        messages.append(item)
+    if truncated:
+        messages.append(_user_message("suffix", "later"))
+    original = store.append(source.id, messages)
+    expected = [item.model_dump(exclude={"id"}) for item in original[:601]]
+
+    with serving_features(set()) as active:
+        for bounded in (False, True):
+            if bounded:
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+            with _capture_sql_with_params(store._conv_engine) as captured:
+                fork = store.fork_conversation(source.id, up_to_response_id="target")
+            reads = [
+                (sql, params) for sql, params in captured if "FROM conversation_items " in sql
+            ]
+            if bounded:
+                assert [_extract_sql_limits(*read) for read in reads] == [
+                    [500],
+                    [200],
+                    [500],
+                    [1],
+                    [500],
+                    [500],
+                ]
+                for sql, _ in (reads[0], reads[2]):
+                    assert "conversation_items.response_id =" in sql
+                    assert "ORDER BY conversation_items.id ASC" in sql
+                assert re.search(r"conversation_items\.id\)? >", reads[2][0])
+                assert "ORDER BY conversation_items.position DESC" in reads[3][0]
+                assert all("conversation_items.position <=" in sql for sql, _ in reads[4:])
+            copied = store.list_items(fork.id, limit=610).data
+            assert [item.model_dump(exclude={"id"}) for item in copied] == expected
+            assert _stored_positions(store, fork.id) == list(range(601))
+            assert fork.labels.get(FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY) == (
+                None if truncated else "native-source"
+            )
+
+
+def test_fork_conversation_p1_response_copy_budget(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = conversation_store
+    source = store.create_conversation()
+    store.append(
+        source.id, [_user_message("prefix"), _user_message("waiting", PENDING_INPUT_RESPONSE_ID)]
+    )
+    _append_n_messages(store, source.id, 600)
+    with serving_features(set()) as active:
+        for bounded in (False, True):
+            if bounded:
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+            # 599 overflows while resolving the response, 600 only when copying the prefix too.
+            for cap in (599, 600):
+                destination = uuid.uuid4().hex
+                with (
+                    _capture_sql_with_params(store._conv_engine) as captured,
+                    pytest.raises(ValueError) as exc,
+                ):
+                    store.fork_conversation(
+                        source.id,
+                        conversation_id=destination,
+                        up_to_response_id="resp_bulk",
+                        max_copied_items=cap,
+                    )
+                assert str(exc.value) == f"history too large to copy: more than {cap} items"
+                assert store.get_conversation(destination) is None
+                if bounded:
+                    limits = [
+                        _extract_sql_limits(sql, params)
+                        for sql, params in captured
+                        if "FROM conversation_items " in sql
+                    ]
+                    assert limits == (
+                        [[500], [200], [100]]
+                        if cap == 599
+                        else [[500], [200], [101], [1], [500], [500]]
+                    )
+            exact = store.fork_conversation(
+                source.id, up_to_response_id="resp_bulk", max_copied_items=601
+            )
+            assert _stored_positions(store, exact.id) == list(range(601))
+            with pytest.raises(ValueError) as missing:
+                store.fork_conversation(source.id, up_to_response_id="absent")
+            assert (
+                str(missing.value) == f"response not found in conversation {source.id!r}: 'absent'"
+            )
+
+
+def test_fork_conversation_p1_before_item_and_no_copy(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.stores.conversation_store import FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
+
+    store = conversation_store
+    source = store.create_conversation()
+    store.set_external_session_id(source.id, "native-source")
+    _append_three_responses(store, source.id)
+    original = store.list_items(source.id).data
+    with serving_features(set()) as active:
+        for bounded in (False, True):
+            if bounded:
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+            for cutoff in (0, 3, 5):
+                with _capture_sql_with_params(store._conv_engine) as captured:
+                    fork = store.fork_conversation(source.id, before_item_id=original[cutoff].id)
+                lookup, history = [
+                    (sql, params) for sql, params in captured if "FROM conversation_items " in sql
+                ]
+                assert "conversation_items.id =" in lookup[0]
+                assert ("ORDER BY conversation_items.created_at ASC" in lookup[0]) == bounded
+                assert _extract_sql_limits(*lookup) == ([2] if bounded else [])
+                assert _extract_sql_limits(*history) == ([500] if bounded else [])
+                assert "conversation_items.position <=" in history[0]
+                copied = store.list_items(fork.id).data
+                assert [item.model_dump(exclude={"id"}) for item in copied] == [
+                    item.model_dump(exclude={"id"}) for item in original[:cutoff]
+                ]
+                assert _stored_positions(store, fork.id) == list(range(cutoff))
+                assert FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY not in fork.labels
+
+            missing_id = uuid.uuid4().hex
+            with pytest.raises(ValueError) as missing:
+                store.fork_conversation(source.id, before_item_id=missing_id)
+            assert (
+                str(missing.value)
+                == f"item not found in conversation {source.id!r}: {missing_id!r}"
+            )
+            with pytest.raises(ValueError, match=r"^copy_items=False excludes a history cutoff$"):
+                store.fork_conversation(source.id, copy_items=False, before_item_id=original[2].id)
+            with recorded_statements(engines=[store._conv_engine]) as statements:
+                empty = store.fork_conversation(source.id, copy_items=False)
+            assert not any("conversation_items" in sql for sql in statements)
+            assert _stored_positions(store, empty.id) == []
+            assert FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY not in empty.labels
+
+
+def test_fork_conversation_p1_duplicate_before_item(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """The same ID at two timestamps must still fail the single-row lookup."""
+    from sqlalchemy import update
+
+    store = conversation_store
+    source = store.create_conversation()
+    first, second = _append_n_messages(store, source.id, 2)
+    with store._conv_session("test_setup") as session:
+        session.execute(
+            update(SqlConversationItem)
+            .where(
+                SqlConversationItem.conversation_id == source.id,
+                SqlConversationItem.id == second.id,
+            )
+            .values(id=first.id, created_at=first.created_at + 1)
+        )
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P1}):
+        with serving_features(features), pytest.raises(MultipleResultsFound):
+            store.fork_conversation(source.id, before_item_id=first.id)
+
+
+def test_fork_conversation_p1_workspace_isolation(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.stores.conversation_store import FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY
+
+    store = conversation_store
+    ws = current_workspace_id()
+    source = store.create_conversation()
+    store.set_external_session_id(source.id, "local-session")
+    first, last = store.append(source.id, [_user_message("one"), _user_message("two", "shared")])
+    with workspace_scope(ws + 1):
+        store.create_conversation(conversation_id=source.id)
+        collision = _user_message("same item ID", "foreign")
+        collision.stable_id = last.id
+        _, foreign, _ = store.append(
+            source.id,
+            [collision, _user_message("private", "foreign"), _user_message("later", "shared")],
+        )
+
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P1}):
+        with serving_features(features):
+            full = store.fork_conversation(source.id)
+            tail = store.fork_conversation(source.id, up_to_response_id="shared")
+            before = store.fork_conversation(source.id, before_item_id=last.id)
+            assert tail.labels[FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY] == "local-session"
+            for fork, expected in (
+                (full, [first, last]),
+                (tail, [first, last]),
+                (before, [first]),
+            ):
+                assert [item.data for item in store.list_items(fork.id).data] == [
+                    item.data for item in expected
+                ]
+                with workspace_scope(ws + 1):
+                    assert store.get_conversation(fork.id) is None
+                    assert store.list_items(fork.id).data == []
+            with pytest.raises(ValueError, match="response not found"):
+                store.fork_conversation(source.id, up_to_response_id="foreign")
+            with pytest.raises(ValueError, match="item not found"):
+                store.fork_conversation(source.id, before_item_id=foreign.id)
+
+
+def test_fork_conversation_p1_off_sql_budget(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = split_db_conversation_store
+    source = store.create_conversation()
+    _append_three_responses(store, source.id)
+    with (
+        serving_features(set()),
+        recorded_statements(engines=[store._engine, store._conv_engine]) as statements,
+    ):
+        store.fork_conversation(source.id, up_to_response_id="resp_002")
+
+    # Include both databases, excluding only SQLite connection and transaction setup.
+    sql = [stmt for stmt in statements if not stmt.startswith(("PRAGMA ", "BEGIN "))]
+    assert len(sql) == 15, sql
+    assert sum(is_write_statement(stmt) for stmt in sql) == 5
+    assert not any("FORCE INDEX" in stmt for stmt in statements)
+    cutoff, last, history = [stmt for stmt in sql if "FROM conversation_items " in stmt]
+    assert all("max(conversation_items.position)" in stmt.lower() for stmt in (cutoff, last))
+    assert "conversation_items.response_id =" in cutoff
+    assert "conversation_items.response_id" not in last
+    assert "conversation_items.response_id !=" in history
+    assert "LIMIT" not in history
+
+
+def test_fork_conversation_p1_mysql_hints(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Compile the actual fork reads for MySQL, including their LIMIT bindings."""
+    store = conversation_store
+    source = store.create_conversation()
+    _append_three_responses(store, source.id)
+    item_id = store.list_items(source.id).data[3].id
+    reads: list[tuple[str, list[int]]] = []
+    dialect = mysql.dialect()
+
+    def record(execution) -> None:
+        if execution.is_select:
+            compiled = execution.statement.compile(dialect=dialect)
+            sql = " ".join(str(compiled).split())
+            if "FROM conversation_items " in sql:
+                params = [compiled.params[key] for key in compiled.positiontup]
+                reads.append((sql, _extract_sql_limits(sql, params)))
+
+    event.listen(Session, "do_orm_execute", record)
+    try:
+        with serving_features(set()) as active:
+            for bounded in (False, True):
+                if bounded:
+                    active.add(Feature.BOUNDED_STORE_READS_P1)
+                reads.clear()
+                store.fork_conversation(source.id, up_to_response_id="resp_002")
+                store.fork_conversation(source.id, before_item_id=item_id)
+                response, tail, through, before, prefix = reads
+                if not bounded:
+                    assert all("FORCE INDEX" not in sql and not limits for sql, limits in reads)
+                    assert "max(conversation_items.position)" in tail[0].lower()
+                    continue
+
+                assert all("max(" not in sql.lower() for sql, _ in reads)
+                assert "FORCE INDEX (ix_conversation_items_response_id)" in response[0]
+                assert "ORDER BY conversation_items.id ASC" in response[0]
+                assert response[1] == [500]
+                for sql, _ in (tail, through, prefix):
+                    assert "FORCE INDEX (ix_conversation_items_conversation_id_position)" in sql
+                assert "ORDER BY conversation_items.position DESC LIMIT" in tail[0]
+                assert tail[1] == [1]
+                assert through[1] == prefix[1] == [500]
+                assert "FORCE INDEX (PRIMARY)" in before[0]
+                assert "ORDER BY conversation_items.created_at ASC LIMIT" in before[0]
+                assert before[1] == [2]
+    finally:
+        event.remove(Session, "do_orm_execute", record)
+
+
+def test_fork_conversation_p1_cloudflare_d1(db_uri: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise the dialect's actual UUID encoding and count binds at the HTTP boundary."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.utils import _engine_cache
+    from omnigent.stores.conversation_store.sqlalchemy_store import _bulk_insert_conversation_items
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@fork"
+    requests: list[tuple[str, list[Any]]] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params", [])
+        requests.append((sql, params))
+        assert len(params) <= 100, sql
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [col[0] for col in cursor.description or []]
+        response = _d1_response(columns, cursor.fetchall())
+        response["result"][0]["meta"]["changes"] = cursor.rowcount
+        return httpx.Response(200, json=response)
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle)
+        try:
+            store = SqlAlchemyConversationStore(db_uri, uri)
+            assert isinstance(store._conv_engine.dialect, CloudflareD1Dialect)
+            source = store.create_conversation()
+            # A long imported pending run forces both cursors across a page while keeping
+            # 33 visible rows at the FTS write boundary (three binds per row).
+            rows = []
+            for pos in range(534):
+                pending = 1 <= pos <= 501
+                rows.append(
+                    {
+                        "workspace_id": 0,
+                        "conversation_id": source.id,
+                        "id": f"{pos + 1:032x}",
+                        "created_at": 1_700_000_000 + pos,
+                        "position": pos,
+                        "response_id": PENDING_INPUT_RESPONSE_ID if pending else "visible",
+                        "type": encode_item_type("message"),
+                        "status": encode_item_status("in_progress" if pending else "completed"),
+                        "data": _user_message(str(pos)).data.model_dump_json(exclude_none=True),
+                        "search_text": str(pos),
+                        "created_by": None,
+                    }
+                )
+            with store._conv_session("test_setup") as session:
+                _bulk_insert_conversation_items(session, rows)
+
+            visible = [0, *range(502, 534)]
+            for options, positions, limits in (
+                ({}, visible, [500, 500, 1]),
+                ({"up_to_response_id": "visible"}, visible, [500, 1, 500, 500, 1]),
+                (
+                    {"up_to_response_id": PENDING_INPUT_RESPONSE_ID},
+                    [0],
+                    [500, 200, 500, 1, 500, 500, 1],
+                ),
+                ({"before_item_id": rows[505]["id"]}, [0, 502, 503, 504], [2, 500, 500, 1]),
+            ):
+                with serving_features(set()) as active:
+                    for bounded in (False, True):
+                        if bounded:
+                            active.add(Feature.BOUNDED_STORE_READS_P1)
+                        requests.clear()
+                        fork = store.fork_conversation(source.id, **options)
+                        reads = [
+                            (sql, params)
+                            for sql, params in requests
+                            if "FROM conversation_items " in sql
+                        ]
+                        assert reads and all("FORCE INDEX" not in sql for sql, _ in reads)
+                        if bounded:
+                            assert [_extract_sql_limits(*read) for read in reads] == [
+                                [n] for n in limits
+                            ]
+                        copied = store.list_items(fork.id).data
+                        assert [item.data for item in copied] == [
+                            _user_message(str(i)).data for i in positions
+                        ]
+        finally:
+            if uri in _engine_cache:
+                _engine_cache.pop(uri).dispose()
