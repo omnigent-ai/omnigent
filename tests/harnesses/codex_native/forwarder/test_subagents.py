@@ -280,6 +280,136 @@ async def test_resume_child_thread_or_log_not_ready_still_retries() -> None:
     assert forwarder_state.needs_child_thread_backfill("thread_child") is True
 
 
+def _message_turn(turn_id: str, *, task: str, reply: str) -> dict:
+    """Build a completed Codex resume turn: a user task and the assistant reply."""
+    return {
+        "id": turn_id,
+        "status": "completed",
+        "items": [
+            {"type": "userMessage", "id": f"user-{turn_id}", "content": [{"text": task}]},
+            {"type": "agentMessage", "id": f"reply-{turn_id}", "text": reply},
+        ],
+    }
+
+
+def _mirrored_texts(client: _RecordingClient, session_id: str) -> list[str]:
+    """Return the message texts mirrored into one Omnigent session."""
+    return [
+        part["text"]
+        for url, body in client.posts
+        if url == f"/v1/sessions/{session_id}/events"
+        and body["type"] == "external_conversation_item"
+        for part in body["data"]["item_data"].get("content", [])
+        if isinstance(part, dict) and "text" in part
+    ]
+
+
+class _ForkedThreadsClient:
+    """Fake Codex app-server whose ``thread/turns/list`` pages one turn at a time."""
+
+    def __init__(
+        self,
+        turns: dict[str, list[dict]],
+        sources: dict[str, dict[str, str]],
+        failing_methods: frozenset[str] = frozenset(),
+    ) -> None:
+        self.turns = turns
+        self.sources = sources
+        self.failing_methods = failing_methods
+        self.calls: list[tuple[str, dict]] = []
+
+    async def request(self, method: str, params: dict) -> dict:
+        """Answer resume, read and turn-list requests from the stored history."""
+        self.calls.append((method, params))
+        if method in self.failing_methods:
+            raise CodexAppServerResponseError({"code": -32601, "message": f"{method} unsupported"})
+        thread_id = params["threadId"]
+        turns = self.turns[thread_id]
+        if method in {"thread/resume", "thread/read"}:
+            thread = {"id": thread_id, "turns": turns, **self.sources.get(thread_id, {})}
+            return {"result": {"thread": thread}}
+        assert method == "thread/turns/list"
+        assert params["itemsView"] == "notLoaded"
+        index = int(params.get("cursor") or 0)
+        page = [{"id": turn["id"], "items": []} for turn in turns[index : index + 1]]
+        next_cursor = str(index + 1) if index + 1 < len(turns) else None
+        return {"result": {"data": page, "nextCursor": next_cursor, "backwardsCursor": None}}
+
+
+async def _backfill_child(codex_client: _ForkedThreadsClient, child_thread_id: str) -> list[str]:
+    """Backfill one registered child thread and return the texts it mirrored."""
+    client = _RecordingClient()
+    forwarder_state = fwd._CodexForwarderState(parent_session_id="conv_parent")
+    forwarder_state.note_child_thread(child_thread_id, f"conv_{child_thread_id}")
+    await fwd._backfill_child_thread(
+        client,  # type: ignore[arg-type]
+        codex_client,  # type: ignore[arg-type]
+        parent_session_id="conv_parent",
+        child_session_id=f"conv_{child_thread_id}",
+        child_thread_id=child_thread_id,
+        forwarder_state=forwarder_state,
+    )
+    await forwarder_state.close_child_streams()
+    return _mirrored_texts(client, f"conv_{child_thread_id}")
+
+
+_PARENT_TURNS = [
+    _message_turn("turn_parent_1", task="parent task 1", reply="parent reply 1"),
+    _message_turn("turn_parent_2", task="parent task 2", reply="parent reply 2"),
+]
+_CHILD_TURN = _message_turn("turn_child", task="child task", reply="child reply")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_field", "failing_methods"),
+    [
+        ("forkedFromId", frozenset()),
+        ("parentThreadId", frozenset()),
+        ("forkedFromId", frozenset({"thread/turns/list"})),
+    ],
+)
+async def test_backfill_child_thread_skips_turns_copied_from_its_fork_source(
+    source_field: str, failing_methods: frozenset[str]
+) -> None:
+    """A forked sub-agent's backfill mirrors only the sub-agent's own turns."""
+    codex_client = _ForkedThreadsClient(
+        turns={"thread_parent": _PARENT_TURNS, "thread_child": [*_PARENT_TURNS, _CHILD_TURN]},
+        sources={"thread_child": {source_field: "thread_parent"}},
+        failing_methods=failing_methods,
+    )
+
+    assert await _backfill_child(codex_client, "thread_child") == ["child task", "child reply"]
+
+
+@pytest.mark.asyncio
+async def test_backfill_child_without_a_fork_source_replays_all_its_turns() -> None:
+    """A thread that names no source is not forked: nothing is listed or skipped."""
+    codex_client = _ForkedThreadsClient(turns={"thread_child": [_CHILD_TURN]}, sources={})
+
+    assert await _backfill_child(codex_client, "thread_child") == ["child task", "child reply"]
+    assert [method for method, _ in codex_client.calls] == ["thread/resume"]
+
+
+@pytest.mark.asyncio
+async def test_backfill_child_replays_everything_when_its_source_cannot_be_listed() -> None:
+    """If Codex can neither list nor read the source, the backfill keeps every turn."""
+    codex_client = _ForkedThreadsClient(
+        turns={"thread_parent": _PARENT_TURNS, "thread_child": [*_PARENT_TURNS, _CHILD_TURN]},
+        sources={"thread_child": {"forkedFromId": "thread_parent"}},
+        failing_methods=frozenset({"thread/turns/list", "thread/read"}),
+    )
+
+    assert await _backfill_child(codex_client, "thread_child") == [
+        "parent task 1",
+        "parent reply 1",
+        "parent task 2",
+        "parent reply 2",
+        "child task",
+        "child reply",
+    ]
+
+
 class CodexChildForwarderTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         temporary = tempfile.TemporaryDirectory()
