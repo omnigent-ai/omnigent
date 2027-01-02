@@ -50,6 +50,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
 from omnigent.server.feature_flags import (
     bounded_store_reads_enabled,
+    bounded_store_reads_p2_enabled,
     managed_resume_single_flight_enabled,
     rotation_moves_scheduled_tasks_enabled,
 )
@@ -1257,6 +1258,39 @@ class HostStore:
         """Fetch the requested non-deleted hosts in the current workspace."""
         if not host_ids:
             return {}
+        if bounded_store_reads_p2_enabled():
+            workspace_id = current_workspace_id()
+            canonical_ids: set[str] = set()
+            passthrough_ids: list[str] = []
+            for hid in dict.fromkeys(host_ids):
+                parsed = parse_uuid(hid)
+                if parsed is not None:
+                    canonical_ids.add(parsed)
+                else:
+                    passthrough_ids.append(hid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            chunk_size = _online_host_ids_chunk_size(self._engine.dialect.name)
+            multi_chunk = len(query_ids) > chunk_size
+            if multi_chunk:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_chunk else self._session
+            result: dict[str, Host] = {}
+            for start in range(0, len(query_ids), chunk_size):
+                chunk = query_ids[start : start + chunk_size]
+                with session_maker("load_hosts") as session:
+                    chunk_rows = session.scalars(
+                        select(SqlHost)
+                        .with_hint(SqlHost, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            SqlHost.workspace_id == workspace_id,
+                            SqlHost.host_id.in_(chunk),
+                            SqlHost.deleted_at.is_(None),
+                        )
+                    ).all()
+                    for row in chunk_rows:
+                        result[row.host_id] = _row_to_host(row)
+            return result
+
         query_ids = list(host_ids)
         chunk_size = _online_host_ids_chunk_size(self._engine.dialect.name)
         workspace_id = current_workspace_id()
