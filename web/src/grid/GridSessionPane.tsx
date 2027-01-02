@@ -57,9 +57,10 @@ import {
   type SessionWorkspaceState,
 } from "@/lib/sessionWorkspaceState";
 import {
+  isDefaultWorkspaceTab,
   readInitialWorkspaceTab,
   readPinnedWorkspaceTabs,
-  isDefaultWorkspaceTab,
+  useWorkspaceTabPreferences,
 } from "@/lib/workspaceTabPreferences";
 import { CloseShellDialog } from "@/shell/CloseShellDialog";
 import {
@@ -278,6 +279,30 @@ export function GridSessionPane({
     };
   });
   useEffect(() => writeSessionWorkspaceState(sessionId, workspace), [sessionId, workspace]);
+  const { pinnedTabs: pinnedWorkspaceTabs, initialTab: initialWorkspaceTab } =
+    useWorkspaceTabPreferences();
+  useEffect(() => {
+    setWorkspace((previous) => {
+      const openPanels = (previous.openPanels ?? []).filter(
+        (panel) => !pinnedWorkspaceTabs.includes(panel),
+      );
+      const activeTab = previous.rightRailTab ?? null;
+      const needsFallback =
+        previous.selectedFilePath === null &&
+        previous.selectedTerminalKey === null &&
+        isDefaultWorkspaceTab(activeTab) &&
+        !pinnedWorkspaceTabs.includes(activeTab) &&
+        !openPanels.includes(activeTab);
+      if (openPanels.length === (previous.openPanels ?? []).length && !needsFallback) {
+        return previous;
+      }
+      return {
+        ...previous,
+        openPanels,
+        rightRailTab: needsFallback ? (openPanels.at(-1) ?? initialWorkspaceTab) : activeTab,
+      };
+    });
+  }, [pinnedWorkspaceTabs, initialWorkspaceTab]);
   const updateWorkspace = useCallback((patch: SessionWorkspaceState) => {
     setWorkspace((previous) => ({ ...previous, ...patch }));
   }, []);

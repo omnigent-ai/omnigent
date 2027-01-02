@@ -2,7 +2,7 @@
 // all at once for a strip that never took them, and afterwards only what a setting changed,
 // so a pinned page the user closed stays closed until its setting changes again.
 
-import { useMemo, useSyncExternalStore } from "react";
+import { useMemo } from "react";
 
 import {
   type DefaultWorkspaceTab,
@@ -10,7 +10,7 @@ import {
   isDefaultWorkspaceTab,
   readInitialWorkspaceTab,
   readPinnedWorkspaceTabs,
-  subscribeWorkspaceTabPreferences,
+  useWorkspaceTabPreferences,
   writePinnedWorkspaceTabs,
 } from "@/lib/workspaceTabPreferences";
 
@@ -44,22 +44,10 @@ export function readWorkspaceTabSettings(): WorkspaceTabSettings {
   return { pinned: readPinnedWorkspaceTabs("tabs"), initial: readInitialWorkspaceTab("tabs") };
 }
 
-// One string per settings value, so the hook's snapshot is stable between changes.
-const settingsKey = () => {
-  const { pinned, initial } = readWorkspaceTabSettings();
-  return `${pinned.join(",")}|${initial ?? ""}`;
-};
-
 /** The settings as they are now, following changes in Settings and in other windows. */
 export function useWorkspaceTabSettings(): WorkspaceTabSettings {
-  const key = useSyncExternalStore(subscribeWorkspaceTabPreferences, settingsKey, settingsKey);
-  return useMemo(() => {
-    const [pinned, initial] = key.split("|");
-    return {
-      pinned: pinned.split(",").filter(isDefaultWorkspaceTab),
-      initial: isDefaultWorkspaceTab(initial) ? initial : null,
-    };
-  }, [key]);
+  const { pinnedTabs, initialTab } = useWorkspaceTabPreferences("tabs");
+  return useMemo(() => ({ pinned: pinnedTabs, initial: initialTab }), [pinnedTabs, initialTab]);
 }
 
 /** Pin or unpin `page` in Settings, as its Sidebar tabs toggle does, for every session. */
