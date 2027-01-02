@@ -293,10 +293,11 @@ def test_web_prompt_during_standalone_shell_gets_model_reply(
 @pytest.mark.posix_only
 @pytest.mark.timeout(240)
 @pytest.mark.min_server_version("0.27.0")
+@pytest.mark.min_runner_version("0.27.0")
 def test_prompt_steered_into_a_turn_interrupted_in_the_terminal_is_not_reported_lost(
     tmp_path: Path, mock_llm_server_url: str
 ) -> None:
-    """Esc in the Codex terminal cancels a steered web prompt without a false loss error."""
+    """Esc preserves a steered web prompt without duplicate user items or a false loss error."""
     with _codex_native_session(tmp_path, mock_llm_server_url) as (
         stack,
         client,
@@ -378,7 +379,7 @@ def test_prompt_steered_into_a_turn_interrupted_in_the_terminal_is_not_reported_
             send_user_text(client, session_id=session_id, text=f"Reply with {cancelled}")
             poll_until(lambda: steered_turns() == 1, timeout_s=60, interval_s=0.1)
 
-            # The person presses Esc in the Codex terminal; Codex drops the queued steer.
+            # Esc interrupts the busy turn; the unread steer is resent in a new turn.
             terminal = client.get(f"/v1/sessions/{session_id}/resources/terminals").json()
             metadata = terminal["data"][0]["metadata"]
             subprocess.run(
@@ -402,6 +403,7 @@ def test_prompt_steered_into_a_turn_interrupted_in_the_terminal_is_not_reported_
                 timeout_s=60,
                 interval_s=0.1,
             )
+            poll_until(lambda: assistant_has(cancelled), timeout_s=60, interval_s=0.1)
 
             later = f"LATER_REPLY_{uuid.uuid4().hex}"
             configure_reply(later)
@@ -412,11 +414,12 @@ def test_prompt_steered_into_a_turn_interrupted_in_the_terminal_is_not_reported_
                 timeout_s=30,
                 interval_s=0.1,
             )
-            assert not [
-                request
-                for request in get_mock_requests(mock_llm_server_url)
-                if cancelled in json.dumps(request.get("input"))
-            ], "Codex sent the cancelled steer to the model, so the interrupt did not drop it"
+            steered_messages = [
+                item
+                for item in items()
+                if item.get("role") == "user" and cancelled in json.dumps(item.get("content"))
+            ]
+            assert len(steered_messages) == 1, steered_messages
             lost = [item for item in items() if item.get("code") == "native_prompt_not_recorded"]
             assert lost == [], lost
         finally:

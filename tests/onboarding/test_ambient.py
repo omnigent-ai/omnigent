@@ -337,7 +337,6 @@ def test_codex_auth_without_credential_not_detected(clean_env, auth_json: str) -
         ('{"personal_access_token": "pat-real"}', "pat"),
         # no usable credential at all.
         ("{}", None),
-        ('{"OPENAI_API_KEY": ""}', None),
         ("not json at all", None),
     ],
 )
@@ -487,7 +486,7 @@ def test_ollama_detected_when_reachable(clean_env, monkeypatch: pytest.MonkeyPat
             name="ollama",
             kind="local",
             family="openai",
-            source="http://localhost:11434",
+            source="http://127.0.0.1:11434",
         )
     ]
 

@@ -936,6 +936,7 @@ async def forward_cursor_store_to_session(
     fd_exhausted_since: float | None = None
     fd_exhaustion_last_warn = 0.0
     pending_turn_end: int | None = None
+    turn_end_cursor = cursor_native_status.TurnEndCursor()
     outcome_parse_failures = 0
     timeout = httpx.Timeout(_POST_TIMEOUT_S)
     async with httpx.AsyncClient(
@@ -947,7 +948,7 @@ async def forward_cursor_store_to_session(
                 # finishing during this poll must wait for the next read.
                 if pending_turn_end is None:
                     total_turn_ends = await asyncio.to_thread(
-                        cursor_native_status.count_turn_ends, bridge_dir
+                        cursor_native_status.count_turn_ends, bridge_dir, turn_end_cursor
                     )
                     posted_turn_ends = await asyncio.to_thread(
                         cursor_native_status.read_posted_count, bridge_dir

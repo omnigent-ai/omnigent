@@ -17,13 +17,18 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from starlette.datastructures import Headers
 
 from omnigent.entities import NewConversationItem
 from omnigent.entities.conversation import ConversationItem
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes._sessions.helpers import _stable_id_reuse_is_exact_retry
 from omnigent.server.routes.sessions import _build_new_item
 from omnigent.server.schemas import SessionEventInput
+from omnigent.server.startup_inputs import ManagedStartupInputs
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.helpers import create_test_agent
 
 _STABLE_ID = "0f" * 16  # 32 lowercase hex chars, the shape web clients mint
@@ -119,6 +124,34 @@ def test_stable_id_reuse_by_another_author_is_refused() -> None:
             _persisted(created_by="user_a"), _resend(created_by="user_b")
         )
     assert excinfo.value.code == ErrorCode.CONFLICT
+
+
+@pytest.mark.asyncio
+async def test_saved_agent_retry_preserves_non_person_provenance(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = store.create_conversation().id
+    inputs = ManagedStartupInputs(store, HostRegistry())
+    event = SessionEventInput(type="message", data=_user_message())
+    saved = await inputs.enqueue(
+        session_id,
+        event,
+        user_id="person@example.com",
+        headers=Headers({ORCHESTRATION_SOURCE_HEADER: session_id}),
+        first=False,
+    )
+    retried = await inputs.enqueue(
+        session_id,
+        event,
+        user_id="person@example.com",
+        headers=Headers(),
+        first=False,
+        user_authored=True,
+    )
+    assert retried.deduplicated and retried.id == saved.id
+    assert not retried.data.startup_options.user_authored
+    assert retried.data.startup_options.automatic is None
+    event.data["startup_options"] = {"user_authored": True}
+    assert not _build_new_item(event, "seed").data.startup_options.user_authored
 
 
 def _stub_runner(

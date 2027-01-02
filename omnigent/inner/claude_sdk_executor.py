@@ -34,6 +34,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import shlex
 import shutil
 import sys
@@ -80,6 +81,7 @@ from omnigent.models.claude_model_vocabulary import (
 )
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.models.model_override import is_databricks_model_id
+from omnigent.native.permission_modes import CLAUDE_PREAPPROVED_MODES
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.server.schemas import ElicitationRequestParams, ElicitationResult
 from omnigent.spec.types import RetryPolicy
@@ -132,6 +134,7 @@ from .model_signing import SIGNING_REJECTED_ERROR_CODE
 from .native_attachments import (
     TEXT_INLINE_BUDGET_BYTES,
     WORKSPACE_ATTACHMENT_DIR,
+    framework_context_ids,
     framework_notices,
     materialize_workspace_attachment,
     unresolved_attachment_marker,
@@ -1360,6 +1363,8 @@ class _ClaudeClientState:
     # A status or reconnect request from the /mcp panel timed out, so the CLI may
     # still be busy with it and would hold the next prompt.
     mcp_control_timed_out: bool = False
+    # A tool result reported Omnigent's SDK MCP server stopped; it stays down for this client.
+    omnigent_mcp_stopped: bool = False
     # The CLI answers MCP control requests one at a time; the panel and turn-start
     # reconnects take turns rather than queue behind each other's budgets.
     mcp_control_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -1494,6 +1499,27 @@ def _inventory_mcp_server_name(live_name: str) -> str:
 
 # Omnigent's own tool server, which the /mcp panel does not list.
 _OMNIGENT_MCP_SERVER_NAME = "omnigent"
+
+# The SDK's error for every call once the server's session has ended under the CLI, which
+# may prefix its JSON-RPC code. Omnigent's own tool results are JSON, so they never match.
+_OMNIGENT_MCP_STOPPED = re.compile(
+    rf"(?:MCP error -?\d+: )?SDK MCP server {re.escape(repr(_OMNIGENT_MCP_SERVER_NAME))} stopped: "
+)
+
+
+def _reports_omnigent_mcp_stopped(content: object) -> bool:
+    """Whether a tool result is the SDK's error for a stopped Omnigent MCP server."""
+    if isinstance(content, str):
+        return _OMNIGENT_MCP_STOPPED.match(content.lstrip()) is not None
+    if not isinstance(content, list):
+        return False
+    return any(
+        isinstance(block, Mapping)
+        and isinstance(text := block.get("text"), str)
+        and _OMNIGENT_MCP_STOPPED.match(text.lstrip()) is not None
+        for block in content
+    )
+
 
 _MCP_BUSY_COMPACT_MESSAGE = (
     "Claude Code is still busy with an MCP request that timed out, so it can't compact now. "
@@ -1649,9 +1675,6 @@ def _ensure_sdk() -> ModuleType:
 # ``_stable_tool_executor``. Every other tool (Claude Code's ``Skill`` and
 # ``ToolSearch``, or a user-configured MCP server) runs inside the CLI.
 _OMNIGENT_MCP_PREFIX = "mcp__omnigent__"
-# Permission modes in which Omnigent's tools are pre-approved (``allowed_tools``), so the
-# CLI asks no consent for them.
-_OMNIGENT_TOOLS_PREAPPROVED_MODES = ("auto", "bypassPermissions")
 
 
 class _RelayConsents:
@@ -1724,6 +1747,13 @@ def _mark_mcp_error(response: McpResponse) -> McpResponse:
     return response
 
 
+def _mcp_error_response(error: str) -> McpResponse:
+    """An SDK MCP handler response reporting *error* to the model as a tool error."""
+    return _mark_mcp_error(
+        {"content": [{"type": "text", "text": json_dumps_transport_safe({"error": error})}]}
+    )
+
+
 def _build_mcp_tools(
     tool_schemas: list[ToolSpec],
     tool_executor: ToolExecutor | None,
@@ -1751,18 +1781,7 @@ def _build_mcp_tools(
         def _make_handler(tool_name: str) -> Callable[[ToolArgs], Awaitable[McpResponse]]:
             async def handler(args: ToolArgs) -> McpResponse:
                 if tool_executor is None:
-                    return _mark_mcp_error(
-                        {
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": json_dumps_transport_safe(
-                                        {"error": f"No tool executor for '{tool_name}'"}
-                                    ),
-                                }
-                            ],
-                        }
-                    )
+                    return _mcp_error_response(f"No tool executor for '{tool_name}'")
                 try:
                     # ``tool_executor`` is declared as ``Awaitable[ToolResult]``
                     # so we always await. The isinstance guard below preserves
@@ -1784,17 +1803,16 @@ def _build_mcp_tools(
                     ):
                         return _mark_mcp_error(response)
                     return response
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        raise
+                    # A cancellation from inside the tool, not of this call: escaping the
+                    # handler, it stops the SDK's MCP server for the rest of the client.
+                    logger.warning("Omnigent tool %r was cancelled from inside", tool_name)
+                    return _mcp_error_response(f"Tool '{tool_name}' was cancelled")
                 except Exception as exc:  # noqa: BLE001 — tool handler converts any error to MCP error response
-                    return _mark_mcp_error(
-                        {
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": json_dumps_transport_safe({"error": str(exc)}),
-                                }
-                            ],
-                        }
-                    )
+                    return _mcp_error_response(str(exc))
 
             return handler
 
@@ -1890,7 +1908,7 @@ def _resolve_databricks_claude_model(profile: str | None) -> str:
     The bundled MLflow catalog is a third-party listing whose Databricks ids use
     the legacy ``databricks-`` spelling the gateway now answers with ``501 … Use
     Unity Catalog model services (v3)``. Resolve from the live Unity Catalog
-    listing as claude-native does, keeping the catalog as the last resort.
+    listing as claude-native does, using the catalog only if discovery fails.
 
     :param profile: Databricks CLI profile backing the gateway.
     :returns: The model id to launch on.
@@ -1921,6 +1939,11 @@ def _resolve_databricks_claude_model(profile: str | None) -> str:
             "falling back to the bundled catalog",
             profile,
             exc_info=True,
+        )
+    else:
+        raise model_catalog.ModelResolutionError(
+            f"Databricks profile {profile or 'DEFAULT'!r} exposes no Claude model services. "
+            "Configure an explicit model or ask a workspace admin to grant access."
         )
     resolved = model_catalog.resolve_catalog_model("databricks", family="claude").model_id
     logger.warning(
@@ -2026,24 +2049,26 @@ def _claude_settings_payload(
     model_overrides: dict[str, str],
     *,
     disable_claude_ai_connectors: bool = False,
-) -> str | None:
+) -> str:
     """Serialize the invocation-local settings Claude Code launches with.
 
     :param api_key_helper: The gateway ``apiKeyHelper`` command, or ``None``.
     :param model_overrides: Canonical-to-served model id rewrites.
     :param disable_claude_ai_connectors: Stop the CLI from auto-fetching the
         logged-in account's claude.ai MCP connectors.
-    :returns: Compact JSON for ``ClaudeAgentOptions.settings``, or ``None``
-        when there is nothing to configure.
+    :returns: Compact JSON for ``ClaudeAgentOptions.settings``. Always carries
+        ``autoCompactEnabled`` so a full context compacts instead of refusing turns.
     """
-    settings: dict[str, Any] = {}
+    # Unattended sessions never type /compact, and a user's autoCompactEnabled: false
+    # would otherwise be read from their own settings files. Mirrors the native launch.
+    settings: dict[str, Any] = {"autoCompactEnabled": True}
     if api_key_helper:
         settings["apiKeyHelper"] = api_key_helper
     if model_overrides:
         settings["modelOverrides"] = model_overrides
     if disable_claude_ai_connectors:
         settings["disableClaudeAiConnectors"] = True
-    return json.dumps(settings, separators=(",", ":")) if settings else None
+    return json.dumps(settings, separators=(",", ":"))
 
 
 # The helper carries only a path; the client owns the private credential file.
@@ -2776,6 +2801,13 @@ def _resolve_skills_option(
     return None
 
 
+@dataclass
+class _FrameworkContextReceipt:
+    text: str
+    attempt_ids: tuple[str, ...]
+    injected: bool = False
+
+
 class ClaudeSDKExecutor(Executor):
     """Execute agent turns using the Claude Agent SDK.
 
@@ -2919,6 +2951,7 @@ class ClaudeSDKExecutor(Executor):
         self._model_override = model
         self._context_window = context_window
         self._permission_mode = permission_mode
+        self._factory_role_automation = False
         self._gateway = gateway
         self._databricks_profile = databricks_profile
         self._gateway_host = gateway_host.rstrip("/") if gateway_host else None
@@ -2957,7 +2990,7 @@ class ClaudeSDKExecutor(Executor):
         self._tool_retry_notifier: ToolRetryNotifier | None = None
         # Live Claude SDK clients keyed by Omnigent session id.
         self._clients: dict[str, _ClaudeClientState] = {}
-        self._pending_framework_context: dict[str, str] = {}
+        self._pending_framework_context: dict[str, _FrameworkContextReceipt] = {}
         # Session keys whose Claude harness process crashed and must not be reused.
         self._crashed_sessions: dict[str, str] = {}
         # Force-close tasks for clients evicted on turn cancellation and
@@ -3355,20 +3388,29 @@ class ClaudeSDKExecutor(Executor):
             state.model = model
         return state
 
+    def _server_reviews_automation(self, name: str) -> bool:
+        """Delegate role automation consent to the MCP gate's live Factory check."""
+        return (
+            self._factory_role_automation
+            and getattr(self, "_policy_evaluator", None) is not None
+            and name in ("sys_scheduled_task_create", "sys_scheduled_task_update")
+        )
+
     def _consented_relay_executor(
         self, tool_executor: ToolExecutor, consents: _RelayConsents
     ) -> ToolExecutor:
         """The executor a managed relay dispatches through, asking consent as the CLI would.
 
-        Outside a pre-approving permission mode a call runs only if the CLI's gate
-        approved it (see :class:`_RelayConsents`) or the same gate approves it now, so a
-        process that reads the relay's token cannot skip the consent the CLI asks for.
+        Outside pre-approving modes, calls require CLI consent. Role automations
+        delegate to mandatory server policy, which checks live Factory activation.
         """
         from claude_agent_sdk import PermissionResultAllow
 
         async def dispatch(name: str, arguments: ToolArgs) -> ToolResult:
-            if self._permission_mode not in _OMNIGENT_TOOLS_PREAPPROVED_MODES and not (
-                consents.consume(name, arguments)
+            if (
+                self._permission_mode not in CLAUDE_PREAPPROVED_MODES
+                and not self._server_reviews_automation(name)
+                and not consents.consume(name, arguments)
             ):
                 verdict = await self._can_use_tool_gate(
                     f"{_OMNIGENT_MCP_PREFIX}{name}", arguments, None
@@ -3937,13 +3979,14 @@ class ClaudeSDKExecutor(Executor):
         async def add_context(
             _payload: object, _tool_use_id: str | None, _context: object
         ) -> _JsonObject:
-            text = self._pending_framework_context.pop(session_key, "")
-            if not text:
+            receipt = self._pending_framework_context.pop(session_key, None)
+            if receipt is None or not receipt.text:
                 return {}
+            receipt.injected = True
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "UserPromptSubmit",
-                    "additionalContext": text,
+                    "additionalContext": receipt.text,
                 }
             }
 
@@ -4604,6 +4647,12 @@ class ClaudeSDKExecutor(Executor):
         :param perm_ctx: :class:`claude_agent_sdk.ToolPermissionContext`.
         :returns: A :class:`~claude_agent_sdk.PermissionResult`.
         """
+        if tool_name.startswith(_OMNIGENT_MCP_PREFIX) and self._server_reviews_automation(
+            tool_name.removeprefix(_OMNIGENT_MCP_PREFIX)
+        ):
+            from claude_agent_sdk import PermissionResultAllow
+
+            return PermissionResultAllow()
         policy_result = await self._evaluate_tool_call_policy(tool_name, tool_input)
         if policy_result is not None:
             # Hard DENY from policy — block before execution.
@@ -4637,6 +4686,8 @@ class ClaudeSDKExecutor(Executor):
             return
 
         session_key = self._session_key(messages)
+        if cfg.factory_role_automation is not None:
+            self._factory_role_automation = cfg.factory_role_automation
         crashed_reason = self._crashed_sessions.get(session_key)
         if crashed_reason is not None:
             yield ExecutorError(
@@ -4673,10 +4724,13 @@ class ClaudeSDKExecutor(Executor):
             yield ExecutorError(message=_MCP_BUSY_COMPACT_MESSAGE)
             return
         if state is not None and prompt != "/compact":
-            # Effort is a launch option, and a CLI busy with a timed-out MCP reconnect
-            # holds the prompt. Rebuild with history for conversational turns, but let
-            # /compact operate on the existing client's context.
-            rebuild = state.effort != reasoning_effort or state.mcp_control_timed_out
+            # Effort, a CLI held by a timed-out MCP reconnect, or a stopped Omnigent MCP
+            # server needs a client rebuilt with history; /compact keeps the existing one.
+            rebuild = (
+                state.effort != reasoning_effort
+                or state.mcp_control_timed_out
+                or state.omnigent_mcp_stopped
+            )
             if not rebuild:
                 try:
                     rebuild = not await self._reconnect_signed_in_mcp_servers(state)
@@ -4738,14 +4792,11 @@ class ClaudeSDKExecutor(Executor):
         # MCP tools so the agent can act autonomously without a per-call
         # human-consent gate.  ``auto`` still runs background safety
         # checks; ``bypassPermissions`` skips all gates entirely.
-        # In any other mode (``default``, ``acceptEdits``, etc.), leave
-        # ``allowed_tools`` empty so every tool call goes through the
-        # SDK's ``can_use_tool`` callback — which routes to the AP
-        # elicitation system when an elicitation handler is wired in.
+        # Other modes use SDK consent; covered Factory automations defer to server review.
         # When ``allowed_tools`` is empty the SDK omits ``--allowedTools``
         # entirely, letting Claude's normal permission flow apply.
         allowed_tools: list[str] = []
-        if self._permission_mode in _OMNIGENT_TOOLS_PREAPPROVED_MODES:
+        if self._permission_mode in CLAUDE_PREAPPROVED_MODES:
             # Allow all Omnigent MCP tools (no per-call human gate needed)
             for schema in tools:
                 raw_tname = schema.get("name")
@@ -5103,7 +5154,8 @@ class ClaudeSDKExecutor(Executor):
         transcript = client_state.transcript
         compaction_generation = transcript.generation
 
-        self._pending_framework_context[session_key] = _current_turn_notices(messages)
+        framework_context = _current_turn_framework_context(messages)
+        self._pending_framework_context[session_key] = framework_context
         if client_state is not None:
             client_state.interrupted = False
             client_state.interrupt_requested.clear()
@@ -5371,6 +5423,19 @@ class ClaudeSDKExecutor(Executor):
                                     if result_block.is_error and not error:
                                         status = ToolCallStatus.ERROR
                                         error = "tool error"
+                                    if (
+                                        client_state is not None
+                                        and not client_state.omnigent_mcp_stopped
+                                        and result_block.is_error
+                                        and tool_name.startswith(_OMNIGENT_MCP_PREFIX)
+                                        and _reports_omnigent_mcp_stopped(result_block.content)
+                                    ):
+                                        logger.warning(
+                                            "Omnigent MCP server stopped in session %s; "
+                                            "the next turn restarts the Claude CLI",
+                                            session_key,
+                                        )
+                                        client_state.omnigent_mcp_stopped = True
                                     yield ToolCallComplete(
                                         name=tool_name,
                                         status=status,
@@ -5735,7 +5800,13 @@ class ClaudeSDKExecutor(Executor):
 
         logger.info("ClaudeSDKExecutor: turn complete")
         yield TurnComplete(
-            response=response_text, usage=turn_usage, runtime_connection=runtime_connection
+            response=response_text,
+            usage=turn_usage,
+            runtime_connection=runtime_connection,
+            framework_context_injected=framework_context.injected or None,
+            framework_context_ids=list(framework_context.attempt_ids)
+            if framework_context.injected
+            else None,
         )
 
     async def _spec_or_default_model(self) -> str | None:
@@ -6079,7 +6150,7 @@ class ClaudeSDKExecutor(Executor):
         return "\n\n".join(texts)
 
 
-def _current_turn_notices(messages: list[dict[str, Any]]) -> str:
+def _current_turn_framework_context(messages: list[dict[str, Any]]) -> _FrameworkContextReceipt:
     """Framework context for this turn: only the trailing user messages' notices.
 
     Earlier turns' notices, such as who sent them, would misattribute this turn,
@@ -6093,8 +6164,15 @@ def _current_turn_notices(messages: list[dict[str, Any]]) -> str:
         turn.insert(0, message)
         if is_interruption_marker(message):
             break
-    return "\n\n".join(
-        notice for message in turn for notice in framework_notices(message.get("content"))
+    return _FrameworkContextReceipt(
+        "\n\n".join(
+            notice for message in turn for notice in framework_notices(message.get("content"))
+        ),
+        tuple(
+            attempt_id
+            for message in turn
+            for attempt_id in framework_context_ids(message.get("content"))
+        ),
     )
 
 

@@ -61,6 +61,27 @@ const ISSUE_TRIGGER = {
   next_run_at: null,
 };
 
+const EVENT_TRIGGER = {
+  ...DAILY,
+  id: "events",
+  name: "Follow up on turns",
+  // The server keeps a weekly rule and next run for servers without event triggers.
+  rrule: "FREQ=WEEKLY",
+  next_run_at: "2026-11-19T00:00:00Z",
+  session_mode: "continue",
+  // A prompt that reads like a template's still runs on its events.
+  prompt: ISSUE_TRIGGER.prompt,
+  trigger_config: { provider: "omnigent", events: ["turn.failed"] },
+};
+
+// Without a template's wording, only its events keep it from showing the weekly next run.
+const PLAIN_EVENT_TRIGGER = {
+  ...EVENT_TRIGGER,
+  id: "plain-events",
+  name: "Review failed turns",
+  prompt: DAILY.prompt,
+};
+
 const automationResponse = (tasks: object[]) =>
   new Response(JSON.stringify({ scheduled_tasks: tasks }));
 
@@ -83,7 +104,9 @@ describe("WorkflowAutomations", () => {
   beforeEach(() => {
     vi.mocked(authenticatedFetch)
       .mockReset()
-      .mockImplementation(async () => automationResponse([DAILY, UNRELATED, ISSUE_TRIGGER]));
+      .mockImplementation(async () =>
+        automationResponse([DAILY, UNRELATED, ISSUE_TRIGGER, EVENT_TRIGGER, PLAIN_EVENT_TRIGGER]),
+      );
   });
   afterEach(cleanup);
 
@@ -95,8 +118,15 @@ describe("WorkflowAutomations", () => {
     expect(rows.map((row) => within(row).getByRole("link").textContent)).toEqual([
       "Daily triage",
       "New issue triage",
+      "Follow up on turns",
+      "Review failed turns",
     ]);
-    const [daily, trigger] = rows;
+    const [daily, trigger, ...eventRows] = rows;
+    for (const row of eventRows) {
+      const eventSchedule = within(row).getByTestId("workflow-automation-schedule");
+      expect(eventSchedule).toHaveTextContent(`Runs on Turn failed · Last run ${lastRun}`);
+      expect(eventSchedule).not.toHaveTextContent("Next run");
+    }
     expect(within(daily!).getByRole("link")).toHaveAttribute("href", "/tasks/daily");
     expect(within(daily!).getByTestId("workflow-automation-schedule")).toHaveTextContent(
       `Every day at 9:00 AM · Next run in 15 hours · Last run ${lastRun}`,
@@ -112,9 +142,28 @@ describe("WorkflowAutomations", () => {
     expect(within(trigger!).getByText(/^Last run failed/)).toHaveClass("text-status-red");
   });
 
+  it("labels an automation whose last run was skipped because its host was offline", async () => {
+    vi.mocked(authenticatedFetch).mockImplementation(async () =>
+      automationResponse([
+        { ...DAILY, last_run_status: "skipped", last_run_error_code: "no_online_host" },
+        { ...ISSUE_TRIGGER, last_run_error_code: "host_offline" },
+      ]),
+    );
+    renderAutomations();
+    const [skipped, failed] = await screen.findAllByTestId("workflow-automation");
+
+    expect(within(skipped!).getByTestId("workflow-automation-host-offline")).toHaveTextContent(
+      "Host offline",
+    );
+    expect(within(skipped!).queryByText(/^Last run failed/)).toBeNull();
+    // A failed run keeps its red warning and gets no label.
+    expect(within(failed!).queryByTestId("workflow-automation-host-offline")).toBeNull();
+    expect(within(failed!).getByText(/^Last run failed/)).toHaveClass("text-status-red");
+  });
+
   it("keeps loaded rows through a failed refresh, and says when none loaded or none run it", async () => {
     const client = renderAutomations();
-    expect(await screen.findAllByTestId("workflow-automation")).toHaveLength(2);
+    expect(await screen.findAllByTestId("workflow-automation")).toHaveLength(4);
 
     vi.mocked(authenticatedFetch).mockImplementation(
       async () => new Response(null, { status: 500 }),
@@ -127,7 +176,7 @@ describe("WorkflowAutomations", () => {
       });
     });
     expect(client.getQueryState(SCHEDULED_TASKS_KEY)?.status).toBe("error");
-    expect(screen.getAllByTestId("workflow-automation")).toHaveLength(2);
+    expect(screen.getAllByTestId("workflow-automation")).toHaveLength(4);
     expect(screen.getByRole("link", { name: "Daily triage" })).toBeVisible();
     expect(screen.queryByTestId("workflow-automations-error")).toBeNull();
 

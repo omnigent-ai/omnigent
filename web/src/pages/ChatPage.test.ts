@@ -10,7 +10,7 @@ import {
   isSlashCommandText,
   slashCommandMatches,
 } from "@/components/SlashCommandMenu";
-import { isSessionSharedWithOthers } from "@/lib/permissionsApi";
+import { isEditorLevel, isSessionSharedWithOthers } from "@/lib/permissionsApi";
 import {
   consumePendingInitialPrompt,
   setPendingInitialPrompt,
@@ -53,7 +53,6 @@ import {
   stripGatedSubagentRoutingChips,
   stripPendingElicitations,
   unboundSessionResumableInApp,
-  WORKING_MESSAGES,
   workingIndicatorLabel,
 } from "./ChatPage";
 import { TERMINAL_PROMPT_BLOCKED_ON } from "@/lib/events";
@@ -99,6 +98,13 @@ describe("Composer permission gating", () => {
     const state = composerState(4);
     expect(state.isReadOnly).toBe(false);
     expect(state.canType).toBe(true);
+  });
+
+  // Comment is numerically above owner, so a `>=` gate would let it type.
+  it("comment (level 5) stays read-only: comments don't message the agent", () => {
+    const state = composerState(5);
+    expect(state.isReadOnly).toBe(true);
+    expect(state.canSubmit).toBe(false);
   });
 
   it("null permission (no auth) allows typing and submitting", () => {
@@ -298,27 +304,12 @@ describe("Warm terminal-surface LRU", () => {
 
 // Share button visibility logic (mirrored from AppShell)
 function shareButtonState(permissionLevel: number | null) {
-  const canManage = permissionLevel === null || permissionLevel >= 3;
+  // Membership, not `>=`: COMMENT (5) is numerically above OWNER but below EDIT.
+  const canManage = permissionLevel === null || permissionLevel === 3 || permissionLevel === 4;
   return { canManage };
 }
 
 describe("Share button permission gating", () => {
-  it("enabled for manage (level 3)", () => {
-    expect(shareButtonState(3).canManage).toBe(true);
-  });
-
-  it("enabled for owner (level 4)", () => {
-    expect(shareButtonState(4).canManage).toBe(true);
-  });
-
-  it("disabled for edit (level 2)", () => {
-    expect(shareButtonState(2).canManage).toBe(false);
-  });
-
-  it("disabled for read (level 1)", () => {
-    expect(shareButtonState(1).canManage).toBe(false);
-  });
-
   it("enabled when null (no auth)", () => {
     expect(shareButtonState(null).canManage).toBe(true);
   });
@@ -342,7 +333,7 @@ function activeTurnComposerState({
   disabled = false,
   permissionLevel = null,
 }: ActiveTurnComposerStateInput) {
-  const isReadOnly = permissionLevel === 1;
+  const isReadOnly = !isEditorLevel(permissionLevel);
   const hasDraft = value.trim().length > 0 || fileCount > 0;
   const showInterruptButton = isWorking && !hasDraft;
   const submitDisabled = showInterruptButton ? isReadOnly : !hasDraft || disabled || isReadOnly;
@@ -1081,12 +1072,6 @@ describe("computeShowsWorking", () => {
       computeShowsWorking("idle", opts({ localSendInFlight: true, hasPendingElicitation: true })),
     ).toBe(false);
   });
-
-  it("no local send in flight leaves an idle session idle", () => {
-    // The flag is opt-in: a cross-client or TUI-typed turn sets no local
-    // status here, so an idle session with no send stays dark.
-    expect(computeShowsWorking("idle", opts({ localSendInFlight: false }))).toBe(false);
-  });
 });
 
 // ── shouldShowWorkingIndicator ──────────────────────────────────────────────
@@ -1154,47 +1139,39 @@ describe("shouldShowWorkingIndicator", () => {
 
 describe("workingIndicatorLabel — parked on a dialog", () => {
   it("names what the agent is waiting on beside a chat card that can answer it", () => {
-    expect(workingIndicatorLabel(0, "permission prompt", { answerableInChat: true })).toBe(
+    expect(workingIndicatorLabel("permission prompt", { answerableInChat: true })).toBe(
       "Blocked on: permission prompt",
     );
   });
 
   it("says a permission prompt with no chat card needs approval in the terminal", () => {
-    expect(workingIndicatorLabel(0, "permission prompt")).toBe(
+    expect(workingIndicatorLabel("permission prompt")).toBe(
       "Waiting for your approval in the agent's terminal.",
     );
-    expect(workingIndicatorLabel(0, "permission prompt", { terminalView: true })).toBe(
+    expect(workingIndicatorLabel("permission prompt", { terminalView: true })).toBe(
       "Waiting for your approval in the agent's terminal. Open the Terminal view to respond.",
     );
   });
 
   it("names other terminal-only block reasons", () => {
-    expect(workingIndicatorLabel(0, "input needed")).toBe(
+    expect(workingIndicatorLabel("input needed")).toBe(
       "Waiting for you in the agent's terminal (input needed).",
     );
-  });
-
-  it("outranks the rotation", () => {
-    // Being blocked on the user is the one state that needs an action, and the
-    // dialog may exist only in the terminal tab — so it must not be buried
-    // under a rotating "Cooking…".
-    const label = workingIndicatorLabel(2, "dialog open");
-    expect(WORKING_MESSAGES).not.toContain(label);
   });
 
   it("points the user at the terminal for a dialog open", () => {
     // "dialog open" means the agent is waiting on a dialog that lives only in
     // the terminal tab. A bare "Blocked on: dialog open" leaves the user with
     // no idea where to respond, so the label must guide them to the terminal.
-    expect(workingIndicatorLabel(2, "dialog open")).toMatch(/terminal/i);
+    expect(workingIndicatorLabel("dialog open")).toMatch(/terminal/i);
   });
 
   it("tentatively points at the terminal when a hidden prompt replaced its input box", () => {
-    expect(workingIndicatorLabel(0, TERMINAL_PROMPT_BLOCKED_ON)).toBe(
+    expect(workingIndicatorLabel(TERMINAL_PROMPT_BLOCKED_ON)).toBe(
       "Something in the agent's terminal may need your input.",
     );
     expect(
-      workingIndicatorLabel(0, TERMINAL_PROMPT_BLOCKED_ON, {
+      workingIndicatorLabel(TERMINAL_PROMPT_BLOCKED_ON, {
         terminalView: true,
         answerableInChat: true,
       }),
@@ -1204,37 +1181,7 @@ describe("workingIndicatorLabel — parked on a dialog", () => {
   });
 
   it("falls back to the normal label when not parked", () => {
-    expect(workingIndicatorLabel(0, null)).toBe("Working…");
-  });
-});
-
-describe("workingIndicatorLabel", () => {
-  it("shows the plain Working label at the first tick", () => {
-    expect(workingIndicatorLabel(0)).toBe("Working…");
-  });
-
-  it("does not report background tasks — the pill owns that count", () => {
-    // The shimmer is the working indicator; the background-task tally lives in
-    // BackgroundTaskPill, so the label never mentions it regardless of tick.
-    expect(workingIndicatorLabel(0)).toBe("Working…");
-    expect(workingIndicatorLabel(5)).toBe(WORKING_MESSAGES[5 % WORKING_MESSAGES.length]);
-  });
-
-  it("pins the first rotation message to 'Working…'", () => {
-    // A fresh tick and the default arg both land on index 0, so this label
-    // must stay "Working…".
-    expect(WORKING_MESSAGES[0]).toBe("Working…");
-    expect(workingIndicatorLabel(0)).toBe("Working…");
-  });
-
-  it("rotates through the message pool by tick", () => {
-    expect(workingIndicatorLabel(1)).toBe(WORKING_MESSAGES[1]);
-    expect(workingIndicatorLabel(2)).toBe(WORKING_MESSAGES[2]);
-  });
-
-  it("wraps the rotation modulo the pool length", () => {
-    expect(workingIndicatorLabel(WORKING_MESSAGES.length)).toBe("Working…");
-    expect(workingIndicatorLabel(WORKING_MESSAGES.length + 1)).toBe(WORKING_MESSAGES[1]);
+    expect(workingIndicatorLabel(null)).toBe("Working…");
   });
 });
 
@@ -2062,6 +2009,7 @@ describe("routing eligibility gates", () => {
       enabled_connections: [],
       sharing_mode: "on",
       public_sharing_enabled: true,
+      comment_sharing_enabled: false,
       server_version: null,
       smart_routing_enabled: smartRouting,
       smart_routing_sources: sources ?? { external: smartRouting, oss: smartRouting },

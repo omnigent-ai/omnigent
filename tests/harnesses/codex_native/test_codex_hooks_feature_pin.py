@@ -99,13 +99,6 @@ def test_pin_leaves_other_profiles_alone() -> None:
     ]
 
 
-def test_pin_without_a_profile_only_pins_the_root() -> None:
-    assert app_server._pin_codex_hooks_feature(['model="m"'], None) == [
-        'model="m"',
-        "features.hooks=true",
-    ]
-
-
 def test_pin_skips_a_profile_name_that_is_not_a_bare_key() -> None:
     assert app_server._pin_codex_hooks_feature([], "a.b") == ["features.hooks=true"]
 

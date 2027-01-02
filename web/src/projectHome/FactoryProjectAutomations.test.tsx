@@ -214,7 +214,7 @@ describe("FactoryProjectAutomations", () => {
     [
       "a run is already going",
       () => Promise.reject(new api.ScheduledTaskApiError("Already running", 409, null)),
-      "This run is already in progress",
+      "This run is already in progress.",
     ],
     [
       "the run couldn't start",
@@ -266,7 +266,11 @@ describe("FactoryProjectAutomations", () => {
     expect(within(live).queryByText("Succeeded")).toBeNull();
     openActions(held);
     fireEvent.click(await screen.findByRole("menuitem", { name: "Resume" }));
-    await waitFor(() => expect(showToast).toHaveBeenCalledWith("Couldn't update the automation"));
+    await waitFor(() =>
+      expect(showToast).toHaveBeenCalledWith("Couldn't resume the automation.", {
+        id: "action-failed:Couldn't resume the automation.",
+      }),
+    );
     expect(api.updateScheduledTask).toHaveBeenCalledWith("st_held", { state: "active" });
   });
 
@@ -356,6 +360,14 @@ describe("FactoryProjectAutomations", () => {
     expect(
       await screen.findByText("No automations are filed in this project yet."),
     ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "New automation" }));
+    expect(await screen.findByText(`Set up in Payments (${PROJECT_ID})`)).toBeInTheDocument();
+  });
+
+  it("lets the owner create another automation with this project preselected", async () => {
+    serve({ own: [task()] });
+    renderPanel();
+    await screen.findByTestId("factory-automation-row");
     fireEvent.click(screen.getByRole("button", { name: "New automation" }));
     expect(await screen.findByText(`Set up in Payments (${PROJECT_ID})`)).toBeInTheDocument();
   });

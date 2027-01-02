@@ -108,6 +108,46 @@ async def host_chrome_browser_enabled(
     return enabled
 
 
+async def mac_chrome_eligible(
+    server_client: httpx.AsyncClient | None,
+    agent_spec: object = None,
+    *,
+    harness: str | None = None,
+) -> bool:
+    """
+    Whether to mark a desktop browser action eligible for the owner's Mac Chrome.
+
+    Asked only for an action going to the desktop, after host Chrome routing wasn't
+    taken, so a host that owns a Chrome its agents don't drive still qualifies. The
+    owner's bound desktop may then run it in Chrome on their Mac, signed in as them,
+    instead of the desktop app's embedded browser; the server honours the mark only
+    from the session's own runner. Gated on ``chrome_browser`` alone: the desktop
+    enforces its URL policy on the Mac, so the host Chrome's
+    ``chrome_browser_agent_tools`` hold-back doesn't apply. The first answer comes from
+    ``/v1/info``; after that, the server's stamp on each turn and session start
+    (:func:`record_chrome_browser_answer`) carries a live flip, with no polling.
+
+    :param server_client: The runner's server client, which reports the feature.
+    :param agent_spec: The session's agent spec; without one, or with a sandbox that
+        limits the network (which the owner's Chrome would get around), it isn't eligible.
+    :param harness: The harness the session runs; one in
+        :data:`DESKTOP_BROWSER_ONLY_HARNESSES` isn't eligible.
+    """
+    if harness in DESKTOP_BROWSER_ONLY_HARNESSES:
+        return False
+    if agent_spec is None or agent_network_restricted(agent_spec):
+        return False
+    # Read once per connection; a failed read counts as off and is retried after
+    # _FAILED_READ_RETRY_S. A successful answer, on or off, is never re-read here: the
+    # server's stamps keep it current, so nothing polls ``/v1/info`` for it.
+    return await server_features_all_on(
+        server_client,
+        (Feature.CHROME_BROWSER.value,),
+        keep_last_on_failure=False,
+        retry_failed_after_s=_FAILED_READ_RETRY_S,
+    )
+
+
 async def _flags_on(server_client: httpx.AsyncClient | None) -> bool:
     # A failed read counts as off: an unknown answer must not route agents here.
     return await server_features_all_on(
@@ -181,6 +221,18 @@ def record_host_chrome_answer(
         values[Feature.CHROME_BROWSER.value] = True
     record_server_features(server_client, values)
     return answer
+
+
+def record_chrome_browser_answer(server_client: httpx.AsyncClient | None, answer: object) -> None:
+    """
+    Record the ``chrome_browser`` answer the server stamped on a message, as if just read.
+
+    It is the server's own answer, apart from the host-Chrome one, so a flip of
+    ``chrome_browser`` alone reaches :func:`mac_chrome_eligible`. An absent answer (an
+    older server) changes nothing.
+    """
+    if isinstance(answer, bool):
+        record_server_features(server_client, {Feature.CHROME_BROWSER.value: answer})
 
 
 async def apply_host_chrome_answer(

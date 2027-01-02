@@ -13,6 +13,8 @@ list at Read, with the owner's authority:
   or through other launches, is granted as it is created to each grantee who still
   holds a grant on that tree's root. Child sessions need nothing: their access
   resolves through their root.
+* A session in a live Factory project gets no new grants: the project's Share gives
+  its access.
 
 Both grant lists are read a page at a time, never whole. Session grants are those set
 on the session itself, never access through groups or admin rights. A grant is revoked
@@ -28,18 +30,24 @@ changes a run's outcome.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from enum import Enum
 from typing import Any
 
 from omnigent.db.account_authority import target_account_scope
-from omnigent.entities import Conversation, ScheduledTask
+from omnigent.db.utils import shared_read_scope
+from omnigent.entities import Conversation, ScheduledTask, ScheduledTaskPermission
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
+from omnigent.server.permissions import project_session_access_scope
 from omnigent.server.routes._sessions.helpers import _announce_session_added
 from omnigent.server.scheduled.task_policies import LaunchTree, resolve_launch_tree
-from omnigent.server.session_sharing import require_sharing_mode_allows_grant
+from omnigent.server.session_sharing import (
+    factory_session_policy_enabled,
+    require_sharing_mode_allows_grant,
+)
 from omnigent.server.sharing_settings import host_is_managed_sandbox
 from omnigent.stores import permission_store as permission_store_module
 from omnigent.stores.permission_store import PermissionStore
@@ -213,10 +221,7 @@ async def _add_missing_grantees(
     while True:
         try:
             page, cursor = await asyncio.to_thread(
-                permission_store.list_for_scheduled_task,
-                task.id,
-                limit=permission_store_module.MAX_GRANTS_PAGE_SIZE,
-                after_user_id=cursor,
+                _grantee_page, permission_store, task, session, cursor, app_state
             )
         except Exception:
             _logger.exception(
@@ -265,6 +270,41 @@ async def _add_missing_grantees(
                 _announce_session_added(grantee, session.id)
         if cursor is None:
             return
+
+
+def _grantee_page(
+    permission_store: PermissionStore,
+    task: ScheduledTask,
+    session: Conversation,
+    cursor: str | None,
+    app_state: Any | None,
+) -> tuple[list[ScheduledTaskPermission], str | None]:
+    """Read a page of the automation's grants; none for a session in a live Factory project.
+
+    The first page and the session's project share one checkout while the gate is on.
+    """
+    # As a claimed fire does; a legacy timer fire runs outside any such scope.
+    with project_session_access_scope(getattr(app_state, "factory", None)):
+        project_ids = (
+            [session.project_id]
+            if cursor is None
+            and session.project_id is not None
+            and factory_session_policy_enabled()
+            else []
+        )
+        with shared_read_scope() if project_ids else contextlib.nullcontext():
+            page, next_cursor = permission_store.list_for_scheduled_task(
+                task.id, limit=permission_store_module.MAX_GRANTS_PAGE_SIZE, after_user_id=cursor
+            )
+            # The project's Share gives its sessions' access, so none is added here.
+            if page and project_ids and permission_store.factory_projects(project_ids):
+                _logger.info(
+                    "automation %s: not sharing session %s, which its Factory project shares",
+                    task.id,
+                    session.id,
+                )
+                return [], None
+    return page, next_cursor
 
 
 def _holds_grant(

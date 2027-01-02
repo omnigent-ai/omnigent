@@ -16,6 +16,7 @@ import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { isProjectTextFile } from "@/lib/attachments";
 import { withBasePath } from "@/lib/basePath";
+import { withProjectSliceKey } from "@/lib/projectUrl";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveMediaUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
 import { mimeEssence } from "@/lib/imageSource";
@@ -95,7 +96,9 @@ function workspaceFileUrl(
  * :param path: Workspace-relative or host-absolute file path.
  */
 export function workspaceFileMediaUrl(conversationId: string, path: string): string | null {
-  if (projectFileContentUrl(conversationId)) return null;
+  const projectUrl = projectFileContentUrl(conversationId);
+  // Project files route by project id, so the key comes from the URL rather than a session host.
+  if (projectUrl) return resolveMediaUrl(withProjectSliceKey(projectUrl));
   const query: Record<string, string> = { download: "true" };
   const hostId = getSessionHost(conversationId);
   if (isHostRoutingEnabled() && hostId === null) return null;
@@ -301,7 +304,9 @@ export async function fetchWorkspaceFileBytes(
  * :param path: Workspace-relative file path, e.g. ``"src/main.py"``.
  */
 export async function downloadWorkspaceFile(conversationId: string, path: string): Promise<void> {
-  const url = workspaceFileUrl(conversationId, path, { download: "true" });
+  const url =
+    projectFileContentUrl(conversationId) ??
+    workspaceFileUrl(conversationId, path, { download: "true" });
   await downloadApiFile(url, path.split("/").pop() ?? path);
 }
 
@@ -321,7 +326,7 @@ export async function downloadApiFile(
     // stripping proxy (`/proxy/<port>/`) sends it to the origin root and misses
     // the app. The fetch branch below keeps `url` raw: authenticatedFetch
     // prefixes internally, so passing it prefixed would double the base path.
-    clickDownloadLink(withBasePath(url), filename);
+    clickDownloadLink(withProjectSliceKey(withBasePath(url)), filename);
     return;
   }
   const res = await authenticatedFetch(url);
@@ -480,6 +485,16 @@ export async function projectFilePreview(
       ? 8 * 1024 * 1024
       : 10 * 1024 * 1024;
   if (file.bytes > limit) throw new Error("File is too large to preview. Download to open it.");
+  // VideoPlayer loads a video's bytes itself on Play, so the preview skips them.
+  if (mime.startsWith("video/") && savedText === undefined)
+    return {
+      object: "session.environment.filesystem.file_content",
+      path,
+      content_type: file.content_type,
+      encoding: "base64",
+      content: "",
+      bytes: file.bytes,
+    };
   const blob =
     savedText === undefined
       ? await readProjectFileContent(file.url, signal)

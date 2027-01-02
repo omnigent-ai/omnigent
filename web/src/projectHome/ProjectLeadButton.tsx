@@ -15,17 +15,15 @@ import {
 } from "./projectHomeNavigation";
 import { useFactoryLead, useFactoryLeadStart } from "./useFactoryLead";
 
-/** Whether the URL names a current team session as the project's open side panel. */
+/** Whether the URL names a current team session as the side panel beside the project's view. */
 export function isProjectSessionPanelOpen(search: URLSearchParams, sessionId: string): boolean {
   return (
-    search.get(PROJECT_PANEL_SESSION_PARAM) === sessionId &&
-    !search.has(PROJECT_PANEL_TICKET_PARAM) &&
-    !search.has("tab")
+    search.get(PROJECT_PANEL_SESSION_PARAM) === sessionId && !search.has(PROJECT_PANEL_TICKET_PARAM)
   );
 }
 
 /**
- * Toggles the current Lead's session beside the board. Opening re-reads the roster first,
+ * Toggles the current Lead's session beside the project's view. Opening re-reads the roster first,
  * so a replaced Lead session never leaves a dead panel link.
  */
 export function useProjectLeadToggle(
@@ -171,9 +169,11 @@ export function useProjectLeadRequest(projectId: string) {
 export function ProjectLeadButton({
   projectId,
   onOpen,
+  plain = false,
 }: {
   projectId: string;
   onOpen?: () => void;
+  plain?: boolean;
 }) {
   const { lead, sessionId, open, toggle } = useProjectLeadToggle(projectId, { onOpen });
   if (!lead || !sessionId) return null;
@@ -185,7 +185,8 @@ export function ProjectLeadButton({
       <TooltipTrigger asChild>
         <Button
           type="button"
-          variant="outline"
+          variant={plain ? "ghost" : "outline"}
+          className={plain ? "border-none bg-transparent shadow-none" : undefined}
           size="icon"
           aria-label={label}
           aria-expanded={open}

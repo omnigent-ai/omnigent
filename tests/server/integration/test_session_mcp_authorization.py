@@ -443,7 +443,9 @@ async def test_live_mcp_toggle_reuses_authorized_conversation_for_routing(
         )
     assert response.status_code == 200, response.text
     assert response.json()["live"] is True
-    assert reads == 1
+    # The route's one read, plus the Mac Chrome write middleware's first look at this
+    # session's provenance stamp, which it remembers for the session's later writes.
+    assert reads == 2
 
 
 @pytest.mark.parametrize("oversize", ["body", "no-length", "content-length", "server-count"])

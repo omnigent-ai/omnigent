@@ -5,6 +5,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { projectFileContentViewerUrl, projectViewerLinkWithoutSliceKey } from "@/lib/projectUrl";
+import { useRebasePath } from "@/lib/routing";
 import {
   isLoopbackUrl,
   normalizePinnableUrl,
@@ -25,6 +27,7 @@ export function ComposerSessionLinksMenu({
   const [draft, setDraft] = useState("");
   const [message, setMessage] = useState<string | null>(null);
   const pins = usePinnedSessionLinks(conversationId);
+  const rebasePath = useRebasePath();
 
   useEffect(() => {
     setOpen(false);
@@ -100,6 +103,10 @@ export function ComposerSessionLinksMenu({
         ) : (
           <ul aria-label="Pinned links" className="flex flex-col">
             {pins.map((pin) => {
+              const href =
+                projectViewerLinkWithoutSliceKey(pin.target) ??
+                projectFileContentViewerUrl(pin.target, rebasePath)?.href ??
+                pin.target;
               const url = normalizePinnableUrl(pin.target);
               const Icon = url && isLoopbackUrl(url) ? ServerIcon : GlobeIcon;
               return (
@@ -109,12 +116,10 @@ export function ComposerSessionLinksMenu({
                   className="flex items-center gap-1"
                 >
                   <a
-                    href={pin.target}
+                    href={href}
                     target="_blank"
                     rel="noopener noreferrer"
-                    onClick={(event) =>
-                      followLinkWithPopupFallback(event, pin.target, conversationId)
-                    }
+                    onClick={(event) => followLinkWithPopupFallback(event, href, conversationId)}
                     title={pin.target}
                     className="flex min-w-0 flex-1 items-start gap-2 rounded px-1 py-1 text-left hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
                   >

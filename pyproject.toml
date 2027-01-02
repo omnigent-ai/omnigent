@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "omnigent"
 # Keep in sync with omnigent/version.py's VERSION constant.
-version = "0.27.0.dev0"
+version = "0.28.0.dev0"
 description = "Omnigent: declarative agent authoring and runtime framework"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -26,8 +26,8 @@ dependencies = [
     # one version, so a published `omnigent==X` must resolve the SDK wheels
     # built alongside it (release-omnigent.yml verifies these pins match the
     # release tag). Local/editable installs still resolve via tool.uv.sources.
-    "omnigent-client==0.27.0.dev0",
-    "omnigent-ui-sdk==0.27.0.dev0",
+    "omnigent-client==0.28.0.dev0",
+    "omnigent-ui-sdk==0.28.0.dev0",
     # Merged from omnigent + omnigent.
     "pyyaml>=6.0,<7",
     # OpenClaw stores its wrapped acpx registry as JSON5.
@@ -51,8 +51,6 @@ dependencies = [
     # bytes; pin below 15 until upstream fixes the regression (see issue #1514).
     "websockets>=10.4,<15",
     "httpx>=0.27,<1",
-    # HTTP/2 framing for egress L7 inspection (omnigent/inner/egress/http2.py).
-    "h2>=4.0,<5",
     "ftfy>=6.0",
     # Portable zombie-aware PID liveness checks for the host daemon
     # lifecycle (omnigent/host/local_server.py).
@@ -112,7 +110,7 @@ dependencies = [
     # baseline install — every CUJ command in the README depends on at
     # least one of them, so making them optional just forces every user
     # to remember `--extra all`. Issue #406.
-    "claude-agent-sdk>=0.1.62",
+    "claude-agent-sdk>=0.1.64",
     "openai-agents>=0.0.17",
     "PyJWT[crypto]>=2.8,<3",
     "argon2-cffi>=23.1,<26",
@@ -164,7 +162,9 @@ cockroachdb = [
 # `all` carries dependencies moved out of the default install that internal
 # CI / dev workflows still exercise.
 all = [
+    "databricks-sdk>=0.159",
     "databricks-sdk[sandbox]>=0.153,<1",
+    "h2>=4.0,<5",
     "opentelemetry-sdk>=1.20,<2",
     "opentelemetry-exporter-otlp-proto-grpc>=1.20,<2",
     "opentelemetry-exporter-otlp-proto-http>=1.20,<2",
@@ -185,15 +185,20 @@ kms = ["boto3>=1.30,<2", "botocore>=1.30,<2"]
 # lazily, so only users of this backend need the extra.
 s3 = ["boto3>=1.30,<2", "botocore>=1.30,<2"]
 vertex = ["google-auth>=2.0,<3"]
+# The local linux_bwrap and darwin_seatbelt sandboxes. h2 lets their egress proxy
+# inspect HTTP/2, including gRPC rules (omnigent/inner/egress/http2.py); without it the
+# proxy offers HTTP/1.1 and refuses HTTP/2.
+linux-bwrap = ["h2>=4.0,<5"]
+darwin-seatbelt = ["h2>=4.0,<5"]
 # Modal sandbox launcher (`omnigent sandbox --provider modal`). The
 # launcher module ships in the base package and imports the SDK lazily,
 # so only users of the provider need this extra.
 modal = ["modal>=1.0,<2"]
 # Daytona sandbox launcher (`omnigent sandbox --provider daytona` and
 # server-managed `sandbox.provider: daytona`).
-# Same lazy-import posture as the modal extra. The launcher uses SDK 2.x's
-# v0 namespace, which needs the v0-sdk extra.
-daytona = ["daytona[v0-sdk]>=2,<3"]
+# Same lazy-import posture as the modal extra. The launcher uses the SDK's
+# Daytona v2 client; 2.8 is the first release with every v2 call it makes.
+daytona = ["daytona>=2.8,<3"]
 # Blaxel sandbox launcher (`omnigent sandbox --provider blaxel` and
 # server-managed `sandbox.provider: blaxel`).
 blaxel = ["blaxel>=0.4.1,<0.5"]
@@ -260,14 +265,10 @@ agents-sdk = [
     "openai-agents>=0.1,<1",
     "opentelemetry-instrumentation-openai-agents-v2>=0.1",
 ]
-# Google Antigravity SDK harness (`harness: antigravity`). Optional: the
-# harness module imports the SDK lazily on first turn, so only users of the
-# harness need this extra. Early SDK (v0.1.x) — pin minor.
-# google-antigravity ships proto gencode compiled against protobuf 7.x, so
-# the runtime must satisfy >=7 when this extra is installed; the core allows
-# >=6,<8, so this constraint selects the 7.x slot and prevents the
-# "gencode/runtime version mismatch" error at import time.
-antigravity = ["google-antigravity>=0.1,<1", "protobuf>=7,<8"]
+# Google Antigravity SDK harness (`harness: antigravity`). Floor 0.1.20: the first
+# release routing `run_command` through the pre-tool approval hook; later 0.x is
+# allowed. protobuf>=7: the SDK's gencode is compiled against 7.x (core: >=6,<8).
+antigravity = ["google-antigravity>=0.1.20,<1", "protobuf>=7,<8"]
 # GitHub Copilot SDK harness (`harness: copilot`). Optional: the harness module
 # imports the SDK lazily on first turn, so only users of the harness need this
 # extra. The wheel bundles the Copilot CLI binary it drives (~90MB), which is
@@ -320,7 +321,7 @@ webrouter = ["webrouter>=0.17,<1"]
 # (`omnigent-client`, `omnigent-ui-sdk`) and the sub-package's own
 # `[project].version` in `integrations/slack/pyproject.toml`.
 slack = [
-    "omnigent-slack==0.27.0.dev0",
+    "omnigent-slack==0.28.0.dev0",
 ]
 # PostgreSQL storage backend. The server builds a psycopg engine whenever
 # the database URI is Postgres (``OMNIGENT_DATABASE_URI=postgresql+psycopg://…``
@@ -331,9 +332,9 @@ slack = [
 # when the URI is Postgres but this driver is absent.
 postgres = ["psycopg[binary]>=3.1,<4"]
 databricks = [
-    # 0.153 is the first SDK with streaming Sandbox command execution; the
+    # 0.159 is the first SDK with native Sandbox file upload/download; the
     # `sandbox` extra adds the grpcio it runs over.
-    "databricks-sdk[sandbox]>=0.153,<1",
+    "databricks-sdk[sandbox]>=0.159,<1",
     "opentelemetry-distro>=0,<1",
     # Databricks uses a Postgres control plane (Lakebase); reuse the single
     # psycopg pin from the `postgres` extra so the two never drift.
@@ -508,6 +509,7 @@ include = ["omnigent*"]
 "omnigent.harnesses.claude_native" = ["shells/bash", "shells/zsh"]
 "omnigent.db" = ["alembic.ini"]
 "omnigent.db.migrations" = ["script.py.mako"]
+"omnigent.factory" = ["connection_reads.json"]
 "omnigent.resources.examples" = ["*.yaml", "*.sh", "debby/**/*", "polly/**/*"]
 "omnigent.resources.proactive" = ["bundle/*"]
 "omnigent.resources.pi" = ["*.cjs"]

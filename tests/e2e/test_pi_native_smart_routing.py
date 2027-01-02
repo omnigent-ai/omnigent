@@ -203,7 +203,7 @@ def _launch_pi(env: dict[str, str], server_url: str) -> tuple[Any, str, str]:
         except AssertionError as exc:
             raise pexpect.TIMEOUT(f"Pi input-ready marker did not appear: {marker}") from exc
         return child, match.group(1), match.group(2)
-    except pexpect.TIMEOUT as exc:
+    except (pexpect.EOF, pexpect.TIMEOUT) as exc:
         child.logfile_read.flush()
         output = transcript.read_text()
         _teardown(child, env)

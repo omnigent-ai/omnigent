@@ -324,6 +324,22 @@ def _github_accounts(cfg: _Config) -> dict[str, object]:
     return dict(accounts) if isinstance(accounts, Mapping) else {}
 
 
+def github_pull_request_metadata_limits(path: Path | None = None) -> dict[str, int]:
+    """Return the host's ``github.pull_request_metadata`` caps that are set to a positive integer.
+
+    :param path: Config path override (defaults to :func:`global_config_path`).
+    """
+    github = load_global_config(path).get("github")
+    section = github.get("pull_request_metadata") if isinstance(github, Mapping) else None
+    if not isinstance(section, Mapping):
+        return {}
+    return {
+        str(key): value
+        for key, value in section.items()
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0
+    }
+
+
 def github_account_preference(workspace_key: str, path: Path | None = None) -> str | None:
     """Return the preferred ``gh`` login for a workspace, or ``None``.
 

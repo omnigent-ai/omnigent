@@ -211,7 +211,12 @@ os_env:
             terminal = http_client.get(f"{terminal_url}/terminal_pi_main", timeout=30)
             terminal.raise_for_status()
             prompts = workspace / "prompts.jsonl"
-            poll_until(lambda: prompts.exists(), timeout_s=30, interval_s=0.2)
+            # Pi creates the file just before it writes the first line.
+            poll_until(
+                lambda: prompts.exists() and prompts.read_text().endswith("\n"),
+                timeout_s=30,
+                interval_s=0.2,
+            )
             first_prompt = json.loads(prompts.read_text().splitlines()[0])
             bridge = host.home / ".omnigent/pi-native" / bridge_dir_for_session_id(session_id).name
             if provider_managed:

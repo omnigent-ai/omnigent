@@ -31,6 +31,7 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.session_sharing import LEVEL_SPACE_TEMPLATE, SPACE_GRANT_LEVELS_BY_MODE
 from omnigent.stores.permission_store import MAX_SHARED_SPACES_PAGE_SIZE, PermissionStore
@@ -56,6 +57,10 @@ class SpacePermissions:
     :param use_template: Create a space of one's own from its published code (and its
         starter data), without opening it. Everyone who can read it can, and so can a
         "Can use as template" grantee, who can do nothing else with it.
+    :param withheld: Set only with everything else false: the deployment's policy keeps the
+        space from the viewer for now, or couldn't be read, though it may still be shared with
+        them. They are refused like anyone without access, but their pin and "Shared with
+        you" entry are kept, hidden, for when the policy allows it again.
     """
 
     read: bool = False
@@ -63,8 +68,10 @@ class SpacePermissions:
     publish: bool = False
     manage: bool = False
     use_template: bool = False
+    withheld: bool = False
 
     def to_dict(self) -> dict[str, bool]:
+        """What the viewer may do, for clients; not that a space is withheld."""
         return {
             "read": self.read,
             "write_data": self.write_data,
@@ -75,6 +82,7 @@ class SpacePermissions:
 
 
 NO_ACCESS = SpacePermissions()
+WITHHELD = SpacePermissions(withheld=True)
 FULL_ACCESS = SpacePermissions(
     read=True, write_data=True, publish=True, manage=True, use_template=True
 )
@@ -159,6 +167,39 @@ def account_registrations(store: PermissionStore, user_ids: Sequence[str]) -> di
     }
 
 
+def account_space_registration(store: PermissionStore | None, user_id: str) -> str | None:
+    """The registration under which *user_id*'s spaces are owned in this workspace.
+
+    A database read, unless an enclosing :func:`one_registration_read` already read one for
+    the user (then only the gone check remains). Spaces belong to the account's registration,
+    which a password change keeps.
+    An account without one (activated from a sharing placeholder, or an SSO identity) is
+    still itself and gets none. Whether the account is gone comes from the same read.
+
+    :raises OmnigentError: ``UNAUTHORIZED`` when the account is gone (deleted, or its name
+        registered again since): its writes would land where no cleanup looks, or under
+        the new account.
+    """
+    if store is None:
+        return workspace_registration(None)
+    reads = _registration_reads.get()
+    if reads is not None and isinstance(known := reads.get(user_id), str):
+        return workspace_registration(known)
+    if reads is not None and reads.get(user_id) is _UNREGISTERED:
+        # The block's batch read found no registration: only whether the account is gone is left.
+        raw = None
+        gone = user_id in store.outlived_accounts([user_id]) or user_id in store.deleted_accounts(
+            [user_id]
+        )
+    else:
+        raw, gone = store.account_registration_state(user_id)
+    if gone:
+        raise OmnigentError("This account was deleted; sign in again", code=ErrorCode.UNAUTHORIZED)
+    if reads is not None:
+        reads[user_id] = raw if raw is not None else _UNREGISTERED
+    return workspace_registration(raw)
+
+
 def workspace_registrations(
     store: PermissionStore | None, user_ids: Sequence[str]
 ) -> dict[str, str | None]:
@@ -222,9 +263,19 @@ class SpaceAccess(ABC):
 
         The service lets the owner through before asking, so the default, for a deployment
         that doesn't share spaces, refuses everyone else.
+
+        :raises AccessWithheld: When a policy refuses it only for now, or couldn't be read: the
+            viewer gets the same answer as for ``False``, but keeps the link they opened.
         """
         del viewer_id, template_id, owner_id, owner_registration
         return False
+
+    def same_user(self, left: str, right: str) -> bool:
+        """Whether usernames *left* and *right* name one user, for the service's checks of
+        whether the viewer is the owner a space's settings name (a template's owner, and the
+        repair of settings that name someone else). The default compares them exactly; a
+        deployment whose usernames ignore case says so here."""
+        return left == right
 
     @property
     def lists_shared(self) -> bool:

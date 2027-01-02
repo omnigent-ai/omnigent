@@ -150,7 +150,7 @@ describe("the composer dock", () => {
     expect(target.result.current).toBeNull();
   });
 
-  it("closes after a send or a skill sent from it, passing the arguments through", () => {
+  it("closes after a send or a skill sent from it, passing the arguments and result through", () => {
     openSpaceComposerDock("conv_a", "g1", null);
     const send = vi.fn();
     thenCloseSpaceComposerDock(send)("Make it bars", undefined);
@@ -158,8 +158,8 @@ describe("the composer dock", () => {
     expect(useSpaceComposerDock.getState().open).toBe(false);
 
     openSpaceComposerDock("conv_a", "g1", null);
-    const skill = vi.fn();
-    thenCloseSpaceComposerDock(skill)("review", "the chart");
+    const skill = vi.fn((_name: string, _args: string) => false);
+    expect(thenCloseSpaceComposerDock(skill)("review", "the chart")).toBe(false);
     expect(skill).toHaveBeenCalledExactlyOnceWith("review", "the chart");
     expect(useSpaceComposerDock.getState().open).toBe(false);
   });

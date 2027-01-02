@@ -13,7 +13,7 @@ export const WS_CLOSE_WRONG_REPLICA = 4400;
 /** A normal close; before `ready` it means the runner has no Chrome browser route. */
 const WS_CLOSE_NORMAL = 1000;
 /** The host is signing its Chrome profile in; attach again once setup ends. */
-const WS_CLOSE_SETTING_UP = 4409;
+export const WS_CLOSE_SETTING_UP = 4409;
 
 export interface ChromeBrowserFrame {
   seq: number;
@@ -115,7 +115,17 @@ export type ChromeBrowserServerMessage =
   | { type: "notice"; message: string; failed?: FailedTabAction }
   | { type: "profile"; profile: ChromeBrowserProfile }
   /** A `design` request's answer: the page's JSON, as a string (untrusted), or why there's none. */
-  | { type: "design_result"; id: string; result?: string; error?: string };
+  | { type: "design_result"; id: string; result?: string; error?: string }
+  /** The page asked to open Okta Verify, which a headless Chrome can't; its own scheme only. */
+  | { type: "okta_verify"; url: string }
+  /** The page refuses this Chrome profile (`reason`), or stopped refusing (null). */
+  | { type: "sign_in_wall"; reason: SignInWallReason | null };
+
+/** Why a page's sign-in can't finish in this Chrome profile; the pane offers the sign-in window. */
+export type SignInWallReason = "managed_profile";
+const SIGN_IN_WALL_REASONS: readonly SignInWallReason[] = ["managed_profile"];
+/** Okta Verify's own app-link scheme, the one the viewers hand to the desktop. */
+export const OKTA_VERIFY_SCHEME = "com-okta-authenticator:";
 
 export type ChromeBrowserClientMessage =
   | { type: "frame_ack"; seq: number }
@@ -240,6 +250,17 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
       id: message.id,
       error: typeof message.error === "string" ? message.error : "The browser didn't answer.",
     };
+  }
+  if (
+    message.type === "okta_verify" &&
+    typeof message.url === "string" &&
+    message.url.startsWith(OKTA_VERIFY_SCHEME)
+  ) {
+    return { type: "okta_verify", url: message.url };
+  }
+  if (message.type === "sign_in_wall") {
+    const reason = SIGN_IN_WALL_REASONS.find((known) => known === message.reason) ?? null;
+    return { type: "sign_in_wall", reason };
   }
   if (message.type === "notice" && typeof message.message === "string") {
     const failed = failedTabAction(message);

@@ -232,9 +232,8 @@ export const OPEN_SESSION_CHORDS = {
 
 // The desktop menu owns these chords; elsewhere Ctrl+Alt+P and Ctrl+Alt+F are Go to a file
 // and Search text in files, so the browser takes Pin and Fork on macOS only.
-const browserOpenSessionChord =
-  (chord: Chord, alsoOffMac: boolean) => (environment: ShortcutEnvironment) =>
-    environment.desktopMenu || (!environment.mac && !alsoOffMac) ? [] : [chord];
+const browserOpenSessionChord = (chord: Chord) => (environment: ShortcutEnvironment) =>
+  environment.desktopMenu || !environment.mac ? [] : [chord];
 
 /** Sidebar slots in order: ⌘1–⌘9 pick the first nine. ⌘0 stays the menu's Actual Size. */
 export const SESSION_NUMBER_DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"] as const;
@@ -324,22 +323,23 @@ const APP_BINDINGS = {
     menuChords: (environment) =>
       environment.desktopMenu ? [{ mod: true, shift: true, code: "KeyW" }] : [],
   },
-  // The desktop app's Session menu items. With quick_pick_palette on, a browser runs them too.
+  // The desktop app's Session menu items. With quick_pick_palette on, a browser runs Pin and
+  // Fork too.
   "session.pin": {
     handler: QUICK_PICK_HOST,
     group: "general",
     label: "Pin or unpin current session",
-    chords: browserOpenSessionChord(OPEN_SESSION_CHORDS.pin, false),
+    chords: browserOpenSessionChord(OPEN_SESSION_CHORDS.pin),
     flag: "quick_pick_palette",
     menuChords: (environment) => (environment.desktopMenu ? [OPEN_SESSION_CHORDS.pin] : []),
     shownWhen: (context) => context.desktopCommands,
   },
   "session.archive": {
-    handler: QUICK_PICK_HOST,
+    handler: DESKTOP_MENU,
     group: "general",
     label: "Archive current session",
-    chords: browserOpenSessionChord(OPEN_SESSION_CHORDS.archive, true),
-    flag: "quick_pick_palette",
+    // Browsers keep ⌘⇧A / Ctrl+Shift+A for their own tab search or add-ons.
+    chords: () => [],
     menuChords: (environment) => (environment.desktopMenu ? [OPEN_SESSION_CHORDS.archive] : []),
     shownWhen: (context) => context.desktopCommands,
   },
@@ -347,7 +347,7 @@ const APP_BINDINGS = {
     handler: QUICK_PICK_HOST,
     group: "general",
     label: "Fork current session",
-    chords: browserOpenSessionChord(OPEN_SESSION_CHORDS.fork, false),
+    chords: browserOpenSessionChord(OPEN_SESSION_CHORDS.fork),
     flag: "quick_pick_palette",
     menuChords: (environment) => (environment.desktopMenu ? [OPEN_SESSION_CHORDS.fork] : []),
     shownWhen: (context) => context.desktopCommands,

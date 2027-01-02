@@ -10,7 +10,9 @@
 // camelCase-friendly, but the project shape is already flat snake_case-free
 // (`id`, `name`), so no boundary conversion is needed.
 
+import { getCachedServerInfo } from "./capabilities";
 import { authenticatedFetch } from "./identity";
+import { ApiError } from "./apiError";
 import { apiErrorFromResponse } from "./sessionsApi";
 
 /**
@@ -38,6 +40,8 @@ export interface ProjectConfig {
   harness?: string;
   /** Default for roles without their own agent or harness. */
   permission_mode?: string;
+  /** Default per-turn model routing for Factory role sessions. */
+  cost_control?: "on" | "off";
   /** Chosen emoji icon (a unicode grapheme, e.g. "🔥"). Unset → default folder. */
   icon?: string;
   /**
@@ -74,6 +78,10 @@ export interface ProjectConfig {
    * model's ladder. Unset = the harness's own configured effort.
    */
   effort?: string;
+  /** Added to every session in this project, after the owner's default system prompt. */
+  system_prompt?: string;
+  /** Factory opt-in flag returned by the server. */
+  factory?: { enabled?: boolean };
 }
 
 /** A first-class project. Mirrors the `ProjectObject` response shape. */
@@ -88,8 +96,15 @@ export interface Project {
   config?: ProjectConfig;
   /** True when another user owns this Factory project and has shared it with the caller. */
   shared?: boolean;
+  /** Share level on an authorized shared-project response. */
+  permission_level?: number;
   /** Owner user id on an authorized shared-project response. */
   owner_id?: string | null;
+}
+
+/** Shared project reads omit protected settings on servers without creator config access. */
+export function isFilteredProjectConfig(project: Project | undefined): boolean {
+  return project?.shared === true && Object.keys(project.config ?? {}).length === 0;
 }
 
 interface ProjectListResponse {
@@ -154,8 +169,16 @@ export async function createProject(
       ...(factoryEnabled ? { factory_enabled: true } : {}),
     }),
   });
-  if (!res.ok) throw new Error(await readError(res));
+  if (!res.ok) throw new ApiError(await readError(res), res.status, null);
   return (await res.json()) as Project;
+}
+
+/** Reuse a project found after a create conflict; other failures still reject. */
+export async function projectAfterCreateConflict(name: string, error: unknown): Promise<Project> {
+  if (!(error instanceof ApiError) || error.status !== 409) throw error;
+  const existing = (await listProjects()).find((project) => project.name === name);
+  if (!existing) throw error;
+  return existing;
 }
 
 /** Rename a project (O(1) — members reference the id, not the name string). */
@@ -212,6 +235,17 @@ export async function deleteProjectTickets(
   id: string,
   dryRun = false,
 ): Promise<TicketDeletionProgress> {
+  if (dryRun) {
+    // A server without ticket cleanup has no tickets to preview. Otherwise a disabled board can
+    // still have tickets, so only a project with no Factory config skips cleanup.
+    if (getCachedServerInfo()?.factory_ticket_cleanup === false) {
+      return { deleted: 0, removed_rows: 0, remaining: 0 };
+    }
+    const project = await getProject(id);
+    if (project.config && !Object.hasOwn(project.config, "factory")) {
+      return { deleted: 0, removed_rows: 0, remaining: 0 };
+    }
+  }
   const res = await authenticatedFetch(
     `/v1/projects/${encodeURIComponent(id)}/tickets:delete-all${dryRun ? "?dry_run=true" : ""}`,
     // A refused batch wasn't taken, so sending it again can't delete twice.
@@ -285,12 +319,4 @@ export async function saveProjectOrder(ids: string[] | null): Promise<ProjectOrd
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as ProjectOrder;
-}
-
-/** The project was renamed, but some of its sessions weren't moved to the new name. */
-export class ProjectMembersNotMovedError extends Error {
-  constructor(reason: string) {
-    super(`Renamed the project, but some of its sessions weren't moved: ${reason}`);
-    this.name = "ProjectMembersNotMovedError";
-  }
 }
