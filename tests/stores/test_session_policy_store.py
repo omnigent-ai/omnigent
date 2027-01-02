@@ -6,19 +6,26 @@ and ``delete`` methods against a real SQLite database.
 
 from __future__ import annotations
 
+import base64
 import threading
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy import event
 from sqlalchemy.dialects import mysql
 from sqlalchemy.exc import IntegrityError
 
-from omnigent.db.utils import get_or_create_engine
+from omnigent.db import current_query_name
+from omnigent.db import utils as db_utils
+from omnigent.db.db_models import SqlPolicy, current_workspace_id, workspace_scope
+from omnigent.db.enum_codecs import encode_policy_scope, encode_policy_type
+from omnigent.db.utils import create_small_pool_engine, get_or_create_engine, shared_read_scope
+from omnigent.server.feature_flags import Feature
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -27,6 +34,9 @@ from omnigent.stores.policy_store import sqlalchemy_store as sqlalchemy_store_mo
 from omnigent.stores.policy_store.sqlalchemy_store import (
     SqlAlchemyPolicyStore,
 )
+from tests._helpers.import_host_harness import serving_features
+from tests._helpers.statements import recorded_statements
+from tests.db.test_d1_fts_dialect import d1_engine as d1_engine
 
 
 @pytest.fixture()
@@ -65,7 +75,7 @@ def other_session_id(db_uri: str) -> str:
 
 
 @contextmanager
-def _name_checks(db_uri: str) -> Iterator[list[sa.sql.compiler.SQLCompiler]]:
+def _name_checks(db_uri: str) -> Generator[list[sa.sql.compiler.SQLCompiler]]:
     """Record each policy-id SELECT the store runs, compiled for MySQL."""
     engine = get_or_create_engine(db_uri)
     checks: list[sa.sql.compiler.SQLCompiler] = []
@@ -75,11 +85,11 @@ def _name_checks(db_uri: str) -> Iterator[list[sa.sql.compiler.SQLCompiler]]:
         if isinstance(query, sa.Select) and [c.name for c in query.selected_columns] == ["id"]:
             checks.append(query.compile(dialect=mysql.dialect()))
 
-    sa.event.listen(engine, "before_cursor_execute", record)
+    event.listen(engine, "before_cursor_execute", record)
     try:
         yield checks
     finally:
-        sa.event.remove(engine, "before_cursor_execute", record)
+        event.remove(engine, "before_cursor_execute", record)
 
 
 def test_name_checks_select_one_id_by_scope_past_same_named_copies(
@@ -115,6 +125,7 @@ def test_name_checks_select_one_id_by_scope_past_same_named_copies(
         assert compiled.string.startswith("SELECT policies.id \nFROM policies \nWHERE")
         assert "policies.scope = %s" in compiled.string
         assert compiled.string.endswith("LIMIT %s")
+        assert compiled.positiontup
         assert compiled.params[compiled.positiontup[-1]] == 1
 
 
@@ -314,6 +325,191 @@ def test_list_for_session_empty(
     assert store.list_for_session(session_id) == []
 
 
+def _seed_session_policies(
+    engine: sa.Engine, session_id: str, count: int
+) -> list[tuple[int, str]]:
+    # Reverse insertion order and cycle timestamps so ties span page boundaries.
+    keys = [(1_700_000_000 - i % 7, f"{i:032x}") for i in range(count, 0, -1)]
+    if keys:
+        with engine.begin() as connection:
+            connection.execute(
+                sa.insert(SqlPolicy),
+                [
+                    {
+                        "id": policy_id,
+                        "name": f"guard-{policy_id}",
+                        "session_id": session_id,
+                        "scope": encode_policy_scope("session"),
+                        "type": encode_policy_type("python"),
+                        "handler": "mod.guard",
+                        "factory_params": '{"limit": 3}' if i % 2 else None,
+                        "enabled": i % 3 != 0,
+                        "created_at": created_at,
+                    }
+                    for i, (created_at, policy_id) in enumerate(keys)
+                ],
+            )
+    return keys
+
+
+@contextmanager
+def _policy_reads(engine: sa.Engine) -> Generator[list[tuple[str, Any, str]]]:
+    """Keep actual SQL and binds for EXPLAIN, and compile the same queries for MySQL."""
+    reads: list[tuple[str, Any, str]] = []
+
+    def record(_conn, _cursor, sql, params, context, _many) -> None:
+        if sql.startswith("PRAGMA "):
+            return
+        assert current_query_name() == "omnigent.policy_store.list_session_policies"
+        query = context.compiled.statement
+        assert isinstance(query, sa.Select)
+        reads.append((sql, params, str(query.compile(dialect=mysql.dialect()))))
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        yield reads
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+
+@pytest.mark.parametrize("count", [0, 1, 499, 500, 501, 1050])
+def test_list_for_session_bounded_parity(
+    store: SqlAlchemyPolicyStore, session_id: str, other_session_id: str, count: int
+) -> None:
+    engine = store._engine
+    keys = _seed_session_policies(engine, session_id, count)
+    store.create("e" * 32, other_session_id, "other", "python", "mod.other")
+    store.create_default("f" * 32, "default", "python", "mod.default")
+    ws = current_workspace_id()
+    with workspace_scope(ws + 1):
+        foreign = store.create("d" * 32, session_id, "foreign", "python", "mod.foreign")
+
+    with serving_features(set()) as flags:
+        with recorded_statements(engines=[engine]) as statements, _policy_reads(engine) as off:
+            legacy = store.list_for_session(session_id)
+        assert [(policy.created_at, policy.id) for policy in legacy] == sorted(keys)
+        assert all(
+            policy.workspace_id == ws and policy.session_id == session_id for policy in legacy
+        )
+        queries = [sql for sql in statements if not sql.startswith("PRAGMA ")]
+        assert len(queries) == 1
+        sql = " ".join(queries[0].split())
+        assert sql.startswith("SELECT ")
+        assert "ORDER BY policies.created_at ASC, policies.id ASC" in sql
+        assert "LIMIT" not in sql and "FORCE INDEX" not in sql
+        [(_, _, legacy_mysql)] = off
+        assert "FORCE INDEX" not in legacy_mysql and "LIMIT" not in legacy_mysql
+
+        with workspace_scope(ws + 1):
+            assert store.list_for_session(session_id) == [foreign]
+        flags.add(Feature.BOUNDED_STORE_READS_P1)
+        with _policy_reads(engine) as pages:
+            assert store.list_for_session(session_id) == legacy
+        with workspace_scope(ws + 1):
+            assert store.list_for_session(session_id) == [foreign]
+
+        for alias in (f"conv_{session_id}", session_id.upper(), str(uuid.UUID(session_id))):
+            flags.clear()
+            assert store.list_for_session(alias) == legacy
+            flags.add(Feature.BOUNDED_STORE_READS_P1)
+            assert store.list_for_session(alias) == legacy
+
+    # Exact multiples require one more empty read to prove exhaustion.
+    assert len(pages) == count // 500 + 1
+    hint = "FORCE INDEX (ix_policies_scope_session)"
+    with engine.connect() as connection:
+        for index, (sql, params, mysql_sql) in enumerate(pages):
+            assert hint in mysql_sql
+            assert "ORDER BY policies.id ASC" in sql and "LIMIT" in sql
+            if engine.dialect.name == "mysql":
+                assert hint in sql
+            if engine.dialect.name == "sqlite":
+                assert "LIMIT ? OFFSET ?" in sql and params[-2:] == (500, 0)
+                plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)
+                details = " ".join(row[3] for row in plan)
+                assert "SEARCH policies USING INDEX ix_policies_scope_session " in details
+                assert ("id>?" in details) == (index > 0)
+                assert "TEMP B-TREE" not in details
+
+
+@contextmanager
+def _store_on_engine(uri: str, engine: sa.Engine) -> Generator[SqlAlchemyPolicyStore]:
+    """Route normal store construction through a test-owned pool."""
+    uri = db_utils.normalize_database_url(uri)
+    previous = db_utils._engine_cache.get(uri)
+    db_utils._engine_cache[uri] = engine
+    try:
+        yield SqlAlchemyPolicyStore(uri)
+    finally:
+        if previous is None:
+            db_utils._engine_cache.pop(uri)
+        else:
+            db_utils._engine_cache[uri] = previous
+
+
+def test_list_for_session_releases_shared_read_between_pages(db_uri: str, session_id: str) -> None:
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    events: list[str] = []
+
+    def begin(_conn) -> None:
+        events.append("begin")
+
+    def end(_conn) -> None:
+        events.append("end")
+
+    def read(_conn, _cursor, sql, *_args) -> None:
+        if sql.lstrip().startswith("SELECT "):
+            events.append("read")
+
+    try:
+        with _store_on_engine(db_uri, engine) as store, serving_features(set()) as flags:
+            _seed_session_policies(engine, session_id, 1050)
+            legacy = store.list_for_session(session_id)
+            assert len(legacy) == 1050
+            flags.add(Feature.BOUNDED_STORE_READS_P1)
+            with shared_read_scope():
+                assert store.get(legacy[0].id, session_id) == legacy[0]
+                with ExitStack() as listeners:
+                    for name, handler in (
+                        ("begin", begin),
+                        ("commit", end),
+                        ("rollback", end),
+                        ("before_cursor_execute", read),
+                    ):
+                        event.listen(engine, name, handler)
+                        listeners.callback(event.remove, engine, name, handler)
+                    assert store.list_for_session(session_id) == legacy
+                assert events == ["end"] + ["begin", "read", "end"] * 3
+                assert store.get(legacy[-1].id, session_id) == legacy[-1]
+    finally:
+        engine.dispose()
+
+
+def test_list_for_session_d1_preserves_base64_ties(d1_engine: sa.Engine) -> None:
+    """The D1 fixture serves the real dialect's /raw requests via respx and sqlite3."""
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    assert isinstance(d1_engine.dialect, CloudflareD1Dialect)
+    SqlPolicy.metadata.tables["policies"].create(d1_engine)
+    session_id = "a" * 32
+    keys = _seed_session_policies(d1_engine, session_id, 501)
+    expected = sorted(keys, key=lambda key: (key[0], base64.b64encode(bytes.fromhex(key[1]))))
+    assert expected != sorted(keys)
+
+    uri = str(d1_engine.url)
+    with _store_on_engine(uri, d1_engine) as store, serving_features(set()) as flags:
+        with _policy_reads(d1_engine) as off:
+            legacy = store.list_for_session(session_id)
+        assert [(policy.created_at, policy.id) for policy in legacy] == expected
+        flags.add(Feature.BOUNDED_STORE_READS_P1)
+        with _policy_reads(d1_engine) as pages:
+            assert store.list_for_session(session_id) == legacy
+
+    assert len(off) == 1 and len(pages) == 2
+    assert all(len(params) <= 100 for _, params, _ in off + pages)
+    assert all("LIMIT ?" in sql and params[-1] == 500 for sql, params, _ in pages)
+
+
 # ── update_session_policy ───────────────────────────────────────────────────
 
 
@@ -355,9 +551,9 @@ def test_update_replaces_factory_params_in_one_write(
     )
 
     assert updated is not None and updated.factory_params == {"max_cost_usd": 5.0}
-    assert store.get("5f2b8c1d9e0a4b7c8d6e5f4a3b2c1d0e", session_id).factory_params == {
-        "max_cost_usd": 5.0
-    }
+    persisted = store.get("5f2b8c1d9e0a4b7c8d6e5f4a3b2c1d0e", session_id)
+    assert persisted is not None
+    assert persisted.factory_params == {"max_cost_usd": 5.0}
 
 
 def test_update_duplicate_name_raises(
@@ -443,8 +639,6 @@ def test_session_name_checks_ignore_other_workspaces(
     session_id: str,
 ) -> None:
     """The same session id and name in another workspace blocks neither a create nor a rename."""
-    from omnigent.db.db_models import current_workspace_id, workspace_scope
-
     with workspace_scope(current_workspace_id() + 1):
         for policy_id, name in (
             ("9ef59eafe0a6b283a5b02b3c4d5e6f70", "guard"),
