@@ -251,11 +251,16 @@ def _dispatch_by_runtime(
             f"{server}`. The agentless form is tracked separately.",
         )
 
-    wrapper = _read_wrapper_label_local(conv_id=target)
+    from omnigent.factory.role_launch import role_requires_approval
+
+    labels = _read_local_session_labels(conv_id=target)
+    wrapper = labels.get(_WRAPPER_LABEL_KEY)
     if _dispatch_wrapper(
         wrapper=wrapper,
         server=None,
         session_id=target,
+        # Only the daemon's runner starts a role's terminal, from its validated launch args.
+        ensure_local_backend=role_requires_approval(labels),
     ):
         return
     raise click.ClickException(
@@ -271,6 +276,7 @@ def _dispatch_wrapper(
     wrapper: str | None,
     server: str | None,
     session_id: str,
+    ensure_local_backend: bool = False,
 ) -> bool:
     """
     Dispatch a terminal-native wrapper session.
@@ -279,6 +285,8 @@ def _dispatch_wrapper(
     :param server: Omnigent server base URL without trailing slash, or
         ``None`` for the local persistent server path.
     :param session_id: Omnigent conversation id.
+    :param ensure_local_backend: With no *server*, resume through the local host
+        daemon's server, as ``omnigent <cli> --resume`` does.
     :returns: ``True`` when a wrapper handled the session.
     """
     native_agent = native_coding_agent_for_wrapper_label(wrapper)
@@ -287,7 +295,9 @@ def _dispatch_wrapper(
     run_native = resolve_hook_for_key(native_agent.key, "run_native")
     if run_native is None:
         return False
-    if server is not None:
+    if ensure_local_backend:
+        server = _local_backend_holding(session_id)
+    elif server is not None:
         # The wrapper attaches through this machine's host daemon, which the
         # `claude` / `codex` commands start before launching; resume must too.
         from omnigent.cli import _ensure_backend
@@ -297,13 +307,41 @@ def _dispatch_wrapper(
     return True
 
 
-def _read_wrapper_label_local(*, conv_id: str) -> str | None:
+def _local_backend_holding(session_id: str) -> str:
     """
-    Read a conversation's wrapper label from the local persistent store.
+    Start or reuse the local host daemon's server, checking it holds *session_id*.
+
+    The session was found in the local store's ``chat.db``, but the daemon's server
+    runs on ``OMNIGENT_DATABASE_URI`` when it was started with one.
+
+    :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :returns: The local server URL, e.g. ``"http://127.0.0.1:6767"``.
+    :raises click.ClickException: When that server doesn't hold the session.
+    """
+    from omnigent.chat import _omnigent_persistent_dir
+    from omnigent.cli import _ensure_backend
+
+    db_path = _omnigent_persistent_dir() / "chat.db"
+    server = _ensure_backend(None)
+    _read_wrapper_label_remote(
+        server=server,
+        conv_id=session_id,
+        not_found_hint=(
+            f" It's in {db_path}, so that server runs on another database "
+            "(OMNIGENT_DATABASE_URI). Run `omnigent server stop`, then resume again with "
+            f"OMNIGENT_DATABASE_URI unset or set to sqlite:///{db_path}."
+        ),
+    )
+    return server
+
+
+def _read_local_session_labels(*, conv_id: str) -> dict[str, str]:
+    """
+    Read a conversation's labels from the local persistent store.
 
     :param conv_id: Local Omnigent conversation id, e.g. ``"conv_abc123"``.
-    :returns: Value of ``labels.omnigent.wrapper``, or ``None`` when
-        no wrapper label is present.
+    :returns: The labels, e.g. ``{"omnigent.wrapper": "codex-native-ui"}``;
+        empty when the conversation has none.
     :raises click.ClickException: If the conversation id is not found
         in the local persistent store.
     """
@@ -321,25 +359,27 @@ def _read_wrapper_label_local(*, conv_id: str) -> str | None:
             "Pass --server if the conversation lives on a remote Omnigent server.",
         )
     labels = conversation.labels
-    return labels.get(_WRAPPER_LABEL_KEY) if isinstance(labels, dict) else None
+    return labels if isinstance(labels, dict) else {}
 
 
 def _read_wrapper_label_remote(
     *,
     server: str,
     conv_id: str,
+    not_found_hint: str = "",
 ) -> str | None:
     """
     GET the conversation on *server* and return its wrapper label.
 
-    Used only on the remote-server path. The local-server path
-    delegates the label check to :func:`run_claude_native`'s
-    cold-resume branch (which already issues a GET and surfaces a
-    clear error on mismatch), so duplicating it here would mean two
-    GETs for the same resolution.
+    Used on the remote-server path, and to check that the local daemon's
+    server holds a local role session. Other local sessions leave the label
+    check to :func:`run_claude_native`'s cold-resume branch (which already
+    issues a GET and surfaces a clear error on mismatch), so duplicating it
+    here would mean two GETs for the same resolution.
 
     :param server: Remote Omnigent server URL.
     :param conv_id: Omnigent conversation id.
+    :param not_found_hint: Text appended to the not-found error, e.g. how to fix it.
     :returns: Wrapper label string, or ``None`` when no
         ``omnigent.wrapper`` label is present on the row.
     :raises click.ClickException: On 404 (conv not found), other
@@ -361,7 +401,7 @@ def _read_wrapper_label_remote(
         ) from exc
     if resp.status_code == 404:
         raise click.ClickException(
-            f"Conversation {conv_id!r} not found on {base_url!r}.",
+            f"Conversation {conv_id!r} not found on {base_url!r}.{not_found_hint}",
         )
     if resp.status_code != 200:
         raise click.ClickException(
