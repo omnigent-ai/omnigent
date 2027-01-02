@@ -1,6 +1,5 @@
 // A role's session settings: a sparse overlay on the project's session defaults.
-// Managers change how its sessions think and spend; only the owner changes
-// what runs with their credentials and where, and no mode that skips approval.
+// Creator controls include runtime settings; no mode may skip approval.
 
 import type { ReactNode } from "react";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
@@ -39,7 +38,7 @@ import { cn } from "@/lib/utils";
 
 export type SessionOverrides = Record<string, unknown>;
 
-/** Keys that choose what runs with the owner's credentials and where; the owner's alone. */
+/** Keys that choose what a role runs and where; restricted to creator controls. */
 export const OWNER_ONLY_OVERRIDE_KEYS = [
   "harness",
   "permission_mode",
@@ -178,7 +177,7 @@ function effectiveHint(
   return projectDefaultLabel(details);
 }
 
-/** Managers edit open settings; hidden owner settings pass through unchanged. */
+/** Managers edit open settings; hidden restricted settings pass through unchanged. */
 export function IdentitySessionSettings({
   projectId,
   overrides,
@@ -189,7 +188,7 @@ export function IdentitySessionSettings({
   agentSelectionSupported,
   ownerSet,
   permission: savedPermission,
-  owner,
+  creatorControls,
   canEdit,
   className,
 }: {
@@ -202,13 +201,13 @@ export function IdentitySessionSettings({
   agentSelectionSupported: boolean;
   ownerSet?: string[];
   permission?: IdentityPermissionView;
-  owner: boolean;
+  creatorControls: boolean;
   canEdit: boolean;
   className?: string;
 }) {
   const info = useServerInfo();
-  const project = useProjectConfig(owner ? projectId : null);
-  const permission = owner && agentChanged ? undefined : savedPermission;
+  const project = useProjectConfig(creatorControls ? projectId : null);
+  const permission = creatorControls && agentChanged ? undefined : savedPermission;
   const configuredByOwner = ownerSet ?? [
     ...(agentId !== null ? ["agent_id"] : []),
     ...OWNER_ONLY_OVERRIDE_KEYS.filter((key) => key in overrides),
@@ -239,7 +238,8 @@ export function IdentitySessionSettings({
   );
   const routingFields = (harness: string | null | undefined) => {
     const canonical = canonicalNativeHarness(harness ?? "");
-    const costControl = text("cost_control") || (owner ? project.data?.cost_control : undefined);
+    const costControl =
+      text("cost_control") || (creatorControls ? project.data?.cost_control : undefined);
     // Role sessions start at the top level; native spawn hooks need a routed launch.
     const subagentEligible =
       (!canonical && costControl === "on") ||
@@ -283,7 +283,7 @@ export function IdentitySessionSettings({
         className,
       )}
     >
-      {!owner && (
+      {!creatorControls && (
         <p className="text-muted-foreground">
           Project defaults are hidden.{" "}
           {routingEnabled &&
@@ -293,7 +293,7 @@ export function IdentitySessionSettings({
           Saved routing settings can always be cleared.
         </p>
       )}
-      {!owner && ownerLines.length > 0 && (
+      {!creatorControls && ownerLines.length > 0 && (
         <p className="text-muted-foreground">
           Set by owner:{" "}
           {ownerLines
@@ -302,7 +302,7 @@ export function IdentitySessionSettings({
           .
         </p>
       )}
-      {!owner && (
+      {!creatorControls && (
         <div className="grid gap-3 sm:grid-cols-2">
           {modelFields}
           {permission && permissionShown && (
@@ -326,13 +326,13 @@ export function IdentitySessionSettings({
       {typeof overrides.permission_mode === "string" &&
         APPROVAL_SKIPPING_MODES.has(overrides.permission_mode) && (
           <p role="alert" className="text-destructive">
-            {owner
+            {creatorControls
               ? "Choose a supported permission mode before saving session settings."
               : "Ask the project owner to choose a supported permission mode before saving session settings."}{" "}
             Instructions can still be saved separately.
           </p>
         )}
-      {owner && (
+      {creatorControls && (
         <OwnerSettings
           permission={permission}
           ownerSet={configuredByOwner}
@@ -455,7 +455,7 @@ function SwitchSetting({
   );
 }
 
-/** A non-owner's read-only view of a role's saved permission mode. */
+/** A read-only view for callers without creator controls. */
 function PermissionReadOnly({
   saved,
   hint,
@@ -475,12 +475,12 @@ function PermissionReadOnly({
       <p>{hint}</p>
       <p>Saved: {saved ?? "inherited"}</p>
       <p>Available modes: {modes?.join(", ") || emptyModes}</p>
-      <p>Only the project owner can change this.</p>
+      <p>The project owner can change this.</p>
     </div>
   );
 }
 
-/** The owner's own keys: the agent and its permission mode, and any others set. */
+/** Restricted runtime keys: the agent, permission mode and any others set. */
 function OwnerSettings({
   permission,
   ownerSet,

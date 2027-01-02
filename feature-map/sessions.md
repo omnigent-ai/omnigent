@@ -958,9 +958,12 @@ the header menu), and each place is a separate entry point.
   view) shows its full-screen view without recording a choice. A space action that needs a session
   keeps the space full screen: it goes to the linked session, or opens the
   **Create session** menu over a dimmed page, and the session created there is
-  linked to the space and gets the action. On a phone, the session header's menu
-  lists each linked space by name; choosing one opens it in a drawer over the
-  session, and **Close** shows the session again. New spaces start on the
+  linked to the space and gets the action. On a phone, the session header has a
+  button that opens the space the session last showed (the first, if none), and
+  its menu lists each linked space by name. A space opens in a drawer over the
+  session; its **Show chat** button returns to the session. The space stays
+  loaded behind the chat, so it comes back as the viewer left it; opening another
+  space or session drops it. New spaces start on the
   Spaces page's **New** button (also at `/space/new`): describe one, choose the
   host or sandbox, directory and agent its session runs with, and press
   **Build**, which starts that session and opens it with the space beside it;

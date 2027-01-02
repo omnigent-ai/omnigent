@@ -220,6 +220,7 @@ export function FactoryProjectRules({
                     reviewStageName={resolveReviewStageName(settings)}
                     projectId={projectId}
                     access={teamAccess(owner, settings.permission_level)}
+                    creatorControls={creatorControls}
                     active={viewActive}
                     focusOnEntry={focusTeamEntry}
                     initialSelection={teamSelection}

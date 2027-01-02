@@ -11,6 +11,14 @@ import {
   SlackIcon,
 } from "@/components/icons/IntegrationIcons";
 import {
+  GITHUB_ACCOUNT_INSTRUCTIONS,
+  jiraCreatedSearch,
+  linearCreatedList,
+  linearPaging,
+  pagerdutyIncidentList,
+  pagerdutyPaging,
+} from "@/gen/factory/connectionReads";
+import {
   opensWithSavedWorkflowRun,
   parseSavedWorkflowRun,
   savedWorkflowRunOpening,
@@ -62,9 +70,16 @@ export interface TriggerCondition {
   name?: string;
 }
 
+/** A Factory watcher's project plus its one connection id; the server checks they match. */
+export interface FactoryTarget {
+  projectId: string;
+  bindingId?: string;
+  ruleId?: string;
+}
+
 export interface TriggerFields {
-  /** Server-checked destination for a linked channel's owner-private manager. */
-  factoryTarget?: { projectId: string; bindingId: string };
+  /** Server-checked destination for a connection's owner-private manager. */
+  factoryTarget?: FactoryTarget;
   /** One of the source's {@link TriggerTemplate.events}, e.g. GitHub's `"issue"`. */
   event: string;
   /**
@@ -1226,6 +1241,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** As the server reads a header: a project id, then a binding id, else a rule id. */
+function isFactoryTarget(value: unknown): value is FactoryTarget {
+  return (
+    isRecord(value) &&
+    [value.projectId, value.bindingId ?? value.ruleId].every(
+      (id) => typeof id === "string" && /^[0-9a-f]{32}$/.test(id),
+    )
+  );
+}
+
 function decodeCondition(value: unknown, template: TriggerTemplate): TriggerCondition | null {
   if (!isRecord(value) || typeof value.value !== "string") return null;
   if (value.name !== undefined && typeof value.name !== "string") return null;
@@ -1279,16 +1304,7 @@ export function decodeTriggerPrompt(prompt: string): TriggerConfig | null {
     taskSessionMode,
     factoryTarget,
   } = raw;
-  if (
-    factoryTarget !== undefined &&
-    (source !== "slack" ||
-      !isRecord(factoryTarget) ||
-      typeof factoryTarget.projectId !== "string" ||
-      !/^[0-9a-f]{32}$/.test(factoryTarget.projectId) ||
-      typeof factoryTarget.bindingId !== "string" ||
-      !/^[0-9a-f]{32}$/.test(factoryTarget.bindingId))
-  )
-    return null;
+  if (factoryTarget !== undefined && !isFactoryTarget(factoryTarget)) return null;
   if (
     typeof event !== "string" ||
     !template.events.some((candidate) => candidate.id === event) ||
@@ -1311,9 +1327,7 @@ export function decodeTriggerPrompt(prompt: string): TriggerConfig | null {
   if (decodedConditions.some((condition) => condition === null) || worker === null) return null;
   const config: TriggerConfig = {
     source,
-    ...(factoryTarget
-      ? { factoryTarget: factoryTarget as { projectId: string; bindingId: string } }
-      : {}),
+    ...(factoryTarget ? { factoryTarget } : {}),
     event,
     scope,
     ...(scopeOperator !== undefined ? { scopeOperator } : {}),
@@ -1781,17 +1795,6 @@ export const FOLLOWED_SLACK_THREAD_HOURS = 24;
 const SLACK_HISTORY_ANALYSIS_PROMPT =
   '"Output one JSON object per line for every message, oldest first, with exactly these keys: ts, thread_ts, user, bot_id, subtype, text (verbatim). Use null for a missing key. End with one line giving has_more (true or false) and next_cursor. Output nothing else."';
 
-const GITHUB_ACCOUNT_INSTRUCTIONS =
-  "Before using GitHub.com, verify which authenticated account can access the target repository. " +
-  "Prefer your GitHub tools when they have the required access. With the GitHub CLI, inspect " +
-  "gh auth status --hostname github.com and use a read-only repository lookup to verify access. " +
-  "If the active account is wrong, choose an already authenticated account authorized for that " +
-  "repository and scope its token to each gh command with GH_TOKEN, obtained from " +
-  "gh auth token --hostname github.com --user <account> without printing or recording it. " +
-  "Do not use gh auth switch: changing shared CLI state can disrupt other sessions. " +
-  "Keep the verified account for reads and writes; do not treat an access failure as no matches. " +
-  "If no configured account has access, report the blocker without attempting to grant access.";
-
 const GITHUB_ITEMS: Record<string, string> = {
   issue: "issue",
   pr: "pull request",
@@ -1890,8 +1893,7 @@ function sourceText(source: TriggerSource, fields: TriggerFields, shared: boolea
   if (source === "jira") {
     return {
       watch: () => `Watch: new Jira tickets matching this JQL:\n${compileJiraJql(fields)}`,
-      search: () =>
-        `Use your Jira tools to search for (${compileJiraJql(fields)}) AND created >= <that time> ORDER BY created ASC. A relative time such as "-90m" avoids time zone mistakes.`,
+      search: () => jiraCreatedSearch({ jql: compileJiraJql(fields) }),
       readOrder: READ_OLDEST_FIRST,
       createdAt: "created",
       item: "ticket",
@@ -1975,11 +1977,14 @@ function sourceText(source: TriggerSource, fields: TriggerFields, shared: boolea
     return {
       watch: () => `Watch: new Linear issues in ${where}${filter !== "" ? ` ${filter}` : ""}`,
       search: () =>
-        `Use your Linear tools to list the issues created in ${where} since that time, for example list_issues with team set to ${teams.length === 1 ? "that team" : "each team in turn"}, createdAt set to that time in ISO 8601 and orderBy "createdAt".` +
+        linearCreatedList({
+          where,
+          team: teams.length === 1 ? "that team" : "each team in turn",
+        }) +
         (filter !== ""
           ? ` Only issues ${filter} count. Pass the conditions the tool can filter on and check the rest against each issue yourself; in the tool, "me" is the account your Linear tools use and an assignee of "null" means unassigned.`
           : " Every issue counts."),
-      readOrder: `The tool lists newest first: follow the cursor while hasNextPage is true until you have read every page, then work through the results oldest first. If you can't read every page, ${startNone} in this run and keep the previous check time.`,
+      readOrder: linearPaging({ stop: startNone }),
       createdAt: "created",
       item: "issue",
       fence: "linear-issue",
@@ -2006,12 +2011,15 @@ function sourceText(source: TriggerSource, fields: TriggerFields, shared: boolea
     return {
       watch: () => `Watch: new PagerDuty incidents on ${where}${filter !== "" ? ` ${filter}` : ""}`,
       search: () =>
-        `${findServices} Then list the incidents created on ${one ? "it" : "them"} since that time, in any status and not only the ones assigned to you, for example GET /incidents with service_ids[] set to ${one ? "its ID" : "their IDs"}, since set to that time in ISO 8601 and sort_by "created_at:asc".` +
+        `${findServices} ${pagerdutyIncidentList({
+          services: one ? "it" : "them",
+          ids: one ? "its ID" : "their IDs",
+        })}` +
         (filter !== ""
           ? ` Only incidents ${filter} count. Pass the conditions the tool can filter on and check the rest against each incident yourself.`
           : " Every incident counts."),
       // A tool may not sort by creation, so a partial read can't checkpoint by its last result.
-      readOrder: `Read every page of results, following the offset while more is true, then work through them oldest first. If you can't read every page, ${startNone} in this run and keep the previous check time.`,
+      readOrder: pagerdutyPaging({ stop: startNone }),
       createdAt: "created",
       item: "incident",
       fence: "pagerduty-incident",
@@ -2204,7 +2212,7 @@ function renderFactorySlackPrompt(fields: TriggerFields, ctx: TriggerPromptConte
   return [
     `${triggerPromptOpening("slack")}, its continuing manager, which forwards matching requests to the project's existing Factory router. Every run continues this same private manager.`,
     text.watch(),
-    `This manager belongs to project ${target.projectId}, binding ${target.bindingId}. The server validates this association. Never start a task session, router, Lead or per-thread worker. Never forward to any other session.`,
+    `This manager belongs to project ${target.projectId}, connection ${target.bindingId ?? target.ruleId}. The server validates this association. Never start a task session, router, Lead or per-thread worker. Never forward to any other session.`,
     "Each run:",
     `1. Read your latest reply's CHECKED_THROUGH, DELIVERY_PENDING, Slack IDs: and Slack threads: lines and your own prior sends. Note the current time before any search. On the first run, use ${initialLookback} ago. Load the Slack history tools, sys_session_get_info, sys_session_get_history and sys_session_message together if tools load on demand. If messaging or Slack access is unavailable, stop and report it without advancing the watermark.`,
     `2. Send only through sys_session_message with session_id "lead" ("orchestrator" is the same alias). The server checks this manager's association and resolves the live router at each delivery. Never look up router identities or discover a router session ID. If no live router exists, keep the check time and thread watermarks before the refused messages, report factory_router_unavailable, and retry on later polls for up to ${FOLLOWED_SLACK_THREAD_HOURS} hours from each message's timestamp, then drop it and report the code. Never start the Lead.`,

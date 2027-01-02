@@ -1014,6 +1014,7 @@ async def _start_identity_session(
         factory.live_identity_session(project, identity)
         return identity
 
+    # Saved overrides are checked on save; launch admission covers this derived host.
     snapshot = await asyncio.to_thread(check_existing_start)
     from omnigent.server.routes._host_launch import routed_slice_key
     from omnigent.server.routes._session_create_validation import (
