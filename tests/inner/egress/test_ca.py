@@ -51,8 +51,11 @@ def test_ensure_ca_reuses_existing(tmp_path: Path) -> None:
 
 def test_ensure_ca_bundle_includes_system_and_custom_ca(tmp_path: Path) -> None:
     """The bundle contains system CAs and our MITM CA appended."""
-    cert_path, _key_path = ensure_ca(cache_dir=tmp_path)
-    bundle_path = ensure_ca_bundle(cert_path, cache_dir=tmp_path)
+    cert_path, key_path = ensure_ca(cache_dir=tmp_path)
+    extra = tmp_path / "extra.pem"
+    extra_cert = _make_ca_pem("Extra Root")
+    extra.write_bytes(key_path.read_bytes() + extra_cert + cert_path.read_bytes())
+    bundle_path = ensure_ca_bundle(cert_path, cache_dir=tmp_path, extra_ca_certs=[str(extra)])
 
     assert bundle_path.exists()
     bundle_data = bundle_path.read_bytes()
@@ -60,6 +63,9 @@ def test_ensure_ca_bundle_includes_system_and_custom_ca(tmp_path: Path) -> None:
     # Our CA cert is present at the end of the bundle
     our_ca_pem = cert_path.read_bytes()
     assert our_ca_pem in bundle_data
+    assert extra_cert in bundle_data
+    assert b"PRIVATE KEY" not in bundle_data
+    assert key_path.read_bytes() not in bundle_data
 
     # Bundle contains at least one other certificate (system CAs)
     cert_count = bundle_data.count(b"-----BEGIN CERTIFICATE-----")

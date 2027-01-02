@@ -213,8 +213,9 @@ export function SpacePendingInputPopover({
   // Escape and Close return focus to the space's frame.
   // A click outside keeps focus where the viewer put it.
   const closeToSpace = () => {
-    areaRef.current?.querySelector("iframe")?.focus({ preventScroll: true });
+    // Close first: the host then ignores this focus as a gesture (see `closePendingInput`).
     onCloseRef.current(true);
+    areaRef.current?.querySelector("iframe")?.focus({ preventScroll: true });
   };
   const placement = isMobile ? "sheet" : `${position.left},${position.top}`;
   useLayoutEffect(rearm, [placement, rearm]);

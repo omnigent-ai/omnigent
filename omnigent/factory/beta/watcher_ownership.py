@@ -19,7 +19,7 @@ from omnigent.db.envelope import (
     EnvelopeWorkspaceError,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta.connection_rules import ConnectionRule
+from omnigent.factory.beta.connection_rules import ConnectionRule, stored_connection_owner
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.store import DECODED_LIMITS, BetaStoreError, _open_page
 from omnigent.factory.managed_tasks import (
@@ -29,6 +29,7 @@ from omnigent.factory.managed_tasks import (
     document_provider,
     managed_run_problem,
     managed_task_message,
+    unverified_ownership,
     unverified_watchers,
     watcher_target,
 )
@@ -36,7 +37,6 @@ from omnigent.factory.project_settings import factory_enabled
 from omnigent.server.routes.scheduled_task_permissions import (
     owned_by_stored_owner,
     owns_scheduled_task,
-    scheduled_task_owner_id,
 )
 
 if TYPE_CHECKING:
@@ -57,8 +57,9 @@ OWNERSHIP_READ_ERRORS = (
 def watcher_owned(
     provider: ConnectionProvider, payload: Mapping[str, Any], task: ScheduledTask
 ) -> bool:
-    """Whether live *task* runs as the account its connection's document names."""
-    return owns_scheduled_task(task, scheduled_task_owner_id(provider.owner(payload)))
+    """Whether live *task* runs as the account its connection's document names, or as the
+    team that account's user stored it under."""
+    return owns_scheduled_task(task, stored_connection_owner(provider.owner(payload), task))
 
 
 def is_current_watcher(
@@ -143,7 +144,7 @@ def managed_tasks(
                 ConnectionRule.from_payload(payload)
         except (KeyError, TypeError, ValueError):
             # A present document that can't be read may still name this task.
-            result[task_id] = {"kind": UNVERIFIED}
+            result[task_id] = unverified_ownership()
             continue
         pending = payload.get("manager_pending_retirement")
         retiring = pending.get("task_id") if isinstance(pending, dict) else None
@@ -160,7 +161,7 @@ def managed_tasks(
         # A watcher runs as its connection's account. Only stored owners are compared here;
         # account generations are checked where the task is read or changed.
         if provider is None or not owned_by_stored_owner(
-            task, scheduled_task_owner_id(provider.owner(payload))
+            task, stored_connection_owner(provider.owner(payload), task)
         ):
             continue
         result[task_id] = {
@@ -169,6 +170,7 @@ def managed_tasks(
             "connection_id": target.connection_id,
             "provider": provider.source,
             "watcher": watcher,
+            "message": managed_task_message(provider.source),
             "slack_channel_id": payload.get("channel_id")
             if target.kind == "slack_binding"
             else None,
@@ -195,7 +197,10 @@ def watcher_lock(
         raise OmnigentError(unread_message, code=ErrorCode.CONFLICT) from error
 
     def guard(current: ScheduledTask) -> None:
-        if watcher_target(current.prompt) != target or current.user_id != task.user_id:
+        if watcher_target(current.prompt) != target or (current.user_id, current.owner_team) != (
+            task.user_id,
+            task.owner_team,
+        ):
             raise OmnigentError("The automation changed; retry", code=ErrorCode.CONFLICT)
         if not factory.may_be_enabled() or not factory.enabled_for(current.user_id):
             return
