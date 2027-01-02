@@ -12,6 +12,7 @@ import {
 } from "react";
 import { createPortal, flushSync } from "react-dom";
 import { elementScroll, measureElement, useVirtualizer } from "@tanstack/react-virtual";
+import { DisplayedTranscriptContext } from "@/components/chat/displayedTranscript";
 import { useStickToBottomContext } from "use-stick-to-bottom";
 import {
   Conversation,
@@ -590,7 +591,7 @@ function TranscriptImpl({
                 <RunnerStartingIndicator variant="hero" />
               ) : null
             ) : (
-              <>
+              <DisplayedTranscriptContext.Provider value={display.conversationId ?? null}>
                 {/* Older pages prepend here while their request is in flight. */}
                 {display.loadingMoreHistory && <HistoryLoadingIndicator />}
                 <FactoryTicketLinksProvider sessionId={display.conversationId}>
@@ -643,7 +644,7 @@ function TranscriptImpl({
                 {/* MCP-server startup band (codex-native); clears once the
                 round settles (failures stay in host logs, not the chat). */}
                 <McpStartupIndicator />
-              </>
+              </DisplayedTranscriptContext.Provider>
             )}
             {/* Frames the initially loaded turn at the top of the viewport. */}
             <LatestTurnSpacer

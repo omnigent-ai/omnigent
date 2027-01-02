@@ -17,7 +17,7 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.proposal_order import proposal_order
-from omnigent.factory.beta.routes import BetaCaller, BetaGate
+from omnigent.factory.beta.routes import BetaCaller, BetaGate, require_creator
 from omnigent.factory.beta.store import PAGE_MAX, BetaStoreError, Doc
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.instructions import UNTRUSTED_INPUT_NOTICE, WRAPPER_TAGS, defuse_tags
@@ -383,10 +383,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     async def accept(
         request: Request,
         proposal_id: str,
-        caller: Annotated[
-            BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE, owner_only=True))
-        ],
+        caller: Annotated[BetaCaller, Depends(gate.project())],
     ) -> dict[str, bool]:
+        await require_creator(request.app.state.factory, caller)
+
         def apply() -> None:
             runtime, project_id = request.app.state.factory, caller.project.id
             doc = runtime.beta.get_doc(project_id, "work_rules_proposal", proposal_id)

@@ -1,4 +1,5 @@
 import { createContext, useContext } from "react";
+import { isPlainPrimaryClick } from "@/lib/isPlainPrimaryClick";
 import type { ProjectFile } from "@/lib/factoryApi";
 import { documentTextOf } from "@/lib/textEditing/lineEndings";
 
@@ -29,8 +30,7 @@ export function isViewerLinkActivation(
   >,
   anchor: Element,
 ): boolean {
-  if (event.defaultPrevented || event.button !== 0) return false;
-  if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
+  if (!isPlainPrimaryClick(event)) return false;
   if (anchor.closest('[contenteditable="true"]') || anchor.hasAttribute("download")) return false;
   try {
     const href = anchor.getAttribute("href") ?? "";

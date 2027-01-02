@@ -491,6 +491,14 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         ),
     }
 
+    if call.factory.may_be_enabled():
+        from omnigent.factory.beta.mandates import open_proposals_for_agent
+
+        result["open_mandate_proposals"] = await to_thread_joined(
+            open_proposals_for_agent, call.factory, project.id, call.conversation.id
+        )
+    else:
+        result["open_mandate_proposals"] = []
     rules = project_work_rules(settings)
     result["work_rules"] = rules.api_document()
     if rules.error:
@@ -920,14 +928,18 @@ TOOLS: tuple[_Tool, ...] = (
         "project_get",
         "Read this project's mandate, its ordered stages with the end stages (done or "
         "cancelled) last, its max_concurrent_helpers limit, and the identity this session "
-        "works as with its project-specific instructions. Re-read it when they may have "
+        "works as with its project-specific instructions. open_mandate_proposals lists "
+        "waiting proposal ids and proposed_at times, newest first; yours says whether "
+        "this session proposed each one. null means the proposals couldn't be read. "
+        "Re-read it when they may have "
         "changed: the newest text wins over what you were started with." + _SCOPE,
         _NoArguments,
         _project,
     ),
     _Tool(
         "stages_set",
-        "Replace this project's ordered stages when a Manager or the owner asks (Editor). "
+        "Replace this project's ordered stages when a Manager or the owner asks, or the "
+        "owner agrees to your proposal (Editor). "
         "Read project_get first and "
         "send the full list, keeping existing ids where possible. For each removed stage "
         "that holds tickets, pass moves from its id to a remaining stage's id. "
@@ -966,6 +978,14 @@ TOOLS: tuple[_Tool, ...] = (
         "cancelled end stages. A ticket counts by the stage it's in now." + _SCOPE,
         _NoArguments,
         _in_thread(tickets.ticket_summary),
+    ),
+    _Tool(
+        "ticket_get_url",
+        "Get a ticket's browser link on demand. ticket_url is null when this client "
+        "or deployment has no trusted browser base or stable ticket number. "
+        "Use the returned URL in connection replies; never construct a host yourself." + _SCOPE,
+        _TicketRef,
+        _in_thread(tickets.get_ticket_url, "ticket_id"),
     ),
     _Tool(
         "ticket_get",
@@ -1016,8 +1036,9 @@ TOOLS: tuple[_Tool, ...] = (
         "ticket_update",
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
-        "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
-        "owner or a current project Reviewer using its own uncapped Manager authority. "
+        "and push-ok a Manager in person, owner-ok the owner in person or on a team project "
+        "a Manager in person, and approved a Manager in person or a current project Reviewer "
+        "using its own uncapped Manager authority. "
         "To ask a person, add needs-human with the exact question in comment and an "
         "@mention of who decides; a plain comment raises no ask. "
         "Pass one-line choices without @ in ask_options; keep them readable in the question too. "
@@ -1055,9 +1076,10 @@ TOOLS: tuple[_Tool, ...] = (
         "identity_list",
         "List the project's identities, its Lead included, oldest first: each one's name, "
         "project-specific instructions, overrides and active session, and which receives "
-        "routed events. The overrides only the owner sets, and each identity's agent, are "
-        "shown only when the owner is the one asking; owner_set lists which are set. Read "
-        "it before adding one, to reuse a suitable role." + _SCOPE,
+        "routed events. The owner-only overrides, and each identity's agent, are shown to "
+        "the owner, the owner's agents and, on a team's project, its Managers in person; "
+        "owner_set lists which are set. Read it before adding one, to reuse a suitable "
+        "role." + _SCOPE,
         _IdentityPage,
         _in_thread(identities.list_identities, with_launch_request=True),
     ),
@@ -1065,8 +1087,8 @@ TOOLS: tuple[_Tool, ...] = (
         "identity_create",
         "Add an identity, a persistent role such as a PM, with its project-specific "
         "instructions (Manager). Names are unique, and Lead and Orchestrator are "
-        "reserved. Only the owner in person sets the agent reference and overrides that "
-        "choose what runs as the owner." + _SCOPE,
+        "reserved. Only the owner, or a Manager of a team's project, in person, sets the "
+        "agent reference and the overrides that choose what runs and where." + _SCOPE,
         IdentityCreate,
         _in_thread(identities.create_identity, with_launch_request=True),
     ),
@@ -1186,10 +1208,9 @@ TOOLS: tuple[_Tool, ...] = (
     _Tool(
         "session_prompt_answer",
         "Answer one pending prompt in this Factory project. Router only. Use its generation "
-        "from pending_elicitations. Approving an action or permission prompt follows your "
-        "project's rules; the tool doesn't check them. Never retry an accept after "
-        "delivery_unknown. Mode changes, saved approvals, Pi confirmations and "
-        "turn-scoped permission grants cannot be accepted.",
+        "from pending_elicitations. Decline or cancel a prompt, or answer a plain question. "
+        "The server refuses any other accept, and some prompts can't be answered by the "
+        "router at all; a person must answer those. Never retry an accept after delivery_unknown.",
         SessionPromptAnswer,
         None,
     ),
@@ -1336,6 +1357,10 @@ class FactoryTools:
         *,
         request: Request | None = None,
     ) -> dict[str, Any]:
+        add_audit_attrs(
+            factory_tool=name if name in _BY_NAME else "unknown",
+            project_id=conversation.project_id,
+        )
         tool = _BY_NAME.get(name)
         if tool is None:
             return _error(f"Unknown Factory tool {name!r}")
