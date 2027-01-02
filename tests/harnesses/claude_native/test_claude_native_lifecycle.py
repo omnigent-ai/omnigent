@@ -541,3 +541,67 @@ def test_invalid_record_is_preserved_instead_of_treated_as_a_missing_file(
     assert path.read_text() == content
     assert _read(launch)["session_end_reason"] == "unknown"
     assert _read(launch)["session_end_reason"] == "unknown"
+
+
+@pytest.fixture
+def without_posix_open_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate a platform lacking O_NOFOLLOW and getuid."""
+    monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+    monkeypatch.delattr(os, "getuid", raising=False)
+
+
+def test_read_without_nofollow_returns_regular_record_or_none_when_missing(
+    tmp_path: Path, without_posix_open_guards: None
+) -> None:
+    path = tmp_path / "evidence.json"
+    assert lifecycle._read(path) is None
+    path.write_text('{"a": 1}')
+    assert lifecycle._read(path) == {"a": 1}
+
+
+def test_read_without_nofollow_refuses_symlink(
+    tmp_path: Path, without_posix_open_guards: None
+) -> None:
+    target = tmp_path / "target.json"
+    target.write_text("{}")
+    link = tmp_path / "evidence.json"
+    try:
+        link.symlink_to(target)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks unavailable")
+    with pytest.raises(ValueError, match="link"):
+        lifecycle._read(link)
+
+
+def test_read_without_nofollow_refuses_file_swapped_after_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, without_posix_open_guards: None
+) -> None:
+    path = tmp_path / "evidence.json"
+    path.write_text("{}")
+    real_lstat = os.lstat
+
+    def stale_lstat(target: Path) -> SimpleNamespace:
+        info = real_lstat(target)
+        return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino + 1)
+
+    monkeypatch.setattr(os, "lstat", stale_lstat)
+    with pytest.raises(ValueError, match="changed"):
+        lifecycle._read(path)
+
+
+def test_read_without_nofollow_still_bounds_size_and_link_count(
+    tmp_path: Path, without_posix_open_guards: None
+) -> None:
+    oversized = tmp_path / "big.json"
+    oversized.write_text(" " * (lifecycle._MAX_BYTES + 1))
+    with pytest.raises(ValueError, match="size limit"):
+        lifecycle._read(oversized)
+    source = tmp_path / "source.json"
+    source.write_text("{}")
+    linked = tmp_path / "linked.json"
+    try:
+        os.link(source, linked)
+    except (OSError, NotImplementedError):
+        pytest.skip("hard links unavailable")
+    with pytest.raises(ValueError, match="regular file"):
+        lifecycle._read(linked)
