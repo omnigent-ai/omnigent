@@ -18,7 +18,8 @@ export type RightRailTab =
   | "chrome-browser"
   | "sidechat"
   | "content-search"
-  | "space";
+  | "space"
+  | "google-docs";
 
 /**
  * Count/status badge geometry. Fixed height with min-width == height keeps a

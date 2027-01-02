@@ -15,6 +15,7 @@ export type WorkspaceScopeView =
   | "subagents"
   | "empty"
   | "content-search"
+  | "google-docs"
   | "files";
 
 export interface WorkspaceSelection {
@@ -39,6 +40,7 @@ export interface WorkspaceViewAvailability {
   /** Whether the session has a Tasks page. */
   showTasksTab: boolean;
   showContentSearch: boolean;
+  showGoogleDocs?: boolean;
   hasAgentTree: boolean;
   /** Phones show side chats in their own drawer, not the rail. */
   mobile: boolean;
@@ -98,7 +100,9 @@ export function resolveWorkspaceActiveView(
                   ? "empty"
                   : rightRailTab === "content-search" && availability.showContentSearch
                     ? "content-search"
-                    : "files";
+                    : rightRailTab === "google-docs" && availability.showGoogleDocs
+                      ? "google-docs"
+                      : "files";
   return {
     terminalKey,
     filePath: terminalKey === null ? selectedFilePath : null,
