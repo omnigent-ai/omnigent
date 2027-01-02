@@ -323,6 +323,8 @@ async def _post_conversation_message(
                 "item_type": "message",
                 "item_data": item_data,
                 "response_id": f"kiro:{message.message_id}",
+                # The transcript message id is stable across a re-read of the jsonl.
+                "source_id": f"kiro:{message.message_id}",
             },
         },
     )

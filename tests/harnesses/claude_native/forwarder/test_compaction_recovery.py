@@ -562,16 +562,15 @@ async def test_historical_summary_without_pending_is_skipped(tmp_path: Path) -> 
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_boundary_post_marks_persisted(
+async def test_ambiguous_boundary_post_marks_persisted_without_a_resend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
-    An ambiguous POST failure is treated as delivered (no duplicate boundary).
+    A boundary whose response was lost after the send is not resent.
 
-    Mirrors the item-forwarding rule: when the server may already have
-    committed the boundary (e.g. a dropped response on a 2xx), retrying would
-    risk a duplicate compaction bubble, so the sequence is marked persisted
-    and the record advanced.
+    An older server does not dedupe compaction boundaries by source id, so a
+    resend after a lost response could store a second boundary. The sequence is
+    marked persisted and the record advances, as before the source id existed.
     """
     bridge_dir = tmp_path / "bridge"
     bridge_dir.mkdir()
@@ -587,16 +586,12 @@ async def test_ambiguous_boundary_post_marks_persisted(
     gate.record_rate_limit(httpx.Response(429))
     gate.record_rate_limit(httpx.Response(429))
     now[0] += 10.0
-    ambiguous = AsyncMock(side_effect=httpx.ReadError("connection dropped mid-response"))
+    # A bound request means the POST was sent: the response was lost after the send.
+    request = httpx.Request("POST", "http://test/v1/sessions/conv_ambiguous/events")
+    ambiguous = AsyncMock(side_effect=httpx.ReadTimeout("response lost", request=request))
 
-    with (
-        patch(
-            "omnigent.harnesses.claude_native.forwarder._persist_native_compaction_item", ambiguous
-        ),
-        patch(
-            "omnigent.harnesses.claude_native.forwarder.post_may_have_been_delivered",
-            return_value=True,
-        ),
+    with patch(
+        "omnigent.harnesses.claude_native.forwarder._persist_native_compaction_item", ambiguous
     ):
         handled = await forwarder._handle_compact_summary_item(
             AsyncMock(),
@@ -962,11 +957,10 @@ async def test_standalone_hook_persist_failure_holds_cursor_for_retry(
     )
     start_state = forwarder.HookForwardState(event_cursor=0, byte_offset=0)
 
+    # A refused connection never reached the server, so the persist is provably
+    # undelivered and the cursor is held for a retry.
     request = httpx.Request("POST", "http://test/items")
-    response = httpx.Response(503, request=request)
-    failing = AsyncMock(
-        side_effect=httpx.HTTPStatusError("boom", request=request, response=response)
-    )
+    failing = AsyncMock(side_effect=httpx.ConnectError("refused", request=request))
 
     async def _run_once(state: forwarder.HookForwardState) -> forwarder.HookForwardState:
         # The best-effort spinner status post is orthogonal to the durable
@@ -1405,10 +1399,7 @@ async def test_failed_items_get_does_not_mark_boundary_delivered(
     tracker = forwarder._PostRetryTracker(base_delay_s=0, max_delay_s=0)
     # A response-read failure could be ambiguous for a POST, but this GET
     # happened before any boundary event could have reached the server.
-    with (
-        patch.object(forwarder, "post_may_have_been_delivered", return_value=True),
-        patch.object(forwarder, "_post_external_compaction_status", AsyncMock()),
-    ):
+    with patch.object(forwarder, "_post_external_compaction_status", AsyncMock()):
         if path == "transcript":
             assert not await forwarder._handle_compact_summary_item(
                 client,
