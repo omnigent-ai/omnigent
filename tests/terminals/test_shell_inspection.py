@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 
@@ -463,6 +464,23 @@ async def test_reads_a_real_process_table_for_the_pane(pane_process: tuple[int, 
     assert await read_pane_shell(tmux, "main", "sh") == ShellInspection(ShellState.IDLE)
     # The same childless process read as another configured program can't be called idle.
     assert await read_pane_shell(tmux, "main", "vim") == UNKNOWN
+
+
+@pytest.mark.asyncio
+async def test_ps_is_found_in_system_dirs_when_path_omits_them(
+    pane_process: tuple[int, int],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A host started with a minimal PATH: the shell is reachable, ps is not.
+    shell = shutil.which("sh")
+    assert shell is not None
+    os.symlink(shell, tmp_path / "sh")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    server, pane = pane_process
+    assert await read_pane_shell(_fake_tmux(f"{server} {pane}"), "main", "sh") == ShellInspection(
+        ShellState.IDLE
+    )
 
 
 @pytest.mark.asyncio
