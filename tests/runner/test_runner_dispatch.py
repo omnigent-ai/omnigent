@@ -11537,6 +11537,7 @@ def test_session_input_ids_caps_receipts_and_reports_truncation() -> None:
             {
                 "total_cost_usd": 1.25,
                 "cost_hidden": False,
+                "cost_partial": True,
                 "input_tokens": 15,
                 "output_tokens": 5,
                 "cache_read_input_tokens": 14,
@@ -11553,7 +11554,7 @@ def test_session_input_ids_caps_receipts_and_reports_truncation() -> None:
                     "model-b": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
                 },
             },
-            id="priced",
+            id="partially-priced",
         ),
         pytest.param(
             {
@@ -11628,6 +11629,73 @@ async def test_sys_session_get_info_include_usage_reports_cost_and_tokens(
     info = json.loads(output)
     assert info["session_id"] == "conv_target"
     assert info["usage"] == expected_usage
+
+
+@pytest.mark.parametrize(
+    ("total_cost", "cost_hidden", "model_usage", "partial"),
+    [
+        pytest.param(1.0, False, {"input_tokens": 7}, True, id="missing-price"),
+        pytest.param(
+            1.0, False, {"total_tokens": 7, "total_cost_usd": None}, True, id="null-price"
+        ),
+        pytest.param(0.0, False, {"input_tokens": 7}, True, id="zero-total"),
+        pytest.param(None, False, {"input_tokens": 7}, False, id="unpriced-session"),
+        pytest.param(True, False, {"input_tokens": 7}, False, id="invalid-total"),
+        pytest.param(1.0, True, {"input_tokens": 7}, False, id="hidden-cost"),
+        pytest.param(
+            1.0, False, {"input_tokens": 7, "total_cost_usd": 0.0}, False, id="free-model"
+        ),
+        pytest.param(
+            1.0, False, {"input_tokens": 7, "total_cost_usd": 0.5}, False, id="priced-model"
+        ),
+        pytest.param(1.0, False, {}, False, id="missing-counts"),
+        pytest.param(1.0, False, {"input_tokens": None}, False, id="null-count"),
+        pytest.param(1.0, False, {"input_tokens": 0}, False, id="zero-count"),
+        pytest.param(1.0, False, {"input_tokens": -1}, False, id="negative-count"),
+        pytest.param(1.0, False, {"input_tokens": True}, False, id="boolean-count"),
+        pytest.param(1.0, False, {"input_tokens": "7"}, False, id="string-count"),
+    ],
+)
+def test_session_usage_projection_partial_cost_requires_positive_evidence(
+    total_cost: object, cost_hidden: bool, model_usage: dict[str, object], partial: bool
+) -> None:
+    """Only observed unpriced model tokens qualify a visible total as partial."""
+    from omnigent.runner.tool_dispatch import _session_usage_projection
+
+    usage = _session_usage_projection(
+        {
+            "total_cost_usd": total_cost,
+            "cost_hidden": cost_hidden,
+            "usage_by_model": {"model-a": model_usage},
+        }
+    )
+    assert usage is not None
+    if partial:
+        assert usage["cost_partial"] is True
+    else:
+        assert "cost_partial" not in usage
+    assert usage["by_model"] == {"model-a": model_usage}
+
+
+@pytest.mark.parametrize(
+    "token_field",
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "total_tokens",
+    ],
+)
+def test_session_usage_projection_partial_cost_checks_each_token_bucket(token_field: str) -> None:
+    """Cache-only or output-only unpriced usage still makes the visible cost partial."""
+    from omnigent.runner.tool_dispatch import _session_usage_projection
+
+    usage = _session_usage_projection(
+        {"total_cost_usd": 1.0, "usage_by_model": {"model-a": {token_field: 7}}}
+    )
+    assert usage is not None
+    assert usage["cost_partial"] is True
 
 
 @pytest.mark.asyncio
