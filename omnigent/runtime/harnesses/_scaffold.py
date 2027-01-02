@@ -490,6 +490,9 @@ class TurnContext:
         self.response_id = response_id
         self._event_queue = event_queue
         self.cancelled = cancelled
+        # Set when the turn reaches the inner executor; until then a Stop can still
+        # keep its input from being delivered.
+        self.execution_started = False
         # Layer 3 per-tool-dispatch state: ``call_id`` →
         # Future[ToolResult-output-string]. Populated by
         # ``dispatch_tool``; resolved by the ``tool_result``
