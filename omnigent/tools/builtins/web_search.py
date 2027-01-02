@@ -229,13 +229,17 @@ def _run_google(query: str, config: dict[str, str]) -> str:
     :returns: Formatted results or an error message.
     """
     from omnigent.tools.builtins.web_search_google import (
+        GOOGLE_RETIREMENT_NOTE,
         _search_google,
     )
 
     api_key = config.get("api_key")
     engine_id = config.get("engine_id")
     if not api_key or not engine_id:
-        return "Google web search requires api_key and engine_id in the web_search config."
+        return (
+            "Google web search requires api_key and engine_id in the web_search config. "
+            f"{GOOGLE_RETIREMENT_NOTE}"
+        )
 
     return _search_google(query, config)
 
@@ -374,12 +378,13 @@ def _backend_hint() -> str:
     """Build the "set search_provider to one of ..." hint from ``_BACKENDS``.
 
     Derived from the registry so the error text can never drift from the set of
-    engines that actually dispatch.
+    engines that actually dispatch, less the one closed to new customers.
 
     :returns: A one-line hint naming the keyless and keyed engines.
     """
     keyless = [name for name, b in _BACKENDS.items() if b.keyless]
-    keyed = [name for name, b in _BACKENDS.items() if not b.keyless]
+    # Google takes no new customers for this API and retires it on 2027-01-01.
+    keyed = [name for name, b in _BACKENDS.items() if not b.keyless and name != "google"]
     return (
         f"Set search_provider to one of: {', '.join(keyless)} (keyless, no API "
         f"key), or {', '.join(keyed)} with credentials for a sturdier, "

@@ -166,6 +166,21 @@ def test_google_missing_credentials_returns_error(tool_ctx: ToolContext) -> None
     # Error message tells the user what's missing.
     assert "api_key" in result
     assert "engine_id" in result
+    # New customers can no longer get these credentials.
+    assert "Configure another search_provider" in result
+
+
+def test_google_http_error_says_to_move_to_another_provider(tool_ctx: ToolContext) -> None:
+    """Whoever still uses Google's search learns what to change when it stops answering."""
+    tool = WebSearchTool(config={"search_provider": "google", "api_key": "k", "engine_id": "e"})
+    request = httpx.Request("GET", "https://www.googleapis.com/customsearch/v1")
+    with patch("omnigent.tools.builtins.web_search_google.httpx.get") as mock_get:
+        mock_get.return_value = httpx.Response(403, request=request)
+        result = tool.invoke(json.dumps({"query": "q"}), tool_ctx)
+
+    assert "HTTP 403" in result
+    assert "2027-01-01" in result
+    assert "Configure another search_provider" in result
 
 
 # ── search_provider: perplexity ──────────────────────
@@ -594,9 +609,9 @@ def test_no_search_provider_fails_loudly(
     result = tool.invoke(json.dumps({"query": "test query"}), tool_ctx)
 
     assert result.startswith("web_search error: no search_provider")
-    # The error names every available engine so the choice is explicit.
+    # The error names every engine a new agent can use, so not Google's.
     assert "duckduckgo" in result.lower()
-    assert "google" in result.lower()
+    assert "google" not in result.lower()
     assert "perplexity" in result.lower()
     assert "nimble" in result.lower()
     assert "tavily" in result.lower()

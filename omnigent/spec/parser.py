@@ -796,8 +796,8 @@ def _parse_builtin_tools(
         builtins:
           - web_search
           - name: web_search
-            api_key: ${GOOGLE_SEARCH_API_KEY}
-            engine_id: ${GOOGLE_SEARCH_ENGINE_ID}
+            search_provider: tavily
+            api_key: ${TAVILY_API_KEY}
 
     :param raw: The raw ``builtins`` list from config.yaml.
     :param expand_env: Whether to expand ``${VAR}`` references in

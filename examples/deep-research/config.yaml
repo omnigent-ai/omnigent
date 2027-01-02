@@ -61,12 +61,6 @@ prompt: |
 #     # OpenAI-native search (requires an OpenAI model/harness):
 #     # - web_search
 #
-#     # Google Programmable Search:
-#     # - name: web_search
-#     #   search_provider: google
-#     #   api_key: ${GOOGLE_SEARCH_API_KEY}
-#     #   engine_id: ${GOOGLE_SEARCH_ENGINE_ID}
-#
 #     # Perplexity:
 #     # - name: web_search
 #     #   search_provider: perplexity
