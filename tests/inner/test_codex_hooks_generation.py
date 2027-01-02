@@ -221,6 +221,8 @@ class _HomeSnapshot:
 class _FakeVersionProc:
     """Answers the routing gate's ``codex --version`` probe."""
 
+    pid = None
+
     def __init__(self, version: str) -> None:
         self._stdout = f"codex-cli {version}\n".encode()
 
@@ -242,7 +244,7 @@ def _start_app_server(
     captured: list[tuple[tuple[str, ...], _HomeSnapshot]] = []
 
     async def fake_exec(*argv: str, **kwargs: Any) -> Any:  # type: ignore[explicit-any]
-        if argv[1:2] == ("--version",):
+        if argv[-1:] == ("--version",):
             return _FakeVersionProc(codex_version)
         # The session deletes its private CODEX_HOME on the launch failure
         # below, so snapshot the home while codex would have read it.
@@ -476,7 +478,7 @@ def test_an_old_codex_cli_keeps_the_sdk_harness_hooks_symlinked(
     seen: list[_HomeSnapshot] = []
 
     async def fake_exec(*argv: str, **kwargs: Any) -> Any:  # type: ignore[explicit-any]
-        if argv[1:2] == ("--version",):
+        if argv[-1:] == ("--version",):
             return _FakeVersionProc("0.139.0")
         seen.append(_HomeSnapshot(Path(kwargs["env"]["CODEX_HOME"])))
         raise RuntimeError("stop")
