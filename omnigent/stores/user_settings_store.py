@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal, cast
 
 import zstandard
 from sqlalchemy import LargeBinary, delete, select, type_coerce
@@ -46,6 +46,9 @@ SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
 DEFAULT_SYSTEM_PROMPT_PREFERENCE_KEY = "default_system_prompt"
 SYSTEM_PROMPT_MAX_CHARS = 8_000
 MANAGED_MEMORY_PREFERENCE_KEY = "managed_memory_enabled"
+CODING_AGENT_MODE_PREFERENCE_KEY = "coding_agent_mode"
+CodingAgentMode = Literal["terminal", "sdk"]
+CODING_AGENT_MODES = frozenset({"terminal", "sdk"})
 # The session the user last made their Main session.
 MAIN_SESSION_ID_KEY = "main_session.v1.session_id"
 # A stored session id is a short JSON string; readers stop past this.
@@ -244,6 +247,49 @@ class UserSettingsStore:
 
         run_write_transaction(self._session_immediate, "save_managed_memory_enabled", write)
         return enabled
+
+    def get_coding_agent_mode(self, *, user_id: str | None) -> CodingAgentMode | None:
+        """Return the user's saved coding agent mode, or ``None`` when unset or unreadable."""
+        value = self._read_text(CODING_AGENT_MODE_PREFERENCE_KEY, 16, user_id=user_id)
+        return cast(CodingAgentMode, value) if value in CODING_AGENT_MODES else None
+
+    def save_coding_agent_mode(
+        self, mode: CodingAgentMode, *, user_id: str | None
+    ) -> CodingAgentMode:
+        """Persist the user's coding agent mode, ``"terminal"`` or ``"sdk"``."""
+        if mode not in CODING_AGENT_MODES:
+            raise ValueError(f"Unknown coding agent mode {mode!r}")
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+
+        def write(session: Session) -> None:
+            require_active_account(session, user_id)
+            upsert_preference_row(
+                session,
+                user_id=preference_user_id,
+                key=CODING_AGENT_MODE_PREFERENCE_KEY,
+                value=mode,
+            )
+
+        run_write_transaction(self._session_immediate, "save_coding_agent_mode", write)
+        return mode
+
+    def settle_coding_agent_mode(
+        self, mode: CodingAgentMode, *, user_id: str | None
+    ) -> CodingAgentMode:
+        """Save ``mode`` only if the user has no choice yet, and return the stored choice."""
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+
+        def write(session: Session) -> None:
+            require_active_account(session, user_id)
+            insert_preference_row_if_missing(
+                session,
+                user_id=preference_user_id,
+                key=CODING_AGENT_MODE_PREFERENCE_KEY,
+                value=mode,
+            )
+
+        run_write_transaction(self._session_immediate, "settle_coding_agent_mode", write)
+        return self.get_coding_agent_mode(user_id=user_id) or mode
 
     def _read_text(self, key: str, max_chars: int, *, user_id: str | None) -> str | None:
         """Return the user's stored text under *key*, or ``None`` when unset or unreadable."""

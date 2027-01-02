@@ -13,7 +13,8 @@ from fastapi import FastAPI
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -130,6 +131,53 @@ async def test_settings_are_private_to_each_user(
 async def test_requires_authenticated_user(multi_user_client: httpx.AsyncClient) -> None:
     assert (await multi_user_client.get(ROUTE)).status_code == 401
     assert (await multi_user_client.put(ROUTE, json={"instructions": "x"})).status_code == 401
+
+
+MODE_ROUTE = "/v1/settings/coding-agent-mode"
+
+
+@pytest.mark.parametrize("flag_on", [False, True])
+async def test_coding_agent_mode_new_and_existing_users(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient, db_uri: str, flag_on: bool
+) -> None:
+    multi_user_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "sdk_coding_agents_for_new_users" if flag_on else ""}
+    )
+    conversation = SqlAlchemyConversationStore(db_uri).create_conversation(title="Bob's")
+    permission_store = SqlAlchemyPermissionStore(db_uri)
+    permission_store.ensure_user(BOB)
+    permission_store.grant(BOB, conversation.id, LEVEL_OWNER)
+
+    alice = await multi_user_client.get(MODE_ROUTE, headers=_as_user(ALICE))
+    bob = await multi_user_client.get(MODE_ROUTE, headers=_as_user(BOB))
+
+    assert alice.json() == {"mode": "sdk" if flag_on else "terminal"}
+    assert bob.json() == {"mode": "terminal"}
+    multi_user_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "" if flag_on else "sdk_coding_agents_for_new_users"}
+    )
+    assert (await multi_user_client.get(MODE_ROUTE, headers=_as_user(ALICE))).json() == {
+        "mode": "sdk"
+    }
+
+
+async def test_saved_coding_agent_mode_wins_over_the_flag(
+    multi_user_app: FastAPI, multi_user_client: httpx.AsyncClient
+) -> None:
+    multi_user_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "sdk_coding_agents_for_new_users"}
+    )
+    saved = await multi_user_client.put(
+        MODE_ROUTE, json={"mode": "terminal"}, headers=_as_user(ALICE)
+    )
+
+    assert saved.json() == {"mode": "terminal"}
+    assert (await multi_user_client.get(MODE_ROUTE, headers=_as_user(ALICE))).json() == {
+        "mode": "terminal"
+    }
+    assert (
+        await multi_user_client.put(MODE_ROUTE, json={"mode": "tmux"}, headers=_as_user(ALICE))
+    ).status_code == 422
 
 
 async def test_an_agent_cannot_change_the_default_system_prompt(client: httpx.AsyncClient) -> None:
