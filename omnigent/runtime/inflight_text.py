@@ -82,6 +82,7 @@ BOTH the snapshot and the queue and render twice.
 from __future__ import annotations
 
 import copy
+import io
 import os
 import threading
 import uuid
@@ -170,7 +171,7 @@ class _NativeMessage:
     carrying ``message_id``), letting a reconnecting client rebuild the
     same per-message in-flight previews it would have streamed live.
 
-    :param text: Aggregate delta text, e.g. ``"Let me check that."``.
+    :param buffer: Delta text received since the last full-text read.
     :param last_index: Highest chunk ``index`` accumulated so far, e.g.
         ``4``. Used to reject repeated chunks and included in reconnect
         replay events for wire-shape fidelity.
@@ -182,11 +183,50 @@ class _NativeMessage:
         aggregate. Claimed messages are excluded from reconnect snapshots.
     """
 
-    text: str = ""
+    buffer: io.StringIO = field(default_factory=io.StringIO)
+    materialized: str = ""
+    length: int = 0
     last_index: int = -1
     forwarded: bool = False
     final_seen: bool = False
     claimed: bool = False
+    recent_revision: object | None = None
+    matching_committed: tuple[int, ...] = ()
+
+    @property
+    def text(self) -> str:
+        """Materialize the aggregate only when a consumer needs the complete text."""
+        suffix = self.buffer.getvalue()
+        if suffix:
+            # Release the writer before joining so replay retains only one full copy.
+            self.buffer.close()
+            self.buffer = io.StringIO()
+            self.materialized += suffix
+        return self.materialized
+
+    def append_delta(self, delta: str, recent: _RecentNativeMessages | None) -> str | None:
+        """Append a chunk and return the newest committed text still covering it."""
+        previous_length = self.length
+        self.buffer.write(delta)
+        self.length += len(delta)
+        if recent is None:
+            self.recent_revision = None
+            self.matching_committed = ()
+            return None
+        if self.recent_revision is recent.revision:
+            self.matching_committed = tuple(
+                index
+                for index in self.matching_committed
+                if recent.texts[index].startswith(delta, previous_length)
+            )
+        else:
+            # A commit changed the window; check the prefix once, then only new chunks.
+            aggregate = self.text
+            self.matching_committed = tuple(
+                index for index, text in enumerate(recent.texts) if text.startswith(aggregate)
+            )
+            self.recent_revision = recent.revision
+        return recent.texts[self.matching_committed[-1]] if self.matching_committed else None
 
 
 # Per-conversation, insertion-ordered mapping of message_id to streamed text.
@@ -196,7 +236,15 @@ _native_inflight: WorkspaceScopedCache[str, dict[str, _NativeMessage]] = Workspa
 # Only the latest few committed messages can race their deltas. A count
 # window avoids clocks, expiry, hashing, and unbounded stale state.
 _RECENT_NATIVE_MESSAGES = 3
-_native_recent_committed: WorkspaceScopedCache[str, deque[str]] = WorkspaceScopedCache()
+
+
+@dataclass
+class _RecentNativeMessages:
+    texts: deque[str] = field(default_factory=lambda: deque(maxlen=_RECENT_NATIVE_MESSAGES))
+    revision: object = field(default_factory=object)
+
+
+_native_recent_committed: WorkspaceScopedCache[str, _RecentNativeMessages] = WorkspaceScopedCache()
 
 
 def _committed_message_text(item: dict[str, Any]) -> str | None:
@@ -243,8 +291,9 @@ def _consume_recent_native_text(conversation_id: str, text: str) -> None:
     recent = _native_recent_committed.get(conversation_id)
     if recent is None:
         return
-    recent.remove(text)
-    if not recent:
+    recent.texts.remove(text)
+    recent.revision = object()
+    if not recent.texts:
         _native_recent_committed.pop(conversation_id, None)
 
 
@@ -379,28 +428,22 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
                     if index <= message.last_index:
                         return None
                     message.last_index = index
-                if delta:
-                    message.text += delta
                 if final:
                     message.final_seen = True
                 if not delta:
                     if message.claimed and final:
                         aggregate = message.text
                         recent = _native_recent_committed.get(conversation_id)
-                        if aggregate in (recent or ()):
+                        if recent is not None and aggregate in recent.texts:
                             _drop_native_message(conversation_id, message_id)
                             _consume_recent_native_text(conversation_id, aggregate)
                     return None
 
-                aggregate = message.text
                 recent = _native_recent_committed.get(conversation_id)
-                matched = next(
-                    (text for text in reversed(recent or ()) if text.startswith(aggregate)),
-                    None,
-                )
+                matched = message.append_delta(delta, recent)
                 if matched is not None:
                     message.claimed = True
-                    if matched == aggregate and message.final_seen:
+                    if len(matched) == message.length and message.final_seen:
                         _drop_native_message(conversation_id, message_id)
                         _consume_recent_native_text(conversation_id, matched)
                     return None
@@ -409,7 +452,7 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
                 message.claimed = False
                 message.forwarded = True
                 if recovered:
-                    return {**event, "delta": aggregate}
+                    return {**event, "delta": message.text}
             return event
         if not delta:
             # Response-scoped (in-process) path: an empty delta carries no
@@ -472,9 +515,10 @@ def record_publish(conversation_id: str, event: dict[str, Any]) -> dict[str, Any
                             # is superseded and safe to evict.
                             _supersede_older_native(conversation_id, None)
                     recent = _native_recent_committed.setdefault(
-                        conversation_id, deque(maxlen=_RECENT_NATIVE_MESSAGES)
+                        conversation_id, _RecentNativeMessages()
                     )
-                    recent.append(text)
+                    recent.texts.append(text)
+                    recent.revision = object()
         return event
 
     if event_type in _TERMINAL_EVENT_TYPES:

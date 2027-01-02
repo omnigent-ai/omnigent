@@ -679,6 +679,76 @@ def test_native_reconnect_aggregate_and_live_tail_do_not_overlap() -> None:
     assert inflight_text.snapshot_for(cid)[0]["delta"] == "Hello world"
 
 
+def test_native_long_unicode_preview_survives_snapshots_and_empty_final() -> None:
+    cid = "conv_native_long_unicode"
+    chunks = [f"chunk {index}: \u03bb\U0001f30d\n" for index in range(300)]
+    for index, chunk in enumerate(chunks):
+        event = _native_delta("m1", index, chunk)
+        assert inflight_text.record_publish(cid, event) == event
+        if index in (0, 99, 199):
+            assert inflight_text.snapshot_for(cid)[0]["delta"] == "".join(chunks[: index + 1])
+
+    assert inflight_text.record_publish(cid, _native_delta("m1", 100, "duplicate")) is None
+    assert inflight_text.record_publish(cid, _native_delta("m1", 300, "", final=True)) is None
+    snapshot = inflight_text.snapshot_for(cid)
+    assert [(event["message_id"], event["index"], event["delta"]) for event in snapshot] == [
+        ("m1", 300, "".join(chunks))
+    ]
+    inflight_text.record_publish(cid, _message_done("ci_1", text="".join(chunks)))
+    assert inflight_text.snapshot_for(cid) == []
+
+
+def test_late_delta_can_match_an_older_committed_prefix() -> None:
+    cid = "conv_native_older_prefix"
+    for index, text in enumerate(("Hello old", "Hello new")):
+        inflight_text.record_publish(cid, _message_done(f"ci_{index}", text=text))
+
+    assert inflight_text.record_publish(cid, _native_delta("m1", 0, "Hello ")) is None
+    assert inflight_text.record_publish(cid, _native_delta("m1", 1, "old", final=True)) is None
+    assert inflight_text.record_publish(cid, _native_delta("m2", 0, "Hello ")) is None
+    assert inflight_text.record_publish(cid, _native_delta("m2", 1, "new", final=True)) is None
+    assert inflight_text.snapshot_for(cid) == []
+
+
+def test_commit_during_suppressed_stream_can_cover_the_remaining_chunks() -> None:
+    cid = "conv_native_new_commit"
+    inflight_text.record_publish(cid, _message_done("ci_old", text="Hello old"))
+    assert inflight_text.record_publish(cid, _native_delta("m1", 0, "Hello ")) is None
+
+    inflight_text.record_publish(cid, _message_done("ci_new", text="Hello new world"))
+
+    assert inflight_text.record_publish(cid, _native_delta("m1", 1, "new ")) is None
+    assert inflight_text.record_publish(cid, _native_delta("m1", 2, "world", final=True)) is None
+    assert inflight_text.snapshot_for(cid) == []
+
+
+def test_consuming_another_message_updates_a_suppressed_streams_prefixes() -> None:
+    cid = "conv_native_consumed_prefix"
+    for index, text in enumerate(("Hello old", "Hello new")):
+        inflight_text.record_publish(cid, _message_done(f"ci_{index}", text=text))
+
+    assert inflight_text.record_publish(cid, _native_delta("m1", 0, "Hello ")) is None
+    assert (
+        inflight_text.record_publish(cid, _native_delta("m2", 0, "Hello old", final=True)) is None
+    )
+    assert inflight_text.record_publish(cid, _native_delta("m1", 1, "new", final=True)) is None
+    assert inflight_text.snapshot_for(cid) == []
+
+
+def test_evicted_committed_prefix_recovers_a_suppressed_stream_once() -> None:
+    cid = "conv_native_evicted_prefix"
+    inflight_text.record_publish(cid, _message_done("ci_old", text="Hello world"))
+    assert inflight_text.record_publish(cid, _native_delta("m1", 0, "Hello ")) is None
+    for index, text in enumerate(("one", "two", "three")):
+        inflight_text.record_publish(cid, _message_done(f"ci_{index}", text=text))
+
+    divergent = _native_delta("m1", 1, "world")
+    assert inflight_text.record_publish(cid, divergent) == {**divergent, "delta": "Hello world"}
+    tail = _native_delta("m1", 2, "!", final=True)
+    assert inflight_text.record_publish(cid, tail) is tail
+    assert inflight_text.snapshot_for(cid)[0]["delta"] == "Hello world!"
+
+
 @pytest.mark.parametrize("terminal_status", ["idle", "failed"])
 def test_native_previews_survive_terminal_session_status(terminal_status: str) -> None:
     """
