@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   ELICITATION_RESPONSE_PREFIX,
   type AnyBlock,
@@ -22,6 +22,7 @@ import { useProjects } from "@/hooks/useConversations";
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { handleSessionEvent, useChatStore, type ChatState } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
 import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -695,9 +696,19 @@ describe("AssistantBubble approval scans", () => {
     expect(approvalScans(pending)).toHaveLength(1);
   });
 
-  it.each([true, false])("preserves fold eligibility for isBlocking=%s", async (isBlocking) => {
+  it.each([
+    { scope: null, isBlocking: true },
+    { scope: null, isBlocking: false },
+    { scope: "conv_child", isBlocking: true },
+  ])("preserves fold eligibility for %o", async ({ scope, isBlocking }) => {
+    const session = scope ? conversationRegistry.acquire(scope) : useChatStore;
+    if (scope) {
+      onTestFinished(() => conversationRegistry.release(scope));
+      // The child can settle while its parent is still running.
+      useChatStore.setState({ sessionStatus: "running" });
+    }
     const pending = questionCard({ isBlocking: isBlocking ? undefined : false });
-    useChatStore.setState({ blocks: freezeSnapshot([pending]), sessionStatus: "idle" });
+    session.setState({ blocks: freezeSnapshot([pending]), sessionStatus: "idle" });
     const bubble: Extract<Bubble, { kind: "assistant" }> = {
       kind: "assistant",
       responseId: "response-approval",
@@ -711,13 +722,15 @@ describe("AssistantBubble approval scans", () => {
     };
     render(
       <QueryClientProvider client={new QueryClient()}>
-        <BubbleView bubble={bubble} isLastAssistant />
+        <ConversationScopeContext.Provider value={scope}>
+          <BubbleView bubble={bubble} isLastAssistant />
+        </ConversationScopeContext.Provider>
       </QueryClientProvider>,
     );
     if (isBlocking) {
       expect(screen.queryByTestId("turn-worked-fold")).toBeNull();
       act(() =>
-        useChatStore.setState({
+        session.setState({
           blocks: freezeSnapshot([
             { ...pending, status: "responded", response: { action: "accept" } },
           ]),
