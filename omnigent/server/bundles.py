@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import zlib
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from sqlalchemy.exc import IntegrityError
 
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from omnigent.stores.artifact_store import ArtifactStore
 
 _logger = logging.getLogger(__name__)
+_MAX_DIRECT_DIGEST_MEMBER_BYTES = 1024 * 1024
 
 
 def _is_dotted_callable_path(path: str) -> bool:
@@ -665,7 +666,13 @@ def bundle_content_digest(bundle_bytes: bytes) -> str | None:
                     if data is None:
                         return None
                     kind = "x" if member.mode & 0o111 else "f"
-                    entries[path] = (kind, hashlib.sha256(data.read()).hexdigest())
+                    # Small members need no streaming buffer; large assets must stay bounded.
+                    digest = (
+                        hashlib.sha256(data.read())
+                        if member.size <= _MAX_DIRECT_DIGEST_MEMBER_BYTES
+                        else hashlib.file_digest(cast(tarfile.ExFileObject, data), "sha256")
+                    )
+                    entries[path] = (kind, digest.hexdigest())
                 elif member.isdir():
                     entries[path] = ("d", "")
                 elif member.issym() or member.islnk():
