@@ -75,6 +75,8 @@ import { ACTIVITY_HIGHLIGHT_MS } from "@/pullRequestPage/activityReveal";
 const state = vi.hoisted(() => ({
   /** The viewer's level in each session's loaded snapshot; `null` while no snapshot has loaded. */
   access: 4 as number | null,
+  /** The session the route shows, which the ask-agent action reads. */
+  onScreenSession: "conv_1" as string | undefined,
   info: null as {
     data?: PullRequestInfo;
     isLoading: boolean;
@@ -348,6 +350,9 @@ vi.mock("@/newPullRequestPage/hooks/useSessionPullRequests", async (importOrigin
     },
   };
 });
+vi.mock("@/hooks/useActiveConversationId", () => ({
+  useActiveConversationId: () => state.onScreenSession,
+}));
 vi.mock("@/hooks/usePermissions", () => ({
   useCanEdit: () => state.canEdit,
   useCanChangePullRequests: () => state.canEdit && state.changeAccess === "owner",
@@ -897,6 +902,7 @@ beforeEach(() => {
   state.diffLoading = false;
   state.refetchDiff = vi.fn();
   state.canEdit = true;
+  state.onScreenSession = "conv_1";
   state.changeAccess = "owner";
   state.repoLabels = { data: undefined, isPending: true, isError: false, error: null };
   state.updateLabels = { mutate: vi.fn(), isError: false, error: null };
@@ -3846,8 +3852,8 @@ describe("on the new pull request page", () => {
     expect(mounted.map((query) => query.isActive())).not.toContain(true);
   }
 
-  /** Answer the session's review-thread read with one resolved, outdated thread, on `path`. */
-  function serveReviewThreads(path = "devtools/server/src/edge.rs") {
+  /** Answer the session's review-thread read with one outdated thread, on `path`. */
+  function serveReviewThreads(path = "devtools/server/src/edge.rs", resolved = true) {
     state.info!.data!.capabilities = {
       ...state.info!.data!.capabilities,
       review_threads: true,
@@ -3864,7 +3870,7 @@ describe("on the new pull request page", () => {
           original_line: 273,
           original_start_line: null,
           subject_type: "LINE",
-          resolved: true,
+          resolved,
           outdated: true,
           can_reply: true,
           diff_hunk: "@@ -1,1 +1,2 @@\n line\n+let _ = connections.send((tls, addr)).await;",
@@ -4844,6 +4850,101 @@ describe("on the new pull request page", () => {
     expect(screen.getByPlaceholderText("Leave a comment...")).toHaveValue(
       "Looks good once CI passes",
     );
+  });
+
+  describe("ask agent to fix", () => {
+    /** A chat composer outside React, where the action's insert lands. */
+    function composer(parent: HTMLElement, value = "") {
+      const input = document.createElement("textarea");
+      input.setAttribute("data-composer-input", "");
+      input.value = value;
+      parent.append(input);
+      return input;
+    }
+
+    /** A chat surface beside the panel, with its composer. */
+    function chatSurface(value = "") {
+      const surface = document.createElement("div");
+      surface.setAttribute("data-chat-surface", "");
+      document.body.append(surface);
+      onTestFinished(() => surface.remove());
+      return composer(surface, value);
+    }
+
+    const askButton = { name: "Ask agent to fix" };
+
+    it("fills the session's composer with the message, keeping its draft, unsent", async () => {
+      const user = userEvent.setup();
+      const input = chatSurface("Draft text");
+      renderPanel();
+      await user.click(await screen.findByRole("button", askButton));
+      expect(input.value).toBe(
+        "Draft text\n" +
+          "Please fix this pull request: https://example.com/pr/6000\n" +
+          "- The CI checks are failing: `e2e`, and 1 more.\n" +
+          "Fix the cause rather than skipping or weakening tests, push to the PR's own branch, and say what changed.",
+      );
+      expect(document.activeElement).toBe(input);
+    });
+
+    it("shows only with a problem on an open PR, to a sender, on a live session", async () => {
+      const pr = state.info!.data!.pr!;
+      const shown = () => {
+        const view = renderPanel();
+        const found = screen.queryByRole("button", askButton) !== null;
+        view.unmount();
+        return found;
+      };
+      expect(shown()).toBe(true);
+      state.canEdit = false;
+      expect(shown()).toBe(false);
+      state.canEdit = true;
+      state.onScreenSession = "conv_2";
+      expect(shown()).toBe(false);
+      state.onScreenSession = "conv_1";
+      pr.state = "MERGED";
+      expect(shown()).toBe(false);
+      pr.state = "OPEN";
+      pr.checks = { passing: 2, failing: 0, pending: 0, total: 2, runs: [] };
+      expect(shown()).toBe(false);
+      // Review feedback asking for changes is a problem of its own.
+      pr.review_decision = "CHANGES_REQUESTED";
+      expect(shown()).toBe(true);
+      const { client } = renderPanel();
+      expect(screen.getByRole("button", askButton)).toBeVisible();
+      client.setQueryData(["session", "conv_1"], {
+        ...sessionSnapshot("conv_1", 4),
+        archived: true,
+      });
+      await waitFor(() => expect(screen.queryByRole("button", askButton)).toBeNull());
+    });
+
+    it("never fills another session's composer from a grid", async () => {
+      const user = userEvent.setup();
+      const failed = vi.spyOn(toast, "error");
+      const elsewhere = chatSurface("other session's draft");
+      state.onScreenSession = undefined;
+      renderPanel();
+      await user.click(await screen.findByRole("button", askButton));
+      expect(elsewhere.value).toBe("other session's draft");
+      expect(failed).toHaveBeenCalledOnce();
+    });
+
+    it("fills its own grid cell's composer", async () => {
+      const user = userEvent.setup();
+      const elsewhere = chatSurface("other session's draft");
+      const cell = document.createElement("section");
+      cell.setAttribute("data-grid-session", "conv_1");
+      document.body.append(cell);
+      onTestFinished(() => cell.remove());
+      const input = composer(cell);
+      state.onScreenSession = undefined;
+      const { container } = renderPanel();
+      cell.append(container);
+      await user.click(await screen.findByRole("button", askButton));
+      expect(input.value).toContain("Please fix this pull request: https://example.com/pr/6000");
+      expect(elsewhere.value).toBe("other session's draft");
+    });
   });
 });
 

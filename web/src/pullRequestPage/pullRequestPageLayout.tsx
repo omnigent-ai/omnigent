@@ -153,7 +153,7 @@ function MergeReadyCaption({
 }
 
 function PullRequestOverview({ state }: { state: PullRequestDetailsState }) {
-  const { reviewers, labels, mergeReadiness, stackLanding, description } = state.sections;
+  const { reviewers, labels, mergeReadiness, askAgent, stackLanding, description } = state.sections;
   const { merge } = state;
   return (
     // A pinned comment box below leaves less of the end to scroll clear of.
@@ -182,6 +182,7 @@ function PullRequestOverview({ state }: { state: PullRequestDetailsState }) {
           className="mt-8 scroll-mt-4 space-y-4 outline-none"
         >
           {mergeReadiness}
+          {askAgent && <div className="flex flex-wrap items-center gap-2">{askAgent}</div>}
           {stackLanding}
           {/* The merge controls close the checks card, where the reference puts them. */}
           <PullRequestChecksSection
