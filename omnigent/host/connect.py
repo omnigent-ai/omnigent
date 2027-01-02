@@ -1654,6 +1654,8 @@ class HostProcess:
         # into one fails instead of running in a recreated empty directory.
         self._removing_worktree_roots: set[Path] = set()
         self._removed_worktree_roots: deque[Path] = deque(maxlen=256)
+        # Workspaces of untracked runners whose termination has not finished.
+        self._stopping_runner_workspaces: list[Path] = []
         self._session_stops = SessionStopTracking()
         self._disk_paths: set[Path] = set()
         # The server's Chrome browser profile setup (JSON) for this connection;
@@ -2801,11 +2803,16 @@ class HostProcess:
                 # Forkserver polls block on control IPC, just like spawning.
                 returncode = await asyncio.to_thread(proc.poll)
             except asyncio.CancelledError:
+                stopping_workspace = Path(os.path.realpath(workspace))
+                self._hold_stopping_workspace(stopping_workspace)
                 task = asyncio.create_task(
                     self._stop_abandoned_spawn(
                         spawn, frame.session_id or "", runner_id, stop_evidence=frame.stop_evidence
                     ),
                     name="host-stop-abandoned-runner-spawn",
+                )
+                task.add_done_callback(
+                    lambda _: self._release_stopping_workspace(stopping_workspace)
                 )
                 self._retain_runner_stop(runner_id, task)
                 raise
@@ -3152,7 +3159,18 @@ class HostProcess:
         handle = self._runners.pop(frame.runner_id, None)
         if handle is not None:
             handle.stop_requested = True
+            self._hold_stopping_workspace(handle.workspace)
         return handle
+
+    def _hold_stopping_workspace(self, workspace: Path | None) -> None:
+        """Keep *workspace* in use for ``if_unused`` removals while its runner stops."""
+        if workspace is not None:
+            self._stopping_runner_workspaces.append(workspace)
+
+    def _release_stopping_workspace(self, workspace: Path | None) -> None:
+        """Release a hold from :meth:`_hold_stopping_workspace` once termination ends."""
+        if workspace is not None:
+            self._stopping_runner_workspaces.remove(workspace)
 
     async def _finish_stop(
         self,
@@ -3206,7 +3224,10 @@ class HostProcess:
         # direct-Popen runner, but blocking control-socket exchanges for a
         # zygote-forked one — run them off the loop so a wedged zygote can't
         # freeze the daemon's control handler.
-        confirmed = await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
+        try:
+            confirmed = await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
+        finally:
+            self._release_stopping_workspace(handle.workspace)
         _logger.info("Stopped runner %s", frame.runner_id)
         if self._chrome_browser is not None:
             # Sessions whose current runner this was end; their tabs go with them. A
@@ -3292,7 +3313,9 @@ class HostProcess:
                         self._complete_runner_stop(runner_id, handle)
                     handle.stop_in_progress = False
 
+        self._hold_stopping_workspace(handle.workspace)
         task = asyncio.create_task(_stop_and_log())
+        task.add_done_callback(lambda _: self._release_stopping_workspace(handle.workspace))
         self._retain_runner_stop(runner_id, task)
 
     def _track_pending_runner_stop(self, runner_id: str, completion: asyncio.Future[None]) -> None:
@@ -6288,8 +6311,11 @@ class HostProcess:
         if root is not None:
             async with self._runner_lifecycle_lock:
                 in_use = root in self._removing_worktree_roots or any(
-                    handle.workspace is not None and handle.workspace.is_relative_to(root)
-                    for handle in self._runners.values()
+                    workspace is not None and workspace.is_relative_to(root)
+                    for workspace in (
+                        *(handle.workspace for handle in self._runners.values()),
+                        *self._stopping_runner_workspaces,
+                    )
                 )
                 if not in_use:
                     self._removing_worktree_roots.add(root)

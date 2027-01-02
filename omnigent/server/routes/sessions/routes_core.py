@@ -2586,16 +2586,12 @@ def register_core_routes(
             )
             return False
         try:
-            unbound = await asyncio.to_thread(
-                conversation_store.clear_host_binding,
+            return await asyncio.to_thread(
+                conversation_store.release_host_binding,
                 session_id,
                 expected_host_id=host_id,
                 expected_runner_id=runner_id,
-            )
-            if unbound is None or unbound.host_id is not None:
-                return False
-            await asyncio.to_thread(
-                conversation_store.delete_label, session_id, WORKTREE_ROOT_LABEL_KEY
+                label_keys=(WORKTREE_ROOT_LABEL_KEY,),
             )
         except Exception:  # the create already succeeded
             _logger.warning(
@@ -2604,7 +2600,6 @@ def register_core_routes(
                 exc_info=True,
             )
             return False
-        return True
 
     def _side_chat_allowed_sync(user_id: str | None, conversation: Conversation) -> bool:
         """Synchronous :func:`side_chat_allowed` for an already-read *conversation*."""

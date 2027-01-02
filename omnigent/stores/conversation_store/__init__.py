@@ -3087,6 +3087,34 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
+    def release_host_binding(
+        self,
+        conversation_id: str,
+        *,
+        expected_host_id: str,
+        expected_runner_id: str,
+        label_keys: Collection[str] = (),
+    ) -> bool:
+        """
+        Fully unbind a session still bound to this host and runner, with its labels.
+
+        Clears the fields :meth:`clear_host_binding` clears and deletes *label_keys*
+        under the same row lock, so a launch that binds the session afterwards keeps
+        the labels it writes. A profiled session on a live host is left bound.
+
+        :param conversation_id: Session/conversation identifier,
+            e.g. ``"conv_abc123"``.
+        :param expected_host_id: Host the session must still be bound to.
+        :param expected_runner_id: Runner the session must still be bound to.
+        :param label_keys: Labels to delete with the binding,
+            e.g. ``("omnigent.git.worktree_root_sha256",)``.
+        :returns: Whether the binding was cleared.
+        :raises ConversationNotFoundError: If no conversation row
+            with ``conversation_id`` exists.
+        """
+        ...
+
+    @abstractmethod
     def list_runner_session_statuses(
         self, runner_id: str, *, after: str | None = None, limit: int = 200
     ) -> list[tuple[str, str | None]]:

@@ -14198,6 +14198,77 @@ def test_clear_host_binding_requires_the_expected_host(
     assert conversation_store.get_conversation(session.id) == cleared
 
 
+@pytest.mark.parametrize("split_labels", [False, True], ids=["shared", "split"])
+def test_release_host_binding_deletes_labels_only_with_its_own_binding(
+    db_uri: str, tmp_path: Path, split_labels: bool
+) -> None:
+    store = SqlAlchemyConversationStore(
+        db_uri, f"sqlite:///{tmp_path / 'history.db'}" if split_labels else None
+    )
+    host_id = uuid.uuid4().hex
+    _register_host(db_uri, host_id)
+    session = store.create_conversation()
+    store.set_host_id(session.id, host_id, "/repo-worktrees/feature", git_branch="feature")
+    store.replace_runner_id(session.id, "failed-runner")
+    store.set_labels(session.id, {"root": "failed-root", "topic": "kept"})
+    # A replacement launch rebinds the session before the failed one is released.
+    store.replace_runner_id(session.id, "replacement-runner")
+    store.set_labels(session.id, {"root": "replacement-root"})
+    replaced = store.get_conversation(session.id)
+
+    assert not store.release_host_binding(
+        session.id,
+        expected_host_id=host_id,
+        expected_runner_id="failed-runner",
+        label_keys=["root"],
+    )
+    assert store.get_conversation(session.id) == replaced
+
+    assert store.release_host_binding(
+        session.id,
+        expected_host_id=host_id,
+        expected_runner_id="replacement-runner",
+        label_keys=["root"],
+    )
+    released = store.get_conversation(session.id)
+    assert released is not None
+    assert (released.host_id, released.workspace, released.git_branch) == (None, None, None)
+    assert released.runner_id is None
+    assert released.labels == {"topic": "kept"}
+
+
+def test_release_host_binding_keeps_the_binding_when_the_label_store_fails(
+    db_uri: str, tmp_path: Path
+) -> None:
+    from omnigent.db import current_query_name
+
+    store = SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path / 'history.db'}")
+    host_id = uuid.uuid4().hex
+    _register_host(db_uri, host_id)
+    session = store.create_conversation()
+    store.set_host_id(session.id, host_id, "/repo-worktrees/feature", git_branch="feature")
+    store.replace_runner_id(session.id, "runner")
+    store.set_labels(session.id, {"root": "fingerprint"})
+    bound = store.get_conversation(session.id)
+
+    def fail_label_commit(_connection) -> None:
+        if (current_query_name() or "").endswith("release_host_binding"):
+            raise RuntimeError("label commit failed")
+
+    event.listen(store._conv_engine, "commit", fail_label_commit)
+    try:
+        with pytest.raises(RuntimeError, match="label commit failed"):
+            store.release_host_binding(
+                session.id,
+                expected_host_id=host_id,
+                expected_runner_id="runner",
+                label_keys=["root"],
+            )
+    finally:
+        event.remove(store._conv_engine, "commit", fail_label_commit)
+    assert store.get_conversation(session.id) == bound
+
+
 _ACCEPTED_PROFILE = {
     "id": "build",
     "provider": "company",
