@@ -3490,6 +3490,10 @@ def mocked_native_codex_session(
         _wait_until_ready(proc, runner_proc)
 
         session_id = _create_native_codex_session(base_url, runner_id, model=model)
+        # Named, so a background title request can't take one of the scripted replies.
+        httpx.patch(
+            f"{base_url}/v1/sessions/{session_id}", json={"title": "Mocked Codex"}, timeout=10.0
+        ).raise_for_status()
 
         def _restart_server() -> None:
             """Recycle only the server, preserving the runner and Codex turn."""
