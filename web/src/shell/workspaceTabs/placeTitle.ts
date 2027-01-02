@@ -165,7 +165,7 @@ export function placeTitle(place: WorkspacePlace, facts: PlaceTitleFacts = {}): 
 
   switch (place.kind) {
     case "new":
-      return title(place.app === "terminal" ? "New shell" : "New tab", "new");
+      return title("New tab", "new");
     case "files":
       if (place.path === undefined) {
         return title("Files", "files", { tooltip: facts.workspaceRoot ?? "Files" });

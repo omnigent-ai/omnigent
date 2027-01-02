@@ -161,7 +161,7 @@ function parsePlace(kind: string, id: string | undefined, params: Params): Works
       noId(kind, id);
       const app = params.get("app");
       if (app !== null && app !== "terminal") refuse(`The new-tab page has no app “${app}”.`);
-      return app === "terminal" ? { kind, app } : { kind };
+      return { kind };
     }
     case "files": {
       noId(kind, id);
@@ -329,7 +329,7 @@ function formatLine(line: LineRange): [string, string][] {
 function placeParams(place: WorkspacePlace): [string, string][] {
   switch (place.kind) {
     case "new":
-      return place.app ? [["app", place.app]] : [];
+      return [];
     case "files":
     case "changes": {
       const entries: [string, string][] = [];

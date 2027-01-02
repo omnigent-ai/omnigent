@@ -117,7 +117,7 @@ export function parsePlace(value: unknown): WorkspacePlace | null | "unknown" {
   const comment = nonEmptyString(value.comment) ? value.comment : undefined;
   switch (value.kind) {
     case "new":
-      return value.app === "terminal" ? { kind: "new", app: "terminal" } : { kind: "new" };
+      return { kind: "new" };
     case "files":
       return {
         kind: "files",

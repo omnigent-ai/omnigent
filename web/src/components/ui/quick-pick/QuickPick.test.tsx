@@ -746,6 +746,18 @@ describe("QuickPick child pages", () => {
     expect(onExpand).toHaveBeenCalledWith(expect.objectContaining({ id: "new-session" }));
     expect(onAccept).not.toHaveBeenCalled();
   });
+
+  it("leaves Right Arrow to the caret while editing the query", () => {
+    const onExpand = vi.fn(() => true);
+    const { input } = renderPicker({ onExpand });
+    fireEvent.change(input, { target: { value: "new" } });
+    (input as HTMLInputElement).setSelectionRange(1, 1);
+    fireEvent.keyDown(input, { key: "ArrowRight" });
+    expect(onExpand).not.toHaveBeenCalled();
+    (input as HTMLInputElement).setSelectionRange(3, 3);
+    fireEvent.keyDown(input, { key: "ArrowRight" });
+    expect(onExpand).toHaveBeenCalledOnce();
+  });
 });
 
 describe("QuickPick sidebar presentation", () => {
@@ -888,6 +900,37 @@ describe("QuickPick cards", () => {
     expect(screen.getByRole("option", { name: /Changes/ })).toHaveTextContent(
       "Nothing changed yet",
     );
+  });
+
+  it("keeps trailing controls outside the option and uses responsive columns", async () => {
+    const onTrailing = vi.fn();
+    const withControl = {
+      ...apps,
+      items: apps.items.map((entry) =>
+        entry.id === "terminal"
+          ? { ...entry, cardTrailing: <button onClick={onTrailing}>More</button> }
+          : entry,
+      ),
+    };
+    const { input, onAccept } = renderPicker({ segments: [withControl] });
+    const option = screen.getByRole("option", { name: /Terminal/ });
+    const button = screen.getByRole("button", { name: "More" });
+    expect(option.contains(button)).toBe(false);
+    expect(option.closest('[role="presentation"]')).toContainElement(button);
+    expect(document.querySelector('[data-slot="quick-pick-cards"] > div')).toHaveClass(
+      "@[45rem]/cards:grid-cols-3",
+    );
+    expect(option.querySelector(".line-clamp-2")).toHaveClass("min-h-[2lh]");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(activeOption(input)).toHaveTextContent("Files");
+    fireEvent.pointerMove(button);
+    expect(activeOption(input)).toHaveTextContent("Terminal");
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.pointerDown(button);
+    expect(activeOption(input)).toHaveTextContent("Terminal");
+    await userEvent.click(button);
+    expect(onTrailing).toHaveBeenCalledOnce();
+    expect(onAccept).not.toHaveBeenCalled();
   });
 
   it("moves through cards and rows in reading order, skipping a disabled card, and accepts with Enter", () => {

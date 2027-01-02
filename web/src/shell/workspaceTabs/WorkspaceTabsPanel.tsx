@@ -1736,8 +1736,6 @@ function WorkspaceTabsPanelImpl({
       case "new":
         return (
           <NewTabPage
-            place={place}
-            onPlaceChange={(next) => void store.navigate(tab.id, next, { replace: true })}
             // The Chrome browser shows only in the sidebar.
             commands={
               inPane

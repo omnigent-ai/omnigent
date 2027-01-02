@@ -6,7 +6,6 @@ import { placeIdentity, type WorkspacePlace } from "./workspacePlace";
 describe("placeIdentity", () => {
   it.each<[WorkspacePlace, string | null]>([
     [{ kind: "new" }, null],
-    [{ kind: "new", app: "terminal" }, null],
     [{ kind: "files" }, "files"],
     [{ kind: "files", path: "a.ts", line: { start: 3 } }, "files:a.ts"],
     [{ kind: "changes", path: "a.ts" }, "changes:session"],

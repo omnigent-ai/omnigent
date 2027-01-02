@@ -1,15 +1,16 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { type ReactNode, useState } from "react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { workspaceOpenCommands, type WorkspaceCommandFacts } from "@/shell/workspaceCommands/model";
 import { HIDDEN, unavailableBecause } from "@/store/paletteCommands";
 
+import { setOmnigentHostConfig } from "@/lib/host";
 import { shortcutKeys } from "@/lib/shortcuts/registry";
 
-import { NewTabPage, type NewTabPlace, type NewTabRecent } from "./NewTabPage";
+import { NewTabPage, type NewTabRecent } from "./NewTabPage";
 
 const baseFacts: WorkspaceCommandFacts = {
   openablePanels: [
@@ -37,32 +38,25 @@ const baseFacts: WorkspaceCommandFacts = {
 };
 
 function renderPage({
-  initialPlace = { kind: "new" } as NewTabPlace,
   facts = baseFacts,
   textSearch = false,
   recents = undefined as readonly NewTabRecent[] | undefined,
   sandbox = undefined as Parameters<typeof NewTabPage>[0]["sandbox"],
   notice = undefined as ReactNode,
+  commands = undefined as Parameters<typeof NewTabPage>[0]["commands"] | undefined,
+  spaces = undefined as Parameters<typeof NewTabPage>[0]["spaces"],
 } = {}) {
   const onOpenRecent = vi.fn();
   const onOpenPlace = vi.fn();
   const onRunCommand = vi.fn();
   const onTextSearch = vi.fn();
   const onDismiss = vi.fn();
-  const onPlaceChange = vi.fn();
-  let setPlaceFromOutside: (place: NewTabPlace) => void = () => {};
   function Harness() {
-    const [place, setPlace] = useState<NewTabPlace>(initialPlace);
-    setPlaceFromOutside = setPlace;
     return (
       <NewTabPage
-        place={place}
-        onPlaceChange={(next) => {
-          onPlaceChange(next);
-          setPlace(next);
-        }}
-        commands={workspaceOpenCommands(facts)}
+        commands={commands ?? workspaceOpenCommands(facts)}
         textSearch={textSearch}
+        spaces={spaces}
         onTextSearch={onTextSearch}
         onOpenPlace={onOpenPlace}
         onRunCommand={onRunCommand}
@@ -85,27 +79,25 @@ function renderPage({
     onRunCommand,
     onTextSearch,
     onDismiss,
-    onPlaceChange,
-    setPlace: (place: NewTabPlace) => setPlaceFromOutside(place),
   };
 }
 
-/** More shells than get rows of their own, so "Choose shell…" lists the rest. */
 const manyShellFacts: WorkspaceCommandFacts = {
   ...baseFacts,
   shells: { ...baseFacts.shells!, declared: ["zsh", "bash", "fish", "nu", "sh"] },
 };
 
 const appList = () => screen.queryByRole("combobox", { name: "Open an app in this tab" });
-const shellList = () => screen.queryByRole("combobox", { name: "Choose a shell" });
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  setOmnigentHostConfig({});
+});
 
 describe("NewTabPage", () => {
   it("focuses the filter and starts the default shell on Enter", async () => {
     const { onRunCommand } = renderPage();
     expect(appList()).toHaveFocus();
-    await userEvent.type(appList()!, "terminal");
     await userEvent.keyboard("{Enter}");
     expect(onRunCommand).toHaveBeenCalledWith(
       expect.objectContaining({ kind: "shell", shell: "zsh" }),
@@ -156,93 +148,113 @@ describe("NewTabPage", () => {
     );
   });
 
-  it("starts another shell from its own row in one click", async () => {
-    const { onRunCommand, onPlaceChange } = renderPage();
-    expect(screen.queryByRole("option", { name: /Choose shell/ })).toBeNull();
+  it("shows no shell rows until searched, including shells beyond the old limit", async () => {
+    const { onRunCommand } = renderPage({ facts: manyShellFacts });
+    expect(screen.queryByRole("option", { name: /^bash/ })).toBeNull();
+    expect(screen.queryByRole("option", { name: /^shTerminal/ })).toBeNull();
+    await userEvent.type(appList()!, "sh");
+    expect(screen.getByRole("option", { name: /^shTerminal/ })).toBeInTheDocument();
+    await userEvent.clear(appList()!);
+    await userEvent.type(appList()!, "bash");
     await userEvent.click(screen.getByRole("option", { name: /^bash/ }));
     expect(onRunCommand).toHaveBeenCalledWith(
       expect.objectContaining({ kind: "shell", shell: "bash" }),
     );
-    expect(onPlaceChange).not.toHaveBeenCalled();
   });
 
-  it("reports the chooser as the tab's place and goes back with Escape, keeping the app list's query", async () => {
-    const { onPlaceChange, onDismiss, onRunCommand } = renderPage({ facts: manyShellFacts });
-    await userEvent.keyboard("sh");
-    await userEvent.click(screen.getByRole("option", { name: /Choose shell/ }));
-    expect(onPlaceChange).toHaveBeenLastCalledWith({ kind: "new", app: "terminal" });
-    expect(shellList()).toHaveValue("");
-    await userEvent.keyboard("{Escape}");
-    expect(onPlaceChange).toHaveBeenLastCalledWith({ kind: "new" });
-    expect(onDismiss).not.toHaveBeenCalled();
-    expect(appList()).toHaveValue("sh");
-    await userEvent.click(screen.getByRole("option", { name: /Choose shell/ }));
-    await userEvent.click(screen.getByRole("option", { name: /^sh$/ }));
+  it("opens the menu without launching, and picks one shell", async () => {
+    const { onRunCommand } = renderPage({ facts: manyShellFacts });
+    const button = screen.getByRole("button", { name: "Choose another shell" });
+    expect(button.closest('[role="option"]')).toBeNull();
+    await userEvent.click(button);
+    expect(onRunCommand).not.toHaveBeenCalled();
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      "zsh (default)",
+      "bash",
+      "fish",
+      "nu",
+      "sh",
+    ]);
+    await userEvent.click(screen.getByRole("menuitem", { name: "fish" }));
+    expect(onRunCommand).toHaveBeenCalledTimes(1);
     expect(onRunCommand).toHaveBeenCalledWith(
-      expect.objectContaining({ kind: "shell", shell: "sh" }),
+      expect.objectContaining({ kind: "shell", shell: "fish" }),
+    );
+    expect(appList()).toHaveFocus();
+  });
+
+  it("opens the menu with Right Arrow and Escape returns focus without dismissing", async () => {
+    const { onRunCommand, onDismiss } = renderPage();
+    await userEvent.keyboard("{ArrowRight}");
+    expect(screen.getByRole("menuitem", { name: "bash" })).toBeInTheDocument();
+    expect(onRunCommand).not.toHaveBeenCalled();
+    await userEvent.keyboard("{Escape}");
+    expect(appList()).toHaveFocus();
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
+
+  it("keeps the menu closed when Terminal comes back after going offline with it open", async () => {
+    const page = (connect: "offline" | undefined) => (
+      <TooltipProvider>
+        <NewTabPage
+          commands={workspaceOpenCommands(
+            connect ? { ...baseFacts, shells: { ...baseFacts.shells!, connect } } : baseFacts,
+          )}
+          textSearch={false}
+          onTextSearch={vi.fn()}
+          onOpenPlace={vi.fn()}
+          onRunCommand={vi.fn()}
+        />
+      </TooltipProvider>
+    );
+    const { rerender } = render(page(undefined));
+    await userEvent.click(screen.getByRole("button", { name: "Choose another shell" }));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    rerender(page("offline"));
+    expect(screen.queryByRole("menu")).toBeNull();
+    rerender(page(undefined));
+    expect(await screen.findByRole("button", { name: "Choose another shell" })).toBeInTheDocument();
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("navigates the menu using arrow keys", async () => {
+    const { onRunCommand } = renderPage();
+    await userEvent.keyboard("{ArrowRight}{ArrowDown}{ArrowDown}{Enter}");
+    expect(onRunCommand).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "shell", shell: "bash" }),
     );
   });
 
-  it("goes back to the apps with Backspace on the chooser's empty query, without dismissing", async () => {
-    const { onPlaceChange, onDismiss } = renderPage({ facts: manyShellFacts });
-    await userEvent.click(screen.getByRole("option", { name: /Choose shell/ }));
-    expect(onPlaceChange).toHaveBeenLastCalledWith({ kind: "new", app: "terminal" });
-    await userEvent.keyboard("{Backspace}");
-    expect(onPlaceChange).toHaveBeenLastCalledWith({ kind: "new" });
-    expect(onDismiss).not.toHaveBeenCalled();
+  it("hides the chevron for a single shell or a disabled terminal", () => {
+    renderPage({ facts: { ...baseFacts, shells: { ...baseFacts.shells!, declared: ["zsh"] } } });
+    expect(screen.queryByRole("button", { name: "Choose another shell" })).toBeNull();
+    fireEvent.keyDown(appList()!, { key: "ArrowRight" });
+    expect(screen.queryByRole("menu")).toBeNull();
+    cleanup();
+    renderPage({ facts: { ...baseFacts, shells: { ...baseFacts.shells!, connect: "offline" } } });
+    expect(screen.queryByRole("button", { name: "Choose another shell" })).toBeNull();
   });
 
-  it("marks Choose shell… as opening a page of its own", () => {
-    renderPage({ facts: manyShellFacts });
-    const chooser = screen.getByRole("option", { name: /Choose shell/ });
-    expect(chooser.querySelector(".lucide-chevron-right")).not.toBeNull();
-    expect(
-      screen.getByRole("option", { name: /^Terminal/ }).querySelector(".lucide-chevron-right"),
-    ).toBeNull();
-  });
-
-  it("opens straight into the chooser for omnigent://new?app=terminal and follows outside place changes", async () => {
-    const { setPlace } = renderPage({ initialPlace: { kind: "new", app: "terminal" } });
-    expect(shellList()).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: /zsh \(default\)/ })).toBeInTheDocument();
-    setPlace({ kind: "new" });
-    expect(
-      await screen.findByRole("combobox", { name: "Open an app in this tab" }),
-    ).toBeInTheDocument();
-    setPlace({ kind: "new", app: "terminal" });
-    expect(await screen.findByRole("combobox", { name: "Choose a shell" })).toBeInTheDocument();
-  });
-
-  it("opens the chooser with Right Arrow on Terminal without starting a shell", async () => {
-    const { onRunCommand, onPlaceChange } = renderPage();
-    await userEvent.type(appList()!, "terminal");
-    await userEvent.keyboard("{ArrowRight}");
-    expect(onPlaceChange).toHaveBeenLastCalledWith({ kind: "new", app: "terminal" });
-    expect(shellList()).toBeInTheDocument();
+  it("leaves individually disabled shells disabled in the menu", async () => {
+    const analytics = vi.fn();
+    setOmnigentHostConfig({ analytics });
+    const commands = workspaceOpenCommands(baseFacts).map((command) =>
+      command.kind === "shell" && !command.isDefault
+        ? { ...command, availability: unavailableBecause("Unavailable") }
+        : command,
+    );
+    const { onRunCommand } = renderPage({ commands });
+    await userEvent.click(screen.getByRole("button", { name: "Choose another shell" }));
+    const bash = screen.getByRole("menuitem", { name: "bash" });
+    expect(bash).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(bash);
     expect(onRunCommand).not.toHaveBeenCalled();
+    expect(analytics).not.toHaveBeenCalled();
   });
 
-  it("keeps Right Arrow for the caret while editing the query", async () => {
-    const { onPlaceChange } = renderPage();
-    await userEvent.keyboard("term{ArrowLeft}{ArrowRight}");
-    expect(onPlaceChange).not.toHaveBeenCalled();
-    expect(appList()).toHaveValue("term");
-    await userEvent.keyboard("{ArrowRight}");
-    expect(onPlaceChange).toHaveBeenLastCalledWith({ kind: "new", app: "terminal" });
-  });
-
-  it("does nothing on Right Arrow when there's only one shell", async () => {
-    const { onPlaceChange } = renderPage({
-      facts: { ...baseFacts, shells: { ...baseFacts.shells!, declared: ["zsh"] } },
-    });
-    await userEvent.keyboard("{ArrowRight}");
-    expect(onPlaceChange).not.toHaveBeenCalled();
-  });
-
-  it("lets the best match take Enter after typing, even when the row picked before typing still matches", async () => {
-    const { onRunCommand, onPlaceChange } = renderPage();
+  it("lets the best match take Enter after typing", async () => {
+    const { onRunCommand } = renderPage();
     await userEvent.keyboard("{ArrowDown}zsh{Enter}");
-    expect(onPlaceChange).not.toHaveBeenCalled();
     expect(onRunCommand).toHaveBeenCalledWith(
       expect.objectContaining({ kind: "shell", shell: "zsh" }),
     );
@@ -252,18 +264,6 @@ describe("NewTabPage", () => {
     const { onDismiss } = renderPage();
     await userEvent.keyboard("{Escape}");
     expect(onDismiss).toHaveBeenCalled();
-  });
-
-  it("goes back from the chooser with Escape from its Back button, without dismissing", async () => {
-    const { onPlaceChange, onDismiss } = renderPage();
-    await userEvent.type(appList()!, "terminal");
-    await userEvent.keyboard("{ArrowRight}");
-    expect(shellList()).toBeInTheDocument();
-    screen.getByRole("button", { name: "Back to apps" }).focus();
-    await userEvent.keyboard("{Escape}");
-    expect(onPlaceChange).toHaveBeenLastCalledWith({ kind: "new" });
-    expect(onDismiss).not.toHaveBeenCalled();
-    expect(appList()).toHaveFocus();
   });
 
   it("opens a blank browser page and a side-chat draft", async () => {
@@ -293,13 +293,20 @@ describe("NewTabPage sections", () => {
     renderPage({ recents });
     expect(headings()).toEqual(["Apps", "More", "Recent"]);
     const options = screen.getAllByRole("option");
-    expect(options[0]).toHaveTextContent("Side chat");
+    expect(options[0]).toHaveTextContent("Terminal");
     expect(options.at(-1)).toHaveTextContent("Pull Requests");
-    expect(labelsIn(groups()[0]!)).toEqual(["Side chat", "Diffs", "Files", "Pull Requests"]);
+    expect(labelsIn(groups()[0]!)).toEqual([
+      "Terminal",
+      "Side chat",
+      "Diffs",
+      "Files",
+      "Pull Requests",
+      "Browser",
+    ]);
     const cards = Array.from(document.querySelectorAll("[data-layout=card]")).map(
       (card) => card.querySelector("[data-slot=quick-pick-label]")?.textContent,
     );
-    expect(cards).toEqual(["Side chat", "Diffs", "Files", "Pull Requests"]);
+    expect(cards).toEqual(["Terminal", "Side chat", "Diffs", "Files", "Pull Requests", "Browser"]);
     expect(screen.getAllByRole("option", { name: /^Pull Requests/ })[0]).toHaveTextContent(
       "Review the pull requests for this workspace",
     );
@@ -309,7 +316,52 @@ describe("NewTabPage sections", () => {
     expect(screen.getByRole("option", { name: /^Files/ })).toHaveTextContent(
       "Browse and open the workspace's files",
     );
-    expect(labelsIn(groups()[1]!).slice(0, 2)).toEqual(["Terminal", "bash"]);
+    expect(labelsIn(groups()[1]!)).toEqual(["Agents"]);
+  });
+
+  it("gives Agents the last card where there's no desktop browser, such as on the web", () => {
+    renderPage({ facts: { ...baseFacts, browser: false, chromeBrowser: { available: true } } });
+    expect(labelsIn(groups()[0]!).at(-1)).toBe("Agents");
+    expect(labelsIn(groups()[0]!)).toHaveLength(6);
+    expect(labelsIn(groups()[1]!)).toEqual(["Chrome browser"]);
+  });
+
+  it("tiles row icons and makes app hints searchable without replacing space details", async () => {
+    renderPage({
+      facts: {
+        ...baseFacts,
+        openablePanels: [...baseFacts.openablePanels, { tab: "tasks", label: "Tasks" }],
+        chromeBrowser: { available: true },
+      },
+      textSearch: true,
+      spaces: [{ label: "Space" }, { id: "board", label: "Board", detail: "Hidden" }],
+      recents: [{ identity: "files:a", label: "recent", icon: <svg /> }],
+    });
+    expect(screen.getByRole("option", { name: /^Space/ })).toHaveTextContent(
+      "Build a small app beside the chat",
+    );
+    expect(screen.getByRole("option", { name: /^Board/ })).toHaveTextContent("Hidden");
+    expect(screen.getByRole("option", { name: /^Agents/ })).toHaveTextContent(
+      "See agents working on this session",
+    );
+    expect(screen.getByRole("option", { name: /^Tasks/ })).toHaveTextContent(
+      "Follow this session's tasks",
+    );
+    expect(screen.getByRole("option", { name: /^Chrome browser/ })).toHaveTextContent(
+      "Use Chrome from this session's host",
+    );
+    expect(screen.getByRole("option", { name: /^Search text/ })).toHaveTextContent(
+      "Find text in the workspace's files",
+    );
+    for (const name of [/^Agents/, /^Search text/, /^recent/]) {
+      expect(screen.getByRole("option", { name }).querySelector("svg")?.parentElement).toHaveClass(
+        "size-7",
+        "rounded-md",
+        "bg-muted",
+      );
+    }
+    await userEvent.type(appList()!, "web page");
+    expect(screen.getByRole("option", { name: /^Browser/ })).toHaveTextContent("Open a web page");
   });
 
   it("shows a recent pull request's number at the trailing edge and finds it by author", async () => {
@@ -345,7 +397,7 @@ describe("NewTabPage sections", () => {
     expect(headings()).toEqual(["Apps", "More"]);
     const input = appList()!;
     const active = document.getElementById(input.getAttribute("aria-activedescendant") ?? "");
-    expect(active).toHaveTextContent("Side chat");
+    expect(active).toHaveTextContent("Terminal");
   });
 
   it("goes to a recent place when clicked, by its identity", async () => {
@@ -408,8 +460,8 @@ describe("NewTabPage sections", () => {
     expect(screen.getByRole("option", { name: /^Diffs/ })).toHaveTextContent(
       "This folder isn't a git repository.",
     );
-    // Side chat → (Diffs is disabled) → Files.
-    await userEvent.keyboard("{ArrowDown}");
+    // Terminal → Side chat → (Diffs is disabled) → Files.
+    await userEvent.keyboard("{ArrowDown}{ArrowDown}");
     const input = appList()!;
     const active = document.getElementById(input.getAttribute("aria-activedescendant") ?? "");
     expect(active).toHaveTextContent("Files");
@@ -418,5 +470,50 @@ describe("NewTabPage sections", () => {
       screen.getByRole("option", { name: /Diffs.*This folder isn't a git repository/ }),
     );
     expect(onOpenPlace).not.toHaveBeenCalled();
+  });
+});
+
+describe("New tab analytics", () => {
+  it("records only accepted picks with bounded IDs", async () => {
+    const analytics = vi.fn();
+    setOmnigentHostConfig({ analytics });
+    const { onRunCommand } = renderPage({
+      recents: [{ identity: "files:private/path", label: "private", icon: <span /> }],
+      spaces: [{ id: "private-id", label: "Board" }],
+    });
+    await userEvent.click(screen.getByRole("option", { name: /^Diffs/ }));
+    expect(analytics).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("option", { name: /^Files/ }));
+    await userEvent.click(screen.getByRole("option", { name: /^Board/ }));
+    await userEvent.click(screen.getByRole("option", { name: /^private/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Choose another shell" }));
+    expect(analytics).toHaveBeenCalledTimes(3);
+    await userEvent.click(screen.getByRole("menuitem", { name: "bash" }));
+    expect(onRunCommand).toHaveBeenCalledTimes(1);
+    await userEvent.type(appList()!, "bash");
+    await userEvent.keyboard("{Enter}");
+    expect(onRunCommand).toHaveBeenCalledTimes(2);
+    expect(analytics.mock.calls).toEqual(
+      ["files", "space_existing", "recent", "shell", "shell"].map((category) => [
+        {
+          type: "click",
+          componentId: `workspace.new_tab.${category}`,
+          componentKind: undefined,
+        },
+      ]),
+    );
+  });
+
+  it("records keyboard and menu default terminal picks once each", async () => {
+    const analytics = vi.fn();
+    setOmnigentHostConfig({ analytics });
+    renderPage();
+    await userEvent.keyboard("{Enter}");
+    await userEvent.keyboard("{ArrowRight}");
+    await userEvent.click(screen.getByRole("menuitem", { name: "zsh (default)" }));
+    expect(analytics.mock.calls).toEqual([
+      [{ type: "click", componentId: "workspace.new_tab.terminal", componentKind: undefined }],
+      [{ type: "click", componentId: "workspace.new_tab.terminal", componentKind: undefined }],
+    ]);
   });
 });

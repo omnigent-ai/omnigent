@@ -1,11 +1,10 @@
 // The page an empty workspace tab shows: the workspace's apps as cards over a
 // filterable, keyboard-driven list. Picking one turns the tab into that app; the tab store
-// decides how (show a place, or run a command such as starting a shell). The
-// shell chooser is part of the tab's place (`omnigent://new?app=terminal`), so
-// links, restore and Back can open it, and opening it updates the tab.
+// decides how (show a place, or run a command such as starting a shell).
 
 import {
   BotIcon,
+  ChevronDownIcon,
   FolderTreeIcon,
   GitCompareIcon,
   GitPullRequestIcon,
@@ -18,8 +17,16 @@ import {
   TextSearchIcon,
   type LucideIcon,
 } from "lucide-react";
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useMemo, useRef, useState } from "react";
 
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useOmnigentAnalytics } from "@/lib/analytics";
 import type { QuickPickItem } from "@/components/ui/quick-pick/model";
 import { QuickPick } from "@/components/ui/quick-pick/QuickPick";
 import type { SandboxResumeStatus } from "@/lib/sandboxResume";
@@ -37,7 +44,6 @@ import type { WorkspacePlace } from "./workspacePlace";
 
 const ICONS: Record<string, LucideIcon> = {
   terminal: SquareTerminalIcon,
-  "choose-shell": SquareTerminalIcon,
   files: FolderTreeIcon,
   changes: GitCompareIcon,
   pulls: GitPullRequestIcon,
@@ -49,8 +55,6 @@ const ICONS: Record<string, LucideIcon> = {
   search: TextSearchIcon,
   space: PanelsTopLeftIcon,
 };
-
-export type NewTabPlace = Extract<WorkspacePlace, { kind: "new" }>;
 
 /** A place to go back to, as the page lists it under Recent. */
 export interface NewTabRecent {
@@ -66,10 +70,10 @@ export interface NewTabRecent {
   icon: ReactNode;
 }
 
-/** The apps shown as cards, most used from an empty tab first; the rest are rows under More. */
-const CARD_APPS: readonly string[] = ["pulls", "side-chat", "changes", "files"];
+/** The apps always shown as cards; Browser, or Agents without one, joins them. The rest are rows. */
+const CARD_APPS: readonly string[] = ["terminal", "side-chat", "changes", "files", "pulls"];
 
-/** A card's hint; the terminal's names the default shell, and says when it waits on the sandbox. */
+/** The terminal's hint names its shell and says when it waits on the sandbox. */
 function appHint(entry: NewTabEntry, sandbox: SandboxResumeStatus): string | undefined {
   switch (entry.id) {
     case "terminal": {
@@ -88,6 +92,18 @@ function appHint(entry: NewTabEntry, sandbox: SandboxResumeStatus): string | und
       return "Browse and open the workspace's files";
     case "pulls":
       return "Review the pull requests for this workspace";
+    case "agents":
+      return "See agents working on this session";
+    case "tasks":
+      return "Follow this session's tasks";
+    case "browser":
+      return "Open a web page";
+    case "chrome-browser":
+      return "Use Chrome from this session's host";
+    case "space":
+      return "Build a small app beside the chat";
+    case "search":
+      return "Find text in the workspace's files";
     default:
       return entry.description;
   }
@@ -98,10 +114,6 @@ type PageAction = NewTabAction | { kind: "recent"; identity: string };
 const RECENT_PREFIX = "recent:";
 
 export interface NewTabPageProps {
-  /** The tab's place: the app list, or with `app: "terminal"` the shell chooser. */
-  place: NewTabPlace;
-  /** Opening or leaving the shell chooser, so the tab's place and title follow. */
-  onPlaceChange: (place: NewTabPlace) => void;
   /** The workspace's open commands, as the "+" menu and ⌘K list them. */
   commands: readonly WorkspaceCommand[];
   /** Whether "Search text" can open the workspace text search on this session. */
@@ -140,27 +152,31 @@ function iconIdOf(id: string): string {
   return id;
 }
 
+/** An item's analytics name: an app's ID, or a bounded stand-in for shell, space and place names. */
+function pickCategory(id: string): string {
+  if (id.startsWith("shell:")) return "shell";
+  if (id.startsWith("space:")) return "space_existing";
+  if (id.startsWith(RECENT_PREFIX)) return "recent";
+  return id;
+}
+
 function toItem(
   entry: NewTabEntry,
-  grouped = false,
-  sandbox: SandboxResumeStatus = "none",
+  card: boolean,
+  sandbox: SandboxResumeStatus,
 ): QuickPickItem<PageAction> {
   const Icon = ICONS[iconIdOf(entry.id)] ?? SquareTerminalIcon;
   const shortcut = entry.shortcut ? shortcutKeys(entry.shortcut) : undefined;
   return {
     id: entry.id,
     label: entry.label,
-    ...(entry.description ? { description: entry.description } : {}),
+    description: appHint(entry, sandbox),
     keywords: entry.keywords,
     icon: <Icon aria-hidden className="size-4 text-muted-foreground" />,
+    iconTile: true,
     ...(shortcut ? { shortcut } : {}),
     ...(entry.disabledReason ? { disabledReason: entry.disabledReason } : {}),
-    ...(entry.action.kind === "choose-shell" ? { opensPage: true } : {}),
-    ...(grouped && CARD_APPS.includes(entry.id)
-      ? { group: "Apps", layout: "card" as const, description: appHint(entry, sandbox) }
-      : grouped
-        ? { group: "More" }
-        : {}),
+    ...(card ? { group: "Apps", layout: "card" as const } : { group: "More" }),
     rememberInHistory: false,
     value: entry.action,
   };
@@ -176,14 +192,13 @@ function recentItem(recent: NewTabRecent): QuickPickItem<PageAction> {
       : {}),
     ...(recent.keywords ? { keywords: recent.keywords } : {}),
     icon: recent.icon,
+    iconTile: true,
     group: "Recent",
     value: { kind: "recent", identity: recent.identity },
   };
 }
 
 export function NewTabPage({
-  place,
-  onPlaceChange,
   commands,
   textSearch,
   spaces,
@@ -197,57 +212,96 @@ export function NewTabPage({
   notice,
   autoFocus = true,
 }: NewTabPageProps) {
-  const onShells = place.app === "terminal";
-  // Each page keeps its own query and active row, so Back restores the app list as it was.
-  const [apps, setApps] = useState<PageState>(FRESH_PAGE);
-  const [shells, setShells] = useState<PageState>(FRESH_PAGE);
-  const current = onShells ? shells : apps;
-  const setCurrent = onShells ? setShells : setApps;
-
+  const [page, setPage] = useState<PageState>(FRESH_PAGE);
+  const [shellMenuOpen, setShellMenuOpen] = useState(false);
+  const queryFieldRef = useRef<HTMLInputElement | null>(null);
+  const { trackClick } = useOmnigentAnalytics();
   const rootEntries = useMemo(
     () => newTabEntries({ commands, textSearch, spaces }),
     [commands, textSearch, spaces],
   );
-  const items = useMemo(() => {
-    if (onShells) return shellChoiceEntries(commands).map((entry) => toItem(entry));
-    // The app cards first, then the other apps, then recent places when there are any.
-    const appItems = rootEntries.map((entry) => toItem(entry, true, sandbox));
-    return [
-      ...appItems.filter((item) => item.group === "Apps"),
-      ...appItems.filter((item) => item.group === "More"),
-      ...(recents ?? []).map(recentItem),
-    ];
-  }, [commands, onShells, recents, rootEntries, sandbox]);
-  // Every shell is a row of its own or behind "Choose shell…"; Right Arrow on Terminal lists them all.
+  const shellChoices = useMemo(() => shellChoiceEntries(commands), [commands]);
   const canChooseShell =
-    shellChoiceEntries(commands).length > 1 &&
+    shellChoices.length > 1 &&
     rootEntries.some((entry) => entry.id === "terminal" && !entry.disabledReason);
-  const pageRef = useRef<HTMLDivElement>(null);
-  const queryFieldRef = useRef<HTMLInputElement | null>(null);
-  // Moving between the apps and the chooser keeps typing in the field, unless focus is elsewhere.
-  const shownPage = useRef(onShells);
-  useEffect(() => {
-    if (shownPage.current === onShells) return;
-    shownPage.current = onShells;
-    const focused = document.activeElement;
-    if (!focused || focused === document.body || pageRef.current?.contains(focused)) {
-      queryFieldRef.current?.focus();
-    }
-  }, [onShells]);
+  // A menu that closed because Terminal went away stays closed when it comes back.
+  if (shellMenuOpen && !canChooseShell) setShellMenuOpen(false);
 
-  const openChooser = () => {
-    setShells(FRESH_PAGE);
-    onPlaceChange({ kind: "new", app: "terminal" });
-  };
-  const backToApps = () => onPlaceChange({ kind: "new" });
+  const trackPick = (id: string) => trackClick(`workspace.new_tab.${pickCategory(id)}`);
+
+  const appItems = useMemo(() => {
+    // Only the desktop app lists its own browser.
+    const lastCard = rootEntries.some((entry) => entry.id === "browser") ? "browser" : "agents";
+    return rootEntries.map((entry) =>
+      toItem(entry, entry.id === lastCard || CARD_APPS.includes(entry.id), sandbox),
+    );
+  }, [rootEntries, sandbox]);
+  const recentItems = useMemo(() => (recents ?? []).map(recentItem), [recents]);
+  // Without a query, other shells wait in Terminal's menu; a search lists them as rows.
+  const visibleApps = appItems
+    .filter((item) => page.query.trim() !== "" || !item.id.startsWith("shell:"))
+    .map((item) => {
+      if (item.id !== "terminal" || !canChooseShell || page.query.trim() !== "") return item;
+      return {
+        ...item,
+        cardTrailing: (
+          <DropdownMenu open={shellMenuOpen} onOpenChange={setShellMenuOpen}>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    aria-label="Choose another shell"
+                    className="flex shrink-0 items-center rounded-r-lg border-l border-border px-2 text-muted-foreground hover:bg-muted hover:text-foreground"
+                  >
+                    <ChevronDownIcon className="size-4" />
+                  </button>
+                </DropdownMenuTrigger>
+              </TooltipTrigger>
+              <TooltipContent>Choose another shell</TooltipContent>
+            </Tooltip>
+            <DropdownMenuContent
+              align="end"
+              // Escape closes only the menu, not the tab behind it.
+              onEscapeKeyDown={(event) => event.stopPropagation()}
+              // Typing stays in the query field, however the menu closes.
+              onCloseAutoFocus={(event) => {
+                event.preventDefault();
+                queryFieldRef.current?.focus();
+              }}
+            >
+              {shellChoices.map((choice) => (
+                <DropdownMenuItem
+                  key={choice.id}
+                  disabled={Boolean(choice.disabledReason)}
+                  onSelect={() => {
+                    if (choice.action.kind !== "command") return;
+                    const command = choice.action.command;
+                    if (command.kind !== "shell") return;
+                    trackPick(command.isDefault ? "terminal" : choice.id);
+                    onRunCommand(command);
+                  }}
+                >
+                  {choice.label}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        ),
+      };
+    });
+  const items = [
+    ...visibleApps.filter((item) => item.group === "Apps"),
+    ...visibleApps.filter((item) => item.group === "More"),
+    ...recentItems,
+  ];
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3 p-3" data-testid="workspace-new-tab-page">
       {notice}
-      <div ref={pageRef} className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1 flex-col">
         <QuickPick<PageAction>
-          label={onShells ? "Choose a shell" : "Open an app in this tab"}
-          placeholder={onShells ? "Choose a shell…" : "Search apps and recent places…"}
-          backLabel="Back to apps"
+          label="Open an app in this tab"
+          placeholder="Search apps and recent places…"
           segments={[
             {
               sourceId: "new-tab",
@@ -257,29 +311,24 @@ export function NewTabPage({
               items,
             },
           ]}
-          query={current.query}
-          onQueryChange={(query) => setCurrent({ query, activeId: null })}
-          activeId={current.activeId}
-          onActiveIdChange={(activeId) => setCurrent((page) => ({ ...page, activeId }))}
-          emptyMessage={onShells ? "No shell matches." : "No app or recent place matches."}
+          query={page.query}
+          onQueryChange={(query) => setPage({ query, activeId: null })}
+          activeId={page.activeId}
+          onActiveIdChange={(activeId) => setPage((current) => ({ ...current, activeId }))}
+          emptyMessage="No app or recent place matches."
           matchHighlight="underline"
           autoFocus={autoFocus}
           fillHeight
           inputRef={queryFieldRef}
-          onBack={onShells ? backToApps : undefined}
-          onDismiss={onShells ? undefined : onDismiss}
-          // Right Arrow on Terminal shows every shell, as the chooser page does.
+          onDismiss={onDismiss}
           onExpand={(item) => {
-            if (onShells || !canChooseShell || item.id !== "terminal") return false;
-            openChooser();
+            if (!canChooseShell || item.id !== "terminal" || page.query.trim() !== "") return false;
+            setShellMenuOpen(true);
             return true;
           }}
           onAccept={(item) => {
+            trackPick(item.id);
             const action = item.value;
-            if (action.kind === "choose-shell") {
-              openChooser();
-              return;
-            }
             if (action.kind === "recent") onOpenRecent?.(action.identity);
             else if (action.kind === "place") onOpenPlace(action.place);
             else if (action.kind === "text-search") onTextSearch();

@@ -1,9 +1,6 @@
-// The new-tab page's rows: the workspace's apps, in a fixed order, built from the
-// same commands as the "+" menu and ⌘K so labels, availability and shortcuts
-// can't drift. Picking an app either shows a place in the tab (Files, a blank
-// browser page, a side-chat draft), runs a command (starting a shell), or opens
-// the workspace text search. Other shells get their own rows; past a few,
-// "Choose shell…" lists the rest.
+// The New tab page's entries, from the same commands as the "+" menu and ⌘K so labels,
+// availability and shortcuts can't drift. Picking one shows a place, runs a command, or
+// opens the workspace text search.
 
 import { isCommandListed, type CommandAvailability } from "@/store/paletteCommands";
 import type { ShortcutId } from "@/lib/shortcuts/registry";
@@ -15,7 +12,6 @@ import type { WorkspacePlace } from "./workspacePlace";
 
 export type NewTabAppId =
   | "terminal"
-  | "choose-shell"
   | "files"
   | "changes"
   | "pulls"
@@ -32,9 +28,7 @@ export type NewTabAction =
   | { kind: "place"; place: WorkspacePlace }
   | { kind: "command"; command: WorkspaceCommand }
   /** Opens the workspace text search, as ⌘K and its shortcut do. */
-  | { kind: "text-search" }
-  /** Opens the list of every declared shell. */
-  | { kind: "choose-shell" };
+  | { kind: "text-search" };
 
 export interface NewTabEntry {
   id: NewTabAppId | `shell:${string}` | `space:${string}`;
@@ -78,7 +72,6 @@ const ORDER: readonly NewTabAppId[] = [
   "side-chat",
   "changes",
   "files",
-  "choose-shell",
   "pulls",
   "agents",
   "tasks",
@@ -88,12 +81,9 @@ const ORDER: readonly NewTabAppId[] = [
   "search",
 ];
 
-/** Other shells listed as their own rows; more than this and the rest wait behind "Choose shell…". */
-export const SHELL_ROW_LIMIT = 3;
-
 function orderOf(entry: NewTabEntry): number {
-  // A shell row sits just before "Choose shell…", in the order the shells were declared.
-  if (entry.id.startsWith("shell:")) return ORDER.indexOf("choose-shell");
+  // The other shells follow Terminal, in the order they were declared.
+  if (entry.id.startsWith("shell:")) return ORDER.indexOf("terminal");
   // The spaces follow New space, in the order the session lists them.
   if (entry.id.startsWith("space:")) return ORDER.indexOf("space");
   return ORDER.indexOf(entry.id as NewTabAppId);
@@ -130,20 +120,8 @@ export function newTabEntries({ commands, textSearch, spaces = [] }: NewTabFacts
       disabledReason: reasonOf(defaultShell.availability),
       action: { kind: "command", command: defaultShell },
     });
-    const otherShells = shells.filter((command) => command !== defaultShell);
-    for (const command of otherShells.slice(0, SHELL_ROW_LIMIT)) {
-      // On the app list a shell's row says what it opens; the chooser's heading already does.
+    for (const command of shells.filter((shell) => shell !== defaultShell)) {
       entries.push({ ...shellEntry(command), description: "Terminal" });
-    }
-    if (otherShells.length > SHELL_ROW_LIMIT) {
-      entries.push({
-        id: "choose-shell",
-        label: "Choose shell…",
-        description: `${shells.length} shells`,
-        keywords: ["terminal", "shell", "choose shell", ...shells.map((command) => command.shell)],
-        disabledReason: reasonOf(defaultShell.availability),
-        action: { kind: "choose-shell" },
-      });
     }
   }
   for (const command of commands) {
@@ -236,7 +214,9 @@ function shellEntry(command: WorkspaceShellCommand): NewTabEntry {
   };
 }
 
-/** The "Choose shell…" page: every declared shell, the default first. */
+/** Every listed shell, the default first. */
 export function shellChoiceEntries(commands: readonly WorkspaceCommand[]): NewTabEntry[] {
-  return shellCommandsOf(commands).map(shellEntry);
+  return shellCommandsOf(commands)
+    .sort((left, right) => Number(right.isDefault) - Number(left.isDefault))
+    .map(shellEntry);
 }

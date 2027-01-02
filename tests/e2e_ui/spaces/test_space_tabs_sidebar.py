@@ -6,6 +6,7 @@ A space's page is a static one, so no LLM or host runs.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 from collections.abc import Iterator
 
@@ -163,7 +164,7 @@ def test_a_new_space_starts_from_the_new_tab_page_and_cancel_closes_it(
     page.goto(f"{base}/c/{session_id}")
     expect(_space_tab(page, name)).to_be_visible(timeout=_UI_MS)
     _strip(page).get_by_role("button", name="New tab").click()
-    page.get_by_role("option", name="Space", exact=True).click()
+    page.get_by_role("option", name=re.compile(r"^Space\s*Build a small app")).click()
 
     draft = _space_tab(page, "New space")
     expect(draft).to_be_visible(timeout=_UI_MS)

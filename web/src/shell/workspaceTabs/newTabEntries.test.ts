@@ -7,7 +7,7 @@ import {
 } from "@/shell/workspaceCommands/model";
 import { HIDDEN, unavailableBecause } from "@/store/paletteCommands";
 
-import { newTabEntries, SHELL_ROW_LIMIT, shellChoiceEntries } from "./newTabEntries";
+import { newTabEntries, shellChoiceEntries } from "./newTabEntries";
 
 const shells: ShellFacts = {
   declared: ["zsh", "bash"],
@@ -43,10 +43,10 @@ describe("newTabEntries", () => {
   it("lists every app in a fixed order whatever order the commands come in", () => {
     expect(entries().map((entry) => entry.id)).toEqual([
       "terminal",
+      "shell:bash",
       "side-chat",
       "changes",
       "files",
-      "shell:bash",
       "pulls",
       "agents",
       "browser",
@@ -113,10 +113,10 @@ describe("newTabEntries", () => {
     });
     expect(withTasks.map((entry) => entry.id)).toEqual([
       "terminal",
+      "shell:bash",
       "side-chat",
       "changes",
       "files",
-      "shell:bash",
       "pulls",
       "agents",
       "tasks",
@@ -178,31 +178,20 @@ describe("other shells", () => {
   const shellIds = (declared: string[]) =>
     entries({ shells: { ...shells, declared } })
       .map((entry) => entry.id)
-      .filter((id) => id.startsWith("shell:") || id === "choose-shell" || id === "terminal");
+      .filter((id) => id.startsWith("shell:") || id === "terminal");
 
   it("gives no other row to a single shell", () => {
     expect(shellIds(["zsh"])).toEqual(["terminal"]);
   });
 
-  it("gives each other shell its own row, in declared order, while they fit", () => {
-    expect(shellIds(["zsh", "bash"])).toEqual(["terminal", "shell:bash"]);
-    expect(shellIds(["zsh", "bash", "fish", "nu"])).toHaveLength(1 + SHELL_ROW_LIMIT);
-    expect(shellIds(["zsh", "bash", "fish", "nu"])).not.toContain("choose-shell");
-  });
-
-  it("keeps the first few rows and lists the rest behind Choose shell…", () => {
-    const many = ["zsh", "bash", "fish", "nu", "sh"];
-    expect(shellIds(many)).toEqual([
+  it("includes every other listed shell in declared order", () => {
+    expect(shellIds(["zsh", "bash", "fish", "nu", "sh"])).toEqual([
       "terminal",
       "shell:bash",
       "shell:fish",
       "shell:nu",
-      "choose-shell",
+      "shell:sh",
     ]);
-    const chooser = entries({ shells: { ...shells, declared: many } }).find(
-      (entry) => entry.id === "choose-shell",
-    );
-    expect(chooser).toMatchObject({ label: "Choose shell…", description: "5 shells" });
   });
 
   it("leaves out a hidden shell's row", () => {
@@ -230,7 +219,7 @@ describe("hidden commands", () => {
       ),
       textSearch: false,
     }).map((entry) => entry.id);
-    expect(ids).toEqual(["terminal", "side-chat", "files", "shell:bash", "browser"]);
+    expect(ids).toEqual(["terminal", "shell:bash", "side-chat", "files", "browser"]);
     const hiddenShells = workspaceOpenCommands(facts()).map((command) =>
       command.kind === "shell" ? { ...command, availability: HIDDEN } : command,
     );
@@ -244,7 +233,10 @@ describe("hidden commands", () => {
 describe("shellChoiceEntries", () => {
   it("lists every declared shell, the default first", () => {
     expect(
-      shellChoiceEntries(workspaceOpenCommands(facts())).map((entry) => [entry.id, entry.label]),
+      shellChoiceEntries(workspaceOpenCommands(facts()).reverse()).map((entry) => [
+        entry.id,
+        entry.label,
+      ]),
     ).toEqual([
       ["shell:zsh", "zsh (default)"],
       ["shell:bash", "bash"],
