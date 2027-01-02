@@ -3878,7 +3878,7 @@ async def _claude_picker_refused_answer(
     if event is None:
         return False
     try:
-        # Tunnel transports ignore HTTPX timeouts; the runner stops typing before this.
+        # Tunnel transports ignore HTTPX timeouts, so bound the wait here.
         result = await asyncio.wait_for(
             _forward_session_change_to_runner(
                 session_id,

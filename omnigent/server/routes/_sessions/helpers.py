@@ -9687,6 +9687,7 @@ async def _forward_session_change_to_runner_impl(
             "run_in_background",
             "cost_approval_popup",
             "policy_blocked_notice",
+            "claude_native_question_answer",
         ):
             runner_client = await _get_runner_client(
                 session_id, runner_router, for_control=True, **routing
