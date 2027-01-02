@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { useFileContent } from "@/hooks/useFileContent";
 import type * as fileContentModule from "@/hooks/useFileContent";
 import type * as rehypeSlugModule from "rehype-slug";
@@ -1496,6 +1496,47 @@ describe("CodeViewer data-file routing", () => {
     renderViewer(CITIES, true, "sales.csv", { viewMode: "preview", truncated: true });
     expect(screen.getByText(/too large to load fully/)).toBeDefined();
     expect(screen.getByTestId("data-table-summary").textContent).toContain("At least 1 row ");
+  });
+});
+
+describe("CodeViewer draw.io routing", () => {
+  const diagram =
+    '<mxfile><diagram name="Flow"><mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/><mxCell id="a" value="Start" vertex="1" parent="1"><mxGeometry width="120" height="60" as="geometry"/></mxCell></root></mxGraphModel></diagram></mxfile>';
+
+  beforeAll(() => {
+    // jsdom has no object URLs.
+    URL.createObjectURL = vi.fn(() => "blob:drawing");
+    URL.revokeObjectURL = vi.fn();
+  });
+
+  it("draws the diagram in preview mode and keeps XML source as the escape hatch", async () => {
+    const { unmount } = renderViewer(diagram, true, "docs/flow.drawio", { viewMode: "preview" });
+    expect(await screen.findByRole("img", { name: "flow.drawio" })).toBeDefined();
+    expect(screen.queryByTestId("monaco-editor-stub")).toBeNull();
+    unmount();
+
+    renderViewer(diagram, true, "docs/flow.drawio", { viewMode: "source" });
+    expect(await screen.findByTestId("monaco-editor-stub")).toBeDefined();
+    expect(screen.queryByTestId("drawio-preview")).toBeNull();
+  });
+
+  it("leaves Cmd+F to the browser in diagram preview", () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    renderViewer(diagram, true, "docs/flow.drawio", { viewMode: "preview" });
+
+    const event = new KeyboardEvent("keydown", { key: "f", metaKey: true, cancelable: true });
+    window.dispatchEvent(event);
+
+    expect(event.defaultPrevented).toBe(false);
+  });
+
+  it("asks for the source view instead of drawing a truncated file", () => {
+    renderViewer(diagram.slice(0, 40), true, "docs/flow.drawio", {
+      viewMode: "preview",
+      truncated: true,
+    });
+    expect(screen.getByText(/too large to draw as a diagram/)).toBeDefined();
+    expect(screen.queryByTestId("drawio-preview")).toBeNull();
   });
 });
 

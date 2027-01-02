@@ -159,7 +159,7 @@ describe("hasRichPreview", () => {
 });
 
 describe("hasPreviewSourceToggle", () => {
-  it.each(["page.html", "analysis.ipynb", "rows.csv", "rows.tsv"])(
+  it.each(["page.html", "analysis.ipynb", "rows.csv", "rows.tsv", "flow.drawio", "Flow.DIO"])(
     "gives %s a Preview/Source toggle",
     (path) => {
       expect(hasPreviewSourceToggle(path, { chartsEnabled: false })).toBe(true);

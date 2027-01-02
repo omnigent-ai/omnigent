@@ -26,6 +26,13 @@ const MIN_ZOOM = 1;
 const MAX_ZOOM = 8;
 const ZOOM_STEP = 0.25;
 
+// Zoom per pixel of wheel travel, as an exponent: a mouse notch (about 100px) is
+// roughly 22%. A trackpad pinch arrives as a ctrl+wheel of a few pixels per event.
+const WHEEL_ZOOM_RATE = 0.002;
+const PINCH_WHEEL_ZOOM_RATE = 0.01;
+/** Pixels one wheel line stands for, where the browser reports lines (Firefox with a mouse). */
+const WHEEL_LINE_PX = 16;
+
 /** Pointer travel that separates a pan from a click, in CSS pixels. */
 const DRAG_SLOP_PX = 4;
 
@@ -237,8 +244,21 @@ export function ZoomableImage({
  * image is `object-contain` within a fixed-size viewport that clips overflow,
  * so the zoomed image never escapes the card. A click on the empty stage
  * around the image dismisses the preview.
+ *
+ * :param image: The image to show.
+ * :param onClose: Dismisses the lightbox. Omit when `inline`.
+ * :param inline: The viewer fills a positioned parent in the page instead of the
+ *   lightbox: the image fits that parent, and only touches on it zoom.
  */
-function ZoomViewer({ image, onClose }: { image: LightboxImage; onClose: () => void }) {
+export function ZoomViewer({
+  image,
+  onClose,
+  inline = false,
+}: {
+  image: LightboxImage;
+  onClose?: () => void;
+  inline?: boolean;
+}) {
   const viewportRef = useRef<HTMLDivElement>(null);
   const imageRef = useRef<HTMLImageElement>(null);
   const [zoom, setZoom] = useState(1);
@@ -280,15 +300,51 @@ function ZoomViewer({ image, onClose }: { image: LightboxImage; onClose: () => v
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      setZoom((z) => clampZoom(z - Math.sign(e.deltaY) * ZOOM_STEP * 2));
+      const { zoom: current, offset: currentOffset } = viewRef.current;
+      const rect = el.getBoundingClientRect();
+      // A wheel reports pixels, lines or pages.
+      const unit =
+        e.deltaMode === WheelEvent.DOM_DELTA_LINE
+          ? WHEEL_LINE_PX
+          : e.deltaMode === WheelEvent.DOM_DELTA_PAGE
+            ? rect.height
+            : 1;
+      const rate = e.ctrlKey ? PINCH_WHEEL_ZOOM_RATE : WHEEL_ZOOM_RATE;
+      const next = clampZoom(current * Math.exp(-e.deltaY * unit * rate));
+      if (next === current) return;
+      // Keep the image point under the cursor where it is. A cursor beside the
+      // image holds the nearest edge, so the zoom can't push the image off-screen.
+      const anchorX = clampMagnitude(
+        (e.clientX - rect.left - rect.width / 2 - currentOffset.x) / current,
+        (imageRef.current?.offsetWidth ?? 0) / 2,
+      );
+      const anchorY = clampMagnitude(
+        (e.clientY - rect.top - rect.height / 2 - currentOffset.y) / current,
+        (imageRef.current?.offsetHeight ?? 0) / 2,
+      );
+      viewRef.current = {
+        zoom: next,
+        offset:
+          next === MIN_ZOOM
+            ? { x: 0, y: 0 }
+            : {
+                x: currentOffset.x + (current - next) * anchorX,
+                y: currentOffset.y + (current - next) * anchorY,
+              },
+      };
+      setZoom(next);
+      setOffset(viewRef.current.offset);
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
   }, []);
 
-  // Pinch-to-zoom. Listens on the document, not the stage, so a pinch begun on
-  // a chat image carries on into the preview it opened.
+  // Pinch-to-zoom. The lightbox listens on the document, not the stage, so a
+  // pinch begun on a chat image carries on into the preview it opened. Inline,
+  // the rest of the page keeps its own touches.
   useEffect(() => {
+    const target = inline ? viewportRef.current : document;
+    if (!target) return;
     const onTouch = (e: TouchEvent) => {
       const stage = viewportRef.current;
       // A finger landing or lifting re-anchors the pinch on the current pair.
@@ -328,17 +384,19 @@ function ZoomViewer({ image, onClose }: { image: LightboxImage; onClose: () => v
           : { x: midX - next * pinch.anchorX, y: midY - next * pinch.anchorY },
       );
     };
-    document.addEventListener("touchstart", onTouch, { passive: false });
-    document.addEventListener("touchmove", onTouch, { passive: false });
-    document.addEventListener("touchend", onTouch);
-    document.addEventListener("touchcancel", onTouch);
+    // The cast picks one overload set: Document and HTMLElement type their events apart.
+    const events = target as HTMLElement;
+    events.addEventListener("touchstart", onTouch, { passive: false });
+    events.addEventListener("touchmove", onTouch, { passive: false });
+    events.addEventListener("touchend", onTouch);
+    events.addEventListener("touchcancel", onTouch);
     return () => {
-      document.removeEventListener("touchstart", onTouch);
-      document.removeEventListener("touchmove", onTouch);
-      document.removeEventListener("touchend", onTouch);
-      document.removeEventListener("touchcancel", onTouch);
+      events.removeEventListener("touchstart", onTouch);
+      events.removeEventListener("touchmove", onTouch);
+      events.removeEventListener("touchend", onTouch);
+      events.removeEventListener("touchcancel", onTouch);
     };
-  }, []);
+  }, [inline]);
 
   // Drop pan offset whenever zoom returns to fit.
   useEffect(() => {
@@ -376,7 +434,7 @@ function ZoomViewer({ image, onClose }: { image: LightboxImage; onClose: () => v
   // every time someone repositions a zoomed image.
   const onStageClick = (e: React.MouseEvent) => {
     if (e.target !== e.currentTarget || pannedRef.current) return;
-    onClose();
+    onClose?.();
   };
 
   const zoomed = zoom > MIN_ZOOM;
@@ -385,7 +443,11 @@ function ZoomViewer({ image, onClose }: { image: LightboxImage; onClose: () => v
     <>
       <div
         ref={viewportRef}
-        className="absolute inset-0 flex touch-none items-center justify-center overflow-hidden"
+        className={cn(
+          "absolute flex touch-none items-center justify-center overflow-hidden",
+          // Inline, the stage stops above the toolbar so the fitted image is never under it.
+          inline ? "inset-x-0 top-0 bottom-12" : "inset-0",
+        )}
         onClick={onStageClick}
         onDoubleClick={() => applyZoom(zoomed ? MIN_ZOOM : 2)}
         onPointerDown={onPointerDown}
@@ -399,7 +461,10 @@ function ZoomViewer({ image, onClose }: { image: LightboxImage; onClose: () => v
           src={image.src}
           alt={image.alt}
           draggable={false}
-          className="max-h-[92vh] max-w-[94vw] origin-center object-contain select-none"
+          className={cn(
+            "origin-center object-contain select-none",
+            inline ? "max-h-full max-w-full" : "max-h-[92vh] max-w-[94vw]",
+          )}
           style={{
             transform: `translate(${offset.x}px, ${offset.y}px) scale(${zoom})`,
             // Don't fight a drag or pinch with a transition, but ease discrete
