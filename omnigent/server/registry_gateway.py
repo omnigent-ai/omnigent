@@ -113,6 +113,9 @@ async def execute_registry_tool(
     *,
     team_checked: bool = False,
     ancestry: dict[str, Conversation | None] | None = None,
+    input_responses: dict[str, Any] | None = None,
+    request_state: str | None = None,
+    mrtr_protocol: str | None = None,
 ) -> dict[str, Any]:
     """Run a registry tool for *conv*. *team_checked* says the caller already found *conv*
     isn't a team project's session; *ancestry* is as for :func:`team_session`."""
@@ -129,9 +132,31 @@ async def execute_registry_tool(
         service = registry.service(config.name, user)
         if tool not in service.tools:
             raise ConnectionError("Tool is not allowed by the MCP registry")
-        result = await gateway_backend(registry, request.app.state).call_tool(
-            service, user, tool, arguments
-        )
+        backend = gateway_backend(registry, request.app.state)
+        call_kwargs: dict[str, Any] = {}
+        if input_responses is not None:
+            call_kwargs["input_responses"] = input_responses
+        if request_state is not None:
+            call_kwargs["request_state"] = request_state
+        if mrtr_protocol is not None:
+            call_kwargs["mrtr_protocol"] = mrtr_protocol
+        result = await backend.call_tool(service, user, tool, arguments, **call_kwargs)
+        extras = getattr(result, "model_extra", None) or {}
+        if extras.get("resultType") == "input_required":
+            input_required: dict[str, Any] = {
+                "inputRequests": extras.get("inputRequests") or {},
+                "requestState": extras.get("requestState", ""),
+            }
+            protocol = getattr(result, "_mrtr_protocol", None)
+            if protocol is not None:
+                input_required["protocol"] = protocol
+            _logger.info(
+                "Registry MCP call requires input service=%s tool=%s session=%s",
+                config.name,
+                tool,
+                conv.id,
+            )
+            return {"result": {"input_required": input_required}}
         output = "\n".join(
             getattr(block, "text", None) or block.model_dump_json() for block in result.content
         )
@@ -145,12 +170,13 @@ async def execute_registry_tool(
         return {"result": {"output": output}, "isError": result.isError}
     except McpUpstreamError as exc:
         _logger.warning(
-            "Registry MCP call failed service=%s tool=%s session=%s failure=%s http_status=%s",
+            "Registry MCP call failed service=%s tool=%s session=%s failure=%s http_status=%s%s",
             config.name,
             name,
             conv.id,
             exc.kind,
             exc.status_code,
+            f" rpc_code={exc.rpc_code}" if exc.rpc_code is not None else "",
         )
         return {"error": {"code": -32000, "message": str(exc)}}
     except ConnectionError as exc:

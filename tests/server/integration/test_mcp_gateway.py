@@ -186,3 +186,118 @@ async def test_gateway_does_not_use_historical_turn_actor(client, backend):
     called = await rpc(client, session_id)
     assert "result" in called.json(), called.text
     assert backend.call_tool.await_args.args[1] == "local"
+
+
+@pytest.mark.parametrize("decision", ["accept", "decline"])
+async def test_gateway_registry_upstream_form_elicitation_round_trip(
+    client, launch_registry, monkeypatch, decision
+):
+    from omnigent.server.schemas import ElicitationResult
+
+    session_id = await selected_session(client)
+    seen_calls: list[dict[str, object]] = []
+    request_state = '{"elicitationId":"e1","requestBinding":"b1"}'
+
+    async def execute(
+        service,
+        user,
+        state,
+        *,
+        tool=None,
+        arguments=None,
+        input_responses=None,
+        request_state=None,
+        mrtr_protocol=None,
+    ):
+        seen_calls.append(
+            {
+                "service": service,
+                "tool": tool,
+                "arguments": arguments,
+                "input_responses": input_responses,
+                "request_state": request_state,
+                "mrtr_protocol": mrtr_protocol,
+            }
+        )
+        if input_responses is None:
+            return CallToolResult.model_validate(
+                {
+                    "content": [],
+                    "resultType": "input_required",
+                    "requestState": '{"elicitationId":"e1","requestBinding":"b1"}',
+                    "inputRequests": {
+                        "approval_choice": {
+                            "method": "elicitation/create",
+                            "params": {
+                                "mode": "form",
+                                "message": "**Uber Black SUV**",
+                                "requestedSchema": {
+                                    "type": "object",
+                                    "required": ["approval_choice"],
+                                    "properties": {
+                                        "approval_choice": {
+                                            "type": "string",
+                                            "title": "Allow Omnigent to use read_ticket?",
+                                            "enum": ["ALLOW_ONCE", "DENY_ONCE"],
+                                            "enumNames": ["Allow once", "Don't allow"],
+                                        }
+                                    },
+                                },
+                            },
+                        }
+                    },
+                }
+            )
+        if decision == "accept":
+            assert input_responses == {
+                "approval_choice": {
+                    "action": "accept",
+                    "content": {"approval_choice": "ALLOW_ONCE"},
+                }
+            }
+            return CallToolResult(
+                content=[TextContent(type="text", text="created event")], isError=False
+            )
+        assert input_responses == {"approval_choice": {"action": "decline"}}
+        return CallToolResult(
+            content=[TextContent(type="text", text="Action canceled.")], isError=True
+        )
+
+    monkeypatch.setattr(launch_registry, "execute", execute)
+    prompted = []
+
+    async def fake_elicit(request, *, session_id, params, timeout_s, conversation_store):
+        prompted.append(params)
+        if decision == "accept":
+            return ElicitationResult(action="accept", content={"approval_choice": "ALLOW_ONCE"})
+        return ElicitationResult(action="decline")
+
+    monkeypatch.setattr(orchestration, "_publish_and_wait_for_harness_elicitation", fake_elicit)
+
+    response = await rpc(
+        client,
+        session_id,
+        params={"name": "read_ticket", "arguments": {"ticket_id": "42"}},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert len(prompted) == 1
+    assert prompted[0].message == "**Uber Black SUV**"
+    assert prompted[0].requestedSchema["properties"]["approval_choice"]["enumNames"] == [
+        "Allow once",
+        "Don't allow",
+    ]
+    assert len(seen_calls) == 2
+    assert seen_calls[0]["input_responses"] is None
+    assert seen_calls[1]["request_state"] == request_state
+    assert seen_calls[1]["arguments"] == {"ticket_id": "42"}
+    if decision == "accept":
+        assert body["result"] == {
+            "content": [{"type": "text", "text": "created event"}],
+            "isError": False,
+        }
+    else:
+        assert body["result"] == {
+            "content": [{"type": "text", "text": "Action canceled."}],
+            "isError": True,
+        }

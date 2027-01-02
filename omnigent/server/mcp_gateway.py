@@ -32,11 +32,24 @@ class RegistryMcpBackend:
         return await self.registry.execute(service.id, user_id, self.app_state)
 
     async def call_tool(
-        self, service: McpService, user_id: str, tool: str, arguments: dict[str, Any]
+        self,
+        service: McpService,
+        user_id: str,
+        tool: str,
+        arguments: dict[str, Any],
+        *,
+        input_responses: dict[str, Any] | None = None,
+        request_state: str | None = None,
+        mrtr_protocol: str | None = None,
     ) -> CallToolResult:
-        return await self.registry.execute(
-            service.id, user_id, self.app_state, tool=tool, arguments=arguments
-        )
+        kwargs: dict[str, Any] = {"tool": tool, "arguments": arguments}
+        if input_responses is not None:
+            kwargs["input_responses"] = input_responses
+        if request_state is not None:
+            kwargs["request_state"] = request_state
+        if mrtr_protocol is not None:
+            kwargs["mrtr_protocol"] = mrtr_protocol
+        return await self.registry.execute(service.id, user_id, self.app_state, **kwargs)
 
 
 def gateway_backend(registry: McpRegistry, app_state: Any) -> McpGatewayBackend:
