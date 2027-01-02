@@ -125,13 +125,13 @@ jobs:
       # pinned CLI only in the lanes that run them.
       - name: Install Codex CLI
         if: matrix.group == 'misc' || matrix.group == 'misc-core' || matrix.group == 'harnesses' || matrix.group == 'inner-rest'
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@e104c361f14d5f0efe03775f2e74f1df863b2ab6
         with:
           harness: codex
 
       - name: Install Pi CLI
         if: matrix.group == 'inner-rest'
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@e104c361f14d5f0efe03775f2e74f1df863b2ab6
         with:
           harness: pi
 
@@ -306,7 +306,7 @@ jobs:
           node-version: "22"
 
       - name: Install Claude CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@e104c361f14d5f0efe03775f2e74f1df863b2ab6
         with:
           harness: claude
 
@@ -379,7 +379,7 @@ jobs:
           node-version: "22"
 
       - name: Install Claude CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@e104c361f14d5f0efe03775f2e74f1df863b2ab6
         with:
           harness: claude
 
@@ -724,7 +724,7 @@ jobs:
           cache: ""
 
       - name: Install codex CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@e104c361f14d5f0efe03775f2e74f1df863b2ab6
         with:
           harness: codex
 

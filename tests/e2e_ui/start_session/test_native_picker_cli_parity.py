@@ -553,6 +553,13 @@ def _model_rows(page: Page, rig: PickerRig, agent_label: str) -> list[dict[str, 
             with contextlib.suppress(AssertionError, PlaywrightError):
                 _expand_agent_config(page, agent_label)
         page.wait_for_timeout(500)
+        # Large catalogs fold their models under one collapsed heading per creator.
+        collapsed = page.locator(
+            f'[data-testid^="{_MODELS_SECTION_TESTID}-group-"] > [aria-expanded="false"]'
+        )
+        with contextlib.suppress(PlaywrightError):
+            while collapsed.count():
+                collapsed.first.click(timeout=5_000)
         rows: list[dict[str, str]] = []
         for option in page.locator(
             f'[role="menuitemcheckbox"][data-testid^="{_MODEL_ROW_PREFIX}"]'
