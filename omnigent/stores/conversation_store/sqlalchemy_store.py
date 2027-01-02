@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import uuid
@@ -16,6 +17,7 @@ from typing import Any, ClassVar, Literal, Protocol, cast
 from sqlalchemy import (
     Cast,
     ColumnElement,
+    Integer,
     LargeBinary,
     Select,
     and_,
@@ -2176,6 +2178,75 @@ def _latest_message_chunk(
                 "message_type": message_type,
             },
         ).all()
+    )
+
+
+# Binds one keys-only branch repeats on SQLite (workspace, conversation, type, LIMIT and
+# the OFFSET SQLite renders with it); the join-back adds one workspace bind per statement.
+_LATEST_MESSAGES_BINDS_PER_BRANCH = 5
+
+
+def _latest_message_branches_per_statement(dialect: Any, per_conversation_limit: int) -> int:
+    """
+    Conversations one batched latest-message statement may read.
+
+    Keeps its rows within the cap each per-conversation read already has, and its
+    binds within the dialect's ceiling.
+
+    :param dialect: The conversation engine's dialect.
+    :param per_conversation_limit: Rows each conversation may return, e.g. ``10``.
+    :returns: Branch count; below 2, batching saves no statement.
+    """
+    row_cap = min(_LIST_ITEMS_MAX_ROWS_PER_STATEMENT, _LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION)
+    branches = row_cap // per_conversation_limit
+    if dialect.name == "cloudflare_d1":
+        bind_ceiling = _D1_MAX_BOUND_PARAMETERS
+    elif isinstance(dialect, SQLiteDialect):
+        bind_ceiling = _SQLITE_MAX_BOUND_PARAMETERS
+    else:
+        return branches
+    return min(branches, (bind_ceiling - 1) // _LATEST_MESSAGES_BINDS_PER_BRANCH)
+
+
+@functools.lru_cache(maxsize=256)
+def _latest_message_batch_statement(branch_count: int) -> Select[Any]:
+    """
+    Read the newest messages of ``branch_count`` conversations in one statement.
+
+    Branches select only primary keys, so a materialized UNION copies keys, not
+    payloads; each is a subquery because SQLite rejects ``LIMIT`` on a bare member.
+    """
+    items = _CONVERSATION_ITEMS.c
+    branches = [
+        select(items.conversation_id, items.id, items.created_at)
+        .with_hint(
+            _CONVERSATION_ITEMS,
+            "FORCE INDEX (ix_conversation_items_conv_type_position)",
+            dialect_name="mysql",
+        )
+        .where(
+            items.workspace_id == bindparam("workspace_id"),
+            items.conversation_id == bindparam(f"conversation_id_{index}"),
+            items.type == bindparam("message_type"),
+        )
+        .order_by(desc(items.position))
+        .limit(bindparam("per_conversation_limit", type_=Integer))
+        for index in range(branch_count)
+    ]
+    if branch_count == 1:
+        newest_keys = branches[0].subquery("newest_keys")
+    else:
+        newest_keys = union_all(*(select(branch.subquery()) for branch in branches)).subquery(
+            "newest_keys"
+        )
+    return select(*_SELECT_LATEST_MESSAGE_ROWS.selected_columns).join(
+        newest_keys,
+        and_(
+            items.workspace_id == bindparam("workspace_id"),
+            items.conversation_id == newest_keys.c.conversation_id,
+            items.id == newest_keys.c.id,
+            items.created_at == newest_keys.c.created_at,
+        ),
     )
 
 
@@ -6776,6 +6847,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                     seen_canonical.add(canonical)
                     query_ids.append(cid)
 
+            branches = _latest_message_branches_per_statement(
+                self._conv_engine.dialect, per_conversation_limit
+            )
+            if branches >= 2:
+                return self._list_latest_message_items_batched(
+                    result, query_ids, per_conversation_limit, branches
+                )
+
             # Roll over a fresh unshared transaction at the page-budget boundary, carrying
             # ``last_position`` across transactions so even a large ``per_conversation_limit``
             # or ambient ``shared_read_scope()`` cannot hold an unbounded transaction open.
@@ -6826,6 +6905,52 @@ class SqlAlchemyConversationStore(ConversationStore):
         decoded = self._decode_item_data_batch([row.data for row in rows])
         for row, data_json in zip(rows, decoded, strict=True):
             result[row.conversation_id].append(_to_item(row, data_json))  # type: ignore[arg-type]
+        return result
+
+    def _list_latest_message_items_batched(
+        self,
+        result: dict[str, list[ConversationItem]],
+        query_ids: list[str],
+        per_conversation_limit: int,
+        branches: int,
+    ) -> dict[str, list[ConversationItem]]:
+        """
+        Fill *result* with one statement per ``branches`` conversations.
+
+        :param result: Mapping to fill, keyed by every caller id.
+        :param query_ids: Deduplicated conversation ids to read.
+        :param per_conversation_limit: Rows each conversation may return, e.g. ``10``.
+        :param branches: Conversations per statement, from
+            :func:`_latest_message_branches_per_statement`.
+        :returns: *result*.
+        """
+        statement_rows = branches * per_conversation_limit
+        statements_per_transaction = min(
+            _LATEST_MESSAGES_MAX_STATEMENTS_PER_TRANSACTION,
+            _LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION // statement_rows,
+        )
+        bound = {
+            "workspace_id": current_workspace_id(),
+            "message_type": encode_item_type("message"),
+            "per_conversation_limit": per_conversation_limit,
+        }
+        rows: list[Row[Any]] = []
+        for transaction_ids in batched(query_ids, branches * statements_per_transaction):
+            with self._conv_unshared_session(
+                "list_latest_message_items_for_conversations"
+            ) as session:
+                for chunk in batched(transaction_ids, branches):
+                    parameters = {f"conversation_id_{i}": cid for i, cid in enumerate(chunk)}
+                    rows.extend(
+                        session.execute(
+                            _latest_message_batch_statement(len(chunk)), parameters | bound
+                        ).all()
+                    )
+        # A UNION ALL join has no set row order.
+        rows.sort(key=lambda row: row.position, reverse=True)
+        decoded = self._decode_item_data_batch([row.data for row in rows])
+        for row, data_json in zip(rows, decoded, strict=True):
+            result[row.conversation_id].append(_to_item(row, data_json))
         return result
 
     def _encode_item_data(self, data_json: str) -> str:

@@ -2064,6 +2064,212 @@ def test_bounded_list_latest_message_items_uses_per_conversation_limit_and_match
                 assert "FORCE INDEX (ix_conversation_items_conv_type_position)" in stmt
 
 
+@contextmanager
+def _bounded_latest_message_reads(
+    store: SqlAlchemyConversationStore,
+) -> Iterator[tuple[list[tuple[str, Any]], list[int]]]:
+    """Record ``conversation_items`` reads with their parameters, and transactions begun."""
+    engine = store._conv_engine
+    reads: list[tuple[str, Any]] = []
+    begins = [0]
+
+    def _on_execute(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+        if "FROM conversation_items" in statement:
+            reads.append((statement, parameters))
+
+    def _on_begin(_conn: Any) -> None:
+        begins[0] += 1
+
+    event.listen(engine, "before_cursor_execute", _on_execute)
+    event.listen(engine, "begin", _on_begin)
+    try:
+        with serving_features({Feature.BOUNDED_STORE_READS}):
+            yield reads, begins
+    finally:
+        event.remove(engine, "before_cursor_execute", _on_execute)
+        event.remove(engine, "begin", _on_begin)
+
+
+@pytest.mark.parametrize(
+    ("limit", "statements_per_transaction", "expected_reads", "expected_transactions"),
+    [(3, 200, 3, 2), (3, 1, 3, 3), (1, 200, 1, 1)],
+    ids=["row_budget", "statement_budget", "limit_1"],
+)
+def test_bounded_latest_messages_batch_conversations_per_statement(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int,
+    statements_per_transaction: int,
+    expected_reads: int,
+    expected_transactions: int,
+) -> None:
+    """Under ``bounded_store_reads`` one statement reads as many conversations as
+    its row cap allows, each transaction stays within its row and statement
+    budgets even inside ``shared_read_scope()``, and the result matches the
+    legacy window query. Budgets are scaled down so few rows are seeded: a row
+    cap of 12 fits 4 conversations at limit 3, and 24 rows per transaction fit
+    2 such statements."""
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.db.utils import shared_read_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_LIST_ITEMS_MAX_ROWS_PER_STATEMENT", 12)
+    monkeypatch.setattr(sqlalchemy_store, "_LATEST_MESSAGES_MAX_ROWS_PER_TRANSACTION", 24)
+    monkeypatch.setattr(
+        sqlalchemy_store,
+        "_LATEST_MESSAGES_MAX_STATEMENTS_PER_TRANSACTION",
+        statements_per_transaction,
+    )
+    message_counts = [0, 1, limit - 1, limit, limit + 1, 3 * limit]
+    conversation_ids: list[str] = []
+    for index in range(9):
+        conversation = conversation_store.create_conversation(title=f"c{index}")
+        items: list[NewConversationItem] = []
+        for message_index in range(message_counts[index % len(message_counts)]):
+            items.append(_message(f"{index}:{message_index}"))
+            if message_index % 2 == 0:
+                items.append(_reasoning())
+        if items:
+            conversation_store.append(conversation.id, items)
+        conversation_ids.append(conversation.id)
+    with workspace_scope(7):
+        other = conversation_store.create_conversation(title="other workspace")
+        conversation_store.append(other.id, [_message("other")])
+    # 10 distinct conversations: a respelled UUID and a repeat are read once each.
+    requested = [
+        str(uuid.UUID(conversation_ids[5])).upper(),
+        *conversation_ids,
+        conversation_ids[0],
+        other.id,
+    ]
+    legacy = conversation_store.list_latest_message_items_for_conversations(requested, limit)
+
+    with _bounded_latest_message_reads(conversation_store) as (reads, begins):
+        with shared_read_scope():
+            assert conversation_store.get_conversation(conversation_ids[0]) is not None
+            begins[0] = 0
+            reads.clear()
+            result = conversation_store.list_latest_message_items_for_conversations(
+                requested, limit
+            )
+
+    assert result == legacy
+    assert list(result) == list(legacy)
+    assert any(result.values())
+    assert len(reads) == expected_reads
+    assert begins[0] == expected_transactions
+    for statement, _ in reads:
+        assert "search_text" not in statement.split("FROM", 1)[0]
+
+
+@pytest.mark.parametrize("dialect_name", ["sqlite", "cloudflare_d1"])
+def test_bounded_latest_messages_batch_within_the_bind_ceiling(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    dialect_name: str,
+) -> None:
+    """At limit 1 the row cap alone would put 200 conversations in a statement;
+    on SQLite and Cloudflare D1 the bind ceiling caps it instead, and the reads
+    are still batched."""
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("SQLite-family bind ceilings")
+    monkeypatch.setattr(engine.dialect, "name", dialect_name)
+    ceiling = {
+        "sqlite": sqlalchemy_store._SQLITE_MAX_BOUND_PARAMETERS,
+        "cloudflare_d1": sqlalchemy_store._D1_MAX_BOUND_PARAMETERS,
+    }[dialect_name]
+    requested = [uuid.uuid4().hex for _ in range(250)]
+
+    with _bounded_latest_message_reads(conversation_store) as (reads, _):
+        result = conversation_store.list_latest_message_items_for_conversations(requested, 1)
+
+    assert result == {cid: [] for cid in requested}
+    assert 1 < len(reads) < len(requested)
+    assert max(len(parameters) for _, parameters in reads) <= ceiling
+
+
+def test_bounded_latest_messages_read_at_most_the_limit_on_duplicate_positions(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """No constraint keeps positions unique per conversation, so seed rows tied
+    at the second-newest position directly: payloads are joined back by primary
+    key, so a batched read still returns at most the limit, not every tied row."""
+    from sqlalchemy import select
+
+    conversation = conversation_store.create_conversation(title="tied")
+    conversation_store.append(conversation.id, [_message(f"m {index}") for index in range(3)])
+    with conversation_store._conv_session("seed_duplicate_position") as session:
+        tied = session.execute(
+            select(SqlConversationItem)
+            .where(SqlConversationItem.conversation_id == conversation.id)
+            .order_by(SqlConversationItem.position.desc())
+            .offset(1)
+            .limit(1)
+        ).scalar_one()
+        for _ in range(5):
+            session.add(
+                SqlConversationItem(
+                    workspace_id=tied.workspace_id,
+                    conversation_id=tied.conversation_id,
+                    id=uuid.uuid4().hex,
+                    response_id=tied.response_id,
+                    created_at=tied.created_at,
+                    status=tied.status,
+                    position=tied.position,
+                    type=tied.type,
+                    data=tied.data,
+                    search_text=tied.search_text,
+                    created_by=tied.created_by,
+                )
+            )
+    with _bounded_latest_message_reads(conversation_store) as (reads, _):
+        result = conversation_store.list_latest_message_items_for_conversations(
+            [conversation.id, uuid.uuid4().hex], 2
+        )
+
+    assert len(reads) == 1
+    assert len(result[conversation.id]) == 2
+
+
+def test_bounded_latest_messages_batch_reads_only_the_newest_index_entries(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Every batched branch seeks ``ix_conversation_items_conv_type_position`` on
+    ``(workspace_id, conversation_id, type)`` with no sort step, so its ``LIMIT``
+    stops after the newest rows, and each payload is then read by primary key
+    within the caller's workspace."""
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("asserts the SQLite query plan")
+    conversation_ids = []
+    for _ in range(3):
+        conversation = conversation_store.create_conversation(title="chatty")
+        conversation_store.append(
+            conversation.id, [_message(f"m {index}") for index in range(3)] + [_reasoning()]
+        )
+        conversation_ids.append(conversation.id)
+
+    with _bounded_latest_message_reads(conversation_store) as (reads, _):
+        conversation_store.list_latest_message_items_for_conversations(conversation_ids, 2)
+
+    [(statement, parameters)] = reads
+    with engine.connect() as connection:
+        plan = [
+            row[-1]
+            for row in connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {statement}", parameters)
+        ]
+    assert [step for step in plan if "conversation_items" in step] == [
+        "SEARCH conversation_items USING INDEX ix_conversation_items_conv_type_position "
+        "(workspace_id=? AND conversation_id=? AND type=?)",
+        "SEARCH conversation_items USING INDEX sqlite_autoindex_conversation_items_1 "
+        "(workspace_id=? AND conversation_id=? AND id=? AND created_at=?)",
+    ] * 3, plan
+    assert not any("TEMP B-TREE" in step for step in plan), plan
+
+
 def test_update_title(conversation_store: SqlAlchemyConversationStore) -> None:
     conv = conversation_store.create_conversation()
     updated = conversation_store.update_conversation(conv.id, title="Chat 1")
