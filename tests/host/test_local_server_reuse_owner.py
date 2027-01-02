@@ -11,6 +11,7 @@ import sys
 import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
@@ -223,10 +224,289 @@ def test_pid_listens_on_port_sees_our_own_listener(health_server: int) -> None:
     assert local_server._pid_listens_on_port(os.getpid(), health_server + 1) is False
 
 
-def test_windows_keeps_probe_only_reuse(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(local_server, "_loopback_listener_uids", lambda port: None)
+_ME = "CORP\\me"
+
+
+def _listen(ip: str, port: int, pid: int | None) -> SimpleNamespace:
+    """One psutil.net_connections() entry for a socket listening on *ip*:*port*."""
+    return SimpleNamespace(
+        status=local_server.psutil.CONN_LISTEN, laddr=SimpleNamespace(ip=ip, port=port), pid=pid
+    )
+
+
+@pytest.fixture
+def fake_windows(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Run the owner checks as on Windows, against a fake TCP table and process owners.
+
+    The process owners map pid -> username; a pid missing from it can't be opened,
+    as with another user's process without admin rights. pid ``None`` is this process.
+    """
+    monkeypatch.delenv(local_server._REUSE_OWNER_CHECK_ENV_VAR, raising=False)
     monkeypatch.setattr(local_server.sys, "platform", "win32")
+    missing = tmp_path / "no-proc-net"
+    monkeypatch.setattr(
+        local_server, "_PROC_NET_TCP_PATHS", (str(missing / "tcp"), str(missing / "tcp6"))
+    )
+
+    def install(
+        connections: list[SimpleNamespace] | None,
+        owners: dict[int, str],
+        parents: dict[int, int] | None = None,
+        started: dict[int, float] | None = None,
+    ) -> None:
+        def net_connections(kind: str) -> list[SimpleNamespace]:
+            if connections is None:
+                raise local_server.psutil.AccessDenied()
+            return connections
+
+        class FakeProcess:
+            def __init__(self, pid: int | None = None) -> None:
+                self._pid = pid
+
+            def username(self) -> str:
+                if self._pid is None:
+                    return _ME
+                if self._pid not in owners:
+                    raise local_server.psutil.AccessDenied(self._pid)
+                return owners[self._pid]
+
+            def ppid(self) -> int:
+                return (parents or {}).get(self._pid, 0)
+
+            def create_time(self) -> float:
+                return (started or {}).get(self._pid, 0.0)
+
+        monkeypatch.setattr(local_server.psutil, "net_connections", net_connections)
+        monkeypatch.setattr(local_server.psutil, "Process", FakeProcess)
+
+    return install
+
+
+def test_windows_listener_run_by_us_is_reused(fake_windows) -> None:
+    fake_windows([_listen("127.0.0.1", 6767, 4242)], {4242: _ME})
     assert local_server._reused_server_listener_is_ours(6767, 4242)
+
+
+@pytest.mark.parametrize(
+    ("connections", "owners"),
+    [
+        ([_listen("127.0.0.1", 6767, 5151)], {5151: "CORP\\other"}),
+        ([_listen("0.0.0.0", 6767, 5151)], {5151: "CORP\\other"}),
+        (
+            [_listen("127.0.0.1", 6767, 4242), _listen("0.0.0.0", 6767, 5151)],
+            {4242: _ME, 5151: "CORP\\other"},
+        ),
+        ([_listen("::", 6767, 5151)], {5151: "CORP\\other"}),
+        ([], {}),
+    ],
+    ids=[
+        "another-user",
+        "another-user-wildcard",
+        "a-second-ipv4-owner",
+        "another-user-ipv6-wildcard-only",
+        "nothing-listens",
+    ],
+)
+def test_windows_listener_not_ours_is_not_reused(fake_windows, connections, owners) -> None:
+    fake_windows(connections, owners)
+    assert local_server._listener_ownership(6767, 4242) is False
+    assert not local_server._reused_server_listener_is_ours(6767, 4242)
+
+
+@pytest.mark.parametrize(
+    ("connections", "owners"),
+    [
+        ([_listen("127.0.0.1", 6767, 5151)], {}),
+        ([_listen("127.0.0.1", 6767, None)], {}),
+        (None, {}),
+    ],
+    ids=["owner-unreadable", "pid-unreported", "table-unreadable"],
+)
+def test_windows_listener_we_cannot_identify_is_not_reused(
+    fake_windows, connections, owners
+) -> None:
+    fake_windows(connections, owners)
+    assert local_server._listener_ownership(6767, 4242) is None
+    assert not local_server._reused_server_listener_is_ours(6767, 4242)
+
+
+@pytest.mark.parametrize(
+    "owners", [{4242: _ME, 5151: "CORP\\other"}, {4242: _ME}], ids=["readable", "unreadable"]
+)
+def test_windows_ipv6_wildcard_beside_our_ipv4_listener_is_ignored(fake_windows, owners) -> None:
+    # An IPv6-only "::" socket can share the port and can't take 127.0.0.1 traffic; a
+    # dual-stack one could not have bound beside our IPv4 listener.
+    fake_windows([_listen("127.0.0.1", 6767, 4242), _listen("::", 6767, 5151)], owners)
+    assert local_server._listener_ownership(6767, 4242) is True
+    assert local_server._reused_server_listener_is_ours(6767, 4242)
+
+
+def test_windows_ignores_listeners_that_cannot_take_ipv4_loopback(fake_windows) -> None:
+    fake_windows(
+        [
+            _listen("127.0.0.1", 6767, 4242),
+            _listen("::1", 6767, 5151),
+            _listen("10.1.2.3", 6767, 5151),
+            _listen("127.0.0.1", 6768, 5151),
+        ],
+        {4242: _ME, 5151: "CORP\\other"},
+    )
+    assert local_server._listener_ownership(6767, 4242) is True
+
+
+def test_windows_kill_switch_restores_probe_only_reuse(
+    fake_windows, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_windows([_listen("127.0.0.1", 6767, 5151)], {5151: "CORP\\other"})
+    monkeypatch.setenv(local_server._REUSE_OWNER_CHECK_ENV_VAR, "0")
+    assert local_server._reused_server_listener_is_ours(6767, 4242)
+
+
+def test_windows_spawn_sees_a_foreign_listener_without_lsof(
+    fake_windows, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def no_lsof(port: int) -> None:
+        raise AssertionError("lsof is not used on Windows")
+
+    monkeypatch.setattr(local_server, "_pid_listening_on_port", no_lsof)
+    fake_windows([_listen("127.0.0.1", 6767, 4242), _listen("127.0.0.1", 6767, 5151)], {})
+    assert local_server._foreign_port_owner(6767, 4242) == 5151
+    fake_windows([_listen("127.0.0.1", 6767, 4242)], {})
+    assert local_server._foreign_port_owner(6767, 4242) is None
+    assert not local_server._spawned_listener_unverifiable(6767)
+
+
+def test_windows_spawn_with_an_unreadable_table_is_unverifiable(
+    fake_windows, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_windows(None, {})
+    assert local_server._foreign_port_owner(6767, 4242) is None
+    assert local_server._spawned_listener_unverifiable(6767)
+    monkeypatch.setenv(local_server._REUSE_OWNER_CHECK_ENV_VAR, "0")
+    assert not local_server._spawned_listener_unverifiable(6767)
+
+
+def test_windows_spawn_check_reads_the_table_once(
+    fake_windows, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A second read must not hide an unreadable first one: if the table can't be read and a later
+    # read would show a foreign listener, the port is still unverifiable.
+    calls: list[str] = []
+
+    def flaky_table(kind: str) -> list[SimpleNamespace]:
+        calls.append(kind)
+        if len(calls) == 1:
+            raise local_server.psutil.AccessDenied()
+        return [_listen("127.0.0.1", 6767, 5151)]
+
+    fake_windows([], {})
+    monkeypatch.setattr(local_server.psutil, "net_connections", flaky_table)
+    assert local_server._spawned_port_check(6767, 4242) == (None, True)
+    assert calls == ["tcp"]
+
+
+def test_windows_spawn_that_answered_with_no_listener_shown_is_unverifiable(fake_windows) -> None:
+    # Something answered /health, so an empty table doesn't identify it.
+    fake_windows([], {})
+    assert local_server._spawned_port_check(6767, 4242, answered=True) == (None, True)
+    assert local_server._spawned_port_check(6767, 4242, answered=False) == (None, False)
+
+
+def test_windows_spawn_that_answered_with_our_listener_shown_is_verified(fake_windows) -> None:
+    fake_windows([_listen("127.0.0.1", 6767, 4242)], {})
+    assert local_server._spawned_port_check(6767, 4242, answered=True) == (None, False)
+
+
+def test_windows_spawn_ignores_an_ipv6_wildcard_only_beside_our_ipv4_listener(
+    fake_windows,
+) -> None:
+    fake_windows([_listen("127.0.0.1", 6767, 4242), _listen("::", 6767, 5151)], {})
+    assert local_server._foreign_port_owner(6767, 4242) is None
+    assert local_server._spawned_port_check(6767, 4242, answered=True) == (None, False)
+    # Without our IPv4 listener, the "::" listener may be dual-stack and is still foreign.
+    fake_windows([_listen("::", 6767, 5151)], {})
+    assert local_server._spawned_port_check(6767, 4242, answered=True) == (5151, False)
+
+
+@pytest.mark.parametrize("two_process", [False, True])
+def test_windows_spawn_accepts_the_interpreter_a_venv_launcher_started(
+    fake_windows, two_process
+) -> None:
+    # The venv's python.exe (4242) runs the base interpreter (5252), which holds the listener.
+    fake_windows([_listen("127.0.0.1", 6767, 5252)], {}, parents={5252: 4242})
+    assert local_server._foreign_port_owner(6767, 4242, two_process=two_process) is None
+    assert local_server._spawned_port_check(6767, 4242, two_process=two_process) == (None, False)
+
+
+def test_windows_spawn_accepts_a_two_process_server_under_a_venv_launcher(fake_windows) -> None:
+    fake_windows([_listen("127.0.0.1", 6767, 6363)], {}, parents={6363: 5252, 5252: 4242})
+    assert local_server._foreign_port_owner(6767, 4242, two_process=True) is None
+
+
+@pytest.mark.parametrize(
+    ("parents", "started"),
+    [
+        ({5151: 999}, {}),
+        ({5151: 4242}, {5151: 1.0, 4242: 2.0}),
+    ],
+    ids=["unrelated-parent", "stale-parent-pid"],
+)
+def test_windows_spawn_still_sees_a_listener_we_did_not_start(
+    fake_windows, parents, started
+) -> None:
+    fake_windows([_listen("127.0.0.1", 6767, 5151)], {}, parents=parents, started=started)
+    assert local_server._foreign_port_owner(6767, 4242) == 5151
+
+
+def test_windows_kill_switch_covers_the_spawn_check(
+    fake_windows, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_windows([_listen("127.0.0.1", 6767, 5151)], {5151: "CORP\\other"})
+    monkeypatch.setenv(local_server._REUSE_OWNER_CHECK_ENV_VAR, "0")
+    assert local_server._foreign_port_owner(6767, 4242) is None
+    assert local_server._spawned_port_check(6767, 4242) == (None, False)
+
+
+def test_spawn_check_is_windows_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(local_server._REUSE_OWNER_CHECK_ENV_VAR, raising=False)
+    monkeypatch.setattr(local_server.sys, "platform", "linux")
+    monkeypatch.setattr(local_server, "_windows_loopback_listener_pids", lambda port: None)
+    assert not local_server._spawned_listener_unverifiable(6767)
+
+
+def test_ensure_stops_a_windows_server_whose_port_listeners_are_unknown(
+    fake_windows, pidfile, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An unreadable table stops the child and leaves no record.
+    fake_windows(None, {})
+    monkeypatch.setattr(local_server, "server_config_signature", lambda **_: "sig")
+    monkeypatch.setattr(local_server, "_resolve_effective_base_path", lambda: "/")
+    monkeypatch.setattr(local_server, "_resolve_effective_frame_ancestors", lambda: "")
+    monkeypatch.setattr(local_server, "pick_local_port", lambda: 6767)
+    child = SimpleNamespace(pid=4242)
+    log_path = tmp_path / "server.log"
+    monkeypatch.setattr(
+        local_server,
+        "_spawn_local_server",
+        lambda port, *args, **kwargs: local_server._SpawnedLocalServer(
+            proc=child, log_path=log_path, base_url=f"http://127.0.0.1:{port}", port=port
+        ),
+    )
+    monkeypatch.setattr(
+        local_server, "_wait_for_local_omnigent_server", lambda *args, **kwargs: None
+    )
+    terminated: list[int] = []
+    monkeypatch.setattr(local_server, "_terminate_pid", terminated.append)
+    monkeypatch.setattr(local_server, "_record_server_startup_failure", lambda path: None)
+
+    def must_not_record(*args: object, **kwargs: object) -> None:
+        raise AssertionError("an unverified server was recorded")
+
+    monkeypatch.setattr(local_server, "_write_local_server_record", must_not_record)
+
+    with pytest.raises(local_server.LocalServerStartupError, match="could not be identified"):
+        local_server.ensure_local_omnigent_server()
+    assert terminated == [4242]
 
 
 @_LINUX_ONLY
@@ -594,3 +874,62 @@ def test_recorded_server_match_is_loopback_host_and_pidfile_port(
 
 def test_no_pidfile_records_no_server(pidfile) -> None:
     assert local_server.local_url_is_recorded_server("http://127.0.0.1:6767") is False
+
+
+@pytest.mark.parametrize(
+    ("connections", "owners", "flagged"),
+    [
+        ([_listen("127.0.0.1", 6767, 5151)], {5151: "CORP\\other"}, True),
+        ([_listen("127.0.0.1", 6767, 5151)], {}, True),
+        (None, {}, True),
+        ([_listen("127.0.0.1", 6767, 4242)], {4242: _ME}, False),
+        ([], {}, False),
+    ],
+    ids=["another-user", "owner-unreadable", "table-unreadable", "ours", "nothing-listens"],
+)
+def test_windows_daemon_url_listener_owner_is_checked(
+    fake_windows, connections, owners, flagged
+) -> None:
+    fake_windows(connections, owners)
+    assert local_server.local_url_has_foreign_listener("http://127.0.0.1:6767") is flagged
+
+
+def test_windows_started_server_listener_must_be_ours(
+    fake_windows, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_windows([_listen("127.0.0.1", 6767, 4242)], {4242: _ME})
+    assert local_server.windows_loopback_listener_is_ours(6767)
+    fake_windows([_listen("127.0.0.1", 6767, 5151)], {5151: "CORP\\other"})
+    assert not local_server.windows_loopback_listener_is_ours(6767)
+    fake_windows([], {})
+    assert not local_server.windows_loopback_listener_is_ours(6767)
+    monkeypatch.setenv(local_server._REUSE_OWNER_CHECK_ENV_VAR, "0")
+    assert local_server.windows_loopback_listener_is_ours(6767)
+
+
+def test_windows_runner_tunnel_checks_the_recorded_server(
+    pidfile, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A Windows runner reconnecting to the recorded server's port checks who listens there.
+    monkeypatch.setattr(serve.sys, "platform", "win32")
+    pidfile(4242, 6767)
+    assert serve._targets_recorded_local_server("http://127.0.0.1:6767") is True
+
+
+@pytest.mark.parametrize("ours", [True, False])
+def test_windows_wait_for_server_trusts_only_our_listener(
+    monkeypatch: pytest.MonkeyPatch, ours: bool
+) -> None:
+    import click
+
+    from omnigent import chat
+
+    monkeypatch.setattr(chat.sys, "platform", "win32")
+    monkeypatch.setattr(chat, "_server_get", lambda url, timeout: SimpleNamespace(status_code=200))
+    monkeypatch.setattr(local_server, "windows_loopback_listener_is_ours", lambda port: ours)
+    server = SimpleNamespace(proc=SimpleNamespace(poll=lambda: None), runner_id=None)
+    if ours:
+        chat._wait_for_server(6767, server, timeout=1.0)
+    else:
+        with pytest.raises(click.ClickException, match="not held by a process of yours"):
+            chat._wait_for_server(6767, server, timeout=1.0)
