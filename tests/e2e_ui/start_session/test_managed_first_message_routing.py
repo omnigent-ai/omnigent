@@ -26,8 +26,7 @@ import pytest
 from playwright.async_api import async_playwright, expect
 
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME, CODEX_NATIVE_AGENT_NAME
-from tests._helpers.live_server import find_free_ports
-from tests.e2e_ui.conftest import configure_mock_llm, set_fallback_mock_llm
+from tests.e2e_ui.conftest import _find_free_port, configure_mock_llm, set_fallback_mock_llm
 from tests.e2e_ui.start_session._managed_replica_server import terminate
 from tests.e2e_ui.start_session.test_start_session import _run_in_fresh_loop
 
@@ -63,7 +62,7 @@ def managed_replicas(
     param = getattr(request, "param", ())
     defaults = (False, False, None, ())
     strip_host_id, legacy_host, launch_wait, server_args = (*param, *defaults[len(param) :])
-    ports = dict(zip(("a", "b", "ingress", "ui"), find_free_ports(4), strict=True))
+    ports = {role: _find_free_port() for role in ("a", "b", "ingress", "ui")}
     urls = {role: f"http://127.0.0.1:{port}" for role, port in ports.items()}
     config = tmp_path / "config"
     config.mkdir()

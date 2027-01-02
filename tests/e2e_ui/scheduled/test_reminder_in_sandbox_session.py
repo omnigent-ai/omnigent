@@ -30,9 +30,8 @@ import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests._helpers.live_server import find_free_ports
 from tests._helpers.polling import poll_until
-from tests.e2e_ui.conftest import configure_mock_llm, set_fallback_mock_llm
+from tests.e2e_ui.conftest import _find_free_port, configure_mock_llm, set_fallback_mock_llm
 from tests.e2e_ui.start_session._managed_replica_server import terminate
 from tests.e2e_ui.start_session.test_managed_first_message_routing import _persisted_messages
 
@@ -59,7 +58,7 @@ def reminder_rig(tmp_path: Path, mock_llm_server_url: str) -> Iterator[_Rig]:
     The server runs the database scheduler with one-time automations, which
     reminders need. Sandbox provisioning is released at once.
     """
-    ports = dict(zip(("server", "ui"), find_free_ports(2), strict=True))
+    ports = {role: _find_free_port() for role in ("server", "ui")}
     urls = {role: f"http://127.0.0.1:{port}" for role, port in ports.items()}
     config = tmp_path / "config"
     config.mkdir()

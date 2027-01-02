@@ -48,7 +48,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -72,12 +72,6 @@ def find_free_port() -> int:
     """
     with reserve_port() as sock:
         return sock.getsockname()[1]
-
-
-def find_free_ports(count: int) -> list[int]:
-    """Find ``count`` different free TCP ports, holding each one until all are found."""
-    with ExitStack() as held:
-        return [held.enter_context(reserve_port()).getsockname()[1] for _ in range(count)]
 
 
 @contextmanager
