@@ -13,6 +13,7 @@ owner's memory).
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Callable, Coroutine
 from typing import Annotated, Any, Literal
 
@@ -21,6 +22,11 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.memory_availability import (
+    MEMORY_CONTENT_CHANGED_FIELD,
+    MEMORY_IF_MATCH_HEADER,
+    memory_content_hash,
+)
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature
@@ -243,6 +249,17 @@ def create_memory_router(
     @router.put("/memory/entry", response_model=MemoryEntryResponse)
     async def write_entry(request: Request, body: MemoryWriteRequest) -> MemoryEntryResponse:
         actor = await resolve_actor(request)
+        expected = request.headers.get(MEMORY_IF_MATCH_HEADER)
+        if expected is not None:
+            if re.fullmatch(r"[0-9a-fA-F]{64}", expected) is None:
+                raise OmnigentError("Invalid memory content hash", code=ErrorCode.INVALID_INPUT)
+            current = await asyncio.to_thread(memory_store.get, actor, body.path)
+            if current is not None and memory_content_hash(current.content) != expected.lower():
+                raise OmnigentError(
+                    "Memory content changed",
+                    code=ErrorCode.CONFLICT,
+                    fields={MEMORY_CONTENT_CHANGED_FIELD: True},
+                )
         entry = await asyncio.to_thread(
             memory_store.write, actor, body.path, body.content, body.description
         )

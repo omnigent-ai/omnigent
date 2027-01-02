@@ -159,6 +159,18 @@ async def test_delete_session_releases_pre_handoff_record(
                 await stream
 
 
+async def test_delete_session_forgets_memory_versions(client: httpx.AsyncClient) -> None:
+    from omnigent.runner.tool_dispatch import _memory_seen, _remember_memory_entry
+
+    _remember_memory_entry("closing", {"path": "/a", "content": "one"})
+    _remember_memory_entry("other", {"path": "/a", "content": "two"})
+    response = await client.delete("/v1/sessions/closing")
+    assert response.status_code == 200
+    assert ("closing", "/a") not in _memory_seen
+    assert ("other", "/a") in _memory_seen
+    _memory_seen.pop(("other", "/a"))
+
+
 async def test_delete_session_removes_native_bridge_dir(
     client: httpx.AsyncClient,
     tmp_path: Path,

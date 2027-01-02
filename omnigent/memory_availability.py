@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,13 @@ MEMORY_SEARCH_HEADER = "X-Omnigent-Memory-Search"
 # An explicit user choice, not a missing backend or rollout grant.
 MEMORY_OPT_OUT_HEADER = "X-Omnigent-Memory-Opted-Out"
 MEMORY_PREFERENCE_HEADER = "X-Omnigent-Memory-Preference"
+MEMORY_IF_MATCH_HEADER = "X-Omnigent-Memory-If-Match"
+MEMORY_CONTENT_CHANGED_FIELD = "memory_content_changed"
+
+
+def memory_content_hash(content: str) -> str:
+    """Hash the exact UTF-8 content observed by a memory tool."""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def with_memory_preference(spec: AgentSpec) -> AgentSpec:
