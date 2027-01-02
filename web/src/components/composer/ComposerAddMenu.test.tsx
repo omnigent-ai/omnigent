@@ -213,6 +213,47 @@ describe("ComposerAddMenu's placement", () => {
   });
 });
 
+describe("ComposerAddMenu outside dismissal", () => {
+  afterEach(cleanup);
+
+  const outside = document.documentElement;
+  async function dismiss(pointerType: string) {
+    renderMenu();
+    await screen.findByRole("menu");
+    fireEvent.pointerDown(outside, { pointerType, button: 0 });
+    expect(screen.queryByTestId("composer-add-menu")).toBeNull();
+  }
+
+  it("consumes the dismissing touch but not a second tap", async () => {
+    await dismiss("touch");
+    expect(fireEvent.touchEnd(outside)).toBe(false);
+    expect(fireEvent.touchEnd(outside)).toBe(true);
+  });
+
+  it("leaves the next touch alone after a cancelled dismissal", async () => {
+    await dismiss("touch");
+    fireEvent.touchCancel(outside);
+    expect(fireEvent.touchEnd(outside)).toBe(true);
+  });
+
+  it("leaves touch input alone after a mouse dismissal", async () => {
+    await dismiss("mouse");
+    expect(fireEvent.touchEnd(outside)).toBe(true);
+  });
+
+  it("stops watching an unfinished touch when the composer unmounts", async () => {
+    await dismiss("touch");
+    cleanup();
+    expect(fireEvent.touchEnd(outside)).toBe(true);
+  });
+
+  it("does not consume a new press when the original touch never ends", async () => {
+    await dismiss("touch");
+    fireEvent.pointerDown(outside, { pointerType: "touch", button: 0 });
+    expect(fireEvent.touchEnd(outside)).toBe(true);
+  });
+});
+
 describe("ComposerAddMenu's Files and images", () => {
   afterEach(cleanup);
 

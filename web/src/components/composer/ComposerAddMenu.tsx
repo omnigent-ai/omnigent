@@ -186,6 +186,31 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
     };
   }, [pickerOpen]);
 
+  const dismissTouchRef = useRef<AbortController | null>(null);
+  useEffect(() => () => dismissTouchRef.current?.abort(), []);
+
+  function consumeDismissTouch(pointer: PointerEvent) {
+    if (!open || pointer.pointerType !== "touch") return;
+    dismissTouchRef.current?.abort();
+    const gesture = new AbortController();
+    dismissTouchRef.current = gesture;
+    const options = { capture: true, signal: gesture.signal };
+    const clear = () => {
+      gesture.abort();
+      dismissTouchRef.current = null;
+    };
+    document.addEventListener("pointerdown", clear, options);
+    document.addEventListener("touchcancel", clear, options);
+    document.addEventListener(
+      "touchend",
+      (event) => {
+        if (event.cancelable && event.target === pointer.target) event.preventDefault();
+        clear();
+      },
+      { ...options, passive: false },
+    );
+  }
+
   return (
     <DropdownMenu
       open={open}
@@ -225,6 +250,7 @@ export const ComposerAddMenu = memo(function ComposerAddMenu({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent
+        onPointerDownOutside={(event) => consumeDismissTouch(event.detail.originalEvent)}
         onCloseAutoFocus={(event) => {
           // After a pick, focus the composer already took stays there; other closes refocus +.
           const closedByPicker = closedByPickerRef.current;
