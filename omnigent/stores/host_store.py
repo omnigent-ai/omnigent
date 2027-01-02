@@ -82,6 +82,13 @@ def _online_host_ids_chunk_size(dialect_name: str) -> int:
     return _ONLINE_HOST_IDS_CHUNK_SIZE
 
 
+# Keyset page, overall scan budget, and PK-hydration bounds for ``list_hosts``.
+# Cloudflare D1 caps a single statement at 100 binds (workspace_id + user_id + <=98 host ids).
+_LIST_HOSTS_PAGE_SIZE = 500
+_LIST_HOSTS_MAX_ROWS_SCANNED = 10_000
+_LIST_HOSTS_HYDRATE_CHUNK_SIZE = 200
+_LIST_HOSTS_D1_HYDRATE_CHUNK_SIZE = 98
+
 # Expire recovery ownership after a minute without renewal.
 _MANAGED_RECOVERY_LEASE_S = 60
 # Most scheduled tasks one host may have pinned; a host-id rotation moves at most this many.
@@ -1153,6 +1160,75 @@ class HostStore:
             ``"corey.zumar@databricks.com"``.
         :returns: List of :class:`Host` entities.
         """
+        if bounded_store_reads_enabled():
+            # Page tombstones too to preserve the index scan; release shared reads before
+            # opening page transactions. Project only key/tombstone columns so deleted rows
+            # never materialize full ORM objects, enforce an overall scan cap, then hydrate
+            # only live hosts by primary key.
+            workspace_id = current_workspace_id()
+            dialect_name = self._engine.dialect.name
+            live_host_ids: set[str] = set()
+            after_name: str | None = None
+            rows_scanned = 0
+            release_shared_read_session(self._engine)
+            while True:
+                remaining = _LIST_HOSTS_MAX_ROWS_SCANNED - rows_scanned
+                page_limit = min(_LIST_HOSTS_PAGE_SIZE, remaining + 1)
+                stmt = (
+                    select(SqlHost.host_id, SqlHost.name, SqlHost.deleted_at)
+                    .with_hint(
+                        SqlHost,
+                        "FORCE INDEX (uq_hosts_workspace_user_id_name)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlHost.workspace_id == workspace_id,
+                        SqlHost.user_id == user_id,
+                    )
+                )
+                if after_name is not None:
+                    stmt = stmt.where(keyset_after(dialect_name, (SqlHost.name,), (after_name,)))
+                stmt = stmt.order_by(SqlHost.name.asc()).limit(page_limit)
+                with self._unshared_session("list_hosts") as session:
+                    page = list(session.execute(stmt).all())
+                rows_scanned += len(page)
+                if rows_scanned > _LIST_HOSTS_MAX_ROWS_SCANNED:
+                    raise OmnigentError(
+                        f"Host list scan limit ({_LIST_HOSTS_MAX_ROWS_SCANNED}) exceeded",
+                        code=ErrorCode.INTERNAL_ERROR,
+                    )
+                for host_id, _name, deleted_at in page:
+                    if deleted_at is None:
+                        live_host_ids.add(host_id)
+                if len(page) < page_limit:
+                    break
+                after_name = page[-1][1]
+            if not live_host_ids:
+                return []
+            hydrate_chunk = (
+                _LIST_HOSTS_D1_HYDRATE_CHUNK_SIZE
+                if dialect_name == "cloudflare_d1"
+                else _LIST_HOSTS_HYDRATE_CHUNK_SIZE
+            )
+            sorted_live_ids = sorted(live_host_ids)
+            live_hosts: list[Host] = []
+            for start in range(0, len(sorted_live_ids), hydrate_chunk):
+                chunk = sorted_live_ids[start : start + hydrate_chunk]
+                with self._unshared_session("list_hosts") as session:
+                    hydrated = session.scalars(
+                        select(SqlHost)
+                        .with_hint(SqlHost, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            SqlHost.workspace_id == workspace_id,
+                            SqlHost.user_id == user_id,
+                            SqlHost.host_id.in_(chunk),
+                            SqlHost.deleted_at.is_(None),
+                        )
+                    ).all()
+                live_hosts.extend(_row_to_host(row) for row in hydrated)
+            live_hosts.sort(key=lambda host: host.updated_at, reverse=True)
+            return live_hosts
+
         with self._session("list_hosts") as session:
             rows = (
                 session.query(SqlHost)
