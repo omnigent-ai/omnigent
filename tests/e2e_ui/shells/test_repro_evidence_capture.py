@@ -28,6 +28,15 @@ def exchange(page, url, timeout=5000):
     )
 
 
+def show_page(context, html):
+    """Open a page and wait for it to paint: Chromium can't screenshot one that hasn't."""
+    page = context.new_page()
+    page.set_content(html)
+    page.evaluate(
+        "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
+    )
+
+
 def test_browser_trace_preserves_actions_mock_boundary_and_video(tmp_path, browser):
     import shutil
     import threading
@@ -313,7 +322,7 @@ def test_discarded_trace_storage_failure_preserves_caller_stop(tmp_path, browser
     try:
         collector.install_browser()
         with browser.new_context() as context:
-            context.new_page().set_content("<p>observed</p>")
+            show_page(context, "<p>observed</p>")
 
             def fail(**kwargs):
                 raise OSError("temporary storage unavailable")
@@ -335,7 +344,7 @@ def test_unstopped_caller_trace_reports_incomplete_capture(tmp_path, browser):
         collector.install_browser()
         with browser.new_context() as context:
             context.tracing.start(screenshots=True, snapshots=True)
-            context.new_page().set_content("<p>caller trace</p>")
+            show_page(context, "<p>caller trace</p>")
         saved = events(collector.directory)
         assert any(
             e["kind"] == "collection_incomplete" and e["operation"] == "trace_stop" for e in saved
@@ -395,7 +404,7 @@ def test_collector_close_records_native_stop_failure_once(tmp_path, browser, mon
     try:
         collector.install_browser()
         with browser.new_context() as context:
-            context.new_page().set_content("<p>observed</p>")
+            show_page(context, "<p>observed</p>")
         errors = [e for e in collector.journal.errors if e.get("detail") == "native stop failed"]
         assert len(errors) == 1
         assert errors[0]["phase"] == "before_browser_close"
@@ -420,7 +429,7 @@ def test_optional_chunk_failure_does_not_change_caller_stop(
     try:
         collector.install_browser()
         with browser.new_context() as context:
-            context.new_page().set_content("<p>observed</p>")
+            show_page(context, "<p>observed</p>")
 
             def fail(*, path=None):
                 raise OSError("chunk storage unavailable")

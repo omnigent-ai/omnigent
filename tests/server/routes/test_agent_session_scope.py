@@ -43,6 +43,50 @@ from tests.server.routes.test_projects_crud import multi_user_client as multi_us
 _LIST = "/v1/sessions?kind=any&limit=100"
 
 
+def test_filed_projects_chunks_label_keys_and_reuses_ancestry(db_uri: str) -> None:
+    """A large candidate page stays within compound-key limits and shares cached parents."""
+    import re
+
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
+
+    store = SqlAlchemyConversationStore(db_uri)
+    project = "a" * 32
+    parent = store.create_conversation(project_id=project)
+    session_ids = {
+        store.create_conversation(parent_conversation_id=parent.id).id for _ in range(200)
+    }
+    scope = AgentSessionScope(store, permission_store=None, auth_provider=None)
+    cache = {parent.id: parent}
+    labels = []
+
+    def capture(_conn, _cursor, statement, parameters, *_args):
+        if "FROM conversation_labels" in statement:
+            labels.append(statement)
+            in_counts = [
+                part.count("?") or len(part.split(","))
+                for part in re.findall(r"IN \(([^)]+)\)", statement)
+            ]
+            assert len(in_counts) == 2, statement
+            assert in_counts[0] * in_counts[1] <= 500, statement
+            assert len(parameters) <= 500
+
+    engine = get_or_create_engine(db_uri)
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with recorded_statements(db_uri) as statements:
+            result = scope.filed_projects(session_ids, cache=cache)
+        assert result == dict.fromkeys(session_ids, (True, project))
+        assert len(labels) == 2
+        assert len([sql for sql in statements if "FROM conversations" in sql]) == 2
+        with recorded_statements(db_uri) as repeated:
+            assert scope.filed_projects(session_ids, cache=cache) == result
+        assert repeated == []
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+
 def _set_factory(app: FastAPI, enabled: bool) -> None:
     app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "factory" if enabled else ""}

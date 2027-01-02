@@ -63,9 +63,13 @@ from omnigent.factory.managed_tasks import (
 )
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime import pending_elicitations
+from omnigent.runtime.telemetry import telemetry_guarded
 from omnigent.server.agent_session_scope import (
     AUTOMATION_SOURCE_LABEL_KEYS,
+    SESSION_SCOPE_LABEL_KEYS,
+    AgentSource,
     agent_scope_enabled,
     require_automation_scope,
     require_session_scope,
@@ -82,9 +86,10 @@ from omnigent.server.proactive_agent import (
 from omnigent.server.project_session_cleanup import (
     project_fence_options,
 )
-from omnigent.server.routes._agent_origin import require_agent_origin
+from omnigent.server.routes._agent_origin import require_agent_origin, resolve_agent_origin
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import resolve_host_owner
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
@@ -201,7 +206,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
 from omnigent.stores.policy_store import PolicyStore
-from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store import ProjectStore, factory_config_enabled
 from omnigent.stores.scheduled_task_store import (
     MAX_TRIGGER_CONFIG_CHARS,
     AutomationFailure,
@@ -223,6 +228,20 @@ from omnigent.util.session_lifecycle import is_session_closed
 from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
+
+_AGENT_READ_PROJECT_LIMIT = 100
+_AGENT_READ_LOOKUP_TIMEOUT_SECONDS = 2.0
+
+
+@telemetry_guarded
+def _count_agent_read_fallback(outcome: str) -> None:
+    from opentelemetry import metrics
+
+    metrics.get_meter("omnigent.server").create_counter(
+        "omnigent.scheduled_tasks.agent_read_fallbacks",
+        description="Scheduled task reads without a verified source, by scope outcome.",
+    ).add(1, {"outcome": outcome})
+
 
 # Execution targets a task may run on. ``connected_host`` pins/resolves the
 # owner's own machine; ``managed_sandbox`` provisions a FRESH server-managed
@@ -1173,6 +1192,108 @@ def create_scheduled_tasks_router(
         user_id = require_user(request, auth_provider)
         return user_id if user_id is not None else RESERVED_USER_LOCAL
 
+    def _agent_read_source(request: Request, owner: str) -> AgentSource:
+        """Resolve only verified named origins and retain their resolved ancestry."""
+        cache: dict[str, Conversation | None] = {}
+        request.state.agent_task_read_cache = cache
+        request.state.agent_task_read_sessions = frozenset()
+        request.state.agent_task_read_verified = False
+        if ORCHESTRATION_SOURCE_HEADER not in request.headers:
+            return AgentSource((), unresolved=True)
+        origin = resolve_agent_origin(
+            request,
+            owner=owner,
+            auth_provider=auth_provider,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            extra_label_keys=SESSION_SCOPE_LABEL_KEYS,
+            conversation_cache=cache,
+        )
+        if origin.source is None:
+            return AgentSource((), unresolved=True)
+        request.state.agent_task_read_verified = True
+        cache[origin.source.id] = origin.source
+        resolved, project_id = request.app.state.agent_session_scope.filed_project(
+            origin.source.id, loaded=origin.source, cache=cache
+        )
+        if not resolved:
+            return AgentSource((), unresolved=True)
+        request.state.agent_task_read_sessions = frozenset({origin.source.id, *cache})
+        return AgentSource(((origin.source.id, project_id),))
+
+    async def _agent_read_scope(request: Request, owner: str) -> AgentSource | None:
+        if hasattr(request.state, "agent_task_read_scope"):
+            return request.state.agent_task_read_scope
+        source = await asyncio.to_thread(_agent_read_source, request, owner)
+        if not request.state.agent_task_read_verified:
+            # Temporary compatibility fallback until runner tokens carry a signed agent mark.
+            outcome = "unknown"
+            try:
+                factory = getattr(request.app.state, "factory", None)
+                if getattr(factory, "factory_team", None) is not None:
+                    # A project-to-team hook cannot rule out a shared caller by owner ID.
+                    outcome = "team_scope_unknown"
+                elif project_store is not None:
+                    projects, has_more = await asyncio.wait_for(
+                        asyncio.to_thread(
+                            project_store.list_page,
+                            user_id=_project_owner(owner),
+                            limit=_AGENT_READ_PROJECT_LIMIT,
+                        ),
+                        timeout=_AGENT_READ_LOOKUP_TIMEOUT_SECONDS,
+                    )
+                    if has_more is False and not any(
+                        factory_config_enabled(p.config) for p in projects
+                    ):
+                        source = None
+                        outcome = "owner_view"
+                    else:
+                        outcome = "factory_or_incomplete"
+            except Exception as exc:  # noqa: BLE001 -- Fail closed without logging database parameters.
+                outcome = "lookup_error"
+                _logger.info(
+                    "Scheduled task source fallback: %s (%s)", outcome, type(exc).__name__
+                )
+            else:
+                _logger.info("Scheduled task source fallback: %s", outcome)
+            _count_agent_read_fallback(outcome)
+        request.state.agent_task_read_scope = source
+        return source
+
+    def _agent_visible_tasks(
+        request: Request, source: AgentSource, tasks: list[ScheduledTask]
+    ) -> list[ScheduledTask]:
+        if source.unresolved or not source.sessions:
+            return []
+        projects = {project for _, project in source.sessions if project is not None}
+        if not projects:
+            return tasks
+        own_sessions = request.state.agent_task_read_sessions
+        visible = {
+            task.id
+            for task in tasks
+            if task.project_id in projects or task.session_id in own_sessions
+        }
+        scope = request.app.state.agent_session_scope
+        candidates = [task for task in tasks if task.id not in visible]
+        if candidates and scope.ordinary_scope(request, source):
+            filings = scope.filed_projects(
+                {task.session_id for task in candidates if task.session_id is not None},
+                cache=request.state.agent_task_read_cache,
+            )
+            destinations = {task.project_id for task in candidates if task.project_id is not None}
+            destinations.update(
+                project for resolved, project in filings.values() if resolved and project
+            )
+            scope._ordinary_projects(request, destinations)
+            visible.update(
+                task.id
+                for task in candidates
+                if (filing := filings.get(task.session_id, (task.session_id is None, None)))[0]
+                and scope.ordinary_scope(request, source, task.project_id, filing[1])
+            )
+        return [task for task in tasks if task.id in visible]
+
     def _scheduler(request: Request) -> Any | None:
         """The live scheduler off app state, or ``None`` if not running."""
         return getattr(request.app.state, "scheduled_task_scheduler", None)
@@ -1208,6 +1329,7 @@ def create_scheduled_tasks_router(
         reasoning_effort: str | None,
         execution_target: str = "connected_host",
         project: Project | None,
+        body_host_id: str | None,
         joins_session_sandbox: bool = False,
     ) -> tuple[Agent, str | None, str | None, str | None]:
         """Validate inputs that scheduled tasks persist into future sessions.
@@ -1301,6 +1423,10 @@ def create_scheduled_tasks_router(
                         "select a new sandbox for each run",
                         code=ErrorCode.INVALID_INPUT,
                     )
+        if body_host_id is not None:
+            await check_request_host(
+                request, None if auth_provider is None else owner, body_host_id
+            )
         if workspace is None:
             # The fire resolves an omitted workspace to the authorized host's HOME.
             return agent, None, validated_model, validated_effort
@@ -1399,9 +1525,23 @@ def create_scheduled_tasks_router(
                 scope = request.app.state.agent_session_scope
                 origin = scope.automation_origin(request)
                 if origin is not None and origin.source is not None:
-                    resolved, _ = scope.filed_project(origin.source.id, loaded=origin.source)
+                    resolved, project_id = scope.filed_project(
+                        origin.source.id, loaded=origin.source
+                    )
                     if not resolved:
                         raise OmnigentError(APPROVAL_SKIP_ERROR, code=ErrorCode.INVALID_INPUT)
+                    if project_id is not None:
+                        ordinary = request.scope.get("agent_scope_ordinary_projects", {}).get(
+                            project_id
+                        )
+                        if ordinary is None:
+                            # A filing whose project row is gone can't prove it's ordinary.
+                            filed = factory.project(project_id, refresh_gate=False)
+                            ordinary = filed is not None and not factory_config_enabled(
+                                filed.config
+                            )
+                        if not ordinary:
+                            raise OmnigentError(APPROVAL_SKIP_ERROR, code=ErrorCode.INVALID_INPUT)
             return None
         if not factory.enabled_for(project.user_id):
             return None
@@ -2278,6 +2418,10 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
         owner = _owner(request)
+        if body.host_id is not None and body.execution_target != "connected_host":
+            await check_request_host(
+                request, None if auth_provider is None else owner, body.host_id
+            )
         agent_source_id = await asyncio.to_thread(
             require_agent_origin,
             request,
@@ -2367,6 +2511,7 @@ def create_scheduled_tasks_router(
                 project = automation_project
             else:
                 project = await _launch_project(owner, body.project_id)
+        # Clone is the one case where a copied saved host is checked, since it creates a new task.
         agent, workspace, model_override, reasoning_effort = await _validate_launch_inputs(
             request,
             owner=owner,
@@ -2377,6 +2522,7 @@ def create_scheduled_tasks_router(
             reasoning_effort=body.reasoning_effort,
             execution_target=execution_target,
             project=project,
+            body_host_id=body.host_id if body.execution_target == "connected_host" else None,
             joins_session_sandbox=joined_sandbox is not None,
         )
         if body.source_session_id is None and body.session_id is None:
@@ -2670,8 +2816,15 @@ def create_scheduled_tasks_router(
         reminders-only view; a selective view needs an indexed, paginated query first.
 
         With *limit* or *after*, returns one page (default 50) and its ``next_cursor``;
-        a page can be short, or empty while ``next_cursor`` is set. Without either it
-        returns every task, read in bounded batches, and ``next_cursor`` is ``null``.
+        a page can be short, or empty while ``next_cursor`` is set. Without either,
+        a scoped agent request reads at most 500 raw tasks and may return a partial
+        list when ``next_cursor`` is set; pass it as *after* to continue. Other
+        callers receive every task, read in bounded batches, with ``next_cursor`` null.
+        Under agent scope, filed callers see matching projects, their verified
+        session chain, and ordinary-project targets allowed by session scope.
+        Unfiled callers retain the owner's view. Unverified callers retain it only
+        when a bounded lookup rules out Factory and shared team callers. The raw-page
+        cursor also advances past tasks hidden by project scope.
 
         Lazy-on-read stale backstop: before returning, force-fail any of this
         owner's runs still ``running`` past the 6h max age (``incomplete``), so
@@ -2685,6 +2838,11 @@ def create_scheduled_tasks_router(
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         cursor = _timestamp_cursor(after, "Invalid scheduled tasks cursor")
+        source = None
+        if agent_scope_enabled(request):
+            source = await _agent_read_scope(request, owner)
+            if source is not None and source.unresolved:
+                return JSONResponse({"scheduled_tasks": [], "next_cursor": None})
         paged = limit is not None or after is not None
         page_size = (
             (limit or _TASK_LIST_DEFAULT_PAGE_SIZE) if paged else _TASK_LIST_READ_BATCH_SIZE
@@ -2698,12 +2856,14 @@ def create_scheduled_tasks_router(
                 limit=page_size,
                 kinds=None if kind == "all" else ("automation",),
             )
+            if source is not None:
+                page = await asyncio.to_thread(_agent_visible_tasks, request, source, page)
             tasks.extend(
                 t
                 for t in page
                 if t.agent_id not in PROACTIVE_AGENT_IDS and owns_scheduled_task(t, owner_id)
             )
-            if paged or cursor is None:
+            if paged or source is not None or cursor is None:
                 break
         task_ids = [t.id for t in tasks]
         stale = await asyncio.to_thread(store.list_stale_running_runs_for_tasks, task_ids)
@@ -2737,8 +2897,17 @@ def create_scheduled_tasks_router(
         # Room for a timestamp and a task ID in any form the store allocates.
         after: str | None = Query(default=None, max_length=256),
     ) -> AutomationFailurePage:
-        """Latest sessionless failures; a session-linked failure shows on its session instead."""
+        """Latest sessionless failures for callers without a project restriction."""
         owner = _owner(request)
+        if agent_scope_enabled(request):
+            source = await _agent_read_scope(request, owner)
+            if source is not None and (
+                source.unresolved or any(project is not None for _, project in source.sessions)
+            ):
+                raise OmnigentError(
+                    "Automation Inbox requires a verified unfiled source session",
+                    code=ErrorCode.FORBIDDEN,
+                )
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         cursor = _timestamp_cursor(after, "Invalid automation Inbox cursor")
         # One query per listed automation: keep it off the event loop.
@@ -2888,9 +3057,17 @@ def create_scheduled_tasks_router(
         """Fetch a scheduled task the caller owns or that is shared with them.
 
         Anyone else gets 404. ``viewer_role`` says which, and a recipient also gets the
-        owner's ``owner_display_name``.
+        owner's ``owner_display_name``. Agent scope permits matching projects,
+        verified own-session targets and ordinary-project scope. Unfiled callers
+        retain the owner's view; unverified callers require a bounded Factory check.
         """
         task, role = await _require_readable(request, scheduled_task_id)
+        if agent_scope_enabled(request):
+            source = await _agent_read_scope(request, _owner(request))
+            if source is not None and not await asyncio.to_thread(
+                _agent_visible_tasks, request, source, [task]
+            ):
+                raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
         stale = await asyncio.to_thread(store.list_stale_running_runs_for_tasks, [task.id])
         await asyncio.to_thread(force_fail_stale_runs, store, stale)
         latest_runs = await asyncio.to_thread(store.list_latest_runs_for_tasks, [task.id])
@@ -3603,6 +3780,17 @@ def create_scheduled_tasks_router(
             or "permission_mode" in fields
             or (mode is not None and fixed_session_changed)
         )
+        check_in_launch_inputs = (
+            validate_harness
+            and validate_placement
+            and target_execution == "connected_host"
+            and not keeps_session_sandbox
+            and fields.get("host_id", existing.host_id) is not None
+        )
+        if body.host_id is not None and not check_in_launch_inputs:
+            await check_request_host(
+                request, None if auth_provider is None else owner, body.host_id
+            )
         project = None
         if "project_id" in fields or validate_placement:
             project = await _launch_project(
@@ -3630,6 +3818,7 @@ def create_scheduled_tasks_router(
                     reasoning_effort=fields.get("reasoning_effort", existing.reasoning_effort),
                     execution_target=target_execution,
                     project=project,
+                    body_host_id=body.host_id if check_in_launch_inputs else None,
                     joins_session_sandbox=keeps_session_sandbox,
                 )
                 if switching_to_managed and not keeps_session_sandbox:
