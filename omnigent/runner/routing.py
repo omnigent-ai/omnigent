@@ -74,6 +74,14 @@ class RoutedRunner:
     client: httpx.AsyncClient
 
 
+class RunnerOfflineError(OmnigentError):
+    """Keep the offline binding for a local tunnel wait without changing the wire error."""
+
+    def __init__(self, message: str, *, runner_id: str) -> None:
+        super().__init__(message, code=ErrorCode.RUNNER_UNAVAILABLE)
+        self.runner_id = runner_id
+
+
 def routing_host_id(
     conv: Conversation,
     conversation_store: ConversationStore,
@@ -531,7 +539,7 @@ class RunnerRouter:
             return WrongReplicaError(
                 f"runner {runner_id!r} is on another replica", host_id=host_id
             )
-        return OmnigentError(offline_message, code=code)
+        return RunnerOfflineError(offline_message, runner_id=runner_id)
 
     def _runner_absent_code(self, host_id: str | None) -> str:
         """
