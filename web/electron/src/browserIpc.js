@@ -531,6 +531,14 @@ function registerBrowserIpc({
         if (!isCurrent()) return cancelled;
         if (!verdict.ok) return verdict;
       }
+      if (registry.prepareBrowserView) {
+        try {
+          await registry.prepareBrowserView(conversationId, url, agentContext);
+        } catch (error) {
+          return { ok: false, error: error.message };
+        }
+        if (!isCurrent()) return cancelled;
+      }
       return registry.openOrNavigate(conversationId, url, bounds, {
         force: !!opts?.force,
         // Renderer flags cannot prove user intent; enforce policy for every
@@ -895,6 +903,8 @@ function registerBrowserIpc({
     if (!entry) return { ok: false, error: "No browser view" };
     try {
       // Fresh per-enable nonce baked into the injected script's marker prefixes.
+      if (entry.view.nativeBrowserPane)
+        return { ok: false, error: "Design mode is unavailable for native browser tabs." };
       const nonce = crypto.randomBytes(16).toString("hex");
       await entry.view.webContents.executeJavaScript(buildDesignModeScript(nonce));
       // Detach prior handlers so toggling on/off doesn't stack listeners.
@@ -950,6 +960,8 @@ function registerBrowserIpc({
   // real URL in main and is re-checked before writing.
 
   const siteForEntry = (entry) => {
+    if (entry.view.nativeBrowserPane)
+      return { error: "Chrome cookie import is unavailable for native browser tabs." };
     let parsed;
     try {
       parsed = new URL(entry.view.webContents.getURL());
