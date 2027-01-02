@@ -950,9 +950,21 @@ class PersistentTaskScheduler:
         """
         if self._stopped or len(self._startups) >= self._max_startups:
             return
-        runs = await asyncio.to_thread(
-            self._store.list_pending_runs, after=self._pending_cursor, limit=self._batch_size
-        )
+        from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
+
+        next_raw_cursor: TaskCursor | None = None
+        if bounded_store_reads_p1_enabled() and hasattr(self._store, "list_pending_runs_page"):
+            runs, next_raw_cursor = await asyncio.to_thread(
+                self._store.list_pending_runs_page,
+                after=self._pending_cursor,
+                limit=self._batch_size,
+            )
+            bounded_page = True
+        else:
+            runs = await asyncio.to_thread(
+                self._store.list_pending_runs, after=self._pending_cursor, limit=self._batch_size
+            )
+            bounded_page = False
         owned = await self._owned_host_keys(
             [host_ownership_key(run.workspace_id, run.host_id) for run in runs],
             operation="claim",
@@ -999,7 +1011,9 @@ class PersistentTaskScheduler:
                     run.id,
                     extra=_run_event("scheduled_task_operation_failed", run, operation="claim"),
                 )
-        if len(runs) < self._batch_size:
+        if bounded_page:
+            self._pending_cursor = next_raw_cursor
+        elif len(runs) < self._batch_size:
             self._pending_cursor = None
 
     async def _start_pending(
