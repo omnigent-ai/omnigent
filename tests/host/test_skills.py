@@ -27,6 +27,7 @@ from omnigent.host.skills import (
 from omnigent.memory_availability import MEMORY_HEADER, without_memory_tools
 from omnigent.spec import load
 from omnigent.spec.skill_sources import resolve_session_skills
+from omnigent.spec.types import SkillSpec
 
 
 def _skill(name: str, *, hidden: bool = False) -> str:
@@ -333,6 +334,79 @@ def test_session_catalog_handles_host_skill_symlink_race(
     ]
     assert "Skipping host skill whose directory disappeared during discovery" in caplog.text
     assert str(changing) not in caplog.text
+
+
+def test_resolve_session_skills_skips_missing_dangling_and_loop_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Strict resolution skips dead or looping host skill directories without leaking paths."""
+    import omnigent.spec.skill_sources as skill_sources
+
+    valid = tmp_path / "valid"
+    valid.mkdir()
+    missing = tmp_path / "missing"
+    dangling = tmp_path / "dangling"
+    dangling.symlink_to(tmp_path / "nonexistent", target_is_directory=True)
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop, target_is_directory=True)
+
+    discovered = [
+        SkillSpec(name="gone", description="gone desc", content="x", skill_dir=missing),
+        SkillSpec(name="dangling", description="dangling desc", content="x", skill_dir=dangling),
+        SkillSpec(name="loop", description="loop desc", content="x", skill_dir=loop),
+        SkillSpec(name="valid", description="valid desc", content="x", skill_dir=valid),
+    ]
+    monkeypatch.setattr(skill_sources, "resolve_harness_skills", lambda _ctx, _h: discovered)
+
+    bundle = _bundle(
+        {"skills/bundled/SKILL.md": _skill("bundled")}, tool_groups={"journal": False}
+    )
+    spec = without_memory_tools(load(bundle, dest=tmp_path / "bundle", expand_env=False))
+
+    with caplog.at_level("WARNING", logger="omnigent.spec.skill_sources"):
+        resolved = resolve_session_skills(spec, (tmp_path,), tmp_path / "bundle")
+
+    assert [s.name for s in resolved] == ["bundled", "valid"]
+    assert "Skipping host skill whose directory disappeared during discovery" in caplog.text
+    assert "Skipping host skill whose directory has a symlink loop during discovery" in caplog.text
+    for path in (missing, dangling, loop):
+        assert str(path) not in caplog.text
+
+
+def test_resolve_session_skills_propagates_permission_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unexpected access errors from strict resolution propagate instead of being skipped."""
+    import omnigent.spec.skill_sources as skill_sources
+
+    denied = tmp_path / "denied"
+    denied.mkdir()
+    monkeypatch.setattr(
+        skill_sources,
+        "resolve_harness_skills",
+        lambda _ctx, _h: [
+            SkillSpec(name="denied", description="denied desc", content="x", skill_dir=denied)
+        ],
+    )
+    real_resolve = Path.resolve
+
+    def fail_resolve(self: Path, strict: bool = False) -> Path:
+        if self == denied:
+            raise PermissionError("synthetic access denial")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+
+    bundle = _bundle(
+        {"skills/bundled/SKILL.md": _skill("bundled")}, tool_groups={"journal": False}
+    )
+    spec = without_memory_tools(load(bundle, dest=tmp_path / "bundle", expand_env=False))
+
+    with pytest.raises(PermissionError, match="synthetic access denial"):
+        resolve_session_skills(spec, (tmp_path,), tmp_path / "bundle")
 
 
 def test_nested_subagent_uses_directory_name_and_own_filter(tmp_path: Path) -> None:

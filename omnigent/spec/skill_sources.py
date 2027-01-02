@@ -12,6 +12,7 @@ per-family provider. Unknown harnesses fall back to the generic host walk
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -399,9 +400,16 @@ def resolve_session_skills(
         resolved_dir = None
         if skill.skill_dir is not None:
             try:
-                resolved_dir = skill.skill_dir.resolve()
+                resolved_dir = skill.skill_dir.resolve(strict=True)
             except FileNotFoundError:
                 _log.warning("Skipping host skill whose directory disappeared during discovery")
+                continue
+            except (OSError, RuntimeError) as exc:
+                if isinstance(exc, OSError) and exc.errno != errno.ELOOP:
+                    raise
+                _log.warning(
+                    "Skipping host skill whose directory has a symlink loop during discovery"
+                )
                 continue
             if resolved_dir in seen_dirs:
                 continue
