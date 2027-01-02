@@ -46,12 +46,14 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.stores.project_store import (
     APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
@@ -74,6 +76,7 @@ from omnigent.stores.project_store.factory_seal import (
 _CONFIG_MAX_SERIALIZED_LEN = 64 * 1024
 _PROJECT_ORDER_KEY = "project_order"
 _PREFERENCE_MAX_STORED_BYTES = 65535
+_LIST_PROJECTS_PAGE_BATCH_SIZE = 500
 _TICKET_NUMBER_INDEX = "uq_project_tickets_number"
 _TICKET_NUMBER_INDEX_COLUMNS = ["workspace_id", "project_id", "number"]
 _TICKET_COUNTER_COLUMNS = ["workspace_id", "project_id", "last_number"]
@@ -611,6 +614,11 @@ class SqlAlchemyProjectStore(ProjectStore):
             self._engine,
             query_name_prefix="omnigent.project_store",
         )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.project_store",
+            reuse_shared_reads=False,
+        )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.project_store",
@@ -885,8 +893,48 @@ class SqlAlchemyProjectStore(ProjectStore):
         """Return a ``(created_at, id)`` keyset page served by ``ix_projects_user_id``."""
         if limit < 1:
             raise ValueError("limit must be positive")
-        with self._session("list_projects_page") as session:
+        if bounded_store_reads_p1_enabled():
+            dialect_name = self._engine.dialect.name
+            workspace_id = current_workspace_id()
             after: tuple[int, str] | None = None
+            target = limit + 1
+            multi_page = target > _LIST_PROJECTS_PAGE_BATCH_SIZE
+            if multi_page:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_page else self._session
+            if after_id is not None:
+                with session_maker("list_projects_page") as session:
+                    cursor_row = session.execute(
+                        select(SqlProject.created_at, SqlProject.id, SqlProject.user_id)
+                        .with_hint(SqlProject, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            SqlProject.workspace_id == workspace_id,
+                            SqlProject.id == after_id,
+                        )
+                    ).one_or_none()
+                if cursor_row is None or cursor_row.user_id != user_id:
+                    raise ValueError("after must be the id of one of your projects")
+                after = (cursor_row.created_at, cursor_row.id)
+            collected: builtins.list[Project] = []
+            fetched = 0
+            while fetched < target:
+                page_limit = min(_LIST_PROJECTS_PAGE_BATCH_SIZE, target - fetched)
+                stmt = owner_page_statement(
+                    dialect_name, user_id=user_id, limit=page_limit, after=after
+                ).with_hint(SqlProject, "FORCE INDEX (ix_projects_user_id)", dialect_name="mysql")
+                with session_maker("list_projects_page") as session:
+                    page = list(session.execute(stmt).scalars().all())
+                take = min(len(page), limit - len(collected))
+                if take > 0:
+                    collected.extend(project_entity(row) for row in page[:take])
+                fetched += len(page)
+                if len(page) < page_limit:
+                    break
+                after = (page[-1].created_at, page[-1].id)
+            return collected, fetched > limit
+
+        with self._session("list_projects_page") as session:
+            after = None
             if after_id is not None:
                 row = session.get(SqlProject, (current_workspace_id(), after_id))
                 if row is None or row.user_id != user_id:
