@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import time
+from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
@@ -153,6 +154,40 @@ async def test_callback_exchanges_code_and_sets_session_cookie() -> None:
     # Session cookie should be set.
     assert "ap_session" in resp.cookies
     # Validate the session JWT.
+    session_jwt = resp.cookies["ap_session"]
+    payload = jwt.decode(session_jwt, TEST_SIGNING_KEY, algorithms=["HS256"])
+    assert payload["sub"] == "alice@example.com"
+
+
+async def test_callback_selects_verified_secondary_email_on_allowed_domain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GET /auth/callback uses a verified secondary GitHub email matching allowed domains."""
+    domains = tmp_path / "allowed_domains"
+    domains.write_text("example.com\n")
+    monkeypatch.setenv("OMNIGENT_OIDC_ALLOWED_DOMAINS_PATH", str(domains))
+    mock_cm = _mock_httpx_client_for_github(
+        emails_json=[
+            {"email": "personal@example.net", "primary": True, "verified": True},
+            {"email": "alice@example.com", "primary": False, "verified": True},
+        ]
+    )
+    transport = _build_oidc_app()
+    state = "test-state-value"
+    state_cookie = _mint_state_cookie(state)
+
+    async with httpx.AsyncClient(
+        transport=transport, base_url="http://test", follow_redirects=False
+    ) as client:
+        with patch("omnigent.server.routes.auth.httpx.AsyncClient", return_value=mock_cm):
+            resp = await client.get(
+                "/auth/callback",
+                params={"code": "auth-code-123", "state": state},
+                cookies={"ap_auth_state": state_cookie},
+            )
+
+    assert resp.status_code == 302
+    assert resp.headers["location"] == "/"
     session_jwt = resp.cookies["ap_session"]
     payload = jwt.decode(session_jwt, TEST_SIGNING_KEY, algorithms=["HS256"])
     assert payload["sub"] == "alice@example.com"
