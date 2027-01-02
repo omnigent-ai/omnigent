@@ -2411,8 +2411,12 @@ def register_resources_routes(
         :param session_id: Session/conversation identifier.
         :param request: The incoming request carrying auth context.
         """
-        from omnigent.runtime import get_runner_direct_attach_resolver
+        from omnigent.runtime import get_caps, get_runner_direct_attach_resolver
 
+        # A deployment's switch withholds the URL before any resolver lookup.
+        suppressed = get_caps().direct_attach_url_suppressed
+        if suppressed is not None and await asyncio.to_thread(suppressed):
+            return
         resolver = get_runner_direct_attach_resolver()
         if resolver is None:
             return

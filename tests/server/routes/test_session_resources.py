@@ -33,6 +33,7 @@ from omnigent.host.workspace_tokens import TOKEN_TTL_S, WorkspaceGrant, verify_t
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.runtime import (
     _globals,
+    get_caps,
     session_stream,
     set_runner_client,
     set_runner_direct_attach_resolver,
@@ -1402,6 +1403,86 @@ async def test_list_terminals_without_runner_advert_leaves_payload_untouched(
     assert resp.status_code == 200
     (item,) = resp.json()["data"]
     assert "direct_attach_url" not in item["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_list_terminals_suppression_switch_on_withholds_direct_attach_url(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With the deployment's switch on, the URL is withheld before the resolver is asked."""
+    resolver_calls: list[str] = []
+
+    def resolver(conversation_id: str) -> DirectAttachEndpoint:
+        resolver_calls.append(conversation_id)
+        return DirectAttachEndpoint(port=54321, token="tok_abc")
+
+    fake_runner = _FakeRunnerClient(payload=_terminals_only_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    set_runner_direct_attach_resolver(resolver)
+    monkeypatch.setattr(get_caps(), "direct_attach_url_suppressed", lambda: True)
+
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals")
+
+    assert resp.status_code == 200
+    (item,) = resp.json()["data"]
+    assert "direct_attach_url" not in item["metadata"]
+    assert item["metadata"]["terminal_name"] == "runner"
+    assert "tok_abc" not in resp.text
+    assert resolver_calls == []
+
+
+@pytest.mark.asyncio
+async def test_list_terminals_suppression_switch_off_keeps_direct_attach_url(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_runner = _FakeRunnerClient(payload=_terminals_only_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    set_runner_direct_attach_resolver(
+        lambda conversation_id: DirectAttachEndpoint(port=54321, token="tok_abc")
+    )
+    monkeypatch.setattr(get_caps(), "direct_attach_url_suppressed", lambda: False)
+
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals")
+
+    assert resp.status_code == 200
+    (item,) = resp.json()["data"]
+    assert item["metadata"]["direct_attach_url"] == (
+        "ws://127.0.0.1:54321/v1/sessions/79b22ebd2309e48fdeb450c65611d51b"
+        "/resources/terminals/terminal_runner_s1/attach?token=tok_abc"
+    )
+
+
+@pytest.mark.asyncio
+async def test_list_terminals_suppression_switch_is_read_off_the_event_loop(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deployment's predicate may block, so it must not run on the event loop."""
+    loop_running_during_read: list[bool] = []
+
+    def predicate() -> bool:
+        try:
+            asyncio.get_running_loop()
+            loop_running_during_read.append(True)
+        except RuntimeError:
+            loop_running_during_read.append(False)
+        return True
+
+    fake_runner = _FakeRunnerClient(payload=_terminals_only_payload())
+    set_runner_router(_FakeRunnerRouter(fake_runner))  # type: ignore[arg-type]
+    set_runner_direct_attach_resolver(
+        lambda conversation_id: DirectAttachEndpoint(port=54321, token="tok_abc")
+    )
+    monkeypatch.setattr(get_caps(), "direct_attach_url_suppressed", predicate)
+
+    resp = await client.get("/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals")
+
+    assert resp.status_code == 200
+    (item,) = resp.json()["data"]
+    assert "direct_attach_url" not in item["metadata"]
+    assert loop_running_during_read == [False]
 
 
 _DIRECT_ACCESS_SESSION = "79b22ebd2309e48fdeb450c65611d51b"
