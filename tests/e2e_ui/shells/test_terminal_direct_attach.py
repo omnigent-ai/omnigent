@@ -24,13 +24,10 @@ server's) plus the direct URL's mandatory ``token``.
 
 from __future__ import annotations
 
-import re
 import time
 from urllib.parse import urlsplit
 
-from playwright.sync_api import Page, expect
-
-from tests.e2e_ui.conftest import open_right_rail
+from playwright.sync_api import Locator, Page, expect
 
 # Rewrites off-server ``ws://`` dials to a dead port so the runner's loopback
 # listener is unreachable while the relay keeps working. Faithful to the real
@@ -61,22 +58,11 @@ _BLOCK_LOOPBACK_DIALS = """
 """
 
 
-def _open_new_shell(page: Page) -> None:
-    """Create a shell via the tab strip's "+" -> Shell menu.
-
-    :param page: Playwright page already navigated to ``/c/{id}``.
-    """
-    open_right_rail(page)
-    rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("button", name="Open new").click()
-    page.get_by_role("menuitem", name=re.compile("Shell")).click()
-
-
 def _capture_attach_sockets(page: Page) -> list[str]:
     """Record the URL of every terminal-attach WebSocket the page opens.
 
     Registered before navigation so the attach socket — opened
-    asynchronously once the shell's xterm mounts — cannot slip through.
+    asynchronously once the terminal's xterm mounts — cannot slip through.
 
     :param page: Playwright page, not yet navigated.
     :returns: A list that fills in as sockets open.
@@ -108,14 +94,18 @@ def _is_direct_attach(url: str, base_url: str) -> bool:
     )
 
 
-def _connected_terminal(page: Page) -> object:
-    """Wait for the newest terminal view to report a live attach.
+def _open_terminal_view(page: Page) -> Locator:
+    """Show the agent terminal and wait for it to report a live attach.
 
-    :param page: Playwright page with a shell opening.
-    :returns: The terminal-view locator, connected.
+    Only a shown terminal attaches, so the header switch must be on Terminal.
+
+    :param page: Playwright page already navigated to ``/c/{id}``.
+    :returns: The shown terminal-view locator, connected.
     """
-    rail = page.get_by_role("complementary", name="Workspace")
-    terminal_view = rail.get_by_test_id("terminal-view").last
+    page.get_by_test_id("view-mode-terminal").click()
+    terminal_view = page.locator(
+        '[data-testid="main-terminal-view"][data-visible="true"]'
+    ).get_by_test_id("terminal-view")
     expect(terminal_view).to_be_visible(timeout=60_000)
     expect(terminal_view).to_have_attribute("data-state", "connected", timeout=20_000)
     return terminal_view
@@ -136,8 +126,7 @@ def test_terminal_upgrades_to_loopback_attach_when_runner_is_local(
 
     attach_urls = _capture_attach_sockets(page)
     page.goto(f"{base_url}/c/{session_id}")
-    _open_new_shell(page)
-    terminal_view = _connected_terminal(page)
+    terminal_view = _open_terminal_view(page)
 
     deadline = time.monotonic() + 60
     while not any(_is_direct_attach(u, base_url) for u in attach_urls):
@@ -167,8 +156,7 @@ def test_terminal_falls_back_to_relay_when_loopback_is_unreachable(
     attach_urls = _capture_attach_sockets(page)
     page.add_init_script(_BLOCK_LOOPBACK_DIALS)
     page.goto(f"{base_url}/c/{session_id}")
-    _open_new_shell(page)
-    terminal_view = _connected_terminal(page)
+    terminal_view = _open_terminal_view(page)
 
     # Give the background upgrade room to (wrongly) succeed before asserting.
     page.wait_for_timeout(3_000)

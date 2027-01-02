@@ -125,14 +125,6 @@ def test_terminal_view_recovers_on_open(
             surface = page.locator("body")
 
         chat.wait_for_stream()
-        if cached_terminal:
-            previous_terminal = page.get_by_test_id("main-terminal-view").get_by_test_id(
-                "terminal-view"
-            )
-            expect(previous_terminal).to_have_attribute("data-state", "connected")
-            attachments[0].close(code=4404, reason="Terminal not found")
-            expect(previous_terminal).to_have_attribute("data-state", "closed")
-            previous_terminal.evaluate("element => element.dataset.recoveryOriginal = 'true'")
         assert pending == []
         page.screenshot(path=str(artifacts / "before-opening-terminal.png"))
         with page.expect_request(
@@ -154,9 +146,12 @@ def test_terminal_view_recovers_on_open(
         expect(terminal.get_by_role("button", name="Resume session")).to_have_count(0)
         assert len(pending) == 1
         if cached_terminal:
-            expect(terminal.get_by_test_id("terminal-view")).to_have_attribute(
-                "data-recovery-original", "true"
-            )
+            # The cached terminal attaches on open; its stopped runner no longer has it.
+            previous_terminal = terminal.get_by_test_id("terminal-view")
+            expect(previous_terminal).to_have_attribute("data-state", "connected")
+            attachments[0].close(code=4404, reason="Terminal not found")
+            expect(previous_terminal).to_have_attribute("data-state", "closed")
+            previous_terminal.evaluate("element => element.dataset.recoveryOriginal = 'true'")
             assert len(attachments) == 1
         page.screenshot(path=str(artifacts / "terminal-restarting.png"))
 
