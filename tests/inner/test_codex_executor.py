@@ -197,6 +197,39 @@ def test_brokered_gateway_removes_inherited_auth_environment(
     assert "real-client-secret" not in repr(executor._codex_config_overrides)
 
 
+@pytest.mark.parametrize("route", ["brokered", "placeholder", "signer"])
+def test_direct_auth_rejects_secured_routes(route: str) -> None:
+    signer = SignerLaunchConfig(
+        binding_id="test-provider",
+        endpoint="https://model.example.test/v1",
+        routes=(FrozenModelRoute(method="POST", host="model.example.test", path="/v1/responses"),),
+    )
+    for auth_config, profile_file in (
+        ({}, None),
+        ({"command": "other-helper"}, None),
+        (None, "/tmp/profile.ini"),
+    ):
+        error = (
+            "structured Codex auth requires"
+            if auth_config is not None
+            else "profile file forwarding requires"
+        )
+        with pytest.raises(ValueError, match=error):
+            CodexExecutor(
+                codex_path="/bin/echo",
+                os_env=OSEnvSpec(sandbox=OSEnvSandboxSpec(type="none")),
+                gateway=True,
+                brokered_gateway=route == "brokered",
+                gateway_host="https://model.example.test",
+                gateway_auth_command=BROKERED_CODEX_AUTH_COMMAND
+                if route in {"brokered", "placeholder"}
+                else "helper",
+                signer_launch_config=signer if route == "signer" else None,
+                gateway_auth_config=auth_config,
+                gateway_profile_config_file=profile_file,
+            )
+
+
 def test_brokered_gateway_pins_generated_thread_provider() -> None:
     from omnigent.spec.types import RetryPolicy
 

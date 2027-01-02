@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Generic, Literal, Protocol, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, NamedTuple, Protocol, TypeGuard, TypeVar
 
 from omnigent.db.account_authority import (
     account_authority_scope,
@@ -60,6 +60,7 @@ from omnigent.factory.project_settings import (
     SqlAlchemyFactorySettingsStore,
     factory_enabled,
     factory_settings,
+    team_project,
 )
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
@@ -93,7 +94,6 @@ from omnigent.stores.project_store.access import (
     Page,
     ProjectAccessProvider,
 )
-from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
@@ -103,6 +103,7 @@ if TYPE_CHECKING:
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
+    from omnigent.factory.team import FactoryTeam
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.auth import AuthProvider
     from omnigent.stores import AgentStore
@@ -375,7 +376,7 @@ class FactoryToolProvider(Protocol):
 
 
 class _ProjectReader:
-    """Reads a project by id in the current workspace, whoever owns it."""
+    """Reads a project by id in the current workspace, whoever owns it, with its owning team."""
 
     def __init__(self, storage_location: str) -> None:
         self._session = make_named_managed_session_maker(
@@ -383,27 +384,36 @@ class _ProjectReader:
         )
 
     def get(self, project_id: str) -> Project | None:
+        from sqlalchemy.orm import undefer
+
         parsed = parse_id(project_id)
         if parsed is None:
             return None
         with self._session("select_factory_project") as session:
-            row = session.get(SqlProject, (current_workspace_id(), parsed))
-            return project_entity(row) if row is not None else None
+            row = session.get(
+                SqlProject,
+                (current_workspace_id(), parsed),
+                options=[undefer(SqlProject.owner_team)],
+            )
+            return team_project(row) if row is not None else None
 
     def get_many(self, project_ids: Iterable[str]) -> dict[str, Project]:
         """Read distinct project primary keys in the current workspace for any owner."""
         from sqlalchemy import select
+        from sqlalchemy.orm import undefer
 
         parsed = {value for project_id in project_ids if (value := parse_id(project_id))}
         if not parsed:
             return {}
         with self._session("select_factory_projects") as session:
             rows = session.scalars(
-                select(SqlProject).where(
+                select(SqlProject)
+                .options(undefer(SqlProject.owner_team))
+                .where(
                     SqlProject.workspace_id == current_workspace_id(), SqlProject.id.in_(parsed)
                 )
             )
-            return {row.id: project_entity(row) for row in rows}
+            return {row.id: team_project(row) for row in rows}
 
 
 IDENTITY_START_TIMEOUT_SECONDS = 300
@@ -470,6 +480,13 @@ def role_session_event(
         trigger=trigger,
         **attributes,
     )
+
+
+class RoleMemoryGuidance(NamedTuple):
+    """A role's launch-only checkpoint and shared memory index."""
+
+    checkpoint: str | None = None
+    index: str | None = None
 
 
 class FactoryRuntime:
@@ -555,9 +572,11 @@ class FactoryRuntime:
             max_workers=4, thread_name_prefix="factory-slack-manager"
         )
         self.slack_manager_loop: asyncio.AbstractEventLoop | None = None
-        self.slack_manager_check_host: (
-            Callable[[str | None, str | None, str, str], Awaitable[ManagerPlacement | None]] | None
-        ) = None
+        # Called as (owner, host_id, project_id, execution_target, *, team), with the team
+        # its caller read for the request.
+        self.slack_manager_check_host: Callable[..., Awaitable[ManagerPlacement | None]] | None = (
+            None
+        )
         self.slack_manager_create_session: (
             Callable[[ScheduledTask, Project], PreparedManagerSession] | None
         ) = None
@@ -571,9 +590,17 @@ class FactoryRuntime:
         self.slack_manager_first_start: Callable[..., bool] | None = None
         # Stops naming a replaced manager's checkpoint once its replacement's prompt went in.
         self.slack_manager_clear_checkpoint: Callable[[tuple[str, str], str], None] | None = None
+        # The Lead's steps to post to (router, channel, as @omni); empty means none there.
         self.slack_reply_instructions: Callable[[Conversation, str, bool], str | None] | None = (
             None
         )
+        # The deployment's verified team for a project, read only through project_team().
+        # It may make bounded blocking reads, so a caller on the event loop runs it in a
+        # worker thread. ``None`` makes every project personal; a raise never reads as one.
+        self.factory_team: Callable[[Project], FactoryTeam | None] | None = None
+        # Whether the deployment's Slack bot is in a channel, or None when it can't tell;
+        # read only through require_bot_in_channel(), in a worker thread.
+        self.slack_bot_in_channel: Callable[[Project, str], bool | None] | None = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.scheduled_task_store = scheduled_task_store
@@ -597,9 +624,9 @@ class FactoryRuntime:
         self._lock = threading.Lock()
         self._stores: dict[str, Any] = {}
         self._tool_providers: list[FactoryToolProvider] = []
-        self._working_state_provider: Callable[[Project, ProjectIdentity], str | None] | None = (
-            None
-        )
+        self._working_state_provider: (
+            Callable[[Project, ProjectIdentity], RoleMemoryGuidance] | None
+        ) = None
         self._cost_callbacks: list[_SessionCallback[SessionCostDelta]] = []
         self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
@@ -794,7 +821,7 @@ class FactoryRuntime:
         return self._sessions
 
     def register_working_state_guidance(
-        self, provider: Callable[[Project, ProjectIdentity], str | None]
+        self, provider: Callable[[Project, ProjectIdentity], RoleMemoryGuidance]
     ) -> Callable[[], None]:
         """Register beta's role-memory reader without importing it at the call site."""
         with self._lock:
@@ -809,6 +836,13 @@ class FactoryRuntime:
 
     def working_state_guidance(self, project: Project, identity: ProjectIdentity) -> str | None:
         """Read a verified role's state after its caller checked the project gate."""
+        parts = self.role_memory_guidance(project, identity)
+        return "\n\n".join(block for block in parts if block) or None
+
+    def role_memory_guidance(
+        self, project: Project, identity: ProjectIdentity
+    ) -> RoleMemoryGuidance:
+        """Read the checkpoint and index together after the caller checked the project gate."""
         with self._lock:
             provider = self._working_state_provider
         if (
@@ -817,7 +851,7 @@ class FactoryRuntime:
             or not self.enabled_for(project.user_id)
             or not self.beta_ready()
         ):
-            return None
+            return RoleMemoryGuidance()
         try:
             return provider(project, identity)
         except Exception as error:  # noqa: BLE001 - Optional state must not suppress startup text.
@@ -827,7 +861,7 @@ class FactoryRuntime:
                 project.id,
                 type(error).__name__,
             )
-            return None
+            return RoleMemoryGuidance()
 
     @contextmanager
     def bounded_session_reads(
@@ -2634,6 +2668,26 @@ class FactoryRuntime:
         """Notify external providers even when SQL cleanup is unavailable."""
         if tables_ready or not self.uses_sql_sharing():
             self._access_provider.on_project_deleted(project)
+
+    def supports_manager_project_deletion(self) -> bool:
+        """Whether provider cleanup leaves a deleting Manager's grant intact for retries."""
+        from omnigent.factory.sharing_policy import SharingPolicyProvider
+        from omnigent.stores.project_store.access import DefaultProjectAccessProvider
+
+        provider = self._access_provider
+        while isinstance(provider, SharingPolicyProvider):
+            if (
+                type(provider).cleanup_project_grants
+                is not SharingPolicyProvider.cleanup_project_grants
+            ):
+                return False
+            provider = provider.inner
+        cleanup = getattr(provider, "cleanup_project_grants", None)
+        return (
+            cleanup is None
+            or getattr(cleanup, "__func__", None)
+            is DefaultProjectAccessProvider.cleanup_project_grants
+        )
 
     def uses_sql_sharing(self) -> bool:
         """Whether membership changes participate in the project's SQL transaction."""

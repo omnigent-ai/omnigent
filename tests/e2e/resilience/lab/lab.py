@@ -95,6 +95,26 @@ _STATUS_PUBLICATION = re.compile(
     r"statusUpdatedAt=(?P<statusUpdatedAt>None|\d{1,19}) "
     r"updatedAt=(?P<updatedAt>None|\d{1,19})(?:[ \t].*)?$"
 )
+_CODEX_STEP_LIMIT = 40
+# Every captured part is fixed text, an enum or a turn id; the rest of the line is dropped.
+_CODEX_STEP = re.compile(
+    r"(?P<stamp>\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+[^|\r\n]*\| (?:"
+    r"(?P<step>native_input_execution_(?:started|finished)"
+    r"|codex_native_delivery_(?:attempt|finished)"
+    r"|post_session_events: starting background turn"
+    r"|Codex native turn injection failed"
+    r"|Codex native (?:started|steered active) turn"
+    r"|Codex native (?:turn start|steer) acknowledged after the active turn changed"
+    r"|Codex native reconciled completed stale turn"
+    r"|Codex native stale steer raced with a newer turn"
+    r"|Codex forwarder observed retryable turn error"
+    r"|Codex forwarder ignored stale terminal turn event"
+    r"|Codex forwarder observed completed item"
+    r"|Codex forwarder publishing turn status)\b"
+    r"(?:[:;] (?:source=turn/(?:started|completed) |method=turn/completed |steering )?"
+    r"turn_id=(?P<turn>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b)?"
+    r"(?: (?P<outcome>status=(?:running|idle|failed)|item_type=(?:userMessage|agentMessage))\b)?)"
+)
 _DIAGNOSTIC_ID = re.compile(
     r"(?:(?:conv_)?[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\Z"
 )
@@ -512,6 +532,17 @@ class Lab:
                 except (ValueError, OverflowError, OSError):
                     continue
         return sorted(publications, key=lambda row: row["wall"])[-_STATUS_PUBLICATION_LIMIT:]
+
+    def codex_steps(self) -> list[str]:
+        """The latest steps Codex input went through, never the original log lines."""
+        steps = []
+        for path in sorted((self.root / "data" / "logs" / "runner").glob("runner-*.log"))[-16:]:
+            for line in _status_log_tail(path, self.root):
+                if match := _CODEX_STEP.search(line):
+                    steps.append(
+                        " ".join(filter(None, match.group("stamp", "step", "turn", "outcome")))
+                    )
+        return steps[-_CODEX_STEP_LIMIT:]
 
     def write_diagnostics(self, destination: Path) -> None:
         """Retain a safe failure projection, never raw lab files.

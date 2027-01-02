@@ -197,7 +197,8 @@ def _settled_startup(conv: Conversation) -> str | None:
 
 
 # A new automatic kind is kept until it is added here.
-EXPIRABLE_AUTOMATIC_KINDS = frozenset({"ticket_update", "stuck_tool_call"})
+# Outcome notices can expire like other automatic inputs; project_get has the current mandate.
+EXPIRABLE_AUTOMATIC_KINDS = frozenset({"ticket_update", "stuck_tool_call", "mandate_outcome"})
 
 
 def automatic_kind(item: ConversationItem, session_id: str | None = None) -> str | None:
@@ -515,6 +516,8 @@ async def deliver_turn(
     label_keys: tuple[str, ...] | None = None,
     delivery_claim: DeliveryClaim | None = None,
     factory_delivery: bool = False,
+    factory_connection_delivery: dict[str, str] | None = None,
+    factory_level_cap: int | None = None,
 ) -> bool | None:
     """Accept a turn, preserving the delivered/saved, drop and retry results."""
     result = await deliver_turn_result(
@@ -528,6 +531,8 @@ async def deliver_turn(
         label_keys=label_keys,
         delivery_claim=delivery_claim,
         factory_delivery=factory_delivery,
+        factory_connection_delivery=factory_connection_delivery,
+        factory_level_cap=factory_level_cap,
     )
     return True if isinstance(result, str) else result
 
@@ -562,12 +567,18 @@ async def deliver_turn_result(
     label_keys: tuple[str, ...] | None = None,
     delivery_claim: DeliveryClaim | None = None,
     factory_delivery: bool = False,
+    factory_connection_delivery: dict[str, str] | None = None,
+    factory_level_cap: int | None = None,
 ) -> Literal["delivering", "saved", False] | None:
     """Save *text* as the session's next user turn and start delivering it.
 
     A turn can also be saved for another live replica while Factory and host
     sharding are enabled. A retry with the same *stable_id*, 32 lowercase hex
     characters, finds the saved turn instead of adding another.
+
+    :param factory_connection_delivery: A connection's saved ``ConnectionDelivery``,
+        whose notice dispatch adds to the turn.
+    :param factory_level_cap: The turn's cap, kept like a forwarded input's until it ends.
 
     :returns: The accepted state, False to drop, or None to retry later.
     """
@@ -660,6 +671,8 @@ async def deliver_turn_result(
                 else delivery_claim
             ),
             factory_delivery=factory_delivery,
+            factory_connection_delivery=factory_connection_delivery,
+            factory_level_cap=factory_level_cap,
         )
     except FactoryDeliveryCollision:
         raise
@@ -2191,7 +2204,7 @@ class ManagedStartupInputs:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)
         while (
-            held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
+            held_ago := pending_inputs.seconds_since_receipt_renewed(session_id, pending_id)
         ) is not None and held_ago < _RECEIPT_TIMEOUT_S:
             await asyncio.sleep(_RECEIPT_TIMEOUT_S - held_ago)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)

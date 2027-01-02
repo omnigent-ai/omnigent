@@ -16,7 +16,7 @@ from omnigent.factory.access import FactoryCaller
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ProjectIdentity
 from omnigent.inner.datamodel import TcpEgressRoute
 from omnigent.inner.egress.rules import EgressRule
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.auth import LEVEL_EDIT, level_satisfies
 
 
 @dataclass(frozen=True)
@@ -142,7 +142,7 @@ def _current_actor(actor: GrantActor, project: Project) -> bool:
         caller.project.id != project.id
         or caller.project.user_id != project.user_id
         or not caller.principal_id
-        or caller.level < LEVEL_EDIT
+        or not level_satisfies(caller.level, LEVEL_EDIT)
         or caller.level_cap is not None
     ):
         return False
