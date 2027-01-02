@@ -162,8 +162,10 @@ it(
       await page.goto(`${serverUrl}/c/${sessionId}`);
       const composer = page.getByRole("textbox", { name: "Message the agent" });
       await composer.waitFor({ timeout: 45_000 });
-      const expand = page.getByRole("button", { name: "Expand right panel" });
-      const collapse = page.getByRole("button", { name: "Collapse right panel" });
+      const expand = page
+        .getByRole("toolbar", { name: "Session tools" })
+        .getByRole("button", { name: "Agents", pressed: false });
+      const collapse = page.getByRole("button", { name: "Close right panel", exact: true });
       await expand.waitFor({ timeout: 30_000 });
 
       // The setting is off by default, so opening the sidebar keeps the window's size.

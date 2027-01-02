@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import re
-
 import httpx
 from playwright.sync_api import Page, expect
 
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_session_tool
 
 _HEX_SUBAGENT_ID = "a09d1dd1d8dbc0151"
 _NAMESPACED_SUBAGENT_ID = "a361e6a6aa05689cb"
@@ -76,9 +74,8 @@ def test_claude_subagent_rows_show_names_not_hex_ids(
     )
 
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Agents")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Agents")).click()
     rows = rail.locator('[data-testid="subagent-row"]')
     expect(rows).to_have_count(2, timeout=30_000)
 

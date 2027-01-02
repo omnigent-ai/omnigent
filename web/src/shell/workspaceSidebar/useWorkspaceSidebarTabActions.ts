@@ -291,18 +291,21 @@ export function useWorkspaceSidebarTabActions(options: WorkspaceSidebarTabAction
   };
 
   // Moves and Close Others go by the strip's tabs, a split being one, as do a tab's entries.
+  // The pinned edge counts only the pins among them, as a strip that filters its tabs leaves
+  // other pins out.
   const entryTabIds = [...new Set(entryIds.map(tabOfEntry))];
   const tabIndexOf = (entryId: TabId) =>
     entryIds.includes(entryId) ? entryTabIds.indexOf(tabOfEntry(entryId)) : -1;
   const selectedIndex = selectedEntryId === null ? -1 : tabIndexOf(selectedEntryId);
   const selectedTab = selectedTabId === null ? undefined : store.findTab(selectedTabId);
+  const entryTabIdSet = new Set(entryTabIds);
   const facts: WorkspaceTabListFacts = {
     canReopen,
     // A full strip has no room for a closed tab, which may well be there.
     ...(snapshot.tabs.length >= MAX_WORKSPACE_TABS
       ? { reopenRefusal: FULL_STRIP_REOPEN_REASON }
       : {}),
-    pinnedCount: tabs.filter(isPinnedTab).length,
+    pinnedCount: tabs.filter((tab) => entryTabIdSet.has(tab.id) && isPinnedTab(tab)).length,
     selectedPinned: selectedTab !== undefined && isPinnedTab(selectedTab),
     selectedPinRefusal: selectedTabId === null ? undefined : pinning?.refusalFor?.(selectedTabId),
     selectedIndex,

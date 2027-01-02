@@ -21,7 +21,7 @@ from playwright.sync_api import Locator, Page, expect
 
 from dev.repro_env.runtime import isolated_env
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_session_tool
 
 # The start of every ``gh`` stand-in: its ``config.json``, its arguments, and ``finish``, which
 # logs the call and its exit code to ``gh-calls.log`` and answers with ``out`` (a line),
@@ -281,8 +281,7 @@ def open_pull_requests_tab(page: Page, base_url: str, session_id: str) -> Locato
     page.add_init_script("window.localStorage.setItem('omnigent:default-workspace-panel', 'open')")
     page.goto(f"{base_url}/c/{session_id}")
     expect(page.get_by_label("Message the agent")).to_be_visible(timeout=30_000)
-    open_right_rail(page)
+    open_session_tool(page, "Pull Requests")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name="Pull Requests").click()
     expect(rail.get_by_text("Loading pull requests…")).to_have_count(0, timeout=30_000)
     return rail

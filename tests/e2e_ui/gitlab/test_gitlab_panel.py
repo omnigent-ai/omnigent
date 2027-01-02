@@ -10,7 +10,11 @@ import pytest
 from playwright.sync_api import Page, Route, expect
 
 from tests._helpers.pull_request_ui import open_session_pull_requests
-from tests.e2e_ui.conftest import fetch_with_retry, open_right_rail, stub_session_pull_requests
+from tests.e2e_ui.conftest import (
+    fetch_with_retry,
+    open_session_tool,
+    stub_session_pull_requests,
+)
 
 HOST = "git.example.test:8443"
 URL = f"https://{HOST}/team/sub/project/-/merge_requests/7"
@@ -253,9 +257,8 @@ def test_gitlab_panel_summary_and_diff(
     page.set_viewport_size({"width": 390 if mobile else 1280, "height": 900})
     page.goto(f"{base_url}/c/{session_id}")
     if entry == "rail":
-        open_right_rail(page)
+        open_session_tool(page, "Pull Requests")
         panel = page.get_by_role("complementary", name="Workspace")
-        panel.get_by_role("tab", name="Pull Requests").click()
     else:
         indicator = page.get_by_test_id("composer-pr-link")
         if not mobile:
@@ -352,9 +355,8 @@ def test_gitlab_unlink_last_mr_clears_selection(
     page.set_viewport_size({"width": 390 if mobile else 1280, "height": 900})
     page.goto(f"{base_url}/c/{session_id}")
     if entry == "rail":
-        open_right_rail(page)
+        open_session_tool(page, "Pull Requests")
         panel = page.get_by_role("complementary", name="Workspace")
-        panel.get_by_role("tab", name="Pull Requests").click()
     else:
         open_session_pull_requests(page, mobile=mobile)
         panel = (

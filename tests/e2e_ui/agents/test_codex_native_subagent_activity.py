@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -11,7 +10,7 @@ import httpx
 from playwright.sync_api import Page, expect
 
 from omnigent.harnesses.codex_native import forwarder as codex_native_forwarder
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_session_tool
 
 _PARENT_THREAD = "thread_parent"
 _CHILD_THREAD = "thread_child"
@@ -121,9 +120,8 @@ def _assert_child_completed(base_url: str, session_id: str) -> None:
 
 def _expect_child_row_done(page: Page, base_url: str, session_id: str) -> None:
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Agents")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Agents")).click()
     child_row = rail.locator('[data-testid="subagent-row"]')
     expect(child_row).to_have_count(1, timeout=30_000)
     expect(child_row).to_contain_text("Codex")

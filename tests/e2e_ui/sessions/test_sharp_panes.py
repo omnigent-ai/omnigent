@@ -8,12 +8,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
 
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_right_rail, open_session_tool
 from tests.e2e_ui.desktop._mac_shell import MAC_SHELL_INIT_SCRIPT
 
 _VIEWPORT = {"width": 1440, "height": 900}
@@ -101,111 +100,93 @@ def test_the_chat_sits_edge_to_edge_with_sharp_corners(
     assert geometry["sidebarBorder"] == ("1px" if scheme == "dark" else "0px")
 
 
-_TOGGLE_SPOT_JS = """() => {
-  const header = document.querySelector('header.chat-header');
-  const toggle = header?.querySelector('button[aria-label$="right panel"]');
-  if (!header || !toggle) return null;
-  const headerBox = header.getBoundingClientRect();
-  const box = toggle.getBoundingClientRect();
-  return {
-    fromHeaderEnd: headerBox.right - box.right,
-    top: box.top,
-    width: box.width,
-    height: box.height,
-    before: toggle.previousElementSibling?.getAttribute('aria-label') ?? null,
-  };
-}"""
+_HEADER_TOGGLES = (
+    'header.chat-header button[aria-label="Collapse right panel"], '
+    'header.chat-header button[aria-label="Expand right panel"]'
+)
 
 
-def _toggle_spot(page: Page) -> dict[str, Any]:
-    """Where the header's right-panel toggle sits in the header, once transitions end."""
-    _settle(page)
-    spot = page.evaluate(_TOGGLE_SPOT_JS)
-    assert spot is not None, "the header shows no right-panel toggle"
-    return spot
-
-
-def test_the_header_toggle_beside_share_opens_and_closes_the_sidebar_from_one_spot(
+def test_the_sidebar_closes_from_its_corner_x_and_reopens_from_the_tool_strip(
     page: Page, seeded_session: tuple[str, str]
 ) -> None:
-    """The header's toggle stays right after Share, open or collapsed, and the open sidebar's
-    corner holds a separate X that closes it too."""
+    """The open sidebar's corner ends with an X that closes it, the tool strip reopens it, and
+    the header shows no right-panel toggle in either state."""
     base_url, session_id = seeded_session
     _open(page, base_url, session_id, scheme="light")
     open_right_rail(page)
-    header = page.locator("header.chat-header")
     sidebar = page.locator(_WORKSPACE)
-    collapse = header.get_by_role("button", name="Collapse right panel", exact=True)
-    expand = header.get_by_role("button", name="Expand right panel", exact=True)
+    header_toggles = page.locator(_HEADER_TOGGLES)
     close = sidebar.get_by_role("button", name="Close right panel", exact=True)
-    expect(collapse).to_be_visible()
-    expect(collapse.locator("svg.lucide-panel-right-close")).to_have_count(1)
     expect(close).to_be_visible()
     expect(close.locator("svg.lucide-x")).to_have_count(1)
     expect(sidebar.get_by_role("button", name="Collapse right panel")).to_have_count(0)
-    open_spot = _toggle_spot(page)
+    expect(header_toggles).to_have_count(0)
     if target := os.environ.get("OMNIGENT_E2E_CAPTURES"):
-        page.screenshot(path=str(Path(target, "sidebar-open-light.png")), animations="disabled")
-
-    collapse.click()
+        clip = {"x": _VIEWPORT["width"] - 420, "y": 0, "width": 420, "height": 90}
+        for scheme in ("light", "dark"):
+            page.emulate_media(color_scheme=scheme)
+            page.wait_for_timeout(200)  # custom-lint: disable=sleep-then-assert -- theme repaint
+            page.screenshot(
+                path=str(Path(target, f"sidebar-close-open-{scheme}.png")),
+                clip=clip,
+                animations="disabled",
+            )
+        page.emulate_media(color_scheme="light")
+    close.click()
     expect(sidebar).to_have_attribute("data-rail-state", "closed")
-    expect(expand).to_be_visible()
-    collapsed_spot = _toggle_spot(page)
-    if target := os.environ.get("OMNIGENT_E2E_CAPTURES"):
-        page.screenshot(
-            path=str(Path(target, "sidebar-collapsed-light.png")), animations="disabled"
-        )
-    # Single-user mode hides Share, so the menu that precedes it is the toggle's neighbour.
-    # Same neighbour, same end of the header, same row and size: the toggle never jumps.
-    assert open_spot["before"] == collapsed_spot["before"] == "Session actions", (
-        open_spot,
-        collapsed_spot,
+    expand = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="Agents", exact=True
     )
-    for key in ("fromHeaderEnd", "top", "width", "height"):
-        assert abs(open_spot[key] - collapsed_spot[key]) <= 0.5, (key, open_spot, collapsed_spot)
+    expect(expand).to_be_visible()
+    expect(header_toggles).to_have_count(0)
+    expect(close).not_to_be_visible()
+    if target := os.environ.get("OMNIGENT_E2E_CAPTURES"):
+        clip = {"x": _VIEWPORT["width"] - 420, "y": 0, "width": 420, "height": 90}
+        page.screenshot(
+            path=str(Path(target, "sidebar-close-closed-light.png")),
+            clip=clip,
+            animations="disabled",
+        )
 
     expand.click()
     expect(close).to_be_visible()
-    close.click()
-    expect(sidebar).to_have_attribute("data-rail-state", "closed")
-    expect(expand).to_be_visible()
+    expect(header_toggles).to_have_count(0)
 
 
-_HEADER_TOGGLE_JS = """() => {
-  const toggle = document.querySelector(
-    'header.chat-header button[aria-label="Collapse right panel"]'
-  );
-  if (!toggle) return false;
-  const box = toggle.getBoundingClientRect();
+_SELECTED_TOOL_JS = """() => {
+  const tool = document.querySelector(
+    '[role="toolbar"][aria-label="Session tools"] button[aria-pressed="true"]');
+  if (!tool) return false;
+  const box = tool.getBoundingClientRect();
   const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-  return box.width > 0 && box.right <= window.innerWidth && !!hit && toggle.contains(hit);
+  return box.width > 0 && box.right <= window.innerWidth && !!hit && tool.contains(hit);
 }"""
 
 
-def test_a_narrow_desktop_window_keeps_the_header_toggle_reachable(
+def test_a_narrow_desktop_window_keeps_the_selected_tool_reachable(
     page: Page, seeded_session: tuple[str, str]
 ) -> None:
     """The desktop app keeps both sidebars open in a narrow window, which squeezes the workspace
-    sidebar. At every width the header's Collapse right panel shows whole and takes clicks, and
-    the sidebar's own X shows only while the sidebar is at least 240px wide."""
+    sidebar. At every width the tool strip's selected tool, which collapses the sidebar, shows
+    whole and takes clicks. While the sidebar has any width its own X isn't hidden, even below the
+    240px at which a sidebar without the strip hides it. A sidebar squeezed past its controls
+    clips the X, and then the strip's selected tool is what closes the panel."""
     base_url, session_id = seeded_session
     page.add_init_script(MAC_SHELL_INIT_SCRIPT)
     _open(page, base_url, session_id, scheme="light")
-    open_right_rail(page)
+    # A new strip opens on its New tab, which no tool owns, so pick one for the strip to select.
+    open_session_tool(page, "Files")
     _workspace_width(page)
     close = page.locator(_WORKSPACE).get_by_role("button", name="Close right panel", exact=True)
-    shown_by_sidebar_width: dict[int, bool] = {}
+    sidebar_widths: dict[int, int] = {}
     for width in range(800, 1201, 40):
         page.set_viewport_size({"width": width, "height": 900})
         page.wait_for_timeout(120)  # custom-lint: disable=sleep-then-assert -- a resize's layout
-        assert page.evaluate(_HEADER_TOGGLE_JS), width
+        assert page.evaluate(_SELECTED_TOOL_JS), width
         _settle(page)
         # The X's container query measures the sidebar's content box, inside its border.
-        sidebar_width = page.locator(_WORKSPACE).evaluate("(el) => el.clientWidth")
-        shown_by_sidebar_width[sidebar_width] = close.is_visible()
-        assert shown_by_sidebar_width[sidebar_width] == (sidebar_width >= 240), (
-            width,
-            shown_by_sidebar_width,
-        )
-    # The sweep crosses the 240px boundary, so both sides of it were checked.
-    assert set(shown_by_sidebar_width.values()) == {True, False}, shown_by_sidebar_width
+        sidebar_widths[width] = page.locator(_WORKSPACE).evaluate("(el) => el.clientWidth")
+        if sidebar_widths[width] > 0:
+            assert close.is_visible(), (width, sidebar_widths)
+    # A sidebar with width but under 240px is where one without the strip would hide its X.
+    assert any(0 < each < 240 for each in sidebar_widths.values()), sidebar_widths

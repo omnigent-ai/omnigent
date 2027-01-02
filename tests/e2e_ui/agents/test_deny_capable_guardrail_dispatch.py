@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import uuid
 from collections.abc import Callable
 
@@ -14,7 +13,7 @@ from playwright.sync_api import Page, expect
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 from tests.e2e_ui.conftest import (
     configure_mock_llm,
-    open_right_rail,
+    open_session_tool,
     set_fallback_mock_llm,
 )
 
@@ -131,8 +130,7 @@ def test_deny_capable_guardrail_allows_subagent_dispatch(
         ).first
     ).to_be_visible(timeout=180_000)
 
-    open_right_rail(page)
+    open_session_tool(page, "Agents")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Agents")).click()
     # A denied synthetic start probe leaves no inbox, so dispatch creates no row.
     expect(rail.get_by_test_id("subagent-row").first).to_be_visible(timeout=60_000)

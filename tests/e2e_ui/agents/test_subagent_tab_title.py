@@ -25,7 +25,7 @@ import httpx
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests.e2e_ui.conftest import open_right_rail, set_session_task_summary
+from tests.e2e_ui.conftest import open_session_tool, set_session_task_summary
 
 
 @pytest.fixture
@@ -239,9 +239,8 @@ def test_subagent_rail_prefers_task_summary_over_structured_name(
 
     # Scope to the desktop "Workspace" rail so lookups don't also match the
     # hidden mobile drawer, which mirrors the same testids.
-    open_right_rail(page)
+    open_session_tool(page, "Agents")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Agents")).click()
 
     row = rail.locator(_SUBAGENT_ROW).first
     expect(row).to_be_visible(timeout=30_000)

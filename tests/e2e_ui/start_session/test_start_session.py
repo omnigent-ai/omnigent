@@ -722,7 +722,11 @@ async def _drive_send_busy_spinner(base_url: str, session_id: str) -> None:
             release_create.set()
             await expect(page).to_have_url(f"{base_url}/c/{session_id}", timeout=30_000)
             await expect(workspace.get_by_text("Starting workspace…", exact=True)).to_have_count(0)
-            await expect(workspace.get_by_role("tab", name=re.compile("Agents"))).to_be_enabled()
+            await expect(
+                page.get_by_role("toolbar", name="Session tools").get_by_role(
+                    "button", name="Agents", exact=True
+                )
+            ).to_be_enabled()
         finally:
             await browser.close()
 

@@ -22,6 +22,7 @@ from tests._helpers.polling import poll_until
 from tests._helpers.session import bind_session_runner, send_user_text
 from tests.e2e_ui.conftest import (
     configure_mock_llm,
+    open_session_tool,
     seed_committed_items,
     seed_committed_turn,
 )
@@ -207,7 +208,7 @@ def test_composer_indicator_opens_subagent_tab_beside_parent(
     )
     pane = rail.get_by_test_id("subagent-tab-pane")
     expect(pane).to_contain_text(f"audit-{sub.nonce}", timeout=30_000)
-    expect(pane.get_by_test_id("subagent-tab-open-full")).to_have_attribute(
+    expect(rail.get_by_test_id("subagent-tab-open-full")).to_have_attribute(
         "href", f"/c/{sub.child_id}?panel=agents"
     )
     # Opening the tab must not navigate away from the parent chat.
@@ -252,8 +253,10 @@ def test_transcript_and_agents_tab_reuse_one_tab_and_close_keeps_child_running(
     )
     _hold_for_recording(page, 1000)
 
-    agents_tab = rail.get_by_role("tab", name=re.compile("^Agents"))
-    agents_tab.click()
+    page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="More tools", exact=True
+    ).click()
+    page.get_by_role("button", name="Open Agents", exact=True).click()
     row = rail.locator(f'[data-child-session-id="{sub.child_id}"]')
     expect(row).to_be_visible(timeout=30_000)
     _hold_for_recording(page, 800)
@@ -265,7 +268,7 @@ def test_transcript_and_agents_tab_reuse_one_tab_and_close_keeps_child_running(
 
     rail.get_by_role("button", name=f"Close {_CHILD_NAME}", exact=True).click()
     expect(child_tab).to_have_count(0)
-    agents_tab.click()
+    open_session_tool(page, "Agents")
     expect(row.get_by_test_id("subagent-status-avatar")).to_have_attribute(
         "data-activity", "working"
     )

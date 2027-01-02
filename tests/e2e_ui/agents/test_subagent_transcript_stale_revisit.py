@@ -57,7 +57,7 @@ from tests.e2e_ui.conftest import (
     _ensure_runner_online,
     _server_state,
     configure_mock_llm,
-    open_right_rail,
+    open_session_tool,
 )
 
 _AGENT_NAME = "stale_transcript_dispatcher"
@@ -292,10 +292,8 @@ def _open_agents_rail(page: Page):
     :returns: The rail locator, for scoping row lookups to the desktop rail
         (the hidden mobile drawer mirrors the same testids).
     """
-    open_right_rail(page)
-    rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Agents")).click()
-    return rail
+    open_session_tool(page, "Agents")
+    return page.get_by_role("complementary", name="Workspace")
 
 
 # Nightly: full dispatch + gated child turn + auto-wake UI journey — the same

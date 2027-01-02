@@ -13,7 +13,7 @@ import pytest
 from playwright.sync_api import Page, Route, expect
 
 from tests._helpers.pull_request_ui import open_session_pull_requests
-from tests.e2e_ui.conftest import open_right_rail, stub_session_pull_requests
+from tests.e2e_ui.conftest import open_session_tool, stub_session_pull_requests
 from tests.e2e_ui.github.test_github_tab import _INFO, _stub_github
 
 _PR_URL = "https://dev.azure.com/contoso/web/_git/app/pullrequest/7"
@@ -151,8 +151,7 @@ def test_azure_devops_tab_shows_provider_repo_and_pull_request(
     if not mobile:
         expect(link).to_have_text("!7", timeout=30_000)
     if entry == "rail":
-        open_right_rail(page)
-        page.get_by_role("tab", name="Pull Requests", exact=True).click()
+        open_session_tool(page, "Pull Requests")
     else:
         open_session_pull_requests(page, mobile=mobile)
     rail = (
@@ -227,9 +226,8 @@ def test_azure_partial_results_keep_loaded_data_and_explain_unavailable_diff(
         ),
     )
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Pull Requests")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name="Pull Requests").click()
 
     expect(rail.get_by_text("Add the widget", exact=True)).to_be_visible()
     expect(rail.get_by_text(re.compile(r"1\s*passed"))).to_be_visible()
@@ -258,9 +256,8 @@ def test_unsupported_remote_shows_empty_state_without_a_provider_name(
     )
     page.goto(f"{base_url}/c/{session_id}")
 
-    open_right_rail(page)
+    open_session_tool(page, "Pull Requests")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name="Pull Requests").click()
 
     expect(rail.get_by_text("No supported remote")).to_be_visible(timeout=30_000)
     expect(rail.get_by_text("forge.example.test", exact=True)).to_be_visible()

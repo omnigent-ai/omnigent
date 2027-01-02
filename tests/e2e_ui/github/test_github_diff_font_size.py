@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests.e2e_ui.conftest import open_right_rail
+from tests.e2e_ui.conftest import open_session_tool
 from tests.e2e_ui.github.test_github_tab import _stub_github
 
 # Computed typography of the diff's code lines (inside the FileDiff shadow root)
@@ -58,9 +58,8 @@ def test_github_diff_text_tracks_interface_font_size(
     _stub_github(page)
 
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Pull Requests")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name="Pull Requests").click()
     expect(rail.get_by_text("Add the GitHub tab")).to_be_visible(timeout=30_000)
     rail.get_by_role("tablist", name="Pull request").get_by_role("tab", name="Changes").click()
     # The diff lines live in the FileDiff shadow root; Playwright pierces it.

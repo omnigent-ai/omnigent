@@ -33,7 +33,7 @@ from playwright.sync_api import Locator, Page, Route, expect
 from tests._helpers.pull_request_ui import open_session_pull_requests
 from tests.e2e_ui.conftest import (
     fetch_with_retry,
-    open_right_rail,
+    open_session_tool,
     stub_session_pull_requests,
     workspace_bar_needs_collapse,
 )
@@ -191,8 +191,7 @@ def test_github_tab_shows_summary_checks_and_file_tree(
     if entry == "canvas":
         open_session_pull_requests(page, mobile=False)
     else:
-        open_right_rail(page)
-        rail.get_by_role("tab", name="Pull Requests").click()
+        open_session_tool(page, "Pull Requests")
 
     # PR header (shared across both inner tabs): title, number, and state.
     expect(rail.get_by_text("Add the GitHub tab")).to_be_visible(timeout=30_000)
@@ -271,8 +270,7 @@ def test_pr_diff_retry_keeps_associations(
         else page.get_by_role("complementary", name="Workspace")
     )
     if entry == "rail":
-        open_right_rail(page)
-        panel.get_by_role("tab", name="Pull Requests").click()
+        open_session_tool(page, "Pull Requests")
     else:
         open_session_pull_requests(page, mobile=mobile)
     panel.get_by_role(
@@ -434,9 +432,11 @@ def test_composer_pr_link_opens_github_tab(
         if is_mobile:
             expect(panel).to_have_attribute("data-state", "open")
         else:
-            expect(panel.get_by_role("tab", name="Pull Requests")).to_have_attribute(
-                "aria-selected", "true"
-            )
+            expect(
+                page.get_by_role("toolbar", name="Session tools").get_by_role(
+                    "button", name="Pull Requests", exact=True
+                )
+            ).to_have_attribute("aria-pressed", "true")
         if pr_count > 1:
             panel.get_by_role(
                 "button",
@@ -544,9 +544,8 @@ def test_github_tab_prompts_to_update_outdated_host(
     _stub_github_outdated_host(page)
     page.goto(f"{base_url}/c/{session_id}")
 
-    open_right_rail(page)
+    open_session_tool(page, "Pull Requests")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name="Pull Requests").click()
 
     expect(rail.get_by_text("Update your host to use the Pull Requests tab")).to_be_visible(
         timeout=30_000
@@ -573,9 +572,8 @@ def test_no_pr_keeps_linking_when_another_provider_discovery_fails(
         ),
     )
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Pull Requests")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name="Pull Requests").click()
     expect(rail.get_by_text("No PR linked to this session")).to_be_visible(timeout=30_000)
     expect(rail.get_by_role("status")).to_have_text("GitLab discovery failed. Refresh to retry.")
     rail.get_by_role("button", name="Link a PR", exact=True).click()
@@ -658,8 +656,7 @@ def test_post_top_level_pr_comment(
         else page.get_by_role("complementary", name="Workspace")
     )
     if entry == "rail":
-        open_right_rail(page)
-        panel.get_by_role("tab", name="Pull Requests").click()
+        open_session_tool(page, "Pull Requests")
     else:
         open_session_pull_requests(page, mobile=mobile)
     panel.get_by_role(
@@ -900,8 +897,7 @@ def test_reply_to_inline_review_conversation(
         else page.get_by_role("complementary", name="Workspace")
     )
     if entry == "rail":
-        open_right_rail(page)
-        panel.get_by_role("tab", name="Pull Requests").click()
+        open_session_tool(page, "Pull Requests")
     else:
         open_session_pull_requests(page, mobile=mobile)
     panel.get_by_role(
@@ -1308,8 +1304,7 @@ def test_changes_find_reveals_collapsed_and_filtered(
     if mobile:
         open_session_pull_requests(page, mobile=mobile)
     else:
-        open_right_rail(page)
-        panel.get_by_role("tab", name="Pull Requests").click()
+        open_session_tool(page, "Pull Requests")
     panel.get_by_role(
         "button", name="example.com/acme/app #4242 — Add the GitHub tab", exact=True
     ).click()
@@ -1450,9 +1445,8 @@ def test_changes_viewed_progress_persists_and_resets(
             open_session_pull_requests(page, mobile=mobile)
             panel = page.get_by_test_id("github-panel-drawer")
         else:
-            open_right_rail(page)
+            open_session_tool(page, "Pull Requests")
             panel = page.get_by_role("complementary", name="Workspace")
-            panel.get_by_role("tab", name="Pull Requests").click()
         panel.get_by_role("tablist", name="Pull request", exact=True).get_by_role(
             "tab", name="Changes", exact=True
         ).click()
@@ -1588,9 +1582,8 @@ def test_changes_filter_copy_open(page: Page, seeded_session: tuple[str, str], e
         panel = page.get_by_test_id("github-panel-drawer")
         expect(panel).to_have_attribute("data-state", "open")
     else:
-        open_right_rail(page)
+        open_session_tool(page, "Pull Requests")
         panel = page.get_by_role("complementary", name="Workspace")
-        panel.get_by_role("tab", name="Pull Requests").click()
     panel.get_by_role("tablist", name="Pull request").get_by_role("tab", name="Changes").click()
 
     files = panel.locator("[data-github-file]")
@@ -1731,9 +1724,8 @@ def test_changes_commits_view_lists_and_opens_a_commit(
 
     page.route(re.compile(r"/resources/github/compare-diff\?"), changes_since_patch)
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Pull Requests")
     panel = page.get_by_role("complementary", name="Workspace")
-    panel.get_by_role("tab", name="Pull Requests").click()
     panel.get_by_role("tablist", name="Pull request").get_by_role("tab", name="Changes").click()
     files = panel.locator("[data-github-file]")
     expect(files).to_have_count(2, timeout=30_000)

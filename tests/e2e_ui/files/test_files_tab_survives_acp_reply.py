@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import gzip
 import io
-import re
 import shlex
 import subprocess
 import sys
@@ -146,8 +145,9 @@ def test_files_tab_survives_generic_acp_agent_reply(
 
     # Scope to the desktop "Workspace" rail so the locator can't match the
     # hidden mobile drawer that mirrors the same tab markup.
-    rail = page.get_by_role("complementary", name="Workspace")
-    files_tab = rail.get_by_role("tab", name=re.compile("^Files"))
+    files_tab = page.get_by_role("toolbar", name="Session tools").get_by_role(
+        "button", name="Files", exact=True
+    )
 
     # Drive the reported user action: an arbitrary request to the ACP agent.
     composer.fill("Say hello")

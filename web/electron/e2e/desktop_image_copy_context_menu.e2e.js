@@ -245,12 +245,14 @@ describe(
           await window.evaluate((u) => {
             window.location.href = u;
           }, `${server.serverUrl}/c/${sessionId}?view=explore`);
-          const railToggle = window.getByRole("button", {
-            name: /^(Expand|Collapse) right panel$/,
-          });
-          await railToggle.waitFor({ state: "visible", timeout: 30_000 });
-          if ((await railToggle.getAttribute("aria-label")) === "Expand right panel") {
-            await railToggle.click();
+          const rail = window.getByRole("complementary", { name: "Workspace" });
+          const tools = window.getByRole("toolbar", { name: "Session tools" });
+          const expand = window.getByRole("button", { name: "Expand right panel", exact: true });
+          await rail.or(expand).or(tools).first().waitFor({ state: "visible", timeout: 30_000 });
+          if (!(await rail.isVisible())) {
+            // A desktop window's session tool strip stands in for the header's toggle.
+            if (await expand.isVisible()) await expand.click();
+            else await tools.getByRole("button", { name: "Files", exact: true }).click();
           }
           const fileButton = window.getByRole("button", { name: /^preview-image\.png\b/ });
           await fileButton.waitFor({ state: "visible", timeout: 30_000 });

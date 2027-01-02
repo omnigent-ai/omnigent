@@ -16,8 +16,8 @@ from tests.e2e_ui.conftest import open_right_rail
 from tests.e2e_ui.sessions.test_workspace_sidebar_v2 import _open_app, _pick_comparison, _set_flag
 
 DESKTOP = {"width": 1440, "height": 900}
-# Wide enough for the rail to reach 760px.
-WIDE = {"width": 1600, "height": 900}
+# Leave room for the tool strip beside the 760px rail and the chat.
+WIDE = {"width": 1648, "height": 900}
 
 
 def commit_then_edit(repository: Path, files: dict[str, tuple[str, str]]) -> None:
@@ -61,13 +61,6 @@ def follow_link(page: Page, link: str) -> None:
             dispatchEvent(new PopStateEvent("popstate"));
         }""",
         link,
-    )
-
-
-def workspace_tab(sidebar: Locator, name: str) -> Locator:
-    """The strip's tab whose name starts with ``name``."""
-    return sidebar.get_by_role("tablist", name="Workspace tabs").get_by_role(
-        "tab", name=re.compile(rf"^{re.escape(name)}")
     )
 
 

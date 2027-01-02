@@ -27,6 +27,7 @@ import {
   showWorkspaceTabOrChooser,
   useTabsSidebar,
 } from "@/shell/workspaceTabsRouting";
+import { useWideWindow } from "@/shell/useTabsSidebar";
 import {
   type ComponentProps,
   type CSSProperties,
@@ -78,7 +79,12 @@ import { useToggleUnreadHotkey } from "@/hooks/useToggleUnreadHotkey";
 import { useIOSViewportLock } from "@/hooks/useIOSViewportLock";
 import { DesktopAppHandoffPage } from "@/components/DesktopAppHandoffPage";
 import { useDesktopAppHandoff } from "@/hooks/useDesktopAppHandoff";
-import { isDesktopLayout, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useTouchClient } from "@/hooks/useTouchClient";
+import {
+  isDesktopLayout,
+  useDesktopLayout,
+  useIsMobileViewport,
+} from "@/hooks/useIsMobileViewport";
 import { isSessionWindow } from "@/lib/sessionWindow";
 import {
   isSideBySideSidebarViewport,
@@ -300,6 +306,7 @@ import { useAdoptStartedSpaceSession } from "@/spaces/ui/useAdoptStartedSpaceSes
 // means "use the configured default." Keep an explicit marker so choosing Chat
 // can override a Terminal default when the user returns to that conversation.
 const CHAT_VIEW_STORAGE_VALUE = "__chat__";
+const SESSION_TOOL_STRIP_WIDTH = 48;
 
 /**
  * Resolve the terminal-view target for `?view=terminal`.
@@ -694,6 +701,7 @@ function AppShellImpl() {
   const tabsSidebar = useTabsSidebar();
   // Pull Requests v2 shows each pull request in its own sidebar tab, and gives chat PR links a menu.
   const pullRequestsV2 = usePullRequestsV2();
+  const wideWindow = useWideWindow();
   const panesView = usePanesView();
   // The panes view shows the incoming session's panes from the store's switch, before the route
   // commits; its column switches with them, so they never paint in the outgoing session's card.
@@ -800,6 +808,9 @@ function AppShellImpl() {
   // Below md an open sidebar is a full-window drawer, so narrowing closes it
   // (except the settings menu) and remembers the desktop state for widening.
   const mobileViewport = useIsMobileViewport();
+  const desktopLayout = useDesktopLayout();
+  const touchClient = useTouchClient();
+  const [toolStripHost, setToolStripHost] = useState<HTMLDivElement | null>(null);
   // The tabs host sits in the Workspace drawer once a narrow window has mounted it.
   const tabsInDrawer = mobileViewport && tabsDrawerTarget !== null;
   const sideBySideSidebar = useIsSideBySideSidebarViewport();
@@ -1396,6 +1407,18 @@ function AppShellImpl() {
         ? rootSessionId
         : (header.activeSession?.parentSessionId ?? warmRailSessionId)))
     : rootSessionId;
+  const showSessionToolStrip = Boolean(
+    serverConversationId &&
+    desktopLayout &&
+    wideWindow &&
+    !touchClient &&
+    !canvasMode &&
+    gridId === undefined &&
+    extensionId === undefined &&
+    (terminalFirst || !panelOpen) &&
+    !executionLogsOpen &&
+    !filesPanelOpen,
+  );
   const {
     panelWidth: inlinePanelWidth,
     widthInWiderWindow: inlinePanelWidthInWiderWindow,
@@ -1408,6 +1431,7 @@ function AppShellImpl() {
     (sidebarOpen ? sidebarWidth : 0) + (canvasMode ? canvasReservedWidth : 0),
     rootSessionResolved && !warmRailSessionId,
     canvasMode ? CANVAS_CONVERSATION_MIN_WIDTH : undefined,
+    showSessionToolStrip ? SESSION_TOOL_STRIP_WIDTH : 0,
   );
   // How many children are actively working — surfaced in the tab badge so
   // "something's happening" is visible without opening the panel.
@@ -2200,6 +2224,14 @@ function AppShellImpl() {
     [selectedFilePath, rightPanelMaximized, setSearchParams],
   );
 
+  const restoreSidebarAfterMaximize = useCallback(() => {
+    if (maximizeKeptSidebarRef.current) {
+      maximizeKeptSidebarRef.current = false;
+      return;
+    }
+    setSidebarOpen(sidebarOpenBeforeMaximizeRef.current);
+  }, [setSidebarOpen]);
+
   // Toggle the right (Workspace) sidebar — shared by the header's collapse
   // button and the ⌘⌥]/Ctrl+Alt+] hotkey so they can't drift. Beyond flipping the
   // open-state it persists the choice and keeps the deep-link URL in sync:
@@ -2212,6 +2244,10 @@ function AppShellImpl() {
       return;
     }
     const next = !rightPanelOpen;
+    if (!next && rightPanelMaximized && showSessionToolStrip) {
+      setRightPanelMaximized(false);
+      restoreSidebarAfterMaximize();
+    }
     if (headerConversationId) {
       writeSessionWorkspaceState(headerConversationId, { open: next });
       // Remember the choice app-wide as well, so a collapsed rail stays
@@ -2243,6 +2279,9 @@ function AppShellImpl() {
     setRightPanelOpenAnimated(next);
   }, [
     rightPanelOpen,
+    rightPanelMaximized,
+    restoreSidebarAfterMaximize,
+    showSessionToolStrip,
     conversationId,
     headerConversationId,
     clearFileViewerUrl,
@@ -2256,8 +2295,11 @@ function AppShellImpl() {
     );
     const visibleSelectedTab = (selectedTab?.checkVisibility?.() ?? true) ? selectedTab : null;
     // The rail is still sliding in from past the window edge; scrolling to it would shift the page.
-    (visibleSelectedTab ?? tabList)?.focus({ preventScroll: true });
-  }, []);
+    const activeTool = toolStripHost?.querySelector<HTMLButtonElement>(
+      'button[aria-pressed="true"]',
+    );
+    (activeTool ?? visibleSelectedTab ?? tabList)?.focus({ preventScroll: true });
+  }, [toolStripHost]);
   const revealRightPanel = useCallback(() => {
     if (!headerConversationId) return;
     pendingRailCollapseRef.current = null;
@@ -2417,19 +2459,6 @@ function AppShellImpl() {
     };
   }, [sidebarPeek]);
 
-  // Toggle the workspace rail's full-screen (maximized) state. Entering
-  // collapses the left sidebar (the maximized rail wants the full width) after
-  // stashing its prior open-state; exiting restores that state. The sidebar
-  // side effect is done here — outside any state updater — so the maximize
-  // setter stays a plain boolean flip. ``restoreSidebarAfterMaximize`` is
-  // shared with the session-switch reset, which also drops out of full screen.
-  const restoreSidebarAfterMaximize = useCallback(() => {
-    if (maximizeKeptSidebarRef.current) {
-      maximizeKeptSidebarRef.current = false;
-      return;
-    }
-    setSidebarOpen(sidebarOpenBeforeMaximizeRef.current);
-  }, [setSidebarOpen]);
   // A space that fills the screen leaves the sidebar as it was, open or closed, and leaving full
   // screen leaves it as the viewer then has it. A space tab never has a file selected, so the file
   // URL is left alone.
@@ -3937,6 +3966,7 @@ function AppShellImpl() {
                     hasHeaderMenu={header.hasHeaderMenu}
                     showFilesPanel={showFilesPanel}
                     hasRailContent={hasRailContent}
+                    hasSessionToolStrip={showSessionToolStrip}
                     rightPanelOpen={rightPanelOpen}
                     onToggleRightPanel={toggleRightPanel}
                     pending={isTempConvId(headerConversationId)}
@@ -4050,6 +4080,7 @@ function AppShellImpl() {
                     <Suspense fallback={null}>
                       <LazyWorkspaceTabsHost
                         placement={tabsInDrawer ? "drawer" : "rail"}
+                        toolStripHost={showSessionToolStrip ? toolStripHost : null}
                         conversationId={conversationId}
                         pending={pendingConversation}
                         browserActive={browserActive}
@@ -4117,6 +4148,7 @@ function AppShellImpl() {
                 )}
                 {conversationId && workspacePanelMounted && !tabsSidebar && (
                   <WorkspacePanel
+                    toolStripHost={showSessionToolStrip ? toolStripHost : null}
                     conversationId={conversationId}
                     pending={pendingConversation}
                     browserActive={browserActive}
@@ -4141,6 +4173,7 @@ function AppShellImpl() {
                     chromeBrowserPending={serverInfo === "loading"}
                     onReveal={revealRightPanel}
                     onHide={rightPanelOpen ? toggleRightPanel : undefined}
+                    onRestoreFileUrl={restoreSelectedFileUrl}
                     changedCount={changedCount}
                     subagentsWorking={subagentsWorking}
                     agentCount={agentCount}
@@ -4193,6 +4226,14 @@ function AppShellImpl() {
                   onOpenSidebar={handleSidebarOpen}
                 />
               </div>
+
+              {showSessionToolStrip && (
+                <div
+                  ref={setToolStripHost}
+                  className={cn("flex min-h-0 shrink-0", workspacePanelMasked && "invisible")}
+                  style={{ width: SESSION_TOOL_STRIP_WIDTH }}
+                />
+              )}
 
               {conversationId && workspacePanelMounted && tabsSidebar && mobileViewport && (
                 // The narrow layout's Workspace drawer, where the one tabs host moves; kept

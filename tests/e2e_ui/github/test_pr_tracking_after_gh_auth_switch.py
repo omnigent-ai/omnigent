@@ -38,7 +38,7 @@ from tests._helpers.server_runner import ServerRunner, server_runner
 from tests._helpers.session import bind_session_runner, post_session_bundle
 from tests.e2e_ui.conftest import (
     configure_mock_llm,
-    open_right_rail,
+    open_session_tool,
     set_fallback_mock_llm,
 )
 from tests.e2e_ui.github._gh_shim import (
@@ -250,9 +250,8 @@ def test_created_pr_is_tracked(
     # A fresh load reads the tracked-PR state the way a returning user does.
     page.reload()
     expect(page.get_by_placeholder(_COMPOSER)).to_be_visible(timeout=30_000)
-    open_right_rail(page)
+    open_session_tool(page, "Pull Requests")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name="Pull Requests").click()
     # The created PR remains linked even when its details cannot load.
     expect(rail.get_by_role("link", name="Open the PR on GitHub")).to_have_attribute(
         "href", _PR_URL, timeout=30_000

@@ -33,7 +33,7 @@ import httpx
 import pytest
 from playwright.sync_api import Page, Route, expect
 
-from tests.e2e_ui.conftest import fetch_with_retry, open_right_rail
+from tests.e2e_ui.conftest import fetch_with_retry, open_session_tool
 
 _HOSTLESS_REASON = "Only a session with a host can browse outside its workspace."
 
@@ -67,12 +67,11 @@ def test_files_rail_header_uses_path_and_actions_without_redundant_title(
     # so the Files panel header below is reachable. Scope every lookup to the
     # desktop "Workspace" rail so it never matches the hidden mobile drawer
     # that mirrors the same markup.
-    open_right_rail(page)
     rail = page.get_by_role("complementary", name="Workspace")
 
     # Files is the default rail tab; click it explicitly so the assertion does
     # not depend on the remembered tab from a prior session.
-    rail.get_by_role("tab", name=re.compile("^Files")).click()
+    open_session_tool(page, "Files")
 
     env = page.request.get(f"{base_url}/v1/sessions/{session_id}/resources/environments/default")
     assert env.status == 200, env.text()
@@ -112,9 +111,8 @@ def test_files_rail_shows_hidden_files_until_the_eye_is_clicked(
     request.addfinalizer(lambda: shutil.rmtree(hidden, ignore_errors=True))
 
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Files")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Files")).click()
 
     row = rail.get_by_role("button", name=".hidden-demo/", exact=True)
     expect(row).to_be_visible(timeout=30_000)
@@ -162,9 +160,8 @@ def test_files_panel_double_click_opens_a_folder_as_the_working_folder(
     request.addfinalizer(lambda: _delete_seeded(base_url, session_id, f"{folder.name}/inside.txt"))
 
     page.goto(f"{base_url}/c/{session_id}")
-    open_right_rail(page)
+    open_session_tool(page, "Files")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Files")).click()
 
     row = rail.get_by_role("button", name="double-click-demo/", exact=True)
     expect(row).to_be_visible(timeout=30_000)
@@ -325,11 +322,10 @@ def test_files_panel_browses_to_a_directory_outside_the_workspace(
     _bind_host_with_listing(page, session_id, entry=outside)
     page.goto(f"{base_url}/c/{session_id}")
 
-    open_right_rail(page)
     rail = page.get_by_role("complementary", name="Workspace")
     # The Files tab is the folder tree (not the changed-files list) -- the
     # tree is what re-roots.
-    rail.get_by_role("tab", name=re.compile("^Files")).click()
+    open_session_tool(page, "Files")
 
     # The header path is the control: it shows where we are and opens the
     # browser. (The test above is this same header with the host binding
@@ -401,9 +397,8 @@ def test_opening_the_directory_browser_does_not_flash_a_header_tooltip(
     _bind_host_with_listing(page, session_id, entry=outside)
     page.goto(f"{base_url}/c/{session_id}")
 
-    open_right_rail(page)
+    open_session_tool(page, "Files")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Files")).click()
 
     path_button = rail.get_by_test_id("browse-location-path")
     expect(path_button).to_be_visible(timeout=30_000)
@@ -500,9 +495,8 @@ def test_absolute_browse_survives_a_slash_merging_proxy(
     _simulate_frontdoor_slash_merge(page, session_id)
     page.goto(f"{base_url}/c/{session_id}")
 
-    open_right_rail(page)
+    open_session_tool(page, "Files")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Files")).click()
 
     path_button = rail.get_by_test_id("browse-location-path")
     expect(path_button).to_be_visible(timeout=30_000)

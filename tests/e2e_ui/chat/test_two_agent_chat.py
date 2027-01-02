@@ -76,7 +76,7 @@ import re
 import pytest
 from playwright.sync_api import Page, expect
 
-from tests.e2e_ui.conftest import TwoAgentChatSession, open_right_rail
+from tests.e2e_ui.conftest import TwoAgentChatSession, open_session_tool
 
 _COMPOSER = "Send a message…"
 _ASSISTANT = '[data-testid="message-bubble"][data-role="assistant"]'
@@ -155,9 +155,8 @@ def _expect_single_deep_thought_row(page: Page) -> str:
     """
     # Idempotent: expands the rail when collapsed and is a no-op when
     # round 2's return to the parent restores the remembered open state.
-    open_right_rail(page)
+    open_session_tool(page, "Agents")
     rail = page.get_by_role("complementary", name="Workspace")
-    rail.get_by_role("tab", name=re.compile("^Agents")).click()
     rows = rail.locator(_SUBAGENT_ROW)
     expect(rows).to_have_count(1, timeout=30_000)
     expect(rows.first).to_contain_text("deep_thought")

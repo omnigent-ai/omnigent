@@ -28,8 +28,8 @@ _FILES = {
     "libs/widgets/notes.md": "notes-sentinel\n",
     "README.md": "readme-sentinel\n",
 }
-# A tab's name starts with its label; an empty Files tab's is just "Files".
-_EMPTY_FILES_TAB = re.compile(r"^Files(\s|$)")
+# A tab's name starts with its label; an empty Files tab beside a file is called "File tree".
+_EMPTY_FILES_TAB = re.compile(r"^File tree(\s|$)")
 
 
 @pytest.fixture
@@ -48,7 +48,7 @@ def _tab(sidebar: Locator, name: re.Pattern[str]) -> Locator:
 
 def _new_files_tab(sidebar: Locator) -> None:
     """Pick the Files app on a new New tab, not a Recent row for an open Files tab."""
-    sidebar.get_by_role("button", name="New tab", exact=True).click()
+    sidebar.page.keyboard.press("ControlOrMeta+Alt+Shift+KeyN")
     picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
     expect(picker).to_be_focused(timeout=10_000)
     sidebar.get_by_role("option", name=re.compile(r"^Files Browse")).click()
@@ -87,7 +87,7 @@ def test_files_on_a_new_tab_opens_a_fresh_files_tab_whose_tree_stays_in_it(
     notes_tab.click()
     expect(_place(sidebar).get_by_text("notes-sentinel")).to_be_visible(timeout=30_000)
 
-    # Two more are two more Files tabs, each called Files.
+    # Two more are two more Files tabs, each called File tree.
     _new_files_tab(sidebar)
     _new_files_tab(sidebar)
     expect(_tab(sidebar, _EMPTY_FILES_TAB)).to_have_count(2, timeout=15_000)

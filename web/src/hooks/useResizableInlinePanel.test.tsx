@@ -137,8 +137,10 @@ describe("useResizableInlinePanel width in a wider window", () => {
     expect(result.current.widthInWiderWindow()).toBe(420);
   });
 
-  it("renders the reported width on every open of a window that grows and shrinks back", () => {
-    const { result } = renderHook(() => useResizableInlinePanel(SESSION));
+  it.each([0, 48])("preserves chat width on repeated opens with a %ipx inset", (inset) => {
+    const { result } = renderHook(() =>
+      useResizableInlinePanel(SESSION, undefined, 0, true, undefined, inset),
+    );
     const resizeTo = (px: number) => {
       setInnerWidth(px);
       act(() => window.dispatchEvent(new Event("resize")));
@@ -146,7 +148,7 @@ describe("useResizableInlinePanel width in a wider window", () => {
     resizeTo(960);
     for (let open = 0; open < 2; open += 1) {
       const reported = result.current.widthInWiderWindow();
-      expect(reported).toBe(540);
+      expect(reported).toBe(inset ? 465 : 540);
       resizeTo(960 + reported);
       expect(result.current.panelWidth).toBe(reported);
       resizeTo(960);
@@ -356,7 +358,11 @@ describe("useResizableInlinePanel drag overlay", () => {
     // The panel sits beside the sandboxed HTML-preview iframe. Without an
     // overlay, dragging over the frame routes mousemove/mouseup into it and the
     // parent never sees the release, so the drag sticks to the cursor.
-    const { result, unmount } = renderHook(() => useResizableInlinePanel(SESSION));
+    setInnerWidth(1400);
+    const { result, unmount } = renderHook(() =>
+      useResizableInlinePanel(SESSION, undefined, 320, true, undefined, 48),
+    );
+    expect(result.current.panelWidth + 48).toBe(504);
     expect(overlaySelector()).toBeNull();
 
     act(() =>
@@ -367,7 +373,10 @@ describe("useResizableInlinePanel drag overlay", () => {
     expect(overlay).not.toBeNull();
     expect(overlay?.style.cursor).toBe("col-resize");
 
+    act(() => window.dispatchEvent(new MouseEvent("mousemove", { clientX: 832 })));
     act(() => window.dispatchEvent(new MouseEvent("mouseup")));
+    expect(result.current.panelWidth).toBe(520);
+    expect(readSessionWorkspaceState(SESSION).widthPx).toBe(520);
     expect(result.current.isDragging).toBe(false);
     expect(overlaySelector()).toBeNull();
     unmount();
