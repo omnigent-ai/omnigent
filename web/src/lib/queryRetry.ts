@@ -15,6 +15,8 @@ export const RETRY_AFTER_JITTER = 0.25;
 
 // Client errors that a retry can fix: request timeout, too early, throttled.
 const RETRYABLE_CLIENT_STATUSES = new Set([408, 425, 429]);
+// A 499 the server sends when a backing call it made was cancelled mid-flight.
+const UPSTREAM_CANCELLED_CODE = "upstream_cancelled";
 // Refusals the same request meets again: no session, no access, no such route.
 const LASTING_REFUSAL_STATUSES = new Set([401, 403, 404]);
 
@@ -24,13 +26,16 @@ const LASTING_REFUSAL_STATUSES = new Set([401, 403, 404]);
  * @param error - The query's error.
  * @returns `false` for a client error the same request will hit again (bad
  *   input, missing session, no access); `true` for 5xx, throttling,
- *   `wrong_replica`, network failures, and errors without a status.
+ *   `wrong_replica`, `upstream_cancelled`, network failures, and errors
+ *   without a status.
  */
 export function isRetryableRequestError(error: unknown): boolean {
   if (error instanceof ApiError) {
     // A 400 `wrong_replica` is routing, not the request: it clears once Dicer
     // finishes reassigning keys, e.g. while pods roll.
     if (error.code === WRONG_REPLICA_CODE) return true;
+    // An uncoded 499 is a request the server tore down; only this code says to retry.
+    if (error.code === UPSTREAM_CANCELLED_CODE) return true;
     return error.status >= 500 || RETRYABLE_CLIENT_STATUSES.has(error.status);
   }
   return true;
