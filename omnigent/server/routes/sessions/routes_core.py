@@ -2881,8 +2881,9 @@ def register_core_routes(
             from omnigent.server.factory_turn_cap import effective_level_cap, enabled
 
             if enabled(request.app, user_id):
-                # This request's ownership recheck loaded full rows with all labels.
                 source_reads = getattr(request.state, "orchestration_source_reads", None)
+                # Ownership rows win on the same id within the 32-row copy; beyond it,
+                # cap-ready creation rows or fresh reads give the same cap.
                 cap_rows = {
                     **getattr(request.state, "_creation_cap_ancestry", {}),
                     **(source_reads[0] if source_reads is not None else {}),

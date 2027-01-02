@@ -229,6 +229,8 @@ class AgentSessionScope:
         source = (
             loaded if loaded is not None else self._get(session_id, cache, label_keys=label_keys)
         )
+        if loaded is not None:
+            cache[normalize_uuid(loaded.id) or loaded.id] = loaded
         lineage = (
             self._lineage(source, cache, label_keys=label_keys) if source is not None else None
         )
@@ -971,7 +973,8 @@ class AgentSessionScope:
             if ORCHESTRATION_SOURCE_HEADER in connection.headers and enabled(
                 connection.app, self._owner(connection)
             ):
-                # Keep cap-ready ancestors for the later creation check.
+                # Only /fork seeds the scope cache, so creation starts empty; reused rows
+                # must carry cap labels, except the source supplied by ownership.
                 connection.state._creation_cap_ancestry = cache
             source = self.source(connection, cache)
             if source is None:

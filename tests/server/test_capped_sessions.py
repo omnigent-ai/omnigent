@@ -534,12 +534,13 @@ async def test_children_keep_an_intermediate_ancestors_cap(
     assert store.get_conversation(session_id).labels.get(TURN_LEVEL_CAP_LABEL) == str(LEVEL_READ)
 
 
-@pytest.mark.parametrize("ancestry", ["missing", "cycle", "depth"])
+@pytest.mark.parametrize("ancestry", ["missing", "cycle", "depth", "exactly-32"])
 async def test_unresolved_parent_caps_allow_only_viewer_access(
     client_for: Any,  # noqa: F811
     db_uri: str,
     ancestry: str,
 ):
+    """Resolved ancestry retains root caps through 32 sessions; unresolved walks allow Viewer."""
     from uuid import uuid4
 
     from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
@@ -552,8 +553,12 @@ async def test_unresolved_parent_caps_allow_only_viewer_access(
     agent = await _created_session(client, db_uri, project_id, None)
     parent_id = agent[ORCHESTRATION_SOURCE_HEADER]
     store = app.state.factory.conversation_store
-    if ancestry == "depth":
-        for index in range(32):
+    expected_cap = LEVEL_EDIT if ancestry == "exactly-32" else LEVEL_READ
+    if ancestry in {"depth", "exactly-32"}:
+        if ancestry == "exactly-32":
+            store.set_labels(parent_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)})
+        workers = 31 if ancestry == "exactly-32" else 32
+        for index in range(workers):
             parent_id = store.create_conversation(
                 agent_id=IDENTITY_AGENT_ID,
                 parent_conversation_id=parent_id,
@@ -572,13 +577,13 @@ async def test_unresolved_parent_caps_allow_only_viewer_access(
             store,
             ancestry=parent_ancestry,
         )
-        assert len(parent_ancestry) == 33
+        assert len(parent_ancestry) == workers + 1
         loaded_rows = {}
         with recorded_statements(db_uri, own_work_only=True) as statements:
             cap = app.state.agent_session_scope.inherited_level_cap(
                 parent_id, cache=parent_ancestry, loaded_rows=loaded_rows
             )
-        assert cap == LEVEL_READ
+        assert cap == expected_cap
         assert len(loaded_rows) == 32
         assert statements == []
     else:
@@ -586,6 +591,19 @@ async def test_unresolved_parent_caps_allow_only_viewer_access(
             parent_id,
             {SIDE_CHAT_SOURCE_LABEL_KEY: uuid4().hex if ancestry == "missing" else parent_id},
         )
+        if ancestry == "cycle":
+            # A cycle must reuse a source whose row is already loaded.
+            bound_ids: list[str] = []
+            record_ids = partial(_record_conversation_ids, bound_ids)
+            engine = get_or_create_engine(db_uri)
+            sa.event.listen(engine, "before_cursor_execute", record_ids)
+            try:
+                loaded = store.get_conversation(parent_id)
+                cap = app.state.agent_session_scope.inherited_level_cap(parent_id, loaded=loaded)
+            finally:
+                sa.event.remove(engine, "before_cursor_execute", record_ids)
+            assert cap == LEVEL_READ
+            assert bound_ids.count(parent_id) == 1, bound_ids
     created = await client.post(
         "/v1/sessions",
         json={"agent_id": IDENTITY_AGENT_ID, "parent_session_id": parent_id},
@@ -593,7 +611,7 @@ async def test_unresolved_parent_caps_allow_only_viewer_access(
     )
     assert created.status_code == 201, created.text
     assert store.get_conversation(created.json()["id"]).labels.get(TURN_LEVEL_CAP_LABEL) == str(
-        LEVEL_READ
+        expected_cap
     )
 
 
@@ -920,9 +938,9 @@ async def test_inherited_cap_cache_accepts_session_id_forms(
     assert statements == []
 
 
-async def _orchestration_create_from(client, db_uri, source_id):
+async def _orchestration_create_from(client, db_uri, source_id, *, statements=None):
     import asyncio
-    from contextlib import suppress
+    from contextlib import nullcontext, suppress
     from uuid import uuid4
 
     from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
@@ -943,27 +961,46 @@ async def _orchestration_create_from(client, db_uri, source_id):
 
     host = asyncio.create_task(answer_host_frames())
     try:
-        return await client.post(
-            "/v1/sessions",
-            headers={
-                **HEADERS,
-                **_bind_runner(db_uri, source_id),
-                ORCHESTRATION_SOURCE_HEADER: source_id,
-            },
-            json={"agent_id": IDENTITY_AGENT_ID},
-        )
+        headers = {
+            **HEADERS,
+            **_bind_runner(db_uri, source_id),
+            ORCHESTRATION_SOURCE_HEADER: source_id,
+        }
+        with (
+            recorded_statements(db_uri, own_work_only=True)
+            if statements is not None
+            else nullcontext()
+        ) as recorded:
+            created = await client.post(
+                "/v1/sessions", headers=headers, json={"agent_id": IDENTITY_AGENT_ID}
+            )
+        if statements is not None:
+            statements.extend(recorded)
+        return created
     finally:
         host.cancel()
         with suppress(asyncio.CancelledError):
             await host
 
 
-async def test_cap_fallback_preserves_full_source_rows(client_for: Any, db_uri: str):  # noqa: F811
+@pytest.mark.parametrize("flag_on", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize("forwarded", [False, True], ids=["immutable", "forwarded"])
+async def test_cap_fallback_preserves_full_source_rows(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    flag_on: bool,
+    forwarded: bool,
+):
     """The cap walk reuses the rail ancestor and preserves full ownership rows."""
     from omnigent.chrome_browser_desktop_binding import PROVENANCE_TRACKED_LABEL_KEY
+    from omnigent.server.factory_turn_cap import reserve_input
     from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 
-    client = client_for("factory,factory_forwarded_turn_caps,chrome_browser")
+    client = client_for(
+        "factory,factory_forwarded_turn_caps,chrome_browser"
+        if flag_on
+        else "factory,chrome_browser"
+    )
     app = client._transport.app
     snapshots = []
 
@@ -985,8 +1022,13 @@ async def test_cap_fallback_preserves_full_source_rows(client_for: Any, db_uri: 
     store = app.state.factory.conversation_store
     ancestor = store.create_conversation(
         agent_id=IDENTITY_AGENT_ID,
-        labels={TURN_LEVEL_CAP_LABEL: str(LEVEL_READ), "example.extra": "ancestor"},
+        labels={"example.extra": "ancestor"},
     )
+    if forwarded:
+        reserve_input(store, ancestor.id, "a" * 32, LEVEL_READ)
+        assert TURN_LEVEL_CAP_LABEL not in store.get_conversation(ancestor.id).labels
+    else:
+        store.set_labels(ancestor.id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)})
     # A rail anchor without side-chat labels is outside the ownership walk.
     source = store.create_conversation(
         agent_id=IDENTITY_AGENT_ID,
@@ -998,16 +1040,22 @@ async def test_cap_fallback_preserves_full_source_rows(client_for: Any, db_uri: 
     bound_ids: list[str] = []
     record_ids = partial(_record_conversation_ids, bound_ids)
     engine = get_or_create_engine(db_uri)
+    statements = []
     sa.event.listen(engine, "before_cursor_execute", record_ids)
     try:
-        created = await _orchestration_create_from(client, db_uri, source.id)
+        created = await _orchestration_create_from(
+            client, db_uri, source.id, statements=statements
+        )
     finally:
         sa.event.remove(engine, "before_cursor_execute", record_ids)
     assert created.status_code == 201, created.text
+    assert len(statements) == 177, (len(statements), statements)
     assert bound_ids.count(ancestor.id) == 1, bound_ids
-    assert store.get_conversation(created.json()["id"]).labels[TURN_LEVEL_CAP_LABEL] == str(
-        LEVEL_READ
-    )
+    labels = store.get_conversation(created.json()["id"]).labels
+    if flag_on:
+        assert labels[TURN_LEVEL_CAP_LABEL] == str(LEVEL_READ)
+    else:
+        assert TURN_LEVEL_CAP_LABEL not in labels
     assert snapshots
     for rows, before, labels in snapshots:
         assert set(before) == {source.id}
