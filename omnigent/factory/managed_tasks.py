@@ -25,14 +25,18 @@ WatcherKind = Literal["slack_binding", "connection_rule"]
 
 @dataclass(frozen=True)
 class FirstLine:
-    """How a rule watcher's forward opens: "<name> <source><separator><number> <event> <url>"."""
+    """How a rule watcher's forward opens: "<name> <source><separator><number> <event> <url>",
+    with the event's own id before the URL for an event that has one."""
 
-    #: Joins the source's readable name and the item's number, as "#" in "owner/repo#12".
+    #: Joins the source and the item's number, as "#" in "owner/repo#12".
     separator: str
-    #: The readable source name's pattern, which a rule's save checks too.
+    #: The pattern of the source the line names, which a rule's save checks too.
     source_pattern: str
-    #: The item's URL from the rule's stored scope, the item reference and its number.
-    url: Callable[[Mapping[str, Any], str, str], str | None]
+    #: The item's URL from the rule's stored scope and instance, the item reference, its
+    #: number and the event's own id, if it has one.
+    url: Callable[[Mapping[str, Any], str, str, str, str | None], str | None]
+    #: The source_scope field naming the source on the line, when not its readable name.
+    source_field: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,8 +55,6 @@ class ConnectionProvider:
     kind: WatcherKind
     #: "link" or "connection", as messages name it.
     noun: str
-    #: The Connections action that removes it: "unlink" or "disconnect".
-    remove: str
     #: The document field naming a watcher the connection created, which it may delete.
     created_task_field: str
     #: The audit stream for its watcher's lifecycle, if it has one.
@@ -65,6 +67,8 @@ class ConnectionProvider:
     source_name: str | None = None
     #: How its watcher's forwards open, or None without a rule watcher.
     first_line: FirstLine | None = None
+    #: The source_scope fields a rule keeps for its items' URLs, with each value's pattern.
+    url_scope_fields: Mapping[str, str] = field(default_factory=dict, hash=False)
     #: How its watcher picks the Owner's account, as personal automations do.
     account_instructions: str = ""
     #: What its watcher reads for each event it handles, keyed by CAPABILITIES' event names.
@@ -94,7 +98,6 @@ def _rule(source: str, name: str, source_name: str, **details: Any) -> Connectio
         name,
         "connection_rule",
         "connection",
-        "disconnect",
         "manager_task_id",
         None,
         source_name=source_name,
@@ -110,14 +113,23 @@ _READS: Mapping[str, Mapping[str, str]] = json.loads(
 _GITHUB = FirstLine(
     "#",
     r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}",
-    lambda scope, _item, number: f"https://github.com/{scope['repository']}/issues/{number}",
+    lambda scope, _instance, _item, number, _token: (
+        f"https://github.com/{scope['repository']}/issues/{number}"
+    ),
 )
 _JIRA = FirstLine(
     "-",
     r"[A-Z][A-Z0-9_]{1,9}",
-    lambda scope, item, _number: (
+    lambda scope, _instance, item, _number, _token: (
         browse_url(scope["site_url"], item) if isinstance(scope.get("site_url"), str) else None
     ),
+)
+# A service's name may hold spaces, so a forward names the service by its id.
+_PAGERDUTY = FirstLine(
+    "#",
+    r"[A-Z0-9]{1,32}",
+    lambda _scope, instance, _item, _number, token: f"https://{instance}/incidents/{token}",
+    source_field="service_id",
 )
 
 
@@ -130,7 +142,6 @@ PROVIDERS = {
             "Slack",
             "slack_binding",
             "link",
-            "unlink",
             "created_manager_task_id",
             "slack_audit",
             mcp_services=("slack",),
@@ -141,9 +152,10 @@ PROVIDERS = {
             "Jira",
             "project",
             first_line=_JIRA,
+            url_scope_fields={"site_url": r"https://[A-Za-z0-9-]{1,63}\.atlassian\.net"},
             poll_instructions={"issue_created": _READS["jira"]["rule_issue_created"]},
         ),
-        _rule("linear", "Linear", "team"),
+        _rule("linear", "Linear", "team", url_scope_fields={"url_key": r"[a-z0-9-]{1,64}"}),
         _rule(
             "github",
             "GitHub",
@@ -161,7 +173,7 @@ PROVIDERS = {
             },
             live=True,
         ),
-        _rule("pagerduty", "PagerDuty", "service"),
+        _rule("pagerduty", "PagerDuty", "service", first_line=_PAGERDUTY),
     )
 }
 SLACK = PROVIDERS["slack"]
@@ -259,13 +271,30 @@ def target_provider(target: WatcherTarget) -> ConnectionProvider:
     return provider
 
 
+def first_line_source(provider: ConnectionProvider, scope: Mapping[str, Any]) -> str | None:
+    """The source a rule's first lines name, from its stored *scope*, or None without one."""
+    definition = provider.first_line
+    name = None if definition is None else definition.source_field or provider.source_name
+    source = scope.get(name) if name is not None else None
+    if definition is None or not isinstance(source, str):
+        return None
+    return source if re.fullmatch(definition.source_pattern, source) else None
+
+
 def first_line_text(
-    provider: ConnectionProvider, source: str, number: str, event: str, url: str
+    provider: ConnectionProvider,
+    source: str,
+    number: str,
+    event: str,
+    url: str,
+    token: str | None = None,
 ) -> str:
-    """A forward's first line, which the prompt also writes with placeholders."""
+    """A forward's first line, which the prompt also writes with placeholders; *token* is the
+    event's own id, for an event that has one."""
     if provider.first_line is None:
         raise ValueError(f"{provider.name} has no rule watcher")
-    return f"{provider.name} {source}{provider.first_line.separator}{number} {event} {url}"
+    line = f"{provider.name} {source}{provider.first_line.separator}{number} {event}"
+    return f"{line} {url}" if token is None else f"{line} {token} {url}"
 
 
 def connection_label(provider: ConnectionProvider) -> str:
@@ -278,6 +307,11 @@ def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:
     return (
         f"The {provider.name} manager's sandbox didn't start: {reason}. Use Repair to try again."
     )
+
+
+def lead_not_started_reason(provider: ConnectionProvider) -> str:
+    """Why a watcher can't be set up or run while the project's Lead isn't running."""
+    return f"Start the Lead, then try again: the {provider.name} manager runs beside it."
 
 
 def manager_mutation_guard(request: Any, task: Any, action: str) -> Callable[[Any], None] | None:
@@ -331,13 +365,18 @@ def managed_task_message(provider: str | None) -> str:
     known = PROVIDERS[provider]
     return (
         f"This automation is run by the project's {known.name} {known.noun}. "
-        f"Use Connections to pause, resume, repair or {known.remove} it."
+        "Use Connections to pause, resume, repair or disconnect it."
     )
+
+
+def unverified_ownership() -> dict[str, Any]:
+    """The ``managed_by`` of a marked task whose ownership the server can't verify."""
+    return {"kind": UNVERIFIED, "message": managed_task_message(None)}
 
 
 def unverified_watchers(tasks: list[Any]) -> dict[str, dict[str, Any]]:
     """Marked tasks whose ownership wasn't read; the guard refuses changes to them."""
-    return {task.id: {"kind": UNVERIFIED} for task in tasks if watcher_target(task.prompt)}
+    return {task.id: unverified_ownership() for task in tasks if watcher_target(task.prompt)}
 
 
 def request_managed_tasks(request: Any, tasks: list[Any]) -> dict[str, dict[str, Any]]:

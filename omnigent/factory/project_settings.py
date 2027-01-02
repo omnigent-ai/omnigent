@@ -21,13 +21,13 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 
 if TYPE_CHECKING:
     from omnigent.factory.access import FactoryAuthority
@@ -122,6 +122,7 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     SealedConfigTooLargeError,
     decode_config,
     encode_config,
+    lock_project,
     project_entity,
 )
 
@@ -197,6 +198,12 @@ _PROJECT_ID = re.compile(r"^[0-9a-f]{32}$")
 _STAGE_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 # Matches SpaceStore's SPACE_ID_PATTERN without importing session-plane stores.
 _SPACE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+
+
+def team_project(row: SqlProject) -> Project:
+    """*row*'s project with its owning team. Project reads leave that column out, so *row*
+    must be read with ``undefer(SqlProject.owner_team)``."""
+    return replace(project_entity(row), owner_team=row.owner_team, team_read=True)
 
 
 def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
@@ -686,12 +693,10 @@ class SqlAlchemyFactorySettingsStore:
 
         def write(session: Session) -> tuple[Project, bool]:
             require_active_account(session, actor_user_id)
-            row = session.get(
-                SqlProject, (current_workspace_id(), project_id), with_for_update=True
-            )
+            row = lock_project(session, project_id, options=[undefer(SqlProject.owner_team)])
             if row is None:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-            project = project_entity(row)
+            project = team_project(row)
             authorize(project, session)
             current = {key: project.config.get(key) for key in ("model", "effort")}
             if current != dict(expected):
@@ -706,7 +711,7 @@ class SqlAlchemyFactorySettingsStore:
             if row.config != encoded:
                 row.config = encoded
                 row.updated_at = now_epoch()
-            return project_entity(row), True
+            return team_project(row), True
 
         return run_write_transaction(self._session, "update_session_defaults", write)
 
@@ -778,14 +783,12 @@ class SqlAlchemyFactorySettingsStore:
             nonlocal home_transition
             home_transition = None
             require_active_account(session, actor_user_id)
-            row = session.get(
-                SqlProject, (current_workspace_id(), project_id), with_for_update=True
-            )
+            row = lock_project(session, project_id, options=[undefer(SqlProject.owner_team)])
             if row is None:
                 return None
             _require_allowed(row, list(checked), actor_user_id, actor_level, creator_controls)
             if authorize is not None:
-                authorize(project_entity(row), session)
+                authorize(team_project(row), session)
             config = decode_config(row.config)
             if isinstance(expected_config, Mapping) and config != expected_config:
                 raise OmnigentError(
@@ -920,7 +923,7 @@ class SqlAlchemyFactorySettingsStore:
             if enabled:
                 insert_lead_if_missing(session, project_id)
             flush_envelope_rows(session)
-            return project_entity(row)
+            return team_project(row)
 
         project = run_write_transaction(self._session, "update_factory_settings", write)
         self._committed(project)
@@ -940,7 +943,7 @@ class SqlAlchemyFactorySettingsStore:
 
         def write(session: Session) -> Project | None:
             require_active_account(session, actor_user_id)
-            row = session.get(SqlProject, (current_workspace_id(), parsed), with_for_update=True)
+            row = lock_project(session, parsed, options=[undefer(SqlProject.owner_team)])
             if row is None:
                 return None
             _require_allowed(row, ["enabled"], actor_user_id, None)
@@ -950,7 +953,7 @@ class SqlAlchemyFactorySettingsStore:
                 config[FACTORY_CONFIG_KEY] = {**config[FACTORY_CONFIG_KEY], "enabled": False}
                 row.config = encode_config(config, seal=False, enforce_limit=False)
                 row.updated_at = now_epoch()
-            return project_entity(row)
+            return team_project(row)
 
         project = run_write_transaction(self._session, "disable_factory_for_cleanup", write)
         self._committed(project)
@@ -985,9 +988,7 @@ class SqlAlchemyFactorySettingsStore:
 
         def write(session: Session) -> Project | None:
             require_active_account(session, actor_user_id)
-            row = session.get(
-                SqlProject, (current_workspace_id(), project_id), with_for_update=True
-            )
+            row = lock_project(session, project_id, options=[undefer(SqlProject.owner_team)])
             if row is None:
                 return None
             _require_allowed(row, [RETIRED_SETTING], actor_user_id, actor_level)
@@ -1029,7 +1030,7 @@ class SqlAlchemyFactorySettingsStore:
                 if encoded != row.config:
                     row.config = encoded
                     row.updated_at = now_epoch()
-            return project_entity(row)
+            return team_project(row)
 
         project = run_write_transaction(self._session, "set_factory_identity_retired", write)
         self._committed(project)

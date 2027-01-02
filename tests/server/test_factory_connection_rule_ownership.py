@@ -68,7 +68,10 @@ from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.db.test_envelope import _XorCipher
 from tests.factory._beta_helpers import _damage, opt_in_runtime
 
-UNVERIFIED_OWNER = {"kind": "unverified"}
+UNVERIFIED_OWNER = {
+    "kind": "unverified",
+    "message": "This automation is managed by a connection. Use Connections to manage it.",
+}
 
 
 @pytest.fixture
@@ -162,6 +165,7 @@ def _owned(
         "connection_id": connection_id,
         "provider": provider,
         "watcher": watcher,
+        "message": managed_task_message(provider),
         "slack_channel_id": "C0EXAMPLE" if provider == "slack" else None,
     }
 

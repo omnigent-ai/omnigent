@@ -70,9 +70,16 @@ export interface TriggerCondition {
   name?: string;
 }
 
+/** A Factory watcher's project plus its one connection id; the server checks they match. */
+export interface FactoryTarget {
+  projectId: string;
+  bindingId?: string;
+  ruleId?: string;
+}
+
 export interface TriggerFields {
-  /** Server-checked destination for a linked channel's owner-private manager. */
-  factoryTarget?: { projectId: string; bindingId: string };
+  /** Server-checked destination for a connection's owner-private manager. */
+  factoryTarget?: FactoryTarget;
   /** One of the source's {@link TriggerTemplate.events}, e.g. GitHub's `"issue"`. */
   event: string;
   /**
@@ -1234,6 +1241,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** As the server reads a header: a project id, then a binding id, else a rule id. */
+function isFactoryTarget(value: unknown): value is FactoryTarget {
+  return (
+    isRecord(value) &&
+    [value.projectId, value.bindingId ?? value.ruleId].every(
+      (id) => typeof id === "string" && /^[0-9a-f]{32}$/.test(id),
+    )
+  );
+}
+
 function decodeCondition(value: unknown, template: TriggerTemplate): TriggerCondition | null {
   if (!isRecord(value) || typeof value.value !== "string") return null;
   if (value.name !== undefined && typeof value.name !== "string") return null;
@@ -1287,16 +1304,7 @@ export function decodeTriggerPrompt(prompt: string): TriggerConfig | null {
     taskSessionMode,
     factoryTarget,
   } = raw;
-  if (
-    factoryTarget !== undefined &&
-    (source !== "slack" ||
-      !isRecord(factoryTarget) ||
-      typeof factoryTarget.projectId !== "string" ||
-      !/^[0-9a-f]{32}$/.test(factoryTarget.projectId) ||
-      typeof factoryTarget.bindingId !== "string" ||
-      !/^[0-9a-f]{32}$/.test(factoryTarget.bindingId))
-  )
-    return null;
+  if (factoryTarget !== undefined && !isFactoryTarget(factoryTarget)) return null;
   if (
     typeof event !== "string" ||
     !template.events.some((candidate) => candidate.id === event) ||
@@ -1319,9 +1327,7 @@ export function decodeTriggerPrompt(prompt: string): TriggerConfig | null {
   if (decodedConditions.some((condition) => condition === null) || worker === null) return null;
   const config: TriggerConfig = {
     source,
-    ...(factoryTarget
-      ? { factoryTarget: factoryTarget as { projectId: string; bindingId: string } }
-      : {}),
+    ...(factoryTarget ? { factoryTarget } : {}),
     event,
     scope,
     ...(scopeOperator !== undefined ? { scopeOperator } : {}),
@@ -2206,7 +2212,7 @@ function renderFactorySlackPrompt(fields: TriggerFields, ctx: TriggerPromptConte
   return [
     `${triggerPromptOpening("slack")}, its continuing manager, which forwards matching requests to the project's existing Factory router. Every run continues this same private manager.`,
     text.watch(),
-    `This manager belongs to project ${target.projectId}, binding ${target.bindingId}. The server validates this association. Never start a task session, router, Lead or per-thread worker. Never forward to any other session.`,
+    `This manager belongs to project ${target.projectId}, connection ${target.bindingId ?? target.ruleId}. The server validates this association. Never start a task session, router, Lead or per-thread worker. Never forward to any other session.`,
     "Each run:",
     `1. Read your latest reply's CHECKED_THROUGH, DELIVERY_PENDING, Slack IDs: and Slack threads: lines and your own prior sends. Note the current time before any search. On the first run, use ${initialLookback} ago. Load the Slack history tools, sys_session_get_info, sys_session_get_history and sys_session_message together if tools load on demand. If messaging or Slack access is unavailable, stop and report it without advancing the watermark.`,
     `2. Send only through sys_session_message with session_id "lead" ("orchestrator" is the same alias). The server checks this manager's association and resolves the live router at each delivery. Never look up router identities or discover a router session ID. If no live router exists, keep the check time and thread watermarks before the refused messages, report factory_router_unavailable, and retry on later polls for up to ${FOLLOWED_SLACK_THREAD_HOURS} hours from each message's timestamp, then drop it and report the code. Never start the Lead.`,

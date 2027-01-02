@@ -209,6 +209,7 @@ from omnigent.server.routes._mac_chrome_input import (
     tree_tracked,
 )
 from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._session_create_validation import IdentitySessionTaken
 from omnigent.server.routes._sessions.common import (
     _CLAUDE_NATIVE_LAUNCH_PERMISSION_MODE_LABEL_KEY,
@@ -2666,6 +2667,10 @@ def register_core_routes(
             # message survives in each entry's `msg`.
             raise HTTPException(status_code=422, detail=exc.errors(include_context=False)) from exc
 
+        host_id = body.host_id or body.requested_host_id
+        if host_id is not None:
+            await check_request_host(request, user_id, host_id)
+
         from omnigent.server.routes._session_create_validation import authorize_role_continuation
 
         continuation = await authorize_role_continuation(
@@ -3411,6 +3416,8 @@ def register_core_routes(
         if not isinstance(bundle, StarletteUploadFile):
             raise HTTPException(status_code=422, detail=[_multipart_missing_detail("bundle")])
         parsed_metadata = _parse_session_create_metadata(metadata)
+        if parsed_metadata.requested_host_id is not None:
+            await check_request_host(request, user_id, parsed_metadata.requested_host_id)
         await scope_session_create(request, parsed_metadata)
         if parsed_metadata.sibling_source_id is not None:
             from omnigent.server.session_families import authorize_sibling_source
@@ -3613,6 +3620,7 @@ def register_core_routes(
 
             os_env = getattr(spec, "os_env", None)
             canonical_workspace = await validate_uploaded_bundle_host_workspace(
+                request=request,
                 user_id=user_id,
                 host_id=parsed_metadata.host_id,
                 workspace=parsed_metadata.workspace,
@@ -5130,7 +5138,9 @@ def register_core_routes(
                         is not None
                     ]
                 if connection is not None and agent_scope_enabled(connection):
-                    hidden = connection.app.state.agent_session_scope.hidden_ids(connection, convs)
+                    hidden = connection.app.state.agent_session_scope.hidden_ids(
+                        connection, convs, fresh_identity=True
+                    )
                     convs = [conv for conv in convs if conv.id not in hidden]
                 from omnigent.server.session_families import project_families
 
@@ -8321,6 +8331,7 @@ def register_core_routes(
 
         if body.host_id is not None:
             await _check_requested_host_id(request, body.host_id, user_id)
+            await check_request_host(request, user_id, body.host_id)
 
         if validate_only:
             return None
@@ -8616,6 +8627,8 @@ def register_core_routes(
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
+        if body.host_id is not None:
+            await check_request_host(request, user_id, body.host_id)
         if conv.kind == "sub_agent" or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1":
             raise OmnigentError(
                 "Sub-agents and side chats run on their parent's runner; "

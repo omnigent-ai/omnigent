@@ -941,6 +941,7 @@ def update_identity(
     name: str | None = None,
     instructions: str | None = None,
     session_overrides: Mapping[str, Any] | None = None,
+    validated_overrides: Mapping[str, Any] | None = None,
     launch_request: Request | None = None,
     agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
@@ -994,7 +995,6 @@ def update_identity(
         if own_copy is not None:
             agent_id = own_copy
     agents = _RoleAgents(factory, caller.project, launch_request)
-    validated_overrides: dict[str, Any] | None = None
     if creator and (
         agent_id is not UNCHANGED_AGENT
         or "permission_mode" in (session_overrides or {})
@@ -1007,7 +1007,8 @@ def update_identity(
         # the store refuses the write if those stored keys have changed by then.
         saved = session_overrides
         if not caller.is_owner and session_overrides is not None:
-            validated_overrides = current.session_overrides
+            if validated_overrides is None:
+                validated_overrides = current.session_overrides
             saved = kept_overrides(validated_overrides, session_overrides)
         agents.validate(current.name, agent_id, saved, current, personal=caller.is_owner)
         if isinstance(agent_id, str):
