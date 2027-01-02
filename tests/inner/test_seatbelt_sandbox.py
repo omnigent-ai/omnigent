@@ -1386,6 +1386,153 @@ def test_sibling_cannot_read_process_arguments(tmp_path: Path, argument_selector
             victim.stdin.close()
 
 
+def test_profile_allows_signals_within_same_sandbox(tmp_path: Path) -> None:
+    """SBPL profile allows signaling processes in the same sandbox instance."""
+    profile = _build_profile(_make_policy(tmp_path), tmp_path)
+    assert "(allow signal (target self))" in profile
+    assert "(allow signal (target same-sandbox))" in profile
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="darwin_seatbelt requires macOS")
+def test_sandboxed_process_can_signal_descendants_but_not_outside_processes(
+    tmp_path: Path,
+) -> None:
+    """Sandboxed processes can signal descendants, not outside or sibling processes."""
+    import errno
+    import json
+    import os
+    import shutil
+    import subprocess
+    from textwrap import dedent
+
+    from tests._helpers.live_server import terminate_process
+
+    if shutil.which("sandbox-exec") is None:
+        pytest.skip("sandbox-exec not on PATH")
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    policy = _make_policy(workspace)
+    backend = _make_backend()
+    environment = {"PATH": os.defpath}
+
+    procs: list[subprocess.Popen[bytes]] = []
+    try:
+        outside = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                "import sys; print('ready', flush=True); sys.stdin.read()",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=environment,
+        )
+        procs.append(outside)
+        assert outside.stdout is not None and outside.stdout.readline().strip() == b"ready"
+
+        sibling_argv = backend.wrap_launcher_argv(
+            [
+                sys.executable,
+                "-I",
+                "-c",
+                "import sys; print('ready', flush=True); sys.stdin.read()",
+            ],
+            policy,
+            workspace,
+        )
+        sibling = subprocess.Popen(
+            sibling_argv,
+            cwd=workspace,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=environment,
+        )
+        procs.append(sibling)
+        assert sibling.stdout is not None and sibling.stdout.readline().strip() == b"ready"
+
+        probe = dedent("""\
+            import json, os, signal, subprocess, sys
+
+            result = {}
+            child = subprocess.Popen(
+                [sys.executable, "-I", "-c", "import time; time.sleep(5)"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            try:
+                child.terminate()
+                result["child_rc"] = child.wait(timeout=3)
+            except OSError as error:
+                result["child_errno"] = error.errno
+
+            grandchild_script = (
+                "import subprocess, sys, time; "
+                "p = subprocess.Popen([sys.executable, '-I', '-c', 'import time; time.sleep(5)'], "
+                "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
+                "print(p.pid, flush=True); print(p.wait(timeout=5), flush=True)"
+            )
+            mid = subprocess.Popen(
+                [sys.executable, "-I", "-c", grandchild_script],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            grandchild_pid = int(mid.stdout.readline().strip())
+            try:
+                os.kill(grandchild_pid, signal.SIGTERM)
+                result["grandchild_rc"] = int(mid.stdout.readline().strip())
+            except OSError as error:
+                result["grandchild_errno"] = error.errno
+            try:
+                mid.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                mid.terminate()
+                mid.wait(timeout=3)
+
+            targets = [
+                ("outside_errno", int(sys.argv[1])),
+                ("sibling_errno", int(sys.argv[2])),
+            ]
+            for key, pid in targets:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    result[key] = 0
+                except OSError as error:
+                    result[key] = error.errno
+
+            print(json.dumps(result))
+            """)
+        wrapped = backend.wrap_launcher_argv(
+            [sys.executable, "-I", "-c", probe, str(outside.pid), str(sibling.pid)],
+            policy,
+            workspace,
+        )
+        run = subprocess.run(
+            wrapped,
+            cwd=workspace,
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        result = json.loads(run.stdout)
+        assert result.get("child_rc") == -15, result
+        assert result.get("grandchild_rc") == -15, result
+        assert result["outside_errno"] == errno.EPERM, result
+        assert result["sibling_errno"] == errno.EPERM, result
+    finally:
+        for proc in procs:
+            terminate_process(proc, timeout_s=5)
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    pipe.close()
+
+
 def test_ensure_executable_visible_two_hop_proxy_finds_cpython_install_root(
     tmp_path: Path,
 ) -> None:
