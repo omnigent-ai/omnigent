@@ -569,7 +569,7 @@ def _names_owner_only(agent_id: object, overrides: Mapping[str, Any] | None) -> 
 def sees_owner_settings(factory: FactoryRuntime, caller: FactoryCaller) -> bool:
     """Whether a read shows *caller* the owner-only settings: the owner and the owner's
     agents, or a team project's Manager in person. A team that can't be read, which
-    :func:`require_factory_team` logs, reads as not theirs, so the read still loads."""
+    :func:`project_team` logs, reads as not theirs, so the read still loads."""
     if caller.is_owner:
         return True
     try:

@@ -46,28 +46,23 @@ def _team_unreadable() -> OmnigentError:
     )
 
 
-def require_factory_team(runtime: FactoryRuntime, project: Project) -> FactoryTeam | None:
-    """:func:`factory_team` for a request, where a hook that fails is a retryable 503."""
-    try:
-        return factory_team(runtime, project)
-    except Exception as error:
-        _logger.warning("Couldn't read project %s's Factory team", project.id, exc_info=True)
-        raise _team_unreadable() from error
-
-
 def project_team(runtime: FactoryRuntime, project: Project) -> FactoryTeam | None:
     """*project*'s verified team, or None for a personal project, which calls no hook.
 
     The project's row says whether to read the team, and the hook's team must be the row's,
-    or this refuses as :func:`require_factory_team` does; a team project never reads as
-    personal, nor does a read that left the row's team out. Blocking.
+    or this refuses with a retryable 503, as it does when the hook fails; a team project
+    never reads as personal, nor does a read that left the row's team out. Blocking.
     """
     if not project.team_read:
         _logger.warning("Project %s was read without its team", project.id)
         raise _team_unreadable()
     if project.owner_team is None:
         return None
-    team = require_factory_team(runtime, project)
+    try:
+        team = factory_team(runtime, project)
+    except Exception as error:
+        _logger.warning("Couldn't read project %s's Factory team", project.id, exc_info=True)
+        raise _team_unreadable() from error
     if team is None or team.owner_team != project.owner_team:
         _logger.warning("Project %s's verified team isn't its row's", project.id)
         raise _team_unreadable()

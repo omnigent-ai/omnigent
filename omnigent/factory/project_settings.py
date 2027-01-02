@@ -198,11 +198,12 @@ _PROJECT_ID = re.compile(r"^[0-9a-f]{32}$")
 _STAGE_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 # Matches SpaceStore's SPACE_ID_PATTERN without importing session-plane stores.
 _SPACE_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+#: The load options a read needs for :func:`team_project`; project reads leave the team out.
+PROJECT_TEAM_OPTIONS = (undefer(SqlProject.owner_team),)
 
 
 def team_project(row: SqlProject) -> Project:
-    """*row*'s project with its owning team. Project reads leave that column out, so *row*
-    must be read with ``undefer(SqlProject.owner_team)``."""
+    """*row*'s project with its owning team; read *row* with :data:`PROJECT_TEAM_OPTIONS`."""
     return replace(project_entity(row), owner_team=row.owner_team, team_read=True)
 
 
@@ -693,7 +694,7 @@ class SqlAlchemyFactorySettingsStore:
 
         def write(session: Session) -> tuple[Project, bool]:
             require_active_account(session, actor_user_id)
-            row = lock_project(session, project_id, options=[undefer(SqlProject.owner_team)])
+            row = lock_project(session, project_id, options=PROJECT_TEAM_OPTIONS)
             if row is None:
                 raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
             project = team_project(row)
@@ -783,7 +784,7 @@ class SqlAlchemyFactorySettingsStore:
             nonlocal home_transition
             home_transition = None
             require_active_account(session, actor_user_id)
-            row = lock_project(session, project_id, options=[undefer(SqlProject.owner_team)])
+            row = lock_project(session, project_id, options=PROJECT_TEAM_OPTIONS)
             if row is None:
                 return None
             _require_allowed(row, list(checked), actor_user_id, actor_level, creator_controls)
@@ -943,7 +944,7 @@ class SqlAlchemyFactorySettingsStore:
 
         def write(session: Session) -> Project | None:
             require_active_account(session, actor_user_id)
-            row = lock_project(session, parsed, options=[undefer(SqlProject.owner_team)])
+            row = lock_project(session, parsed, options=PROJECT_TEAM_OPTIONS)
             if row is None:
                 return None
             _require_allowed(row, ["enabled"], actor_user_id, None)
@@ -988,7 +989,7 @@ class SqlAlchemyFactorySettingsStore:
 
         def write(session: Session) -> Project | None:
             require_active_account(session, actor_user_id)
-            row = lock_project(session, project_id, options=[undefer(SqlProject.owner_team)])
+            row = lock_project(session, project_id, options=PROJECT_TEAM_OPTIONS)
             if row is None:
                 return None
             _require_allowed(row, [RETIRED_SETTING], actor_user_id, actor_level)
