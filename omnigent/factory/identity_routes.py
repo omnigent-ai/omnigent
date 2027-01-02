@@ -19,6 +19,7 @@ from omnigent.db.utils import now_epoch
 from omnigent.entities import Conversation
 from omnigent.factory import identities
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
+from omnigent.factory.access import manager_in_person as is_manager_in_person
 from omnigent.factory.identity_sessions import start_identity_session, unbound_sandbox_start
 from omnigent.factory.identity_store import (
     IDENTITY_INSTRUCTIONS_MAX_BYTES,
@@ -31,10 +32,15 @@ from omnigent.factory.identity_store import (
 )
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import LIVE_IDENTITY_LABEL_KEYS, _live_for
+from omnigent.factory.session_overlay import _PLACEMENT_KEYS, SANDBOX_HOST_CHOICE
 from omnigent.factory.ticket_card_status import _agent_state, _readable
 from omnigent.server.auth import LEVEL_MANAGE
 from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.project_text_refresh import refresh_after_project_text_edit
+from omnigent.server.routes._request_host_check import (
+    check_request_host,
+    has_request_host_check,
+)
 from omnigent.server.routes._session_create_validation import server_sandbox_providers
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
@@ -63,7 +69,7 @@ _INSTRUCTIONS = (
 _OVERRIDES = (
     "Sparse overlay on the project's session defaults, in their key vocabulary; "
     "on update, it replaces editable keys. Omitted owner-only keys are preserved "
-    "unless the owner edits in person."
+    "unless the owner edits in person; null clears one."
 )
 
 
@@ -82,7 +88,7 @@ class IdentityCreate(BaseModel):
         max_length=_ID_MAX_CHARS,
         description=(
             "Agent definition for this role; null inherits the project agent. "
-            "Only the owner in person may set it."
+            "Only the owner, or a Manager of a team's project, in person, may set it."
         ),
     )
     session_overrides: dict[str, Any] | None = Field(
@@ -105,7 +111,7 @@ class IdentityEdit(BaseModel):
         max_length=_ID_MAX_CHARS,
         description=(
             "Agent definition for this role; null inherits the project agent. "
-            "Only the owner in person may set it."
+            "Only the owner, or a Manager of a team's project, in person, may set it."
         ),
     )
     session_overrides: dict[str, Any] | None = Field(
@@ -370,6 +376,9 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         request: Request, body: IdentityCreate, caller: manager
     ) -> dict[str, Any]:
         """Add an identity with its project-specific instructions (Manager or more)."""
+        host_id = (body.session_overrides or {}).get("host_id")
+        if isinstance(host_id, str) and host_id.strip() and host_id != SANDBOX_HOST_CHOICE:
+            await check_request_host(request, caller.principal_id, host_id)
         created = await run(
             request,
             caller,
@@ -377,7 +386,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
             launch_request=request,
             **body.model_dump(exclude_unset=True),
         )
-        if caller.source_session_id is None and caller.level_cap is None:
+        if is_manager_in_person(caller):
             try:
                 started = await start_identity_session(
                     request,
@@ -411,15 +420,42 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Rename an identity, or change its project-specific instructions or overrides.
 
-        Manager or more. Agent references and owner-only overrides need the owner in
-        person. The current router may edit protected roles' names and instructions;
-        other edits to the Lead, router and Reviewer need a Manager in person.
+        Manager or more. Agent references and owner-only overrides need the owner, or a
+        Manager of a team's project, in person. The current router may edit protected
+        roles' names and instructions; other edits to the Lead, router and Reviewer need
+        a Manager in person.
         """
+        overrides = body.session_overrides or {}
+        host_id = overrides.get("host_id")
+        validated_overrides = None
+        if (
+            isinstance(host_id, str)
+            and host_id.strip()
+            and host_id != SANDBOX_HOST_CHOICE
+            and has_request_host_check(request)
+        ):
+            if not caller.is_owner:
+                factory = factory_for(request, caller.project.user_id)
+                current = await asyncio.to_thread(
+                    factory.identities.get_identity, caller.project.id, identity_id
+                )
+                if current is not None and {
+                    key: value for key, value in overrides.items() if key in _PLACEMENT_KEYS
+                } == {
+                    key: value
+                    for key, value in current.session_overrides.items()
+                    if key in _PLACEMENT_KEYS
+                }:
+                    validated_overrides = current.session_overrides
+            if validated_overrides is None:
+                await check_request_host(request, caller.principal_id, host_id)
         changes = {
             key: value
             for key, value in body.model_dump(exclude_unset=True).items()
             if value is not None or key == "agent_id"
         }
+        if validated_overrides is not None:
+            changes["validated_overrides"] = validated_overrides
         updated = await run(
             request,
             caller,

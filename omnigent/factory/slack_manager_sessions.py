@@ -219,7 +219,7 @@ async def prepare_private_manager_session(
     deps: FireDeps, task: ScheduledTask, project: Project
 ) -> Conversation:
     """Prepare an owner-only continuation for trusted Factory wiring, ignoring public defaults."""
-    from omnigent.factory.managed_tasks import watcher_target
+    from omnigent.factory.managed_tasks import target_provider, watcher_target
     from omnigent.factory.slack_trigger import ManagerHostUnavailableError
     from omnigent.server.scheduled import fire as _fire
 
@@ -227,7 +227,11 @@ async def prepare_private_manager_session(
     if target is None or target.project_id != project.id or task.session_mode != "continue":
         raise OmnigentError("A watcher continuation is required", code=ErrorCode.CONFLICT)
     if task.execution_target == "connected_host" and task.host_id is None:
-        raise OmnigentError("Start the Lead, then Repair the manager", code=ErrorCode.CONFLICT)
+        # Only Repair pins a watcher to the Lead's host; a later fire fails the same way.
+        name = target_provider(target).name
+        raise OmnigentError(
+            f"Start the Lead, then Repair the {name} manager.", code=ErrorCode.CONFLICT
+        )
     try:
         pinned = None
         if task.execution_target == "connected_host" and task.host_id is not None:

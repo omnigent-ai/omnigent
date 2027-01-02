@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import time
 import uuid
 from collections.abc import Callable
@@ -13,7 +12,6 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from omnigent.db.db_models import DEFAULT_WORKSPACE_ID, current_workspace_id, workspace_scope
-from omnigent.entities import MessageData
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.connection_rules import (
     RULE_CAP,
@@ -21,26 +19,31 @@ from omnigent.factory.beta.connection_rules import (
     source_scope_key,
     stored_connection_owner,
 )
+from omnigent.factory.beta.repair_checkpoint import (
+    CHECKPOINT_FIELD,
+    CHECKPOINT_RESIDUAL,
+    CHECKPOINT_TASK_FIELD,
+    carried_checkpoint,
+)
 from omnigent.factory.beta.slack_link import (
     BINDING_KIND,
     manager_operation,
     record,
 )
 from omnigent.factory.beta.slack_recovery import (
-    CHECKED_THROUGH_PATTERN,
     RECOVERY_FIELD,
-    _text,
     fallback_record,
     read_recovery_record,
     recovery_residual,
-    validated_checkpoint,
 )
 from omnigent.factory.beta.store import held_claim
 from omnigent.factory.beta.watcher_health import (
     INITIALIZING_FIELD,
+    NEEDS_REPAIR,
     START_FAILURE_FIELD,
     WatcherHealth,
-    manager_operation_expired,
+    health_view,
+    holds_manager_operation,
     observed_watcher_health,
     run_refusal,
     unsupported_watcher,
@@ -62,6 +65,7 @@ from omnigent.factory.managed_tasks import (
     WatcherTarget,
     connection_label,
     document_provider,
+    first_line_source,
     is_connection_watcher,
     start_failed_reason,
     target_provider,
@@ -150,10 +154,9 @@ def watcher_configuration(
         if (
             provider is None
             or not provider.live
-            or provider.first_line is None
             or not isinstance(source, str)
-            or not re.fullmatch(provider.first_line.source_pattern, source)
             or not isinstance(scope, dict)
+            or first_line_source(provider, scope) is None
             or source_scope_key(provider.source, scope) is None
             or not isinstance(events, list)
             or not events
@@ -185,13 +188,22 @@ def manager_state(
     *,
     payload: dict[str, Any] | None = None,
     lead_started: bool | None = None,
+    can_manage: bool,
 ) -> str:
-    """Report the watcher's state; one that differs from its canonical form needs Repair.
+    """Report the watcher's state and add its shared ``health`` view to *binding*; one that
+    differs from its canonical form needs Repair.
 
-    *payload* is the stored link *binding* was read from, if the caller has it.
+    *payload* is the stored link *binding* was read from, if the caller has it. Every write
+    route requires creator controls and passes *can_manage* True; a read passes the caller's.
     """
+
+    def judged(health: WatcherHealth) -> str:
+        binding["health"] = health_view(health, can_manage=can_manage)
+        return "active" if health.state == "healthy" else health.state
+
     if binding.get("manager_state") == "needs_repair":
-        return "needs_repair"
+        # A failed Repair's saved diagnosis; the watcher it left behind may still run.
+        return judged(replace(NEEDS_REPAIR, reason=binding.get("manager_reason")))
     tasks = factory.slack_manager_tasks()
     task = (
         tasks.get(binding.get("manager_task_id", ""))
@@ -204,7 +216,8 @@ def manager_state(
     if payload is None and (owned or binding.get("manager_operation_pending")):
         saved = factory.beta.get_doc_after_gate(project.id, BINDING_KIND, binding["id"])
         if saved is None:
-            return "needs_repair"
+            # The link was removed after the caller read it.
+            return judged(NEEDS_REPAIR)
         payload = saved.payload
     payload = binding if payload is None else payload
     if task is not None and owned:
@@ -217,10 +230,11 @@ def manager_state(
         payload,
         task,
         lambda: manager_lead_started(factory, project) if lead_started is None else lead_started,
+        can_manage=can_manage,
     )
     if health.reason is not None:
         binding["manager_reason"] = health.reason
-    return "active" if health.state == "healthy" else health.state
+    return judged(health)
 
 
 def _observed_health(
@@ -230,6 +244,8 @@ def _observed_health(
     task: ScheduledTask | None,
     lead_started: Callable[[], bool],
     read: list[Conversation] | None = None,
+    *,
+    can_manage: bool = False,
 ) -> WatcherHealth:
     """Read an owned watcher's grants and session, then judge it against *payload*. The
     session read is added to *read*, if given."""
@@ -259,6 +275,7 @@ def _observed_health(
         task_has_grants=lambda task_id: has_scheduled_task_grants(permissions, task_id),
         lead_started=lead_started,
         configuration=built and built[1],
+        can_manage=can_manage,
     )
 
 
@@ -689,8 +706,9 @@ def retire_and_delete(
             if (
                 current is None
                 or current.payload.get("manager_task_id") != task_id
-                or current.payload.get("manager_operation") != payload.get("manager_operation")
-                or manager_operation_expired(payload.get("manager_operation"), factory.beta.now())
+                or not holds_manager_operation(
+                    current.payload, payload.get("manager_operation"), factory.beta.now()
+                )
             ):
                 raise OmnigentError(f"The {label} changed; retry", code=ErrorCode.CONFLICT)
 
@@ -808,11 +826,8 @@ def _require_repair_operation(
     factory: FactoryRuntime, target: WatcherTarget, operation: Any
 ) -> None:
     doc = factory.beta.get_doc(target.project_id, target.kind, target.connection_id)
-    if (
-        doc is None
-        or doc.payload.get("manager_operation") != operation
-        or manager_operation_expired(operation, factory.beta.now())
-    ):
+    payload = doc.payload if doc is not None else None
+    if not holds_manager_operation(payload, operation, factory.beta.now()):
         raise _ManagerRetirementConflict(
             f"The {target_provider(target).name} repair expired or changed; retry Repair",
             code=ErrorCode.CONFLICT,
@@ -1044,10 +1059,9 @@ def ensure_manager(
             else None
         )
         # Read before the replaced watcher and its session are retired.
-        # Only Slack's watcher carries a checkpoint into its replacement.
         checkpoint = (
             carried_checkpoint(factory, previous, payload.get(CHECKPOINT_FIELD), datetime.now(UTC))
-            if pending is not None and target.kind == "slack_binding"
+            if pending is not None
             else None
         )
         carried = (
@@ -1163,50 +1177,6 @@ def ensure_manager(
     if checkpoint is not None:
         current = {**current, "manager_residual": CHECKPOINT_RESIDUAL}
     return current
-
-
-CHECKPOINT_FIELD = "slack_checked_through"
-# The replacement whose first run may name the checkpoint; cleared once that run reads it.
-CHECKPOINT_TASK_FIELD = "slack_checkpoint_task_id"
-CHECKPOINT_RESIDUAL = (
-    "Deliveries the replaced manager left uncertain (DELIVERY_PENDING) are not carried over; "
-    "check the Lead's threads for them."
-)
-
-
-def carried_checkpoint(
-    factory: FactoryRuntime, previous: ScheduledTask | None, stored: str | None, now: datetime
-) -> str | None:
-    """The replaced manager's last CHECKED_THROUGH when it is strict, not future, not early.
-
-    The agent writes that value, so anything else is ignored and *stored* is kept.
-    """
-    if previous is None or previous.session_id is None or factory.conversation_store is None:
-        return stored
-    # Only the newest few messages are read; the manager's reply ends with its checkpoint.
-    page = factory.conversation_store.list_items(
-        previous.session_id, limit=5, order="desc", type="message"
-    )
-    for item in page.data:
-        data = item.data
-        if not isinstance(data, MessageData) or data.role != "assistant":
-            continue
-        found = CHECKED_THROUGH_PATTERN.findall(_text(data))
-        if found:
-            return validated_checkpoint(found[-1], stored, now)
-    return stored
-
-
-def clear_manager_checkpoint(factory: FactoryRuntime, target: WatcherTarget, task_id: str) -> None:
-    """Stop naming the checkpoint once the replacement's first prompt was accepted."""
-    factory.beta.update_claim_metadata(
-        target.project_id,
-        target.kind,
-        target.connection_id,
-        {CHECKPOINT_TASK_FIELD: None},
-        claim_kind=held_claim(target.kind),
-        expected_metadata={CHECKPOINT_TASK_FIELD: task_id},
-    )
 
 
 # A check in flight for less than this is waited out; an older one is stopped once.

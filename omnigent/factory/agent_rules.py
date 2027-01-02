@@ -85,12 +85,24 @@ def is_owner_agent(agent: Agent, project: Project) -> bool:
     )
 
 
-def usable_by_identities(agent: Agent, project: Project) -> bool:
+#: Why an agent someone other than the owner chose was refused.
+PROJECT_OR_SERVER_AGENT = (
+    "Choose one of this project's agents or a server agent; only the owner chooses "
+    "one of their personal agents"
+)
+
+
+def usable_by_identities(agent: Agent, project: Project, *, personal: bool = True) -> bool:
     """Whether *project*'s identities may run *agent*: a server agent, or one of the
-    owner's own agents that is personal or belongs to *project*."""
+    owner's own agents that belongs to *project* or, when *personal*, is personal.
+
+    A team project's Manager choosing an agent passes ``personal=False``, so there the
+    owner's personal agents stay the owner's to choose.
+    """
     if agent.operator_authored:
         return True
-    return is_owner_agent(agent, project) and agent.project_id in (None, project.id)
+    allowed = (None, project.id) if personal else (project.id,)
+    return is_owner_agent(agent, project) and agent.project_id in allowed
 
 
 def spec_skips_approval(spec: AgentSpec, *, harness_override: str | None = None) -> bool:
