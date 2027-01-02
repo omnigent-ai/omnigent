@@ -46,6 +46,10 @@ _logger = logging.getLogger(__name__)
 OWNER_PID_FILENAME = "owner.pid"
 _LOCK_DIR_NAME = ".locks"
 
+# Omnigent's tools can wait a day for a person, such as an approval or a workflow question.
+# A little over the runner's wait, so the runner's own "no answer" reaches the agent first.
+OMNIGENT_MCP_TOOL_TIMEOUT_S = 86400 + 600
+
 
 def native_bridge_data_dir() -> Path:
     """
