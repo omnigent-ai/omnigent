@@ -27,6 +27,11 @@ from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_request,
     _start_recording_server,
 )
+from tests.harnesses.claude_native.forwarder.test_usage import _status_gauge
+from tests.harnesses.claude_native.test_claude_native_bridge import (
+    _assistant_entry,
+    _write_transcript_jsonl,
+)
 
 
 @pytest.mark.asyncio
@@ -1463,3 +1468,77 @@ async def test_forwarder_does_not_mirror_when_hook_payload_lacks_session_id(
     # — a regression that would route empty/null
     # external_session_id values to the server.
     assert "PATCH" not in methods, f"unexpected PATCH(es): {drained}"
+
+
+async def _await_context_post(
+    server: Any,
+    context_tokens: int,
+    *,
+    timeout_s: float = 5.0,
+) -> None:
+    """
+    Wait until the recording server receives a usage post carrying ``context_tokens``.
+
+    :param server: Recording HTTP server.
+    :param context_tokens: Gauge value to wait for, e.g. ``30_547``.
+    :param timeout_s: Seconds to wait for each next request.
+    """
+    while True:
+        request = await _get_recorded_request(server, timeout_s=timeout_s)
+        body = request["body"]
+        if (
+            body.get("type") == "external_session_usage"
+            and body["data"].get("context_tokens") == context_tokens
+        ):
+            return
+
+
+@pytest.mark.asyncio
+async def test_forwarder_loop_posts_a_gauge_that_moves_after_the_last_item(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    The running forwarder posts a gauge Claude rewrites after the turn's last item.
+
+    Drives the poll loop itself, so the read is bounded by the loop's own snapshot.
+    """
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    _write_transcript_jsonl(
+        transcript_path,
+        [_assistant_entry(model="claude-opus-4-8", input_tokens=1000, output_tokens=50)],
+    )
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+        },
+    )
+    gauge = {"value": _status_gauge(30_000)}
+    monkeypatch.setattr(forwarder, "read_claude_context_state", lambda _bridge: gauge["value"])
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        await _await_context_post(server, 30_000)
+        gauge["value"] = _status_gauge(30_547)
+        await _await_context_post(server, 30_547)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)

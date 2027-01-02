@@ -1992,6 +1992,7 @@ async def forward_claude_transcript_to_session(
                                     dedupe=dedupe,
                                     batch_capability=session_event_batch_capability,
                                     end_offset=rewind_plan.resume_offset,
+                                    rewind_old_branch=True,
                                 )
                             if (
                                 state.byte_offset is not None
@@ -6965,6 +6966,7 @@ async def _forward_available_items(
     skip_user_messages: bool = False,
     batch_capability: _SessionEventBatchCapability | None = None,
     end_offset: int | None = None,
+    rewind_old_branch: bool = False,
 ) -> TranscriptForwardState:
     """
     Forward currently available transcript items after ``state``.
@@ -6984,6 +6986,9 @@ async def _forward_available_items(
         by a failed post goes up in arrays rather than one request per item.
     :param end_offset: Forward only records before this byte offset, the snapshot the
         poll's rewind check looked at; ``None`` forwards to the end.
+    :param rewind_old_branch: The read drains what a rewind's old branch wrote before
+        the session moves, so a quiet poll posts no context: the gauge describes the
+        new branch.
     :returns: The updated transcript cursor state. On post failure it
         is the last durable cursor so retries don't re-post successful
         items.
@@ -7037,6 +7042,17 @@ async def _forward_available_items(
             ):
                 state = _with_settle_latch(state, dedupe)
                 await _write_forward_state_async(bridge_dir, state)
+            if not rewind_old_branch:
+                # Every item is posted, so the gauge can't lead the transcript. Claude can
+                # write a turn's final context after the poll that read its last item;
+                # without this the ring stays a model call behind until more items arrive.
+                await _post_context_usage_if_changed(
+                    client,
+                    session_id=session_id,
+                    bridge_dir=bridge_dir,
+                    dedupe=dedupe,
+                    latest_usage=None,
+                )
             return state
     current_response_id = result.current_response_id
     turn_output = [
@@ -7484,6 +7500,56 @@ async def _forward_available_items(
     )
     await _write_forward_state_async(bridge_dir, updated)
     # POST usage AFTER items so the ring never leads the transcript.
+    await _post_context_usage_if_changed(
+        client,
+        session_id=session_id,
+        bridge_dir=bridge_dir,
+        dedupe=dedupe,
+        latest_usage=result.latest_usage,
+    )
+    status_state = await asyncio.to_thread(read_claude_context_state, bridge_dir)
+    status_model = concrete_reported_model(status_state.get("model")) if status_state else None
+    await _post_model_change_if_new(
+        client,
+        session_id=session_id,
+        dedupe=dedupe,
+        model=status_model or result.latest_model,
+        rate_limit_gate=retry_tracker.rate_limit_gate,
+    )
+    # Mirror a TUI-side `/rename` to the web session list. Claude writes the
+    # operator's title as a `custom-title` metadata record, which renders no
+    # conversation item, so this is the only path that surfaces it.
+    await _post_title_change_if_new(
+        client,
+        session_id=session_id,
+        dedupe=dedupe,
+        title=result.latest_custom_title,
+    )
+    return updated
+
+
+async def _post_context_usage_if_changed(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+    bridge_dir: Path,
+    dedupe: _ForwardDedupeState,
+    latest_usage: Mapping[str, int] | None,
+) -> None:
+    """
+    POST the session's context usage when a field the server reads moved since the last post.
+
+    The quiet poll and the post after new items share this check. Claude rewrites the
+    gauge while a reply streams, and a rewrite that only moves one model call's output
+    tokens changes nothing the server stores, so neither path posts for it.
+
+    :param client: Omnigent HTTP client.
+    :param session_id: Omnigent session/conversation id.
+    :param bridge_dir: Native Claude bridge directory.
+    :param dedupe: Last usage / context-window values POSTed; updated on success.
+    :param latest_usage: The last complete assistant record's ``message.usage`` read
+        this poll, or ``None`` when the poll read no records.
+    """
     # Best-effort: a failed post is retried on the next poll.
     #
     # Authoritative source for both numerator and denominator is the
@@ -7503,8 +7569,8 @@ async def _forward_available_items(
         _usage_from_status_state(status_state) if status_state is not None else None
     )
     posted_usage: dict[str, float] | None = usage_from_status
-    if posted_usage is None and result.latest_usage is not None:
-        posted_usage = dict(result.latest_usage)
+    if posted_usage is None and latest_usage is not None:
+        posted_usage = dict(latest_usage)
     # Cost (``cumulative_cost_usd``) is POSTed separately by
     # ``_forward_session_cost``, which reconciles the statusLine total with the
     # forwarder's real-time sub-agent transcript estimate via max(). Strip it
@@ -7514,7 +7580,9 @@ async def _forward_available_items(
         posted_usage = {
             key: value for key, value in posted_usage.items() if key != "cumulative_cost_usd"
         }
-    usage_changed = posted_usage is not None and posted_usage != dedupe.usage
+    usage_changed = posted_usage is not None and _server_read_usage(
+        posted_usage
+    ) != _server_read_usage(dedupe.usage)
     window_changed = (
         resolved_context_window is not None and resolved_context_window != dedupe.context_window
     )
@@ -7522,11 +7590,11 @@ async def _forward_available_items(
     # ``posted_usage`` prefers the statusLine gauge, which is re-read every poll
     # and moves while a message is still streaming, so recording it would emit
     # several spans per API call and a summing backend would multiply-count the
-    # same prompt. ``result.latest_usage`` is the last COMPLETE assistant
+    # same prompt. ``latest_usage`` is the last COMPLETE assistant
     # record's ``message.usage`` — one final figure per API call — and the
     # dedupe keeps each one to a single span, so summing matches what the
     # provider actually charged for.
-    token_usage = _gen_ai_usage_tokens(result.latest_usage)
+    token_usage = _gen_ai_usage_tokens(latest_usage)
     record_token_usage = token_usage if token_usage != dedupe.recorded_token_usage else None
     if usage_changed or window_changed:
         try:
@@ -7551,25 +7619,41 @@ async def _forward_available_items(
                 exc_info=True,
                 extra={"session_id": session_id},
             )
-    status_state = await asyncio.to_thread(read_claude_context_state, bridge_dir)
-    status_model = concrete_reported_model(status_state.get("model")) if status_state else None
-    await _post_model_change_if_new(
-        client,
-        session_id=session_id,
-        dedupe=dedupe,
-        model=status_model or result.latest_model,
-        rate_limit_gate=retry_tracker.rate_limit_gate,
-    )
-    # Mirror a TUI-side `/rename` to the web session list. Claude writes the
-    # operator's title as a `custom-title` metadata record, which renders no
-    # conversation item, so this is the only path that surfaces it.
-    await _post_title_change_if_new(
-        client,
-        session_id=session_id,
-        dedupe=dedupe,
-        title=result.latest_custom_title,
-    )
-    return updated
+    elif record_token_usage is not None:
+        # A quiet poll already posted this gauge, so there is nothing to send, but the API
+        # call's tokens still get their one span.
+        _record_claude_token_usage(session_id, record_token_usage)
+        dedupe.recorded_token_usage = record_token_usage
+
+
+# The usage fields the server stores or publishes from an ``external_session_usage`` post
+# (``context_window`` is compared on its own). It ignores the rest, such as one model
+# call's input and output tokens, so a change to only those is not worth a post.
+_SERVER_READ_USAGE_KEYS = frozenset(
+    {
+        "context_tokens",
+        "cumulative_cost_usd",
+        "policy_cost_usd",
+        "cumulative_input_tokens",
+        "cumulative_output_tokens",
+        "cumulative_cache_read_input_tokens",
+        "cost_complete",
+        "model",
+        "subagent_costs_usd",
+    }
+)
+
+
+def _server_read_usage(usage: Mapping[str, object] | None) -> dict[str, object] | None:
+    """
+    Keep the fields of a usage post that the server reads.
+
+    :param usage: A posted or about-to-post usage dict, or ``None``.
+    :returns: Its :data:`_SERVER_READ_USAGE_KEYS` entries, or ``None`` for ``None``.
+    """
+    if usage is None:
+        return None
+    return {key: value for key, value in usage.items() if key in _SERVER_READ_USAGE_KEYS}
 
 
 def _read_hook_events_for_state(
@@ -8167,6 +8251,22 @@ async def _post_external_session_usage(
             json={"type": "external_session_usage", "data": payload},
         )
         resp.raise_for_status()
+
+
+def _record_claude_token_usage(session_id: str, token_usage: dict[str, int]) -> None:
+    """
+    Record one API call's token counters on a ``claude_native.usage`` span without a post.
+
+    :param session_id: Omnigent session/conversation id.
+    :param token_usage: Token counters, e.g. ``{"input_tokens": 1523, "output_tokens": 847}``.
+    """
+    from omnigent.runtime import telemetry
+
+    with (
+        telemetry.session_scope(session_id),
+        telemetry.span("claude_native.usage") as usage_span,
+    ):
+        telemetry.record_llm_usage(usage_span, token_usage)
 
 
 # Usage keys that carry token counts, in the spelling ``record_llm_usage``
