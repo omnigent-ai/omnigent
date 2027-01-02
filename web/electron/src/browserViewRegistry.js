@@ -262,6 +262,13 @@ function createBrowserViewRegistry({
       // Last URL we EXPLICITLY requested (not getURL(), which drifts as the page
       // navigates) — lets openOrNavigate skip reissuing loadURL on a re-mount.
       lastRequestedUrl: "",
+      // lastRequestedUrl's own load: "pending" → "started" → "committed" through its
+      // redirects, or "left" once superseded, failed, or the user may have browsed on.
+      requestedNavigation: "",
+      requestedTargetUrl: "",
+      requestedHistoryIndex: null,
+      // Host of the page that last took input since the latest commit.
+      inputHost: "",
       // Enables navigation guards; renderer IPC always sets it.
       navigationPolicyEnforced: false,
       agentContext: null,
@@ -300,6 +307,7 @@ function createBrowserViewRegistry({
     installWindowOpenPolicy(entry);
     attachViewContextMenu(entry);
     attachAgentNavGuard(conversationId, entry);
+    trackRequestedNavigation(entry);
     attachRecentSessionInput(entry);
     return { ok: true, entry, created: true };
   }
@@ -415,6 +423,62 @@ function createBrowserViewRegistry({
     wc.on("will-frame-navigate", (event) => {
       // will-frame-navigate passes a single event whose `.url` is the target.
       guard(event, event && event.url);
+    });
+  }
+
+  // Follows lastRequestedUrl's load to its commit. Input on that site may follow a link,
+  // input elsewhere counts once it reaches an unrelated site, and going back leaves it.
+  function trackRequestedNavigation(entry) {
+    const wc = entry.view && entry.view.webContents;
+    if (!wc || typeof wc.on !== "function") return;
+    const leave = () => {
+      entry.requestedNavigation = "left";
+    };
+    wc.on("input-event", (_event, input) => {
+      const type = input && input.type;
+      if (type !== "mouseDown" && type !== "keyDown" && type !== "rawKeyDown") return;
+      const host = hostnameOf(wc.getURL());
+      if (host && host === hostnameOf(entry.lastRequestedUrl)) leave();
+      else entry.inputHost = host;
+    });
+    // Electron passes a details event (newer) and positional flags (older).
+    wc.on("did-start-navigation", (details, url, isInPlace, isMainFrame) => {
+      if ((details?.isMainFrame ?? isMainFrame) === false) return;
+      if (details?.isSameDocument ?? isInPlace) return;
+      if (entry.requestedNavigation === "started") leave();
+      else if (
+        entry.requestedNavigation === "pending" &&
+        sameUrl(details?.url ?? url, entry.lastRequestedUrl)
+      ) {
+        entry.requestedNavigation = "started";
+        entry.requestedTargetUrl = entry.lastRequestedUrl;
+      }
+    });
+    wc.on("did-redirect-navigation", (details, url, _isInPlace, isMainFrame) => {
+      if ((details?.isMainFrame ?? isMainFrame) === false) return;
+      if (entry.requestedNavigation === "started") entry.requestedTargetUrl = details?.url ?? url;
+    });
+    // A navigation that was already committing may land first; it is not the requested load.
+    wc.on("did-navigate", (_event, url) => {
+      const index = wc.navigationHistory?.getActiveIndex?.();
+      if (entry.requestedNavigation === "started" && sameUrl(url, entry.requestedTargetUrl)) {
+        entry.requestedNavigation = "committed";
+        entry.requestedHistoryIndex = typeof index === "number" ? index : null;
+      } else if (typeof index === "number" && index < (entry.requestedHistoryIndex ?? -1)) {
+        leave();
+      }
+      const host = hostnameOf(url);
+      if (
+        entry.inputHost &&
+        host !== entry.inputHost &&
+        host !== hostnameOf(entry.lastRequestedUrl)
+      ) {
+        leave();
+      }
+      entry.inputHost = "";
+    });
+    wc.on("did-fail-load", (_event, _code, _description, _url, isMainFrame) => {
+      if (isMainFrame && entry.requestedNavigation === "started") leave();
     });
   }
 
@@ -612,6 +676,10 @@ function createBrowserViewRegistry({
     return URL.canParse(url) ? new URL(url).hostname : "";
   }
 
+  function sameUrl(a, b) {
+    return URL.canParse(a) && URL.canParse(b) && new URL(a).href === new URL(b).href;
+  }
+
   // Resolve named hosts in the owning partition before any request is sent.
   // IP literals and exact loopback names need only the URL check; `*.localhost`
   // must also be on a direct route so a proxy never receives the request.
@@ -766,6 +834,9 @@ function createBrowserViewRegistry({
       // drifts with in-page nav — stops a re-mount from refreshing to the initial URL.
       if (created || force || entry.lastRequestedUrl !== url) {
         entry.lastRequestedUrl = url;
+        entry.requestedNavigation = "pending";
+        entry.requestedHistoryIndex = null;
+        entry.inputHost = "";
         try {
           entry.view.webContents.loadURL(url);
         } catch (e) {

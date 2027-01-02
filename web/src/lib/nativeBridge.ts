@@ -557,6 +557,9 @@ export interface ChromeCookiePreviewResult {
   /** Profiles with at least one cookie for any website. Absent on shells that
    *  can only import one site. */
   allSitesProfiles?: ChromeCookieAllSitesProfile[];
+  /** URL the tab was explicitly opened to, when a redirect (such as to a sign-in
+   *  page) left its site. Absent on older shells. */
+  openedUrl?: string;
   error?: string;
 }
 
