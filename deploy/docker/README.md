@@ -516,18 +516,40 @@ docker build -t omnigent-host:latest --target host \
              --build-arg EXTRA_HARNESS_CLIS="goose jcode opencode" .
 ```
 
-Supported names (`opencode`, `qwen`, `goose`, `agy`, `jcode`, `cursor`,
-`kimi`), the install method behind each, and the `npm:<pkg-spec>` escape
-hatch live in [`install-harness-cli.sh`](./install-harness-cli.sh). Empty by
-default — the shipped CLI set is unchanged.
+Supported names (`opencode`, `qwen`, `copilot`, `goose`, `agy`, `jcode`,
+`cursor`, `kimi`, `qoder`), the install method behind each, and the
+`npm:<pkg-spec>` escape hatch live in
+[`install-harness-cli.sh`](./install-harness-cli.sh). Empty by default — the
+shipped CLI set is unchanged.
 
 Supply-chain note: the `agy` row is pinned to an immutable per-arch release
 asset with a sha256 check (the same control kiro-cli gets in the default
 image); the other vendor-installer rows run the harness's own `curl | bash`
-off mutable refs and are verified only with a `--version` check (cursor's
-installer cannot be pinned at all). `npm:<pkg-spec>` entries get no binary
-smoke check — confirm the binary yourself. UBI has no baked `agy`; use
+off mutable refs and are verified only with a `--version` check (cursor's and
+qoder's installers cannot be pinned at all). `npm:<pkg-spec>` entries get no
+binary smoke check — confirm the binary yourself. UBI has no baked `agy`; use
 `EXTRA_HARNESS_CLIS=agy` there.
+
+### Baking in SDK-harness extras
+
+The SDK-backed harnesses (`copilot`, `cursor`, `antigravity`) live behind pip
+extras — not the baseline install, because their SDK wheels are large
+(`github-copilot-sdk` alone bundles a ~90MB CLI). A managed session that
+selects one fails closed on the first turn when the host venv lacks the
+package, and `EXTRA_HARNESS_CLIS` cannot help: it installs vendor CLIs, not
+Python packages. Pass `HOST_OMNIGENT_EXTRAS` at build time instead
+(comma-separate several extras):
+
+```bash
+docker build -t omnigent-host:latest --target host \
+             -f deploy/docker/Dockerfile \
+             --build-arg HOST_OMNIGENT_EXTRAS="copilot" .
+```
+
+Both knobs compose — e.g. `HOST_OMNIGENT_EXTRAS=copilot` for
+`harness: copilot` sessions plus `EXTRA_HARNESS_CLIS=copilot` when the
+standalone `copilot` terminal CLI should also be on the sandbox PATH (for
+interactive use or custom `acp:` agents driving `copilot --acp`).
 
 ### Using it with the Modal sandbox provider
 

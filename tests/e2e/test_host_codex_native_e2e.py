@@ -117,7 +117,7 @@ def _codex_native_agent_id(client: httpx.Client) -> str:
     :returns: The ``"ag_..."`` id for ``codex-native-ui``.
     :raises AssertionError: If the server did not auto-register it.
     """
-    resp = client.get("/v1/agents")
+    resp = client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     resp.raise_for_status()
     for agent in resp.json()["data"]:
         if agent["name"] == CODEX_NATIVE_AGENT_NAME:
@@ -563,7 +563,7 @@ def test_codex_native_builtin_registered_at_startup(
     inserts the agent into the store. ``GET /v1/agents`` must list it
     so the Web UI new-session picker can offer Codex alongside Claude.
     """
-    resp = http_client.get("/v1/agents")
+    resp = http_client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     resp.raise_for_status()
     agent_names = {a["name"] for a in resp.json()["data"]}
     assert CODEX_NATIVE_AGENT_NAME in agent_names, (
@@ -580,7 +580,7 @@ def test_codex_native_builtin_session_can_be_created(
     """
     A session created against codex-native-ui gets the wrapper label.
     """
-    resp = http_client.get("/v1/agents")
+    resp = http_client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     resp.raise_for_status()
     agent_id = None
     for agent in resp.json()["data"]:

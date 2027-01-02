@@ -72,7 +72,7 @@ async def _drive(rig: ManagedReplicas, model_url: str, agent_name: str) -> None:
             await expect(page.get_by_test_id("new-chat-landing-input")).to_be_visible(
                 timeout=20_000
             )
-            agents = (await client.get(f"{rig.a}/v1/agents")).json()["data"]
+            agents = (await client.get(f"{rig.a}/v1/agents", params={"limit": 100})).json()["data"]
             agent_id = next(agent["id"] for agent in agents if agent["name"] == agent_name)
             await page.get_by_test_id("new-chat-landing-agent-select").click()
             await page.get_by_test_id(f"new-chat-landing-agent-{agent_id}").click()

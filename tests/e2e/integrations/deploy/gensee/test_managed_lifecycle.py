@@ -69,7 +69,7 @@ def _assert_gensee_enabled(client: httpx.Client) -> None:
 
 
 def _assert_agent_exists(client: httpx.Client, agent_id: str) -> None:
-    response = client.get("/v1/agents")
+    response = client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     response.raise_for_status()
     agents = response.json().get("data") or []
     assert any(agent.get("id") == agent_id for agent in agents), (
