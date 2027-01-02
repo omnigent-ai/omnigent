@@ -5586,6 +5586,8 @@ async def test_sys_session_send_named_child_retries_without_rejected_actor(
     assert len(event_posts) == 2
     assert event_posts[0]["created_by"] == "bob@example.com"
     assert "created_by" not in event_posts[1]
+    # Both attempts name the parent as the sender, so clients don't show the task as typed.
+    assert [post["data"]["origin"] for post in event_posts] == ["session:conv_parent_retry"] * 2
     assert delete_posts == 0
 
 
@@ -5651,6 +5653,7 @@ async def test_sys_session_send_existing_child_retries_without_rejected_actor(
     assert len(event_posts) == 2
     assert event_posts[0]["created_by"] == "bob@example.com"
     assert "created_by" not in event_posts[1]
+    assert [post["data"]["origin"] for post in event_posts] == ["session:conv_parent_existing"] * 2
 
 
 def _spec_with_subagent_harness(harness: str) -> SimpleNamespace:
@@ -15714,6 +15717,7 @@ async def test_named_send_reuses_tracked_in_flight_entry_without_restamp(
     assert len(event_posts) == 1
     assert event_posts[0]["created_by"] == "alice@example.com"
     assert event_posts[0]["data"]["content"][0]["text"] == "stop and report where the merge stands"
+    assert event_posts[0]["data"]["origin"] == f"session:{parent_id}"
 
 
 @pytest.mark.asyncio

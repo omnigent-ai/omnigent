@@ -294,6 +294,10 @@ describe("TranscriptPaletteCommands in the transcript", () => {
         userBlock("u2", [
           { type: "input_text", text: "[Message from session peer_1]\nStatus from the peer" },
         ]),
+        {
+          ...userBlock("u3", [{ type: "input_text", text: "Task from the parent" }]),
+          origin: "session:parent_1",
+        },
       ],
     });
     const FlagOn = withFlag(true);

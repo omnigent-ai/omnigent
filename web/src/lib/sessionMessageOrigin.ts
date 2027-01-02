@@ -10,6 +10,9 @@ import {
 // ``sys_session_message`` prefixes each delivered message with its sender's id
 // (``orchestration_message`` in omnigent/server/session_orchestration.py).
 const SESSION_MESSAGE_PREFIX_RE = /^\[Message from session ([A-Za-z0-9_-]+)\]\r?\n/;
+// A parent's tasks for its sub-agent carry its id in ``origin`` instead
+// (``_post_child_message_event`` in omnigent/runner/tool_dispatch.py).
+const SESSION_ORIGIN_RE = /^session:([A-Za-z0-9_-]+)$/;
 
 /** A message another session sent, split into its sender and its text. */
 export interface SessionMessageOrigin {
@@ -29,6 +32,20 @@ export function splitSessionMessageOrigin(text: string): SessionMessageOrigin | 
   const match = SESSION_MESSAGE_PREFIX_RE.exec(text);
   if (!match) return null;
   return { sourceId: match[1], body: text.slice(match[0].length) };
+}
+
+/**
+ * The session that sent a message, from its ``sys_session_message`` prefix or its ``origin``.
+ *
+ * :param text: Message text, e.g. ``"List three colors"``.
+ * :param origin: The message's ``origin``, e.g. ``"session:9b8b…"`` for a parent's task.
+ * :returns: ``{sourceId: "9b8b…", body: "List three colors"}``, or ``null`` for neither.
+ */
+export function sessionMessageOrigin(text: string, origin?: string): SessionMessageOrigin | null {
+  const prefixed = splitSessionMessageOrigin(text);
+  if (prefixed !== null) return prefixed;
+  const match = origin === undefined ? null : SESSION_ORIGIN_RE.exec(origin);
+  return match ? { sourceId: match[1], body: text } : null;
 }
 
 /**

@@ -14,6 +14,8 @@ import {
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
+  type MouseEventHandler,
+  type ReactNode,
 } from "react";
 import {
   ArrowUpIcon,
@@ -85,7 +87,11 @@ import {
 } from "@/components/composer/composerHighlight";
 import { readableSentText, replaceSentMentions } from "@/lib/composerMentions";
 import { mentionPillMarkdown } from "@/lib/mentionPills";
-import { splitSessionMessageOrigin, type SessionMessageOrigin } from "@/lib/sessionMessageOrigin";
+import {
+  sessionMessageOrigin,
+  splitSessionMessageOrigin,
+  type SessionMessageOrigin,
+} from "@/lib/sessionMessageOrigin";
 import type { AnyBlock, ImageContentBlock, MessageContentBlock } from "@/lib/blocks";
 import {
   answeredElicitationItemId,
@@ -172,8 +178,13 @@ function userMessageBody(content: MessageContentBlock[]): string {
 }
 
 /** The sending session of a user message another session sent, or null. */
-export function userMessageOrigin(content: MessageContentBlock[]): SessionMessageOrigin | null {
-  return splitSessionMessageOrigin(stripAutomationContext(joinTextBlocks(content)));
+export function userMessageOrigin(
+  bubble: Pick<Extract<Bubble, { kind: "user" }>, "content" | "origin">,
+): SessionMessageOrigin | null {
+  return sessionMessageOrigin(
+    stripAutomationContext(joinTextBlocks(bubble.content)),
+    bubble.origin,
+  );
 }
 
 /** A user message's text for reading and copying: mention markers become ``@name``. */
@@ -224,12 +235,16 @@ function CollapsedSessionMessage({
   text,
   currentSessionId,
   onExpand,
+  deliveryState,
+  onClick,
 }: {
   bubble: Extract<Bubble, { kind: "user" }>;
   origin: SessionMessageOrigin;
   text: string;
   currentSessionId: string | null;
   onExpand: () => void;
+  deliveryState?: ReactNode;
+  onClick?: MouseEventHandler<HTMLDivElement>;
 }) {
   const preview = text.split("\n").find((line) => line.trim().length > 0) ?? "";
   return (
@@ -240,6 +255,7 @@ function CollapsedSessionMessage({
       data-user-message-id={bubble.itemId}
       data-message-id={bubble.itemId}
       className="max-w-[640px]"
+      onClick={onClick}
     >
       {/* The sender keeps its width while it fits; the preview gives way first, down to the chevron. */}
       <div
@@ -264,6 +280,7 @@ function CollapsedSessionMessage({
           <ChevronRightIcon className="size-3 shrink-0" />
         </button>
       </div>
+      {deliveryState && <div className="flex max-w-full flex-col items-end">{deliveryState}</div>}
     </Message>
   );
 }
@@ -342,6 +359,7 @@ export function buildPendingBubbles(
       // Saved on the server and not yet taken: replayed from a reload, or still pending past a turn end.
       ...(p.replayed === true || p.outlivedTurn === true ? { waiting: true } : {}),
       content: p.content,
+      ...(p.origin !== undefined ? { origin: p.origin } : {}),
       ...(author !== null ? { createdBy: author } : {}),
       // Stamped once at send time; absent for snapshot-replayed entries,
       // which show no timestamp rather than a re-stamped render time.
@@ -1405,7 +1423,7 @@ function UserBubble({
       published?.nativeShell != null &&
       rawText !== null &&
       splitNativeShellCommand(rawText, published.nativeShell) !== null);
-  const origin = isShellCommand ? null : userMessageOrigin(bubble.content);
+  const origin = isShellCommand ? null : userMessageOrigin(bubble);
   const collapsesOrigin = usePeerSessionMessageDisplay() === "collapse" && origin !== null;
   const [originExpanded, setOriginExpanded] = useState(false);
   const images = bubble.content.filter((c): c is ImageContentBlock => c.type === "input_image");
@@ -1578,6 +1596,8 @@ function UserBubble({
         text={text}
         currentSessionId={sessionId ?? null}
         onExpand={() => setOriginExpanded(true)}
+        deliveryState={bubble.pending ? messageState : undefined}
+        onClick={bubble.pending ? toggleActions : undefined}
       />
     );
   }

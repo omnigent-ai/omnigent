@@ -1759,9 +1759,11 @@ against the snapshot to reconcile accepted inputs.
 
 User message items and `session.input.consumed` may carry `origin` (for example,
 `"loop"`). It identifies a generated prompt: it can label the message, but must
-not acknowledge an unrelated human send via FIFO. Reconnect should reconcile
-snapshot-replayed entries by `pending_inputs` ids, since native transcript text
-can differ from the submitted content.
+not acknowledge an unrelated human send via FIFO. A task a parent session sends
+its sub-agent carries `"session:<parent session id>"`, which clients may show as
+its sender. Reconnect should reconcile snapshot-replayed entries by
+`pending_inputs` ids, since native transcript text can differ from the submitted
+content.
 
 Native slash-command receipts carry `cleared_pending_id`: a string names the
 acknowledged entry; null means the server correlated no pending entry (including

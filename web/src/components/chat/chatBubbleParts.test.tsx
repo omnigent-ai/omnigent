@@ -914,7 +914,11 @@ describe("UserBubble inline mentions", () => {
 });
 
 describe("UserBubble messages from another session", () => {
-  function renderOriginBubble(client: QueryClient, text: string) {
+  function renderOriginBubble(
+    client: QueryClient,
+    text: string,
+    fields: Partial<Extract<Bubble, { kind: "user" }>> = {},
+  ) {
     render(
       <QueryClientProvider client={client}>
         <ConversationScopeContext.Provider value="s_here">
@@ -923,6 +927,7 @@ describe("UserBubble messages from another session", () => {
               kind: "user",
               itemId: "user_origin",
               content: [{ type: "input_text", text }],
+              ...fields,
             }}
             isLastAssistant={false}
           />
@@ -1068,6 +1073,30 @@ describe("UserBubble messages from another session", () => {
 
     fireEvent.click(screen.getByTestId("collapse-session-message"));
     expect(screen.getByTestId("collapsed-session-message")).toBeInTheDocument();
+  });
+
+  it("names the parent that sent a sub-agent its task", () => {
+    const client = new QueryClient();
+    client.setQueryData(["session", "s_parent"], { title: "Planner", parentSessionId: null });
+    renderOriginBubble(client, "List three warm colors", { origin: "session:s_parent" });
+    expect(screen.getByTestId("collapsed-session-message")).toBeInTheDocument();
+    expect(screen.getByTestId("message-origin").textContent).toBe("From@Planner");
+    expect(screen.getByTestId("expand-session-message").textContent).toBe("List three warm colors");
+  });
+
+  it("keeps a waiting parent task's delivery note while it is collapsed", () => {
+    const client = new QueryClient();
+    client.setQueryData(["session", "s_parent"], { title: "Planner", parentSessionId: null });
+    renderOriginBubble(client, "List three warm colors", {
+      origin: "session:s_parent",
+      pending: true,
+      waiting: true,
+    });
+    expect(screen.getByTestId("collapsed-session-message")).toBeInTheDocument();
+    expect(screen.getByTestId("message-origin").textContent).toBe("From@Planner");
+    expect(screen.getByTestId("message-waiting").textContent).toBe(
+      "Will be delivered when the agent is ready",
+    );
   });
 
   it("shows a message from another session in full when the reader chose to", () => {

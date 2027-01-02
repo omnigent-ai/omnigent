@@ -500,6 +500,7 @@ describe("buildPendingBubbles", () => {
         tempId: "tmp_snap",
         content: [{ type: "input_text" as const, text: "hi" }],
         author: "bob@example.com",
+        origin: "session:s_parent",
       },
     ];
     const [bubble] = buildPendingBubbles(replayedPending, "alice@example.com") as [
@@ -507,6 +508,7 @@ describe("buildPendingBubbles", () => {
     ];
     // p.author ("bob") wins over the viewer's selfAuthor ("alice").
     expect(bubble.createdBy).toBe("bob@example.com");
+    expect(bubble.origin).toBe("session:s_parent");
   });
 
   it("carries the send-time stamp; replayed entries show no re-stamped time", () => {
