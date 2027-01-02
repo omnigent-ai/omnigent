@@ -133,6 +133,8 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
+    BOUNDED_STORE_READS_P1 = "bounded_store_reads_p1"
+    BOUNDED_STORE_READS_P2 = "bounded_store_reads_p2"
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
@@ -1017,6 +1019,28 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=False,
     ),
     FeatureDefinition(
+        feature=Feature.BOUNDED_STORE_READS_P1,
+        description=(
+            "Use bounded, index-ordered SQL statements for P1 store queries so each "
+            "statement scans O(limit) rows"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.BOUNDED_STORE_READS_P2,
+        description=(
+            "Use bounded, index-ordered SQL statements for P2 store queries so each "
+            "statement scans O(limit) rows"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
         feature=Feature.COMMENT_SHARING,
         description="Comment-only session sharing level",
         owner="sharing",
@@ -1304,6 +1328,26 @@ def bounded_store_reads_enabled() -> bool:
     existing SQL statements unchanged.
     """
     return _serving_feature_enabled(Feature.BOUNDED_STORE_READS)
+
+
+def bounded_store_reads_p1_enabled() -> bool:
+    """
+    Whether P1 store queries use the bounded, index-ordered query paths.
+
+    Read at the point of use so flipping the flag takes effect live; off keeps the
+    existing SQL statements unchanged.
+    """
+    return _serving_feature_enabled(Feature.BOUNDED_STORE_READS_P1)
+
+
+def bounded_store_reads_p2_enabled() -> bool:
+    """
+    Whether P2 store queries use the bounded, index-ordered query paths.
+
+    Read at the point of use so flipping the flag takes effect live; off keeps the
+    existing SQL statements unchanged.
+    """
+    return _serving_feature_enabled(Feature.BOUNDED_STORE_READS_P2)
 
 
 def space_operation_history_enabled() -> bool:
