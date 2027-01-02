@@ -14,6 +14,7 @@ if TYPE_CHECKING:
 import httpx
 from fastapi import FastAPI
 
+from omnigent.runner import subagent_work
 from omnigent.runner.subagent_work import (
     _SUBAGENT_TERMINAL_STATUSES,
     _deliver_subagent_completion,
@@ -43,7 +44,7 @@ class SubagentRecovery:
 
     cancel_subagent_recovery: Callable[[str], Coroutine[Any, Any, None]]
     deliver_retained_subagent_results: Callable[[str], None]
-    ensure_subagent_work_entry: Callable[[str], Coroutine[Any, Any, _SubagentWorkEntry | None]]
+    ensure_subagent_work_entry: Callable[..., Coroutine[Any, Any, _SubagentWorkEntry | None]]
     parent_is_nested_subagent: Callable[[_SubagentWorkEntry], Coroutine[Any, Any, bool]]
     recover_sub_agent_name: Callable[[str], Coroutine[Any, Any, str | None]]
     recover_undrained_subagent_results: Callable[[str], Coroutine[Any, Any, None]]
@@ -60,6 +61,7 @@ def build_subagent_recovery(
     _session_sub_agent_names: dict[str, str],
     _subagent_recovery_tasks: dict[str, asyncio.Task[None]],
     server_client: httpx.AsyncClient,
+    retry_stranded_wakes: Callable[[], None] | None = None,
 ) -> SubagentRecovery:
     """Build the sub-agent recovery helpers over the runner app's session state.
 
@@ -79,7 +81,9 @@ def build_subagent_recovery(
             _session_sub_agent_names[conv_id] = name
         return name
 
-    async def _ensure_subagent_work_entry(conv_id: str) -> _SubagentWorkEntry | None:
+    async def _ensure_subagent_work_entry(
+        conv_id: str, *, keep_newer: bool = False
+    ) -> _SubagentWorkEntry | None:
         existing = get_subagent_work(conv_id)
         if existing is not None:
             return existing
@@ -88,6 +92,9 @@ def build_subagent_recovery(
         try:
             snapshot = await _session_snapshot(conv_id)
         except Exception:  # noqa: BLE001 — best-effort recovery
+            return None
+        if keep_newer and get_subagent_work(conv_id) is not None:
+            # A dispatch registered during the read is newer than the caller's report.
             return None
         parent_id = snapshot.parent_session_id
         if not parent_id or parent_id == conv_id:
@@ -140,18 +147,22 @@ def build_subagent_recovery(
         for entry in list_subagent_work(parent_id):
             if entry.status not in _SUBAGENT_TERMINAL_STATUSES or entry.delivered:
                 continue
+            inbox = _session_inboxes.get(parent_id)
+            if inbox is None or inbox.qsize() >= subagent_work.INBOX_CAP:
+                return
             if _deliver_subagent_completion(entry).delivered_now:
                 _schedule_subagent_wake(entry)
 
     async def _run_subagent_recovery(parent_id: str) -> None:
         """
-        Re-queue terminal child results lost with a runner process restart.
+        Re-queue terminal child results lost to a restart or inbox overflow.
 
         The parent inbox is a process-local queue, so a result queued before
         a restart but not yet drained would otherwise vanish. Runs once per
-        parent per process; pending recovered work is refreshed by the periodic
-        sweep. A failed server read is retried before the next ``sys_read_inbox``
-        drain. The inbox is created here when missing: after a reconnect the
+        parent until an unread result is evicted; pending recovered work is
+        refreshed by the periodic sweep. Failed reads and scans stopped at
+        capacity retry before a later ``sys_read_inbox`` drain. The inbox is
+        created here when missing: after a reconnect the
         server can dispatch a pending message before it re-initializes the session,
         and that turn's drain
         must still see the recovered results. Results acknowledged while this
@@ -161,7 +172,7 @@ def build_subagent_recovery(
             ``"conv_parent123"``.
         :returns: None.
         """
-        _session_inboxes.setdefault(parent_id, asyncio.Queue())
+        inbox = _session_inboxes.setdefault(parent_id, asyncio.Queue())
         _deliver_retained_subagent_results(parent_id)
         if parent_id in _subagent_recovery_done:
             return
@@ -169,8 +180,13 @@ def build_subagent_recovery(
         async with lock:
             if parent_id in _subagent_recovery_done:
                 return
+            if inbox.qsize() >= subagent_work.INBOX_CAP:
+                return
+            # Eviction during an awaited scan invalidates this optimistic marker.
+            _subagent_recovery_done.add(parent_id)
+            complete = False
             try:
-                await _recover_subagent_results_from_server(
+                complete = await _recover_subagent_results_from_server(
                     server_client=server_client,
                     parent_id=parent_id,
                     schedule_wake=_schedule_subagent_wake,
@@ -183,7 +199,9 @@ def build_subagent_recovery(
                     extra={"session_id": parent_id},
                 )
                 return
-            _subagent_recovery_done.add(parent_id)
+            finally:
+                if not complete:
+                    _subagent_recovery_done.discard(parent_id)
 
     def _start_subagent_recovery(parent_id: str) -> asyncio.Task[None]:
         """Return the session-owned single-flight restart recovery task."""
@@ -231,7 +249,9 @@ def build_subagent_recovery(
     app.state.recover_undrained_subagent_results = _recover_undrained_subagent_results
 
     async def _reconcile_pending_subagent_results() -> None:
-        """Refresh only recovered work with no local execution or completion edge."""
+        """Retry stranded wakes and refresh work awaiting remote completion."""
+        if retry_stranded_wakes is not None:
+            retry_stranded_wakes()
         parents = {
             entry.parent_session_id
             for entry in list(_subagent_work_by_child.values())

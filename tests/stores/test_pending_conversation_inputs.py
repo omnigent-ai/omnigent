@@ -1713,11 +1713,14 @@ def test_bounded_pending_inputs_read_matches_legacy_and_uses_index_order(db_uri,
     [off_sql] = [s for s in off_stmts if "FROM conversation_items" in s]
     assert "ORDER BY conversation_items.position" in off_sql
     assert "conversation_items.position >" in off_sql
+    assert "FORCE INDEX" not in off_sql
 
     [on_sql] = [s for s in on_stmts if "FROM conversation_items" in s]
     assert "ORDER BY conversation_items.id" in on_sql
     assert "LIMIT" in on_sql
     assert "position" not in on_sql.split("WHERE", 1)[1]
+    if store._conv_engine.dialect.name == "mysql":
+        assert "FORCE INDEX (ix_conversation_items_response_id)" in on_sql
 
 
 def test_bounded_pending_inputs_read_handles_tied_positions_and_repeated_ids(db_uri):

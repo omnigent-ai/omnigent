@@ -7,7 +7,7 @@ providers' instructions differ only where the providers do.
 from __future__ import annotations
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from omnigent.factory.managed_tasks import ConnectionProvider, first_line_text, watcher_header
@@ -89,18 +89,23 @@ def watcher_task_configuration(
 
 
 def rule_watcher_configuration(
-    provider: ConnectionProvider, project_id: str, rule_id: str, source: str, events: Sequence[str]
+    provider: ConnectionProvider,
+    project_id: str,
+    rule_id: str,
+    source: str,
+    events: Sequence[str],
+    source_scope: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """A rule's watcher, built like a Slack link's from its provider's definition. Its body
-    doesn't open like a trigger template's, so the scheduler staggers it and its overlap mode
-    applies."""
+    """A rule's watcher, built like a Slack link's from its provider's definition, whose own
+    text reads its stored *source_scope*. Its body doesn't open like a trigger template's, so the
+    scheduler staggers it and its overlap mode applies."""
     name = provider.name
     lines = " or ".join(
         first_line_text(provider, source, "<number>", event, "<url>") for event in events
     )
     account = f"{provider.account_instructions}\n\n" if provider.account_instructions else ""
     polls = "\n\n".join(
-        provider.poll_instructions[event].format(source=source) for event in events
+        provider.poll_instructions[event].format(**source_scope, source=source) for event in events
     )
     body = (
         f"Factory watches the {name} {provider.source_name} {source} with this private manager, "
@@ -108,8 +113,8 @@ def rule_watcher_configuration(
         f"{account}"
         "Read your previous CHECKED_THROUGH and DELIVERY_PENDING records and your own send "
         f"history. {FIRST_RUN} Load your {name} tools and {SESSION_TOOLS} On the first run, "
-        f"first look up {source} read-only. If no account can read it, report the blocker and "
-        "forward nothing.\n\n"
+        f"first look up the {provider.source_name} read-only. If no account can read it, report "
+        "the blocker and forward nothing.\n\n"
         f"{polls}\n\n"
         f"{FORWARD_TO_LEAD} Send one message per item. Its first line is exactly {lines}, with "
         "the item's number and URL. Then give the item's author, title and body, explicitly "

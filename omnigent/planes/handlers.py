@@ -16,6 +16,8 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.planes.api import (
     DELEGATED_ROLE_SESSION_PATH,
+    GUARDED_COMMENT_OPERATION,
+    GUARDED_UPDATE_OPERATION,
     PLANE_API_HEADER,
     PLANE_API_VERSION,
     PLANE_TOKEN_HEADER,
@@ -169,6 +171,11 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                 return _error(404, "gone", "Factory delivery is disabled", delivery_refused=True)
             if body.user_id is not None and len(body.user_id) > 128:
                 return _error(422, "invalid", "Delivery author is too long", delivery_refused=True)
+            if body.level_cap is not None:
+                # This API saves no cap with the turn, so it must not run a capped turn uncapped.
+                return _error(
+                    422, "invalid", "This API can't keep a turn's level cap", delivery_refused=True
+                )
             inputs = session_inputs(session_app)
             if inputs is None:
                 return _error(503, "retry", "Turn delivery is unavailable")
@@ -214,6 +221,7 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     label_keys=label_keys,
                     delivery_claim=body.delivery_claim,
                     factory_delivery=True,
+                    factory_connection_delivery=body.connection_delivery,
                 )
             except FactoryDeliveryDeferred as exc:
                 return _error(
@@ -372,11 +380,13 @@ def create_ticket_write_plane_app(project_app: Any, *, auth: PlaneAuth) -> FastA
     async def create_ticket(body: TicketCreateRequest) -> JSONResponse:
         return await write(body)
 
+    @app.post(f"{TICKET_WRITE_PATH}/{GUARDED_UPDATE_OPERATION}")
     @app.post(TICKET_WRITE_PATH + "/update")
     @app.post(f"{TICKET_WRITE_PATH}/{PRIORITY_UPDATE_OPERATION}")
     async def update_ticket(body: TicketUpdateRequest) -> JSONResponse:
         return await write(body)
 
+    @app.post(f"{TICKET_WRITE_PATH}/{GUARDED_COMMENT_OPERATION}")
     @app.post(TICKET_WRITE_PATH + "/comment")
     async def comment_on_ticket(body: TicketCommentRequest) -> JSONResponse:
         return await write(body)
