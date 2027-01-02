@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
 
 from omnigent.factory.beta import kinds, slack_reply
+from omnigent.factory.beta.acceptance import forwarded_items_per_hour
 from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore
 from tests.factory._beta_helpers import FakeClock
 
@@ -43,12 +45,20 @@ def test_reopened_reply_is_fenced_against_legacy_outcome_writers(
 
 @pytest.mark.parametrize("thread_ts", [None, THREAD], ids=["top-level", "thread"])
 def test_reply_destinations_have_independent_hourly_limits_and_stable_keys(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, thread_ts: str | None
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    thread_ts: str | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Quota boundaries and persisted fingerprints catch drift hidden by valid new reservations."""
+    # The server's limits: a project holds two full destinations in one hour.
+    per_thread, per_project = 2, 4
+    monkeypatch.setenv("OMNIGENT_FACTORY_REPLIES_PER_THREAD_PER_HOUR", str(per_thread))
+    monkeypatch.setenv("OMNIGENT_FACTORY_REPLIES_PER_HOUR", str(per_project))
     options = {} if thread_ts is None else {"thread_ts": thread_ts}
     reserved_at = int(clock.now)
-    for number in range(10):
+    for number in range(per_thread):
         assert slack_reply.reserve_reply(
             store, project, f"reply-{number}", DIGEST, CHANNEL, **options
         ) == slack_reply.ReplyReservation("reserved")
@@ -84,25 +94,25 @@ def test_reply_destinations_have_independent_hourly_limits_and_stable_keys(
     ) == slack_reply.ReplyReservation("in_progress", attempt=0)
     assert slack_reply.record_reply_outcome(store, project, "reply-0", "failed")
     assert slack_reply.reserve_reply(
-        store, project, "eleventh", DIGEST, CHANNEL, thread_ts
+        store, project, "over-thread", DIGEST, CHANNEL, thread_ts
     ) == slack_reply.ReplyReservation("rate_limited", retry_after=3600 - int(clock.now) % 3600)
     assert (
         len(
             store.list_docs(project, "slack_msg", prefix=f"{prefix}{CHANNEL}:{destination}:").items
         )
-        == 10
+        == per_thread
     )
     # Filling one channel's destination cannot consume another channel's bucket.
     assert slack_reply.reserve_reply(
         store, project, "other-channel", DIGEST, "COTHER", thread_ts
     ) == slack_reply.ReplyReservation("reserved")
     other = THREAD if thread_ts is None else None
-    for number in range(9):
+    for number in range(per_thread - 1):
         assert slack_reply.reserve_reply(
             store, project, f"other-{number}", DIGEST, CHANNEL, other
         ) == slack_reply.ReplyReservation("reserved")
         clock.now += 1
-    assert len(store.list_docs(project, "slack_msg", prefix=prefix).items) == 20
+    assert len(store.list_docs(project, "slack_msg", prefix=prefix).items) == per_project
     assert slack_reply.reserve_reply(
         store, project, "project-full", DIGEST, "CTHIRD", THREAD
     ) == slack_reply.ReplyReservation("rate_limited", retry_after=3600 - int(clock.now) % 3600)
@@ -114,8 +124,14 @@ def test_reply_destinations_have_independent_hourly_limits_and_stable_keys(
 
 @pytest.mark.parametrize("terminal", ["posted", "unconfirmed", "failed", "replay"])
 def test_only_refused_before_send_can_reopen_after_its_wait(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, terminal: str
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    terminal: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    per_thread = 3
+    monkeypatch.setenv("OMNIGENT_FACTORY_REPLIES_PER_THREAD_PER_HOUR", str(per_thread))
     reply_id = "retryable"
     assert slack_reply.reserve_reply(
         store, project, reply_id, DIGEST, CHANNEL, THREAD
@@ -145,7 +161,7 @@ def test_only_refused_before_send_can_reopen_after_its_wait(
     assert slack_reply.reserve_reply(
         store, project, reply_id, "b" * 64, CHANNEL, THREAD
     ) == slack_reply.ReplyReservation("conflict")
-    for number in range(9):
+    for number in range(per_thread - 1):
         assert slack_reply.reserve_reply(
             store, project, f"same-hour-{number}", DIGEST, CHANNEL, THREAD
         ) == slack_reply.ReplyReservation("reserved")
@@ -184,7 +200,7 @@ def test_only_refused_before_send_can_reopen_after_its_wait(
         store, project, reply_id, "refused_before_send", retry_after=3601, attempt=1
     )
     clock.now += 3601
-    for number in range(10):
+    for number in range(per_thread):
         assert slack_reply.reserve_reply(
             store, project, f"next-hour-{number}", DIGEST, CHANNEL, THREAD
         ) == slack_reply.ReplyReservation("reserved")
@@ -214,3 +230,32 @@ def test_only_refused_before_send_can_reopen_after_its_wait(
     assert slack_reply.reserve_reply(
         store, project, reply_id, DIGEST, CHANNEL, THREAD
     ) == slack_reply.ReplyReservation(terminal, slack_ts=timestamp, attempt=2)
+
+
+@pytest.mark.parametrize(
+    ("setting", "name", "limit"),
+    [
+        (forwarded_items_per_hour, "OMNIGENT_FACTORY_FORWARDED_ITEMS_PER_HOUR", 60),
+        (slack_reply.replies_per_hour, "OMNIGENT_FACTORY_REPLIES_PER_HOUR", 20),
+        (
+            slack_reply.replies_per_thread_per_hour,
+            "OMNIGENT_FACTORY_REPLIES_PER_THREAD_PER_HOUR",
+            20,
+        ),
+    ],
+    ids=["forwarded-items", "replies", "replies-per-thread"],
+)
+def test_hourly_limits_are_server_environment_settings(
+    setting: Callable[[], int], name: str, limit: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each limit's default is also its most: a server may only set it lower."""
+    monkeypatch.delenv(name, raising=False)
+    assert setting() == limit
+    monkeypatch.setenv(name, " ")
+    assert setting() == limit
+    # A server may set any lower value.
+    monkeypatch.setenv(name, " 7 ")
+    assert setting() == 7
+    monkeypatch.setenv(name, str(limit + 1))
+    with pytest.raises(RuntimeError, match=f"{name} must be at most {limit}"):
+        setting()

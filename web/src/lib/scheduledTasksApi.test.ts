@@ -77,7 +77,10 @@ describe("scheduled task ownership", () => {
     [undefined, undefined],
     [null, null],
     [{ kind: "unverified" }, { kind: "unverified" }],
-    [{ kind: "something_new", project_id: "proj_1" }, { kind: "unverified" }],
+    [
+      { kind: "something_new", project_id: "proj_1", message: "Use Connections." },
+      { kind: "unverified", message: "Use Connections." },
+    ],
     [{ kind: "slack_binding" }, { kind: "slack_binding" }],
     [{ kind: "connection_rule" }, { kind: "connection_rule" }],
   ])("normalizes ownership %j in lists and details", async (managedBy, expected) => {

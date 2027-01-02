@@ -14,13 +14,15 @@ import re
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from omnigent.db.utils import env_int
 from omnigent.factory.beta.kinds import SLACK_ID, SLACK_TOP_LEVEL, SLACK_TS, key_format
 from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore
 
 KIND = "slack_msg"
-PROJECT_HOURLY_LIMIT = 20
-# Applies to a thread or the channel's top-level bucket.
-THREAD_HOURLY_LIMIT = 10
+#: The most replies one project may reserve in a clock hour.
+REPLIES_PER_HOUR = 20
+#: The most replies one thread, or a channel's top level, may reserve in a clock hour.
+REPLIES_PER_THREAD_PER_HOUR = 20
 POST_TIMEOUT_SECONDS = 60
 
 ReplyStatus = Literal[
@@ -35,6 +37,28 @@ ReplyStatus = Literal[
 ]
 ReplyOutcome = Literal["posted", "failed", "unconfirmed", "refused_before_send"]
 _DIGEST = re.compile("[0-9a-f]{64}")
+
+
+def replies_per_hour() -> int:
+    """:data:`REPLIES_PER_HOUR`, or a lower limit the server sets in
+    ``OMNIGENT_FACTORY_REPLIES_PER_HOUR``."""
+    return env_int(
+        "OMNIGENT_FACTORY_REPLIES_PER_HOUR",
+        REPLIES_PER_HOUR,
+        minimum=1,
+        maximum=REPLIES_PER_HOUR,
+    )
+
+
+def replies_per_thread_per_hour() -> int:
+    """:data:`REPLIES_PER_THREAD_PER_HOUR`, or a lower limit the server sets in
+    ``OMNIGENT_FACTORY_REPLIES_PER_THREAD_PER_HOUR``."""
+    return env_int(
+        "OMNIGENT_FACTORY_REPLIES_PER_THREAD_PER_HOUR",
+        REPLIES_PER_THREAD_PER_HOUR,
+        minimum=1,
+        maximum=REPLIES_PER_THREAD_PER_HOUR,
+    )
 
 
 @dataclass(frozen=True)
@@ -101,8 +125,8 @@ def reserve_reply(
         payload,
         marker=f"{prefix}{channel_id}:{destination}:{reply_id}",
         limits=(
-            (prefix, PROJECT_HOURLY_LIMIT),
-            (f"{prefix}{channel_id}:{destination}:", THREAD_HOURLY_LIMIT),
+            (prefix, replies_per_hour()),
+            (f"{prefix}{channel_id}:{destination}:", replies_per_thread_per_hour()),
         ),
         reopen=reopen,
     )

@@ -104,7 +104,7 @@ def _columns(database: sa.Engine) -> list[str]:
     return [column["name"] for column in sa.inspect(database).get_columns(_TABLE)]
 
 
-def test_project_reads_never_name_the_column_on_a_schema_from_before_it(
+def test_generic_project_reads_never_name_the_column_on_a_schema_from_before_it(
     predecessor_engine: sa.Engine,
 ) -> None:
     statements: list[str] = []
@@ -123,6 +123,21 @@ def test_project_reads_never_name_the_column_on_a_schema_from_before_it(
             _ = project.owner_team
     sa.event.remove(predecessor_engine, "before_cursor_execute", record)
     assert statements and not [statement for statement in statements if "owner_team" in statement]
+
+
+def test_factory_project_reads_map_the_owning_team(db_uri: str) -> None:
+    """Factory's project reads name the column, so they run only once it exists."""
+    from omnigent.factory.runtime import _ProjectReader
+
+    reader, database = _ProjectReader(db_uri), get_or_create_engine(db_uri)
+    table = SqlProject.__table__
+    with database.begin() as connection:
+        connection.execute(table.insert(), {**_PROJECT, "user_id": "alice"})
+    assert reader.get(_PROJECT_ID).owner_team is None
+    with database.begin() as connection:
+        connection.execute(table.update().values(owner_team="platform"))
+    assert reader.get(_PROJECT_ID).owner_team == "platform"
+    assert reader.get_many([_PROJECT_ID])[_PROJECT_ID].owner_team == "platform"
 
 
 def test_upgrade_appends_only_owner_team_and_downgrade_keeps_it(

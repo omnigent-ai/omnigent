@@ -53,6 +53,7 @@ from omnigent.server.routes._host_launch import (
     host_liveness_ttl_s,
     resolve_host_owner,
 )
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.routes.host_tunnel import LazyImportSessionPayload, host_ping_interval_s
 from omnigent.server.schemas import SessionCreateRequest
@@ -1372,16 +1373,19 @@ def create_imports_router(
         response: Response,
     ) -> ImportSessionResponse:
         """Import one normalized transcript, optionally replacing its prior import."""
+        user_id = require_user(request, auth_provider)
+        if body.host_id is not None:
+            await check_request_host(request, user_id, body.host_id)
         # The dedupe lookup and owner check read storage before the save does.
         with _store_failures_classified(conversation_store, request.url.path):
-            return await _import_session(body, request, response)
+            return await _import_session(body, request, response, user_id)
 
     async def _import_session(
         body: ImportSessionRequest,
         request: Request,
         response: Response,
+        user_id: str | None,
     ) -> ImportSessionResponse:
-        user_id = require_user(request, auth_provider)
         items = [item.to_item() for item in body.items]
         existing = await asyncio.to_thread(
             _find_existing_session, body.source, body.external_session_id
@@ -1439,7 +1443,7 @@ def create_imports_router(
         )
 
     def _resolve_import_target(
-        request: Request, body: LocalImportRequest
+        body: LocalImportRequest, user_id: str | None
     ) -> tuple[str | None, HostConnection, Host]:
         """Validate a host-mediated import and return ``(user_id, host_conn, host)``.
 
@@ -1453,7 +1457,6 @@ def create_imports_router(
                 "host-mediated import is not available on this server",
                 code=ErrorCode.INTERNAL_ERROR,
             )
-        user_id = require_user(request, auth_provider)
         # name the target host on the
         # audit row so a pre-stream rejection says which machine it was.
         add_audit_attrs(host_id=body.host_id)
@@ -1974,6 +1977,8 @@ def create_imports_router(
         mid-stream this raises after the sessions read so far are already
         committed; a retry is idempotent (they come back as already-imported).
         """
+        user_id = require_user(request, auth_provider)
+        await check_request_host(request, user_id, body.host_id)
         # The project and host-owner reads come before the import's own boundary.
         with _store_failures_classified(conversation_store, request.url.path):
             project_id = None
@@ -1985,7 +1990,7 @@ def create_imports_router(
                     None,
                     False,
                 )
-            user_id, host_conn, host = _resolve_import_target(request, body)
+            user_id, host_conn, host = _resolve_import_target(body, user_id)
         counts: dict[str, int] = {}
         sessions: list[ImportedSessionRef] = []
         failures: list[ImportFailureRef] = []
@@ -2081,6 +2086,8 @@ def create_imports_router(
         Request validation still fails ahead of the stream with the usual HTTP
         error.
         """
+        user_id = require_user(request, auth_provider)
+        await check_request_host(request, user_id, body.host_id)
         # The project and host-owner reads come before the import's own boundary.
         with _store_failures_classified(conversation_store, request.url.path):
             project_id = None
@@ -2092,7 +2099,7 @@ def create_imports_router(
                     None,
                     False,
                 )
-            user_id, host_conn, host = _resolve_import_target(request, body)
+            user_id, host_conn, host = _resolve_import_target(body, user_id)
         ping_interval_s = _ping_interval_s(request)
         concurrency = _local_import_concurrency(request)
 

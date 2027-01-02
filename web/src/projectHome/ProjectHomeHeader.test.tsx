@@ -76,6 +76,7 @@ vi.mock("./useFactoryProject", async (importOriginal) => {
         ? actual.useFactoryProject(projectName)
         : {
             owner: mocks.owner,
+            creatorControls: mocks.owner,
             projectId: mocks.factoryProjectId,
             canEdit: false,
             permissionLevel: null,
@@ -143,6 +144,7 @@ function serveProject({
   betaAvailable = false,
   boardTickets = false,
   factoryProject = true,
+  creatorControls,
   sessions = [],
 }: {
   renameError?: boolean;
@@ -151,6 +153,7 @@ function serveProject({
   betaAvailable?: boolean;
   boardTickets?: boolean;
   factoryProject?: boolean;
+  creatorControls?: boolean;
   sessions?: Conversation[];
 } = {}) {
   const state = {
@@ -279,6 +282,7 @@ function serveProject({
           ? Response.json({
               permission_level: level,
               beta_available: betaAvailable,
+              creator_controls: creatorControls,
               enabled: true,
               mandate: "",
               stages: {
@@ -403,13 +407,25 @@ describe("ProjectHomeTitle", () => {
   } = {}) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     if (!queryProjects) client.setQueryData(["projects"], mocks.projects);
-    client.setQueryData(["project-config", "project-1"], { icon: "💸" });
-    client.setQueryData(["project-config", null], { icon: "💸" });
+    client.setQueryData(["project-config", "project-1"], {
+      id: "project-1",
+      name: "Payments",
+      config: { icon: "💸" },
+    });
+    client.setQueryData(["project-config", null], {
+      id: "project-1",
+      name: "Payments",
+      config: { icon: "💸" },
+    });
     if (showConsumers) {
       client.setQueryData(["project-config", "project-1"], {
-        host_id: "host-1",
-        workspace: "/workspace",
-        agent_id: "agent-1",
+        id: "project-1",
+        name: "Payments",
+        config: {
+          host_id: "host-1",
+          workspace: "/workspace",
+          agent_id: "agent-1",
+        },
       });
     }
     if (sharedLevel !== undefined) {
@@ -1600,6 +1616,32 @@ describe("ProjectHomeTitle", () => {
     });
     expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(menu);
   });
+
+  it.each([true, false])(
+    "uses a creator-not-owner's capability for the header review stage (%s)",
+    async (creatorControls) => {
+      mocks.factoryFeature = true;
+      mocks.realFactoryProject = true;
+      mocks.projects = [];
+      serveProject({ level: 3, creatorControls, betaAvailable: true, boardTickets: true });
+      renderTitle({
+        factoryAvailable: true,
+        initialEntry: "/projects/Payments?projectId=project-1",
+      });
+      const menu = await screen.findByRole("button", { name: "Project actions for Payments" });
+      expect(screen.queryByRole("button", { name: "Project settings" })).toBeNull();
+      fireEvent.pointerDown(menu, { button: 0 });
+      for (const name of ["Rename project", "Delete project", "Mute project", "Home space"])
+        expect(screen.queryByRole("menuitem", { name })).toBeNull();
+      expect(mocks.menuArgs[1]).toBeNull();
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Edit stages" }));
+      const dialog = await screen.findByRole("dialog", { name: "Edit stages" });
+      await within(dialog).findByRole("textbox", { name: "Stage name 1" });
+      expect(within(dialog).queryByRole("combobox", { name: "Review stage" }) !== null).toBe(
+        creatorControls,
+      );
+    },
+  );
 
   it("opens the project's Share from a session's Project Share link while beta storage is closed", async () => {
     mocks.factoryFeature = true;

@@ -24,8 +24,12 @@ vi.mock("@/lib/factoryApi", async (importOriginal) => ({
         channel_id: "C0STARTING",
         channel_name: "starting",
         team_id: null,
-        manager_state: "starting",
-        manager_reason: "Starting the Slack manager… Retrying at the next check if it fails.",
+        desired_state: "active",
+        health: {
+          state: "starting",
+          action: null,
+          reason: "Starting the Slack manager… Retrying at the next check if it fails.",
+        },
         manager_recovery: {
           complete: false,
           since: "2026-12-12T10:00:00Z",
@@ -69,8 +73,10 @@ describe("FactorySlackLinksSettings", () => {
         ...initial,
         data: initial.data.map((link) => ({
           ...link,
-          desired_state: "active",
-          manager_state: "needs_repair",
+          // As the server sends it: only a manager gets the action and reason.
+          health: canManage
+            ? { ...link.health, state: "needs_repair", action: "repair_watcher" as const }
+            : { state: "needs_repair" },
           manager_task_id: "private-watcher",
           allow_lead_reply: true,
           ask_ticket_link: false,
@@ -107,7 +113,7 @@ describe("FactorySlackLinksSettings", () => {
       const initial = await factoryApi.listSlackLinks("project-1", null);
       vi.mocked(factoryApi.listSlackLinks).mockResolvedValueOnce({
         ...initial,
-        data: linked ? initial.data.map((link) => ({ ...link, desired_state: "active" })) : [],
+        data: linked ? initial.data : [],
       });
       renderSettings(false, true);
       await screen.findByText(linked ? "#starting" : "No connections configured.");
@@ -154,7 +160,7 @@ describe("FactorySlackLinksSettings", () => {
   // because both render the same way.
   it("labels a starting watcher and lists what Repair couldn't carry, apart", async () => {
     renderSettings();
-    expect(await screen.findByText("Starting")).toBeInTheDocument();
+    expect(await screen.findByText("Active · Starting")).toBeInTheDocument();
     fireEvent.click(screen.getByText("Connection details", { exact: true }));
     expect(screen.getByText(/Starting the Slack manager/)).toBeInTheDocument();
     expect(screen.getByText(/Not a full recovery/)).toBeInTheDocument();
@@ -181,15 +187,21 @@ describe("FactorySlackLinksSettings", () => {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(50);
     });
-    expect(screen.getByText("Starting")).toBeInTheDocument();
+    expect(screen.getByText("Active · Starting")).toBeInTheDocument();
+    const health =
+      state === "active"
+        ? { state: "healthy", action: null, reason: null }
+        : { state, action: "repair_watcher" as const, reason: null };
     list.mockResolvedValueOnce({
       ...initial,
-      data: initial.data.map((link) => ({ ...link, manager_state: state })),
+      data: initial.data.map((link) => ({ ...link, health })),
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(15050);
     });
-    expect(screen.getByText(state === "active" ? "Active" : "Needs repair")).toBeInTheDocument();
+    expect(
+      screen.getByText(state === "active" ? "Active" : "Active · Needs repair"),
+    ).toBeInTheDocument();
     expect(Boolean(screen.queryByRole("button", { name: "Repair #starting" }))).toBe(
       state === "needs_repair",
     );
