@@ -32,7 +32,7 @@ import { authenticatedFetch } from "@/lib/identity";
 import { rateLimitRefusalCount, registerRateLimitRecovery } from "@/lib/throttleWindow";
 import { formatPreview } from "@/lib/previewFormat";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
-import { ApiError, getSessionSlim } from "@/lib/sessionsApi";
+import { ApiError, EXPIRED_ANSWER_HEADERS, getSessionSlim } from "@/lib/sessionsApi";
 import { fileEditRequestFromWire } from "@/lib/toolEditDiff";
 
 interface ElicitationData {
@@ -51,6 +51,7 @@ type PageState =
   | { kind: "loading" }
   | { kind: "pending"; data: ElicitationData }
   | { kind: "resolved" }
+  | { kind: "expired"; message: string }
   | { kind: "recovering" }
   // `sending` until the server accepts the verdict: a rate-limited one is still being retried.
   | { kind: "submitted"; action: "accept" | "decline" | "cancel"; sending: boolean }
@@ -126,6 +127,11 @@ export function ApprovePage() {
     let nativeDeliverySeen = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopRecovery: (() => void) | null = null;
+    // Expiry drops earlier reads by revision; a later read replaces it only with a re-ask.
+    const showRead = (next: PageState) =>
+      setState((current) =>
+        current.kind === "expired" && next.kind !== "pending" ? current : next,
+      );
     const load = async () => {
       const revision = submission.current.revision;
       try {
@@ -154,7 +160,7 @@ export function ApprovePage() {
             res.status === 403
               ? "Only people with edit access can answer this request."
               : `Server error: ${res.status}`;
-          setState({ kind: "error", message });
+          showRead({ kind: "error", message });
           return;
         }
         const data: ElicitationData = await res.json();
@@ -165,8 +171,11 @@ export function ApprovePage() {
           (nativeDeliverySeen && data.resolution !== "confirmed") ||
           (data.status !== "resolved" && revision !== submission.current.revision);
         if (data.status === "resolved") {
+          // A generic resolved read can't tell delivery from expiry; a pending answer's reply can.
+          if (submission.current.pending && !nativeDeliverySeen && data.resolution !== "confirmed")
+            return;
           submission.current = { revision: submission.current.revision + 1, pending: false };
-          setState({ kind: polling ? "recovering" : "resolved" });
+          showRead({ kind: polling ? "recovering" : "resolved" });
         } else if (revision === submission.current.revision) {
           // A new server attempt supersedes the POST still waiting on its response.
           if (
@@ -176,11 +185,11 @@ export function ApprovePage() {
           ) {
             submission.current = { revision: revision + 1, pending: false };
           }
-          if (!submission.current.pending) setState({ kind: "pending", data });
+          if (!submission.current.pending) showRead({ kind: "pending", data });
         }
       } catch (err) {
         if (!cancelled && !polling && revision === submission.current.revision) {
-          setState({ kind: "error", message: `Failed to load: ${String(err)}` });
+          showRead({ kind: "error", message: `Failed to load: ${String(err)}` });
         }
       } finally {
         if (!cancelled && polling) timer = setTimeout(() => void load(), 1000);
@@ -227,7 +236,7 @@ export function ApprovePage() {
             method: "POST",
             // Waits out a rate limit and sends it again, like the in-chat card's approve().
             retryRateLimited: true,
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", ...EXPIRED_ANSWER_HEADERS },
             body: JSON.stringify({
               action,
               ...(content ? { content } : {}),
@@ -248,6 +257,17 @@ export function ApprovePage() {
             submitted.pending = false;
             if (state.kind === "pending") setState({ kind: "pending", data: state.data });
             setAnswerInFlight(true);
+            setRefreshAttempt((attempt) => attempt + 1);
+          } else if (res.status === 409 && reply?.error?.code === "elicitation_expired") {
+            submission.current = { revision: submitted.revision + 1, pending: false };
+            setState({
+              kind: "expired",
+              message:
+                typeof reply.error.message === "string" && reply.error.message
+                  ? reply.error.message
+                  : "The agent stopped waiting before this answer arrived, so it was not delivered.",
+            });
+            // The hook may have asked again before this reply arrived.
             setRefreshAttempt((attempt) => attempt + 1);
           } else if (!res.ok) setState({ kind: "error", message: `Resolve failed: ${res.status}` });
           else
@@ -312,6 +332,13 @@ export function ApprovePage() {
             This approval request is no longer pending. It may have been resolved, timed out, or
             cancelled.
           </AlertDescription>
+        </Alert>
+      )}
+
+      {state.kind === "expired" && (
+        <Alert className="flex flex-col gap-2 border-muted py-4 px-5">
+          <AlertTitle className="text-ui">Prompt expired</AlertTitle>
+          <AlertDescription className="text-sm">{state.message}</AlertDescription>
         </Alert>
       )}
 

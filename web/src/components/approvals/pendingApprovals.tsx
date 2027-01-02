@@ -16,7 +16,7 @@ import {
   cancelLocalElicitationResolution,
 } from "@/lib/localElicitationResolutions";
 import { isEditorLevel } from "@/lib/permissionsApi";
-import { approve, getSession } from "@/lib/sessionsApi";
+import { ApiError, approve, getSession } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 
 /**
@@ -51,6 +51,8 @@ export interface ApprovalVerdict {
   content?: Record<string, unknown>;
   _meta?: Record<string, unknown>;
   attempt?: string;
+  /** The server refused it because the agent had stopped waiting; nothing was delivered. */
+  expired?: boolean;
 }
 
 type RespondedMap = Record<string, ApprovalVerdict>;
@@ -240,7 +242,23 @@ export function useApprovalVerdicts(items: InboxItem[], snapshotVersionKey: stri
           refetchPendingSnapshot(queryClient, item.row.id);
         },
         (error: unknown) => {
-          restorePending(approvalSendFailureReason(error));
+          if (!(error instanceof ApiError && error.code === "elicitation_expired")) {
+            restorePending(approvalSendFailureReason(error));
+            return;
+          }
+          if (pendingSubmissions.current.get(elicitationId) !== verdict) return;
+          // Nothing can deliver this answer, so the card shows the prompt expired until the
+          // refreshed snapshot drops it or lists it again.
+          pendingSubmissions.current.delete(elicitationId);
+          cancelLocalElicitationResolution(elicitationId, holdToken);
+          clearAskUserQuestionDraft(elicitationId);
+          setResponded((prev) =>
+            prev[elicitationId] === verdict
+              ? { ...prev, [elicitationId]: { ...verdict, expired: true } }
+              : prev,
+          );
+          void queryClient.invalidateQueries({ queryKey: ["conversations"] });
+          refetchPendingSnapshot(queryClient, item.row.id);
         },
       );
     };
@@ -310,7 +328,7 @@ export function PendingApprovalCard({
       requestedSchema={item.elicitation.requestedSchema}
       url={item.elicitation.url}
       nativeDelivery={
-        verdict && item.elicitation.nativeDelivery
+        verdict && !verdict.expired && item.elicitation.nativeDelivery
           ? {
               ...item.elicitation.nativeDelivery,
               state: "sending",
@@ -318,8 +336,12 @@ export function PendingApprovalCard({
             }
           : item.elicitation.nativeDelivery
       }
-      status={verdict && !item.elicitation.nativeDelivery ? "responded" : "pending"}
-      response={verdict ?? null}
+      status={
+        verdict && (verdict.expired || !item.elicitation.nativeDelivery) ? "responded" : "pending"
+      }
+      response={
+        verdict?.expired ? { action: "auto_resolved", reason: "unanswered" } : (verdict ?? null)
+      }
       sendFailure={verdict ? null : sendFailure}
       answerable={answerable ?? isEditorLevel(item.row.permission_level)}
       askUserQuestion={item.elicitation.askUserQuestion}

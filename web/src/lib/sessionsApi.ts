@@ -2402,6 +2402,9 @@ export function continueFailedTurn(sessionId: string): Promise<void> {
   return retry;
 }
 
+/** Lets the answer routes report an answer that arrived after its prompt expired (409). */
+export const EXPIRED_ANSWER_HEADERS = { "X-Omnigent-Elicitation-Outcomes": "expired" } as const;
+
 /**
  * Resolve an outstanding elicitation via its dedicated URL endpoint
  * (URL-based elicitation): `POST /v1/sessions/{id}/elicitations/{eid}/resolve`
@@ -2426,7 +2429,7 @@ export async function approve(
     {
       method: "POST",
       retryRateLimited: true,
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...EXPIRED_ANSWER_HEADERS },
       body: JSON.stringify(result),
     },
   );

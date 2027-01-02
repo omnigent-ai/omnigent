@@ -181,9 +181,11 @@ from omnigent.server._elicitation_registry import (
     _harness_elicitation_registry,
     _harness_parked_elicitations,
     _harness_pre_resolved_elicitations,
+    _harness_unanswered_elicitations,
     _HarnessElicitationEffects,
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
+    _UnansweredHarnessElicitation,
 )
 from omnigent.server.activity_logging import log_activity
 from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
@@ -737,6 +739,7 @@ async def _publish_and_wait_for_harness_elicitation(
     _harness_elicitation_registry[elicitation_id] = future
     _harness_elicitation_owners[elicitation_id] = session_id
     _harness_parked_elicitations[elicitation_id] = parked
+    _harness_unanswered_elicitations.pop(elicitation_id, None)
 
     def unregister_waiter() -> None:
         # A retry may already own this id while an older wait unwinds.
@@ -833,6 +836,15 @@ async def _publish_and_wait_for_harness_elicitation(
         # Joined retries read ``parked.verdict`` once this is set.
         parked.ended.set()
         delivery = getattr(params, "native_delivery", None)
+        if (
+            published_request
+            and not settled
+            and delivery is None
+            and elicitation_id not in _harness_elicitation_registry
+        ):
+            _harness_unanswered_elicitations[elicitation_id] = _UnansweredHarnessElicitation(
+                session_id=session_id, ended_at=time.monotonic()
+            )
         if published_request and (
             not settled or (delivery is not None and settled_action is not None)
         ):
@@ -3485,6 +3497,70 @@ async def _resolve_native_delivery(
     return True
 
 
+async def _reject_expired_harness_elicitation(
+    session_id: str,
+    elicitation_id: str,
+    conversation_store: ConversationStore | None,
+) -> None:
+    """
+    Reject an accept for a harness prompt whose wait ended unanswered and
+    was not re-asked within the re-park grace.
+
+    The hook stopped waiting past the grace, so accepting the answer would
+    report a delivery that has not happened. The rejected answer is not
+    saved; a hook that asks again takes a new one. A verdict already saved
+    for a re-park still stands, so a repeated answer is not rejected. Clears
+    the card too when its deferred clear did not run, so no surface keeps
+    offering it.
+
+    :param session_id: Session answering the prompt, e.g. ``"conv_abc123"``.
+    :param elicitation_id: Prompt being answered, e.g.
+        ``"elicit_claude_0f3a..."``.
+    :param conversation_store: Store used to mirror the clear into
+        ancestor streams, or ``None`` to keep it session-local.
+    :raises OmnigentError: ``ELICITATION_EXPIRED`` when the prompt expired.
+    """
+    from omnigent.server.routes import sessions as _facade
+
+    unanswered = _harness_unanswered_elicitations.get(elicitation_id)
+    if (
+        unanswered is None
+        or unanswered.session_id != session_id
+        or time.monotonic() - unanswered.ended_at < _facade._HARNESS_ELICITATION_REPARK_GRACE_S
+    ):
+        return
+    _prune_pre_resolved_harness_elicitations()
+    saved = _harness_pre_resolved_elicitations.get(elicitation_id)
+    if saved is not None and saved.session_id == session_id:
+        return
+    opening = await to_thread_joined(pending_elicitations.identity_for, session_id, elicitation_id)
+    if _harness_unanswered_elicitations.get(elicitation_id) is not unanswered:
+        return  # The hook asked again during the read, so the answer can still land.
+    if opening is not None:
+        await to_thread_joined(
+            _publish_elicitation_resolved,
+            session_id,
+            elicitation_id,
+            reason="unanswered",
+            pending_condition=lambda current: current is opening,
+        )
+        if conversation_store is not None:
+            # Joined so a cancelled answer holds its claim until the ancestor clear finishes.
+            await to_thread_joined(
+                _publish_elicitation_resolved_to_ancestors,
+                conversation_store,
+                session_id,
+                elicitation_id,
+                reason="unanswered",
+            )
+        if _harness_unanswered_elicitations.get(elicitation_id) is not unanswered:
+            return  # The clear kept the new opening, which can still take this answer.
+    raise OmnigentError(
+        "The agent stopped waiting before this answer arrived, so it was not delivered.",
+        code=ErrorCode.ELICITATION_EXPIRED,
+    )
+
+
 async def _resolve_elicitation(
     session_id: str,
     data: dict[str, Any],
@@ -3639,6 +3715,11 @@ async def _resolve_elicitation(
                     pending_elicitations.identity_for, session_id, elicitation_id
                 )
                 if current_event is None:
+                    if kwargs.get("reject_expired") and data.get("action") == "accept":
+                        # An accept that waited behind another one can find the prompt expired too.
+                        await _reject_expired_harness_elicitation(
+                            session_id, elicitation_id, conversation_store
+                        )
                     # Deferred writes belong to the verdict that cleared this prompt.
                     return "stale"
                 if contended and current_event is not waiting_event:
@@ -3817,6 +3898,7 @@ async def _resolve_elicitation_impl(
     expected_hook_event: dict[str, Any] | None = None,
     pending_condition: Callable[[dict[str, Any] | None], bool] | None = None,
     forward_parent_answer: Callable[[], Awaitable[bool]] | None = None,
+    reject_expired: bool = False,
 ) -> Literal["stale", "not_delivered"] | None:
     """
     Resolve one outstanding elicitation from an approval payload.
@@ -3864,6 +3946,8 @@ async def _resolve_elicitation_impl(
     :param conversation_store: Optional store used to mirror the
         resolved signal into ancestor streams when ``session_id`` is
         a child session. ``None`` keeps the signal scoped locally.
+    :param reject_expired: Raise ``ELICITATION_EXPIRED`` for an accept whose
+        harness prompt expired, for a client that can show that outcome.
     """
     # Empty-string default is intentional, NOT a fail-loud miss: the
     # resolve-URL caller always supplies the id (it comes from the URL
@@ -3979,6 +4063,20 @@ async def _resolve_elicitation_impl(
                     )
                 question_resolution_complete = True
                 return "stale" if on_accepted is not None else None
+        # A late decline matches the expired outcome; older REPLs post one when the
+        # unanswered clear settles their prompt, so only an accept is rejected.
+        if (
+            isinstance(elicitation_id, str)
+            and reject_expired
+            and data.get("action") == "accept"
+            and question_claim is None
+            and not runner_forwarded
+            and expected_hook_future is None
+            and elicitation_id not in _harness_elicitation_registry
+        ):
+            await _reject_expired_harness_elicitation(
+                session_id, elicitation_id, conversation_store
+            )
         if expected_hook_future is not None and (
             _harness_elicitation_registry.get(elicitation_id) is not expected_hook_future
             or _harness_elicitation_owners.get(elicitation_id) != session_id

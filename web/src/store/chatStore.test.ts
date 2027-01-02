@@ -5074,6 +5074,31 @@ describe("chatStore — submitApproval", () => {
     });
   });
 
+  it("shows an answer the server rejected as expired as an expired prompt, not a retry", async () => {
+    const refresh = vi
+      .spyOn(answeredSessionRefresh, "refreshAnsweredSessions")
+      .mockResolvedValue(undefined);
+    onTestFinished(() => refresh.mockRestore());
+    useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_gone")] });
+    saveRegionDraft("elic_gone");
+
+    fetchMock.mockImplementationOnce(() =>
+      mockResponse(
+        { error: { code: "elicitation_expired", message: "This prompt expired." } },
+        { ok: false, status: 409 },
+      ),
+    );
+    await useChatStore.getState().submitApproval("elic_gone", "accept");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "responded",
+      response: { action: "auto_resolved", reason: "unanswered" },
+      sendFailure: null,
+    });
+    expect(getAskUserQuestionDraft("elic_gone", regionSignature)).toBeUndefined();
+    expect(getLocalElicitationResolutions().answeredElicitationIds.has("elic_gone")).toBe(false);
+    expect(refresh).toHaveBeenCalledWith(client, ["conv_abc"]);
+  });
+
   it("keeps an AskUserQuestion draft until the server accepts the verdict", async () => {
     useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_ask")] });
     saveRegionDraft("elic_ask");
@@ -13737,7 +13762,7 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
   }
 
   /** Hold every elicitation resolve POST until the returned release runs. */
-  function holdElicitationResolves(): () => void {
+  function holdElicitationResolves(reply?: () => Response): () => void {
     const route = fetchMock.getMockImplementation()!;
     let release!: () => void;
     const held = new Promise<void>((resolve) => {
@@ -13745,7 +13770,10 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
     });
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
-      if (/\/elicitations\/[^/]+\/resolve$/.test(url)) await held;
+      if (/\/elicitations\/[^/]+\/resolve$/.test(url)) {
+        await held;
+        if (reply) return reply();
+      }
       return route(input, init);
     });
     return release;
@@ -14140,6 +14168,37 @@ describe("chatStore — elicitations across stream drops and re-publishes", () =
 
     // The POST returns and a fresh snapshot still lists the prompt, so the
     // verdict never reached the hook; no further re-publish arrives.
+    releaseResolves();
+    await submitted;
+    await drainAsync();
+
+    const cards = elicitationCards();
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.status).toBe("pending");
+    expect(cards[0]!.response).toBeNull();
+
+    await abortLoop(sinks, controller, loop);
+  });
+
+  it("reopens a card re-asked while its expired answer's POST was in flight", async () => {
+    seedSession("conv_expired_reask", []);
+    seedPendingElicitations("conv_expired_reask", [
+      pendingElicitationRaw("elic_reask", "Pick an option?"),
+    ]);
+    const { sinks, controller, loop } = await openLoop("conv_expired_reask");
+    sinks[0]!.push(elicitationReqFrame("elic_reask", "Pick an option?"));
+    await drainAsync();
+
+    const releaseResolves = holdElicitationResolves(() =>
+      mockResponse({ error: { code: "elicitation_expired" } }, { ok: false, status: 409 }),
+    );
+    const submitted = useChatStore.getState().submitApproval("elic_reask", "accept");
+    await drainAsync();
+    // The server rejected the answer, then the hook asked again before the 409 arrived.
+    sinks[0]!.push(elicitationReqFrame("elic_reask", "Pick an option?"));
+    await drainAsync();
+    expect(elicitationCards()[0]!.status).toBe("responded");
+
     releaseResolves();
     await submitted;
     await drainAsync();

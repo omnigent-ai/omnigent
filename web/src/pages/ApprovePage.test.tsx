@@ -235,6 +235,9 @@ describe("ApprovePage states", () => {
     expect(posts).toHaveLength(1);
     expect(posts[0]![0]).toBe("/v1/sessions/sess_1/elicitations/eli_1/resolve");
     expect(JSON.parse(posts[0]![1]!.body as string)).toEqual(verdict);
+    expect(new Headers(posts[0]![1]!.headers).get("X-Omnigent-Elicitation-Outcomes")).toBe(
+      "expired",
+    );
     expect(
       await screen.findByText(verdict.action === "accept" ? "Approved" : "Rejected"),
     ).toBeInTheDocument();
@@ -402,6 +405,157 @@ describe("ApprovePage submission", () => {
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: /Approve/ }));
     expect(await screen.findByText("Resolve failed: 409")).toBeInTheDocument();
+  });
+
+  it.each([
+    {
+      afterExpiry: "a re-ask",
+      read: () => jsonResponse({ status: "pending", message: "Run the migration?" }),
+      shown: "Approval required",
+      hidden: "Prompt expired",
+    },
+    {
+      afterExpiry: "the cleared prompt",
+      read: () => jsonResponse({ status: "resolved" }),
+      shown: "The agent moved on without this answer.",
+      hidden: "Elicitation resolved",
+    },
+    {
+      afterExpiry: "a failed read",
+      read: () => jsonResponse(null, { ok: false, status: 500 }),
+      shown: "The agent moved on without this answer.",
+      hidden: "Server error: 500",
+    },
+  ])(
+    "shows an expired answer with the server's reason, then handles $afterExpiry",
+    async ({ read, shown, hidden }) => {
+      // WHY: the answer was never delivered, and the hook can ask again before the 409 arrives.
+      let finishRead: (response: Response) => void = () => {};
+      let reads = 0;
+      promptFetch.mockImplementation(async (_url, init) => {
+        if (init?.method === "POST") {
+          return jsonResponse(
+            {
+              error: {
+                code: "elicitation_expired",
+                message: "The agent moved on without this answer.",
+              },
+            },
+            { ok: false, status: 409 },
+          );
+        }
+        reads++;
+        if (reads === 1) return jsonResponse({ status: "pending", message: "Run the migration?" });
+        return new Promise<Response>((resolve) => {
+          finishRead = resolve;
+        });
+      });
+      renderPage();
+      fireEvent.click(await screen.findByRole("button", { name: /Approve/ }));
+      expect(await screen.findByText("Prompt expired")).toBeInTheDocument();
+      expect(screen.getByText("The agent moved on without this answer.")).toBeInTheDocument();
+      expect(screen.queryByText("Resolve failed: 409")).not.toBeInTheDocument();
+      await waitFor(() => expect(reads).toBe(2));
+
+      await act(async () => {
+        finishRead(read());
+      });
+      expect(screen.getByText(shown)).toBeInTheDocument();
+      expect(screen.queryByText(hidden)).not.toBeInTheDocument();
+      expect(reads).toBe(2);
+    },
+  );
+
+  it.each([
+    {
+      race: "a poll started during its POST lists the old prompt after the 409",
+      polls: true,
+      clearedFirst: false,
+    },
+    {
+      race: "a read started before its POST finds the prompt cleared first",
+      polls: false,
+      clearedFirst: true,
+    },
+    {
+      race: "a poll started during its POST finds the prompt cleared first",
+      polls: true,
+      clearedFirst: true,
+    },
+  ])("settles an expired answer by its reply when $race", async ({ polls, clearedFirst }) => {
+    vi.useFakeTimers();
+    const waiting = { status: "pending", message: "Approve pwd" };
+    const heldReads: ((response: Response) => void)[] = [];
+    let finishPost!: (response: Response) => void;
+    let posts = 0;
+    let reads = 0;
+    promptFetch.mockImplementation(async (_url, init) => {
+      if (init?.method === "POST") {
+        posts++;
+        if (posts === 1) {
+          return jsonResponse(
+            { error: { code: "parent_answer_in_flight" } },
+            { ok: false, status: 409 },
+          );
+        }
+        return new Promise<Response>((resolve) => {
+          finishPost = resolve;
+        });
+      }
+      reads++;
+      if (reads === 1) return jsonResponse(waiting);
+      // The competing answer's refresh, then a poll started while the expiring answer is sent.
+      if (reads <= (polls ? 3 : 2)) {
+        return new Promise<Response>((resolve) => {
+          heldReads.push(resolve);
+        });
+      }
+      // The hook asked again after a cleared read, or the prompt stays cleared.
+      return jsonResponse(clearedFirst ? waiting : { status: "resolved" });
+    });
+    const expire = async () => {
+      finishPost(
+        jsonResponse({ error: { code: "elicitation_expired" } }, { ok: false, status: 409 }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    try {
+      await act(async () => {
+        renderPage();
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+      });
+      if (polls) {
+        await act(async () => {
+          heldReads.shift()!(jsonResponse(waiting));
+          await vi.advanceTimersByTimeAsync(1000);
+        });
+      }
+      expect(reads).toBe(polls ? 3 : 2);
+      // The raced read lands before the page reloads the prompt.
+      await act(async () => {
+        if (!clearedFirst) await expire();
+        heldReads.shift()!(jsonResponse(clearedFirst ? { status: "resolved" } : waiting));
+        await vi.advanceTimersByTimeAsync(0);
+        if (clearedFirst) await expire();
+      });
+      expect(reads).toBe(polls ? 4 : 3);
+      expect(screen.queryByText("Elicitation resolved")).not.toBeInTheDocument();
+      if (clearedFirst) {
+        expect(screen.getByRole("button", { name: "Approve" })).toBeEnabled();
+        expect(screen.queryByText("Prompt expired")).not.toBeInTheDocument();
+      } else {
+        expect(screen.getByText("Prompt expired")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+      }
+    } finally {
+      cleanup();
+      vi.useRealTimers();
+    }
   });
 
   it("shows a network error when the resolve POST throws", async () => {

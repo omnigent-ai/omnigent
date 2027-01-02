@@ -4786,6 +4786,32 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         void recheckAnsweredElicitation(sessionId, elicitationId);
       }
     } catch (error) {
+      if (error instanceof ApiError && error.code === "elicitation_expired") {
+        // The agent stopped waiting before the answer arrived; Retry can't deliver it either.
+        // The server already cleared the prompt, so the sidebar count may never drop to release a hold.
+        cancelLocalElicitationResolution(elicitationId, holdToken);
+        if (queryClient) void refreshAnsweredSessions(queryClient, answeredIds);
+        clearAskUserQuestionDraft(elicitationId);
+        write((s) => ({
+          blocks: s.blocks.map((b) =>
+            b.type === "elicitation" &&
+            b.elicitationId === elicitationId &&
+            b.response === responseValue
+              ? {
+                  ...b,
+                  status: "responded",
+                  response: { action: "auto_resolved", reason: "unanswered" },
+                  sendFailure: null,
+                }
+              : b,
+          ),
+        }));
+        // The hook can ask again after the server rejected this answer, before the 409 arrives.
+        if (elicitationRechecksAfterVerdict.delete(elicitationId)) {
+          void recheckAnsweredElicitation(sessionId, elicitationId);
+        }
+        return;
+      }
       cancelLocalElicitationResolution(elicitationId, holdToken);
       // Back to pending with the verdict kept, so the card can say it wasn't sent and offer Retry.
       //

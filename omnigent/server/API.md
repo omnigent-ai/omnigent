@@ -1292,6 +1292,7 @@ default to the queue.
 ```
 POST /v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve
 Content-Type: application/json
+X-Omnigent-Elicitation-Outcomes: expired   # optional
 
 {"action": "accept"}   # or "decline" / "cancel"; optional "content": {...}
 
@@ -1299,6 +1300,9 @@ Content-Type: application/json
 {"queued": false}
 
 404 Not Found — no session with that id
+409 Conflict — `elicitation_expired`: with the header above, an `accept`
+    for a harness prompt whose wait ended unanswered and was not asked
+    again within the re-park grace
 422 Unprocessable Entity — body fails Pydantic validation (e.g. a bad
     `action` value)
 ```
@@ -1318,6 +1322,18 @@ approval on a dedicated path rather than an in-band session event —
 which is what policy ASK gates rely on, so the verdict cannot be
 conflated with a generic session event. Any value other than
 `action: "accept"` denies.
+
+`elicitation_expired` means the server's answer window closed: the hook
+stopped waiting past the re-park grace, and the rejected answer is not saved,
+so the client shows the prompt as expired instead of offering a retry. Only a
+request whose `X-Omnigent-Elicitation-Outcomes` header lists `expired` gets
+it; other clients keep the 202, because they treat an unknown 409 as a send
+failure. A `decline` or `cancel` still returns 202, and a repeated answer to a
+verdict already saved for the hook is not rejected.
+A hook that asks the same id again reopens the window. The record is per
+server process, so an answer reaching another replica, or arriving after a
+restart, gets 202. The `approval` event on `POST .../events` honors the same
+header and returns the same 409.
 
 ### Fork Session
 
