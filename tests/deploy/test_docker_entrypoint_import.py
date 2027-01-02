@@ -177,6 +177,47 @@ def test_resolve_config_rejects_non_s3_artifact_uri(
 
 
 @pytest.mark.parametrize(
+    ("env", "config", "expected"),
+    [
+        (
+            {"HOST": "127.0.0.1", "PORT": "8100", "ARTIFACT_DIR": "from-env"},
+            "host: 127.0.0.2\nport: 8200\nartifact_location: from-config\n",
+            ("127.0.0.1", 8100, "from-env"),
+        ),
+        (
+            {},
+            "host: 127.0.0.2\nport: 8200\nartifact_location: from-config\n",
+            ("127.0.0.2", 8200, "from-config"),
+        ),
+        ({}, "{}\n", ("0.0.0.0", 8000, "from-default")),
+    ],
+    ids=["env-wins", "config-without-env", "defaults"],
+)
+def test_resolve_config_prefers_env_for_bind_address_and_artifact_dir(
+    _entrypoint_env: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    env: dict[str, str],
+    config: str,
+    expected: tuple[str, int, str],
+) -> None:
+    """A deployment wires its ports and volumes to the env, so the config must not move them."""
+    from deploy.docker import entrypoint
+
+    monkeypatch.chdir(tmp_path)  # the artifact dirs are relative, and created
+    monkeypatch.setattr(entrypoint, "_DEFAULT_ARTIFACT_DIR", "from-default")
+    for var in ("HOST", "PORT", "ARTIFACT_DIR"):
+        monkeypatch.delenv(var, raising=False)
+    for var, value in env.items():
+        monkeypatch.setenv(var, value)
+    (tmp_path / "config.yaml").write_text(config)
+
+    resolved = entrypoint._resolve_config()
+
+    assert (resolved.host, resolved.port, str(resolved.artifact_dir)) == expected
+
+
+@pytest.mark.parametrize(
     ("artifact_store_uri", "expected_type"),
     [
         ("s3://my-bucket/artifacts", S3ArtifactStore),

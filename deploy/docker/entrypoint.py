@@ -29,6 +29,9 @@ Configuration is via environment variables:
                         Defaults to ``/data/artifacts`` (the volume
                         mount point used by docker-compose).
   HOST, PORT            Bind address. Default ``0.0.0.0:8000``.
+
+``ARTIFACT_DIR``, ``HOST`` and ``PORT`` win over ``artifact_location``,
+``host`` and ``port`` in the server config file.
 """
 
 from __future__ import annotations
@@ -51,11 +54,7 @@ if TYPE_CHECKING:
 logging.basicConfig(level=logging.INFO, stream=sys.stderr, force=True)
 logger = logging.getLogger("omnigent-docker")
 
-# Defaults live as module-level constants — the Dockerfile and
-# docker-compose.yaml both also set these, so the values here just
-# document the contract for anyone running entrypoint.py outside the
-# image. Source: deploy/docker/Dockerfile (ENV block) and
-# deploy/docker/docker-compose.yaml.
+# The image sets no ENV for these: it would win over the config file.
 _DEFAULT_HOST = "0.0.0.0"
 # Pinned to 8000 by design (container/platform convention) — deliberately
 # decoupled from the CLI's local-server default (6767 in host/local_server.py).
@@ -146,16 +145,17 @@ def _resolve_config() -> _ResolvedConfig:
     # psycopg3 dialect specifier that SQLAlchemy requires.
     database_url = normalize_database_url(database_url)
 
-    # App settings are config-first, env fallback, then the built-in default.
+    # Env-first like DATABASE_URL: a deployment that sets these also wires its
+    # port mapping, health check and volume to them.
     artifact_dir = Path(
-        cfg.get("artifact_location") or os.environ.get("ARTIFACT_DIR") or _DEFAULT_ARTIFACT_DIR
+        os.environ.get("ARTIFACT_DIR") or cfg.get("artifact_location") or _DEFAULT_ARTIFACT_DIR
     )
     # resolve_bind_host strips the bracketed IPv6 form some platforms inject
     # ("[::]") and coerces Railway's IPv6 wildcard to IPv4 (its edge is v4-only).
     host = resolve_bind_host(
-        cfg.get("host") or os.environ.get("HOST"), os.environ, default=_DEFAULT_HOST
+        os.environ.get("HOST") or cfg.get("host"), os.environ, default=_DEFAULT_HOST
     )
-    port = int(cfg.get("port") or os.environ.get("PORT") or _DEFAULT_PORT)
+    port = int(os.environ.get("PORT") or cfg.get("port") or _DEFAULT_PORT)
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
     # Optional remote artifact store (S3 / Cloudflare R2 / MinIO / …). When set,

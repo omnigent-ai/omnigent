@@ -59,7 +59,6 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-omnigent}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-omnigent}
-      ARTIFACT_DIR: /data/artifacts
       HOST: 0.0.0.0
       PORT: "8000"
       # Comma-separated feature overrides: name enables, -name disables.
