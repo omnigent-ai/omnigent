@@ -94,14 +94,18 @@ def test_server_watchdog_reports_a_blocked_loop(
     import uvicorn
 
     watchdog_observed = threading.Event()
-    blocked_call = "watchdog_observed.wait(5)"
+    blocked_call = "watchdog_observed.wait(0.5)"
 
     async def main_loop(server: object) -> None:
-        # Block in a callback queued after the bootstrap's first tick.
         loop = asyncio.get_running_loop()
-        blocked = loop.create_future()
-        loop.call_soon(lambda: blocked.set_result(watchdog_observed.wait(5)))
-        assert await blocked
+        # An unrelated capture can take a stall's only capture, so block again after fresh ticks.
+        for _ in range(10):
+            blocked = loop.create_future()
+            loop.call_later(
+                0.02, lambda future=blocked: future.set_result(watchdog_observed.wait(0.5))
+            )
+            if await blocked:
+                break
         await asyncio.sleep(0.02)
 
     def capture_stack(frame: FrameType, *, limit: int) -> list[str]:
