@@ -97,6 +97,7 @@ const mocks = vi.hoisted(() => ({
   // Picker options come from useArchivedProjectNames (a dedicated scan), not
   // from the loaded rows — so tests set them independently of `conversations`.
   projectNames: [] as string[],
+  projects: [] as { id: string | null; name: string; icon?: string | null }[],
   hasNextPage: false,
   fetchNextPage: vi.fn(),
   // The search text each list fetch was keyed by, kept apart from conversationQuery.
@@ -229,6 +230,7 @@ vi.mock("@/hooks/useConversations", async () => {
     // Picker options are sourced from this dedicated scan, decoupled from the
     // loaded rows so archived-only projects on later pages still appear.
     useArchivedProjectNames: () => ({ data: mocks.projectNames }),
+    useProjects: () => ({ data: mocks.projects }),
     useLeaveSession: () => ({ mutate: vi.fn(), isPending: false }),
     // Only mutateAsync: per-call mutate callbacks never run in the app, because the
     // unarchived row unmounts before the request settles.
@@ -408,6 +410,7 @@ beforeEach(() => {
   mocks.conversations = [];
   mocks.pages = undefined;
   mocks.projectNames = [];
+  mocks.projects = [];
   mocks.hasNextPage = false;
   mocks.conversationSearch.mockReset();
   mocks.listError = false;
@@ -2625,6 +2628,7 @@ describe("SettingsPage", () => {
 
   it("scopes the archived list to the project picked in the filter", () => {
     mocks.projectNames = ["Alpha", "Beta"];
+    mocks.projects = [{ id: "project-alpha", name: "Alpha", icon: "🚀" }];
     mocks.conversations = [
       conv("conv_a", {
         archived: true,
@@ -2655,10 +2659,16 @@ describe("SettingsPage", () => {
     expect(within(select).getByRole("option", { name: "All projects" })).toBeInTheDocument();
     expect(within(select).getByRole("option", { name: "Alpha" })).toBeInTheDocument();
     expect(within(select).getByRole("option", { name: "Beta" })).toBeInTheDocument();
+    // Native <select> renders leadingContent beside the selected value (upstream #19554).
+    const wrapper = select.parentElement!;
+    expect(wrapper.querySelector('[data-testid="project-icon"]')).toBeNull();
 
-    // Picking a project narrows the list to that project's archived sessions.
+    // Picking a project narrows the list to that project's archived sessions and shows its icon.
     // Select values are discriminated (`project:<name>`), never the raw name.
     fireEvent.change(select, { target: { value: "project:Alpha" } });
+    const alphaIcon = wrapper.querySelector('[data-testid="project-icon"]');
+    expect(alphaIcon).toHaveTextContent("🚀");
+    expect(alphaIcon).toHaveAttribute("aria-hidden", "true");
     const rows = screen.getAllByTestId("archived-row");
     expect(rows).toHaveLength(1);
     expect(within(rows[0]).getByText("Alpha chat")).toBeInTheDocument();
