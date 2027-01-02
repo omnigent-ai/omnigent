@@ -15,6 +15,12 @@ import {
   CONNECTIONS_READ_ONLY,
 } from "./ConnectionRow";
 import { ReplySettingsSection } from "./ReplySettingsFields";
+import {
+  useWatcherWrites,
+  WatcherActionErrors,
+  WatcherActions,
+  WatcherDetails,
+} from "./WatcherActions";
 import { useFactoryFeature } from "./useFactoryProject";
 import {
   factoryIntakePreset,
@@ -400,9 +406,10 @@ function RuleReadView({
   provider: ConnectionRuleProvider;
   selectedId?: string;
 }) {
+  const rulesKey = factoryKeys.connectionRules(projectId, provider);
   const rules = useInfiniteQuery({
     ...APP_QUERY_DEFAULTS,
-    queryKey: factoryKeys.connectionRules(projectId, provider),
+    queryKey: rulesKey,
     queryFn: ({ pageParam, signal }) => listConnectionRules(projectId, provider, pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
@@ -410,6 +417,7 @@ function RuleReadView({
     refetchInterval: false,
     refetchOnReconnect: false,
   });
+  const { writes } = useWatcherWrites(projectId, "/connections/rules", rulesKey);
   return (
     <div className="space-y-2" aria-label={`${triggerServiceName(provider)} connection rules`}>
       <ConnectionList
@@ -424,14 +432,26 @@ function RuleReadView({
                 label={rule.source_label}
                 state={rule.desired_state}
                 health={rule.health.state}
-                action={rule.health.action === "repair_watcher" ? undefined : rule.health.action}
+                action={rule.health.action}
+                actions={
+                  rule.can_manage && (
+                    <WatcherActions
+                      id={rule.id}
+                      label={rule.source_label}
+                      desiredState={rule.desired_state}
+                      action={rule.health.action}
+                      writes={writes}
+                    />
+                  )
+                }
               >
                 <p>Events: {rule.events.map(humanizeKey).join(", ") || "Unavailable"}</p>
+                {rule.can_manage && <WatcherDetails canManage reason={rule.health.reason} />}
                 <ReplySettingsSection
                   row={rule}
                   editable={rule.can_manage}
                   label={rule.source_label}
-                  queryKey={factoryKeys.connectionRules(projectId, provider)}
+                  queryKey={rulesKey}
                   save={(settings) => saveConnectionRuleReplySettings(projectId, rule.id, settings)}
                 />
               </ConnectionRow>
@@ -442,6 +462,7 @@ function RuleReadView({
           rules.error.status === 404 && <p>{CONNECTIONS_UNAVAILABLE}</p>
         }
       />
+      <WatcherActionErrors writes={writes} />
     </div>
   );
 }

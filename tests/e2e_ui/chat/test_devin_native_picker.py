@@ -303,6 +303,8 @@ async def _drive(base_url: str, session_id: str, *, initially_ready: bool) -> No
             await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
                 "aria-expanded", "false"
             )
+            # The closed menu hands focus back late, which would close a menu reopened before that.
+            await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_be_focused()
             await page.get_by_test_id("new-chat-landing-agent-select").press("ArrowDown")
             await page.get_by_test_id("new-chat-landing-agent-ag_claude_e2e").click()
             await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
