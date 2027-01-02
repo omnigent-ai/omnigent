@@ -1,7 +1,6 @@
-// Optional 1–3 space indent + a fence run, per CommonMark. Matching the full
-// run (not just the first three chars) also keeps a ````-fenced block from
-// leaking its fourth backtick into inline-code tracking.
-const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
+// Only fences, backtick runs, dollar runs and escapes affect delimiter handling.
+// Consume escaped backslashes and dollars in pairs before looking for TeX.
+const MARKDOWN_TOKENS = /(?:^|\n) {0,3}(`{3,}|~{3,})|`+|\${2,}|\\[\\$]|(\\[()[\]])/g;
 
 /**
  * LLMs often emit TeX delimiters (`\(...\)` and `\[...\]`), while remark-math
@@ -20,7 +19,10 @@ const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
  * inline math and only a `$$` opening its own line renders as a display block.
  */
 export function normalizeExplicitMathDelimiters(text: string): string {
+  if (!text.includes("\\")) return text;
+
   let result = "";
+  let literalStart = 0;
   // The marker (`` ``` `` / `~~~` run) that opened the current fenced block, or
   // "" when outside a fence. CommonMark closes a fence only with the same char
   // and a run at least as long, so a stray `~~~` inside a ``` block stays code.
@@ -32,75 +34,37 @@ export function normalizeExplicitMathDelimiters(text: string): string {
   // Inside a pre-existing `$$…$$` span (toggled on each run of 2+ `$`).
   let inMath = false;
 
-  for (let i = 0; i < text.length; i += 1) {
-    const char = text[i];
-    const atLineStart = i === 0 || text[i - 1] === "\n";
-
-    if (!inlineCodeTicks && atLineStart) {
-      const fence = text.slice(i).match(FENCE_RE);
-      if (fence) {
-        const marker = fence[1];
-        if (!openFence) {
-          openFence = marker;
-        } else if (marker[0] === openFence[0] && marker.length >= openFence.length) {
-          openFence = "";
-        }
-        result += fence[0];
-        i += fence[0].length - 1;
-        continue;
+  for (const match of text.matchAll(MARKDOWN_TOKENS)) {
+    const [token, fence, delimiter] = match;
+    if (!inlineCodeTicks && fence) {
+      if (!openFence) {
+        openFence = fence;
+      } else if (fence[0] === openFence[0] && fence.length >= openFence.length) {
+        openFence = "";
       }
-    }
-    if (openFence) {
-      result += char;
       continue;
     }
+    if (openFence) continue;
 
-    if (char === "`") {
-      let run = 1;
-      while (text[i + run] === "`") run += 1;
+    // At the start of a line a fence-length run can still close an inline span.
+    const marker = fence ?? token;
+    if (marker[0] === "`") {
       if (inlineCodeTicks === 0) {
-        inlineCodeTicks = run;
-      } else if (run === inlineCodeTicks) {
+        inlineCodeTicks = marker.length;
+      } else if (marker.length === inlineCodeTicks) {
         inlineCodeTicks = 0;
       }
-      result += text.slice(i, i + run);
-      i += run - 1;
       continue;
     }
-    if (inlineCodeTicks) {
-      result += char;
-      continue;
-    }
+    if (inlineCodeTicks) continue;
 
-    if (char === "\\" && (text[i + 1] === "\\" || text[i + 1] === "$")) {
-      result += text.slice(i, i + 2);
-      i += 1;
-      continue;
+    if (token[0] === "$") {
+      inMath = !inMath;
+    } else if (delimiter && !inMath) {
+      result += text.slice(literalStart, match.index) + "$$";
+      literalStart = match.index + delimiter.length;
     }
-
-    if (char === "$") {
-      let run = 1;
-      while (text[i + run] === "$") run += 1;
-      // A lone `$` never delimits math, so it stays literal prose and leaves the
-      // span state alone: "$5 … $10" must not swallow the text in between, and a
-      // `\(x\)` after it still converts.
-      if (run > 1) inMath = !inMath;
-      result += text.slice(i, i + run);
-      i += run - 1;
-      continue;
-    }
-
-    if (!inMath) {
-      const pair = text.slice(i, i + 2);
-      if (pair === "\\(" || pair === "\\)" || pair === "\\[" || pair === "\\]") {
-        result += "$$";
-        i += 1;
-        continue;
-      }
-    }
-
-    result += char;
   }
 
-  return result;
+  return literalStart === 0 ? text : result + text.slice(literalStart);
 }
