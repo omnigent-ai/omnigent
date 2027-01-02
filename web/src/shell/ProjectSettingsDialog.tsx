@@ -469,7 +469,7 @@ export function ProjectSettingsDialog({
   // / an offline stored host). Otherwise the field is a plain path input.
   const browsableHostId = hostId !== NONE && !sandboxSelected && !storedHostMissing ? hostId : null;
 
-  // Agent picker groups, mirroring the composer's split (native harness CLIs vs
+  // Agent picker groups, mirroring the composer's split (harness-backed agents vs
   // SDK / bundle agents). The picker takes both lists and a selection.
   // Same resolver as the composer's picker (selectableSessionAgents): the two
   // surfaces must offer the SAME set, or a project could pin a default the
