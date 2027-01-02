@@ -12,8 +12,12 @@ import io
 import json
 import warnings
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from omnigent.util.json_types import JsonObject
+
+if TYPE_CHECKING:
+    from mcp.types import CallToolResult
 
 _ENVELOPE_KEY = "__omnigent_mcp_image_result__"
 _ENVELOPE_VERSION = 1
@@ -228,6 +232,17 @@ def decode_mcp_image_result(value: object) -> McpImageResult | None:
             return None
         blocks.append(dict(block))
     return McpImageResult(blocks, is_error) if found_image else None
+
+
+def structured_only_text(result: CallToolResult) -> str:
+    """Return ``structuredContent`` as JSON when *result* has no content blocks, else ``""``.
+
+    The MCP spec only says a server SHOULD repeat structured content as text, so for some
+    servers (Airtable's, for one) it is the only place the data appears.
+    """
+    if result.content or result.structuredContent is None:
+        return ""
+    return json.dumps(result.structuredContent, ensure_ascii=False)
 
 
 def mcp_response_from_tool_result(result: object) -> JsonObject:

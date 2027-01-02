@@ -56,7 +56,11 @@ from mcp.types import (
 from mcp.types import Tool as McpToolDef
 
 from omnigent.runner.identity import strip_runner_auth_secrets
-from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
+from omnigent.runtime.mcp_tool_result import (
+    encode_mcp_image_result,
+    native_image_payload,
+    structured_only_text,
+)
 from omnigent.spec.types import MCPServerConfig, RetryPolicy
 
 _T = TypeVar("_T")
@@ -1742,8 +1746,8 @@ def _format_call_result(result: CallToolResult) -> str:
     :param result: The ``CallToolResult`` from
         ``session.call_tool()``.
     :returns: A string representation of the tool result.
-        Returns ``"(empty response)"`` when the server sends no
-        content blocks.
+        Structured content is returned as JSON when the server sends no
+        content blocks, and ``"(empty response)"`` when it sends neither.
     """
     content = []
     legacy_parts: list[str] = []
@@ -1772,7 +1776,7 @@ def _format_call_result(result: CallToolResult) -> str:
             )
     if has_image:
         return encode_mcp_image_result(content, is_error=bool(result.isError))
-    joined = "\n".join(legacy_parts)
+    joined = "\n".join(legacy_parts) or structured_only_text(result)
     if not joined:
         joined = "(empty response)"
     if result.isError:

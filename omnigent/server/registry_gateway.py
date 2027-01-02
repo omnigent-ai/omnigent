@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import Request
 
 from omnigent.entities import Conversation
+from omnigent.runtime.mcp_tool_result import structured_only_text
 from omnigent.server.agent_session_scope import lineage_parent_id
 from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
 from omnigent.server.mcp_gateway import gateway_backend
@@ -134,7 +135,7 @@ async def execute_registry_tool(
         )
         output = "\n".join(
             getattr(block, "text", None) or block.model_dump_json() for block in result.content
-        )
+        ) or structured_only_text(result)
         _logger.info(
             "Registry MCP call service=%s tool=%s session=%s error=%s",
             config.name,
