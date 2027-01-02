@@ -296,3 +296,63 @@ def test_a_held_operation_is_the_callers_until_it_expires() -> None:
     assert not holds_manager_operation({"manager_operation": other}, held, now)
     assert not holds_manager_operation({"manager_operation": stale}, stale, now)
     assert not holds_manager_operation(None, held, now)
+
+
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        ("ok", WatcherHealth("healthy")),
+        (
+            "access_denied",
+            WatcherHealth(
+                "needs_repair",
+                "reconnect_account",
+                "Jira refused this watcher's account access to its source.",
+            ),
+        ),
+        (
+            "account_mismatch",
+            WatcherHealth(
+                "needs_repair",
+                "reconnect_account",
+                "This watcher's Jira tools use another account than this rule's.",
+            ),
+        ),
+        (
+            "tools_missing",
+            WatcherHealth("needs_repair", "repair_watcher", "This watcher has no Jira tools."),
+        ),
+        (
+            "history_unavailable",
+            WatcherHealth(
+                "healthy",
+                reason="This watcher couldn't read all Jira history since its last check.",
+            ),
+        ),
+        (
+            "rate_limited",
+            WatcherHealth(
+                "healthy", reason="Jira rate limited this watcher; it retries next run."
+            ),
+        ),
+        (
+            "timeout",
+            WatcherHealth(
+                "healthy", reason="A Jira read timed out; the watcher retries next run."
+            ),
+        ),
+    ],
+)
+def test_a_reported_read_status_changes_only_an_otherwise_healthy_watcher(
+    watcher: Any, status: GrantObservation, expected: WatcherHealth
+) -> None:
+    """An account that can't read needs reconnecting, and a gap only adds why; a watcher's own
+    lifecycle problem or pause still shows first."""
+    rule, task, session = watcher
+    assert _health(rule, task, session, grant=status) == expected
+    assert _health(rule, task, session, grant=status, can_manage=False) == replace(
+        expected, action=None
+    )
+    paused = replace(rule, desired_state="paused"), replace(task, state="paused")
+    assert _health(*paused, session, grant=status) == WatcherHealth("paused")
+    assert _health(rule, task, None, grant=status) == REPAIR

@@ -12,6 +12,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -32,6 +33,7 @@ from omnigent.factory.beta.connection_rules import (
     parse_first_line,
 )
 from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DOC_KINDS, PROJECT_DOC_CAP
+from omnigent.factory.beta.repair_checkpoint import carried_checkpoint
 from omnigent.factory.beta.slack_forwarding import (
     ALREADY_FORWARDED,
     UNRECOGNIZED_FIRST_LINE,
@@ -41,7 +43,12 @@ from omnigent.factory.beta.slack_manager import ensure_manager
 from omnigent.factory.connection_deliveries import CAP_CONNECTION_DELIVERY_NOTICE
 from omnigent.factory.connectors.jira import browse_url
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget, first_line_text
+from omnigent.factory.managed_tasks import (
+    PROVIDERS,
+    WatcherTarget,
+    first_line_source,
+    first_line_text,
+)
 from omnigent.factory.session_messaging import FORWARDING_UNAVAILABLE, MANAGER_TARGET_LABEL
 from omnigent.inner.native_attachments import framework_notices
 from omnigent.planes.http_client import HttpTurnDelivery
@@ -67,6 +74,8 @@ from tests.server.test_factory_accept_page import (
 )
 from tests.server.test_factory_beta_slack_forwarding import _fake_runner, _fire
 from tests.server.test_factory_beta_slack_forwarding import manager as manager
+from tests.server.test_factory_beta_slack_link import _fire as fire_watcher
+from tests.server.test_factory_beta_slack_link import _reply
 from tests.server.test_factory_beta_slack_link import make as make
 from tests.server.test_factory_connection_rule_ownership import _task
 
@@ -135,6 +144,27 @@ class Watcher:
             return Outcome(True)
         error = response.json()["error"]
         return Outcome(False, error["code"], error["message"])
+
+    def status_line(self, code: str) -> str:
+        provider = PROVIDERS[self.provider]
+        return (
+            f"{provider.name} {first_line_source(provider, self.rule.source_scope)} status {code}"
+        )
+
+    async def report(self, code: str) -> httpx.Response:
+        """Send the status line for *code* as the watcher does, through the events route."""
+        return await self.env.client.post(
+            "/v1/sessions/lead/events",
+            headers=self.headers,
+            json={"type": "session_message", "data": {"message": self.status_line(code)}},
+        )
+
+    async def health(self) -> dict[str, Any]:
+        """The rule's health as Connections shows it to the project's owner."""
+        route = f"/v1/projects/{self.rule.project_id}/connections/rules/{self.rule.id}"
+        response = await self.env.client.get(route)
+        assert response.status_code == 200, response.text
+        return response.json()["health"]
 
     def receipts(self) -> dict[str, PendingDelivery]:
         """The rule's receipts by item."""
@@ -614,3 +644,95 @@ async def test_a_forward_with_an_unreadable_backlog_gets_the_stores_refusal(
     assert (outcome.accepted, outcome.code, outcome.message) == expected
     assert parse_first_line(watcher.rule, watcher.line(2)).item_id not in watcher.receipts()
     assert watcher.lead_turns("Gadgets crash") == []
+
+
+HEALTHY = {"state": "healthy", "action": None, "reason": None}
+
+
+async def test_a_status_line_shows_in_health_reaches_no_one_and_never_holds_polling(
+    watcher: Watcher,
+) -> None:
+    """A watcher whose tools read as another account says so on a line of its own. Connections
+    asks for the account to be reconnected, nothing reaches the Lead, and the watcher keeps
+    running, so its next ok clears it."""
+    env = watcher.env
+    reported = await watcher.report("account_mismatch")
+    assert (reported.status_code, reported.json()) == (
+        202,
+        {"queued": False, "status": "account_mismatch"},
+    )
+    assert await watcher.health() == {
+        "state": "needs_repair",
+        "action": "reconnect_account",
+        "reason": "This watcher's GitHub tools use another account than this rule's.",
+    }
+    assert watcher.receipts() == {}
+    assert watcher.lead_turns(watcher.status_line("account_mismatch")) == []
+    prompts: list[str] = []
+    delivered, run = await fire_watcher(env.app, env.tasks.get(watcher.task_id), prompts=prompts)
+    assert (len(delivered), run.status) == (1, "succeeded"), run.error
+    # The run names the stored status, so the watcher reports ok even if it forgot its send.
+    assert "Your last reported status is account_mismatch." in prompts[0]
+    assert (await watcher.report("ok")).status_code == 202
+    assert await watcher.health() == HEALTHY
+
+
+async def test_a_repeated_status_writes_nothing(watcher: Watcher) -> None:
+    """A changed status costs one locked read of the rule and one write; the same status
+    again, as a retried send is, writes nothing."""
+
+    def rule_statements(statements: list[str]) -> list[str]:
+        docs = [sql for sql in work_statements(statements) if "beta_factory_docs" in sql]
+        return [sql.split()[0] for sql in docs]
+
+    with recorded_statements(engines=[Engine], own_work_only=True) as changed:
+        assert (await watcher.report("access_denied")).status_code == 202
+    with recorded_statements(engines=[Engine], own_work_only=True) as repeated:
+        assert (await watcher.report("access_denied")).status_code == 202
+    # The route's own read of the rule, then the change's locked read and its write.
+    assert rule_statements(changed) == ["SELECT", "SELECT", "UPDATE"], changed
+    assert rule_statements(repeated) == ["SELECT"], repeated
+    assert len(work_statements(changed)) - len(work_statements(repeated)) == 2
+    assert (await watcher.health())["action"] == "reconnect_account"
+
+
+async def test_a_replaced_watchers_status_no_longer_shows(watcher: Watcher) -> None:
+    """The stored status names the task that reported it, so Repair's new watcher starts
+    healthy."""
+    env, rule = watcher.env, watcher.rule
+    assert (await watcher.report("access_denied")).status_code == 202
+    assert (await watcher.health())["action"] == "reconnect_account"
+    route = f"/v1/projects/{rule.project_id}/connections/rules/{rule.id}/repair"
+    repaired = await env.client.post(route)
+    assert repaired.status_code == 200, repaired.text
+    assert watcher.current().manager_task_id != watcher.task_id
+    assert repaired.json()["health"] == HEALTHY
+    assert watcher.current().extra["watch_status"]["task_id"] == watcher.task_id
+
+
+async def test_a_rate_limited_run_keeps_its_check_time_and_accepts_nothing_past_it(
+    watcher: Watcher,
+) -> None:
+    """After a forward, the next run's read gets a 429 at a later time. Its reply reports the
+    gap and keeps the earlier CHECKED_THROUGH, so nothing past it is accepted and that check
+    time, not the later one, is the one a Repair would carry."""
+    env = watcher.env
+    checked, refused = (
+        (datetime.now(UTC) - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        for minutes in (60, 5)
+    )
+    assert (await watcher.forward(watcher.message(1))).accepted
+    _reply(env.app, watcher.source, f"Forwarded 1 item.\n\nCHECKED_THROUGH: {checked}")
+    assert (await watcher.report("rate_limited")).status_code == 202
+    _reply(
+        env.app,
+        watcher.source,
+        f"GitHub answered 429 at {refused}; stopped that read.\n\nCHECKED_THROUGH: {checked}",
+    )
+    assert list(watcher.receipts()) == [parse_first_line(watcher.rule, watcher.line(1)).item_id]
+    assert await watcher.health() == {
+        **HEALTHY,
+        "reason": "GitHub rate limited this watcher; it retries next run.",
+    }
+    task = env.tasks.get(watcher.task_id)
+    assert carried_checkpoint(env.factory, task, None, datetime.now(UTC)) == checked

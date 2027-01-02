@@ -29,6 +29,7 @@ from omnigent.factory.beta.connection_rules import (
 )
 from omnigent.factory.beta.rule_watcher import rule_id, rule_payload, rule_target, save_rule
 from omnigent.factory.beta.slack_manager import watcher_configuration
+from omnigent.factory.beta.watcher_prompt import rule_run_note
 from omnigent.factory.connectors.jira import browse_url
 from omnigent.factory.managed_tasks import (
     PROVIDERS,
@@ -511,14 +512,19 @@ async def test_pause_resume_repair_and_delete_change_the_watcher_through_its_rul
         f"{checked}. Do not forward items at or before it, unless your own record is later.\n"
         f"</{tag}>"
     )
-    assert prompts == [f"{current.prompt}\n\n{note}", current.prompt]
+    # Every run also carries its rule's own note.
+    rule_note = rule_run_note(rule, "ok")
+    assert prompts == [
+        f"{current.prompt}\n\n{note}\n\n{rule_note}",
+        f"{current.prompt}\n\n{rule_note}",
+    ]
     # A future checkpoint is ignored, so the next Repair carries the earlier one again.
     _reply(app, current.session_id, "Done.\n\nCHECKED_THROUGH: 2999-01-01T00:00:00Z")
     assert (await client.post(url + "/repair")).status_code == 200
     [current] = watchers(app)
     prompts.clear()
     await _fire(app, current, prompts=prompts)
-    assert prompts == [f"{current.prompt}\n\n{note}"]
+    assert prompts == [f"{current.prompt}\n\n{note}\n\n{rule_note}"]
     deleted = await client.delete(url)
     assert deleted.json() == {"object": "connection_rule", "id": rule.id, "deleted": True}
     assert (watchers(app), tasks.get(current.id)) == ([], None)
@@ -800,12 +806,13 @@ class _OwnerOff(FeatureFlags):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["github", "jira"])
-async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
+async def test_every_fire_sends_the_watchers_saved_prompt_with_its_rules_note(
     make: Any, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
     make_live(monkeypatch, provider)
-    app, _, _, _, task = await saved_rule(make, provider)
+    app, _, _, rule, task = await saved_rule(make, provider)
     _, scope, event = SOURCES[provider]
+    name = PROVIDERS[provider].name
     source = scope[PROVIDERS[provider].source_name]
     poll = PROVIDERS[provider].poll_instructions[event].format(**scope, source=source)
     # The first run looks the source up the way its poll reads it, never by its name.
@@ -814,16 +821,35 @@ async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
     prompts: list[str] = []
     delivered, run = await _fire(app, task, prompts=prompts)
     assert delivered == [(task.session_id, task.prompt)]
-    # A Slack manager's sender note would tell a GitHub watcher about Slack senders.
-    assert prompts == [task.prompt]
     assert run.status != "skipped", run.error
     # Real polls are minutes apart, so each one writes its last_run_at stamp.
     app.state.scheduled_task_store.update(task.id, last_run_at=1)
     with recorded_statements(engines=[sa.Engine]) as statements:
-        delivered, _ = await _fire(app, task)
-    # A rule's poll runs the statements a Slack manager's does.
+        delivered, _ = await _fire(app, task, prompts=prompts)
+    # A rule's poll runs the statements a Slack manager's does; its note costs no read.
     queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
     assert (len(delivered), len(queries)) == (1, BOUND_CONNECTED_POLL_STATEMENTS), queries
+    # Every run carries the rule's note, and no Slack note about Slack senders.
+    note = rule_run_note(rule, "ok")
+    assert prompts == [f"{task.prompt.rstrip()}\n\n{note}"] * 2
+    # It reads only as the rule's account, over the saved prompt's own account choice.
+    assert f'Read {name} only as the account "octo"' in note
+    assert "supersedes the account steps above" in note
+    # Every run checks that account with the provider's own lookup before it reads.
+    account_lookup = PROVIDERS[provider].account_lookup
+    assert (
+        f"On every run, before any read, check which account your {name} tools read as with "
+        f'{account_lookup}. If it isn\'t "octo", read nothing and report account_mismatch.' in note
+    )
+    # Each read overlaps its check time, and a refused read leaves the check time alone.
+    assert "Start each read 5 minutes before your check time" in note
+    assert (
+        "If a read times out, is rate limited (429) or fails with a 5xx error, stop that read "
+        "without advancing CHECKED_THROUGH" in note
+    )
+    # Status lines share the saved prompt's per-run limit.
+    assert f"the one line {name} {source} status <code>" in note
+    assert "Status lines count toward the per-run limit above." in note
 
 
 @pytest.mark.asyncio

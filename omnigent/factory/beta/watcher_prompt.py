@@ -1,27 +1,44 @@
 """The prompt a connection's watcher saves: its header, then its instructions.
 
 Every connection's watcher prompt shares the steps below word for word, so the
-providers' instructions differ only where the providers do.
+providers' instructions differ only where the providers do. A rule's watcher also gets
+a note on each run, which its saved prompt doesn't hold.
 """
 
 from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from omnigent.factory.connection_ids import EVENT_IDS
+from omnigent.factory.connection_ids import EVENT_IDS, WATCH_STATUSES, WatchStatus
 from omnigent.factory.managed_tasks import (
+    PROVIDERS,
     ConnectionProvider,
     first_line_source,
     first_line_text,
     watcher_header,
 )
 
+if TYPE_CHECKING:
+    from omnigent.factory.beta.connection_rules import ConnectionRule
+
 #: Minutes between a watcher's polls; its first run searches this far back.
 WATCHER_INTERVAL_MINUTES = 60
 #: Most items a rule's watcher forwards per run.
 RULE_FORWARDS_PER_RUN = 20
+#: Minutes before its check time a rule's watcher starts each read, for items indexed late.
+READ_OVERLAP_MINUTES = 5
+#: When a rule's watcher reports each status.
+_STATUS_MEANINGS: Mapping[WatchStatus, str] = {
+    "ok": "once reads work again",
+    "access_denied": "when the account is refused",
+    "account_mismatch": "when your tools read as another account",
+    "tools_missing": "when your tools are unavailable",
+    "history_unavailable": "when a read can't reach back to your check time",
+    "rate_limited": "for a 429",
+    "timeout": "for a timeout or 5xx error",
+}
 
 PRIVATE_CONTINUATION = (
     "Every run continues this private manager. Never create a Lead, router, task session or "
@@ -155,4 +172,37 @@ def rule_watcher_configuration(
         instructions="Forward new items to this project's Lead.",
         body=body,
         overlap_mode="skip",
+    )
+
+
+def rule_run_note(rule: ConnectionRule, reported: WatchStatus) -> str:
+    """The note each run of *rule*'s watcher carries: the account it reads as, how it reads
+    and the status line it sends when its reads change from the *reported* one.
+
+    :raises ValueError: When the rule's first lines can't name its source.
+    """
+    provider = PROVIDERS[rule.provider]
+    name = provider.name
+    source = first_line_source(provider, rule.source_scope)
+    if source is None:
+        raise ValueError(f"{name} first lines can't name this source")
+    # The account is the Owner's own text, so it is quoted as data.
+    account = json.dumps(rule.account_ref.connection_ref)
+    codes = "; ".join(f"{code} {_STATUS_MEANINGS[code]}" for code in WATCH_STATUSES)
+    return (
+        f"<omnigent-{provider.source}-reads>\n"
+        f"Read {name} only as the account {account}, which this rule was saved with. This "
+        "supersedes the account steps above: never choose another account. On every run, "
+        f"before any read, check which account your {name} tools read as with "
+        f"{provider.account_lookup}. If it isn't {account}, read nothing and report "
+        "account_mismatch.\n"
+        f"Start each read {READ_OVERLAP_MINUTES} minutes before your check time, so items "
+        "indexed late are read; the server refuses the repeats as duplicates. If a read times "
+        "out, is rate limited (429) or fails with a 5xx error, stop that read without "
+        "advancing CHECKED_THROUGH; the next run retries it.\n"
+        f'When what you can read changes, report it: send sys_session_message to "lead" with '
+        f"the one line {name} {source} status <code>, where <code> is {codes}. Your last "
+        f"reported status is {reported}. Send the line only when its code differs from your "
+        "last report. Status lines count toward the per-run limit above.\n"
+        f"</omnigent-{provider.source}-reads>"
     )
