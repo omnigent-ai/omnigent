@@ -243,7 +243,9 @@ def _source_level_cap(request: Request, source_session_id: str) -> int | None:
     try:
         if getattr(request.state, "factory_forwarded_cap_enabled", False):
             return request.app.state.agent_session_scope.inherited_level_cap(
-                source_session_id, loaded=source
+                source_session_id,
+                loaded=source,
+                cache=request.state.factory_origin_conversation_cache,
             )
         return effective_level_cap(source.labels, forwarded=False)
     except OmnigentError as exc:
@@ -334,6 +336,10 @@ async def require_project(
         from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 
         request.state.factory_forwarded_cap_enabled = enabled(request.app, user_id)
+        conversation_cache: dict[str, Conversation | None] | None = (
+            {} if request.state.factory_forwarded_cap_enabled else None
+        )
+        request.state.factory_origin_conversation_cache = conversation_cache
         # An agent's request must name the session it came from, bound to its runner.
         source = (
             require_agent_origin(
@@ -344,6 +350,7 @@ async def require_project(
                 conversation_store=access.conversation_store,
                 permission_store=access.permission_store,
                 required=True,
+                conversation_cache=conversation_cache,
                 # The side-chat source lets the home-project walk below reuse this row.
                 extra_label_keys=(SIDE_CHAT_SOURCE_LABEL_KEY, FORWARDED_INPUT_CAP_LABEL)
                 if request.state.factory_forwarded_cap_enabled
@@ -384,7 +391,7 @@ async def require_project(
             if home is not None and home_project_id is None:
                 # A child filed only through its parent counts as in that parent's project.
                 resolved, home_project_id = request.app.state.agent_session_scope.filed_project(
-                    home.id, loaded=home
+                    home.id, loaded=home, cache=conversation_cache
                 )
                 if not resolved:
                     raise not_found()

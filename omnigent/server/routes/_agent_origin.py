@@ -310,6 +310,7 @@ def require_agent_origin(
     permission_store: PermissionStore | None,
     required: bool = False,
     extra_label_keys: tuple[str, ...] = (),
+    conversation_cache: dict[str, Conversation | None] | None = None,
 ) -> str | None:
     """Bind a runner-marked request to the owner's source session and runner.
 
@@ -319,6 +320,7 @@ def require_agent_origin(
     :param auth_provider: The server's auth provider; ``None`` when auth is off.
     :param conversation_store: Store used to load the source session.
     :param permission_store: Store used to confirm the caller owns it.
+    :param conversation_cache: Request-local rows loaded with the same label projection.
     :param required: Reject requests without a verified source session,
         including on servers without auth. Otherwise UI/API callers and older
         runners, which never send the header, skip verification.
@@ -343,6 +345,7 @@ def require_agent_origin(
         conversation_store=conversation_store,
         permission_store=permission_store,
         extra_label_keys=tuple(dict.fromkeys((*AUTOMATION_SOURCE_LABEL_KEYS, *extra_label_keys))),
+        conversation_cache=conversation_cache,
     )
     request.state.verified_agent_origin = origin
     if origin.missing is not None:

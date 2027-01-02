@@ -490,6 +490,19 @@ async def test_children_keep_an_intermediate_ancestors_cap(
             else:
                 store.set_labels(parent_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)})
 
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    refused = await client.post(
+        f"/v1/projects/{project_id}/identities",
+        headers={
+            **HEADERS,
+            **_bind_runner(db_uri, parent_id),
+            ORCHESTRATION_SOURCE_HEADER: parent_id,
+        },
+        json={"name": "Worker"},
+    )
+    assert refused.status_code == 403 and "needs Manager access" in refused.text, refused.text
+
     if transport == "json":
         created = await client.post(
             "/v1/sessions",
@@ -698,7 +711,7 @@ async def test_project_cap_statement_budget(client_for: Any, db_uri: str, flag_o
     with recorded_statements(db_uri, own_work_only=True) as statements:
         listed = await client.get(f"/v1/projects/{project_id}/identities", headers=headers)
     assert listed.status_code == 200, listed.text
-    expected = (35 if flag_on else 30) if child else 25
+    expected = 30 if child else 25
     assert len(statements) == expected, (len(statements), statements)
 
 
