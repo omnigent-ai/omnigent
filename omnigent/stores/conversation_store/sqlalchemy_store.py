@@ -51,6 +51,9 @@ from omnigent.chrome_browser_desktop_binding import (
     RETIRED_PROVENANCE_TRACKED_LABEL_KEY,
 )
 from omnigent.db.account_authority import AccountAuthority, require_active_account
+from omnigent.db.bind_limits import (
+    D1_MAX_BOUND_PARAMETERS as _D1_MAX_BOUND_PARAMETERS,
+)
 from omnigent.db.bind_limits import d1_ids_per_statement
 from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
@@ -1867,7 +1870,6 @@ def _read_pending_input_statuses(
 
 # Per-query bound-parameter ceilings: Cloudflare D1 caps a single query at
 # 100 binds; SQLite's floor is 999 on pre-3.32 builds (MySQL allows 65535).
-_D1_MAX_BOUND_PARAMETERS = 100
 _SQLITE_MAX_BOUND_PARAMETERS = 999
 # Reads bind the workspace alongside the IDs.
 _D1_IDS_PER_STATEMENT = _D1_MAX_BOUND_PARAMETERS - 1

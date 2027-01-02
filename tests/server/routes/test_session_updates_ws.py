@@ -1998,7 +1998,6 @@ def test_watch_tick_d1_bind_limit(
 @pytest.mark.parametrize("dialect,expected", [("cloudflare_d1", 200), ("sqlite", 500)])
 @pytest.mark.parametrize("bounded", [False, True])
 def test_watch_cap_d1_bind_limit(
-    app,
     stores,
     comment_store,
     monkeypatch,

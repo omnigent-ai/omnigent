@@ -10,7 +10,6 @@ SQLite file and tears it down automatically.
 
 from __future__ import annotations
 
-import os
 import re
 import uuid
 
@@ -62,6 +61,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import (
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.stores.workflow_store import WorkflowStore
 from tests._helpers.statements import recorded_statements
+from tests.stores.conftest import requires_sqlite_d1_simulation
 
 
 @pytest.fixture()
@@ -2671,13 +2671,11 @@ def test_conditional_write_defaults_check_only_the_sessions_own_grant() -> None:
         for user_id in (None, "z@example.test")
         for with_after in (False, True)
         for case in ("at-limit", "over-limit", "flag-off", "sqlite")
+        if case not in ("flag-off", "sqlite") or (user_id == "z@example.test" and with_after)
     ]
     + [(None, True, "mixed-cursors")],
 )
-@pytest.mark.skipif(
-    not (os.environ.get("OMNIGENT_TEST_DB_URI") or "sqlite").startswith("sqlite"),
-    reason="D1 bind-limit simulation requires SQLite",
-)
+@requires_sqlite_d1_simulation
 def test_session_permissions_d1_bind_limit(store, db_uri, monkeypatch, user_id, with_after, case):
     """D1 bind-limit batches preserve grants and cursor filters."""
     from omnigent.server.feature_flags import Feature

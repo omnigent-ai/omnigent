@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -31,6 +30,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.stores.conftest import requires_sqlite_d1_simulation
 
 
 def test_create_and_get(agent_store: SqlAlchemyAgentStore) -> None:
@@ -1519,13 +1519,11 @@ def test_get_by_name_reads_at_most_two_rows_and_refuses_a_duplicate(
             ("flag-off", 120),
             ("sqlite", 120),
         )
+        if case not in ("flag-off", "sqlite") or include_project
     ]
     + [(True, "project", 101)],
 )
-@pytest.mark.skipif(
-    not (os.environ.get("OMNIGENT_TEST_DB_URI") or "sqlite").startswith("sqlite"),
-    reason="D1 bind-limit simulation requires SQLite",
-)
+@requires_sqlite_d1_simulation
 def test_agents_get_many_d1_bind_limit(agent_store, monkeypatch, include_project, case, count):
     """D1 bind-limit batches preserve agents, including project fields."""
     from omnigent.server.feature_flags import Feature

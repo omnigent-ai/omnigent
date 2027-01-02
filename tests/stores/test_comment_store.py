@@ -10,14 +10,13 @@ SQLite file and tears it down automatically.
 
 from __future__ import annotations
 
-import os
-
 import pytest
 from sqlalchemy import event
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.entities.comment import CommentsFingerprint
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+from tests.stores.conftest import requires_sqlite_d1_simulation
 
 
 @pytest.fixture()
@@ -957,10 +956,7 @@ def test_delete_conversation_batch_bounds_each_transaction(
 @pytest.mark.parametrize(
     "case,count", [("at-limit", 99), ("over-limit", 100), ("flag-off", 120), ("sqlite", 120)]
 )
-@pytest.mark.skipif(
-    not (os.environ.get("OMNIGENT_TEST_DB_URI") or "sqlite").startswith("sqlite"),
-    reason="D1 bind-limit simulation requires SQLite",
-)
+@requires_sqlite_d1_simulation
 def test_comment_fingerprints_d1_bind_limit(store, db_uri, monkeypatch, case, count):
     """D1 bind-limit batches preserve counts, timestamps and absent rows."""
     from omnigent.server.feature_flags import Feature

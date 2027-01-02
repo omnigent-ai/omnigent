@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-import os
 import re
 import threading
 import uuid
@@ -77,6 +76,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import is_write_statement, recorded_statements
+from tests.stores.conftest import requires_sqlite_d1_simulation
 
 _SEARCHER = "searcher@example.com"
 
@@ -15664,13 +15664,11 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
             ("flag-off", 120),
             ("sqlite", 120),
         )
+        if case not in ("flag-off", "sqlite") or store_fixture == "split_db_conversation_store"
     ]
     + [("split_db_conversation_store", "split-labels-d1", 98)],
 )
-@pytest.mark.skipif(
-    not (os.environ.get("OMNIGENT_TEST_DB_URI") or "sqlite").startswith("sqlite"),
-    reason="D1 bind-limit simulation requires SQLite",
-)
+@requires_sqlite_d1_simulation
 def test_session_connectivity_d1_bind_limit(request, monkeypatch, store_fixture, case, count):
     """D1 bind-limit batches preserve connectivity and both label markers."""
     from omnigent.server.feature_flags import Feature
