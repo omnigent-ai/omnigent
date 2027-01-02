@@ -98,9 +98,12 @@ const REST_FOR: Partial<Record<Method, (request: Request) => RestCall>> = {
     ]),
   }),
   listLabels: ({ prUrl }) => ({ resource: "/labels", query: query([["pr_url", prUrl]]) }),
-  getMergeOptions: ({ prUrl }) => ({
+  getMergeOptions: ({ prUrl, includeCommitMessages }) => ({
     resource: "/merge-options",
-    query: query([["pr_url", prUrl]]),
+    query: query([
+      ["pr_url", prUrl],
+      ["include_commit_messages", includeCommitMessages ? "true" : undefined],
+    ]),
   }),
   listReviewerCandidates: ({ prUrl }) => ({
     resource: "/reviewers",
@@ -122,13 +125,33 @@ const REST_FOR: Partial<Record<Method, (request: Request) => RestCall>> = {
       ...(body === undefined ? {} : { body }),
     },
   }),
-  mergePullRequest: ({ prUrl, mergeMethod, expectedHeadOid }) => ({
+  mergePullRequest: ({ prUrl, mergeMethod, expectedHeadOid, commitTitle, commitBody }) => ({
     resource: "/merge",
-    body: { pr_url: prUrl, merge_method: mergeMethod, expected_head: expectedHeadOid },
+    body: {
+      pr_url: prUrl,
+      merge_method: mergeMethod,
+      expected_head: expectedHeadOid,
+      commit_title: commitTitle,
+      commit_body: commitBody,
+    },
   }),
-  mergePullRequestAsAccount: ({ prUrl, mergeMethod, expectedHeadOid, account }) => ({
+  mergePullRequestAsAccount: ({
+    prUrl,
+    mergeMethod,
+    expectedHeadOid,
+    account,
+    commitTitle,
+    commitBody,
+  }) => ({
     resource: "/merge-as",
-    body: { pr_url: prUrl, merge_method: mergeMethod, expected_head: expectedHeadOid, account },
+    body: {
+      pr_url: prUrl,
+      merge_method: mergeMethod,
+      expected_head: expectedHeadOid,
+      account,
+      commit_title: commitTitle,
+      commit_body: commitBody,
+    },
   }),
   disableAutoMerge: ({ prUrl }) => ({ resource: "/disable-auto-merge", body: { pr_url: prUrl } }),
   createComment: ({ prUrl, body }) => ({ resource: "/comments", body: { pr_url: prUrl, body } }),

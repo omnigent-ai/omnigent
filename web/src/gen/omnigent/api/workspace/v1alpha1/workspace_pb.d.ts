@@ -2333,6 +2333,14 @@ export declare type GetMergeOptionsRequest = Message<"omnigent.api.workspace.v1a
    * @generated from field: string pr_url = 1;
    */
   prUrl: string;
+
+  /**
+   * Also return GitHub's default merge and squash commit messages, under
+   * `commit_messages`; a host that can't send a chosen message leaves the key out.
+   *
+   * @generated from field: bool include_commit_messages = 2;
+   */
+  includeCommitMessages: boolean;
 };
 
 /**
@@ -2781,6 +2789,18 @@ export declare type MergePullRequestRequest = Message<"omnigent.api.workspace.v1
    * @generated from field: bool pull_request_metadata_sdk = 4;
    */
   pullRequestMetadataSdk: boolean;
+
+  /**
+   * The merge or squash commit's title and body; unset keeps GitHub's default.
+   *
+   * @generated from field: optional string commit_title = 5;
+   */
+  commitTitle?: string | undefined;
+
+  /**
+   * @generated from field: optional string commit_body = 6;
+   */
+  commitBody?: string | undefined;
 };
 
 /**
@@ -2838,6 +2858,18 @@ export declare type MergePullRequestAsAccountRequest = Message<"omnigent.api.wor
    * @generated from field: bool pull_request_metadata_sdk = 5;
    */
   pullRequestMetadataSdk: boolean;
+
+  /**
+   * As in MergePullRequestRequest.
+   *
+   * @generated from field: optional string commit_title = 6;
+   */
+  commitTitle?: string | undefined;
+
+  /**
+   * @generated from field: optional string commit_body = 7;
+   */
+  commitBody?: string | undefined;
 };
 
 /**

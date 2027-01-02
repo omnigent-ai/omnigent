@@ -82,11 +82,11 @@ interface Post {
 }
 
 /** Stub fetch: posts wait for the test to answer; merge options answer `options`. */
-function stubFetch(options: () => Response) {
+function stubFetch(options: (url: URL) => Response) {
   const posts: Post[] = [];
   const fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://localhost");
-    if (url.pathname === OPTIONS_PATH) return Promise.resolve(options());
+    if (url.pathname === OPTIONS_PATH) return Promise.resolve(options(url));
     if (init?.method === "POST") {
       return new Promise<Response>((respond) => {
         posts.push({ path: url.pathname, body: JSON.parse(String(init.body)), respond });
@@ -678,5 +678,154 @@ describe("merging as the account the dialog shows", () => {
       "Choose an account",
     );
     expect(within(dialog).getByRole("button", { name: "Squash and merge" })).toBeDisabled();
+  });
+});
+
+describe("the merge commit message", () => {
+  const SQUASH_DEFAULT = { title: "Ship the widget (#7)", body: "* Add the widget\n* Test it" };
+  /** Merge options whose dialog read carries GitHub's defaults, as a current host answers. */
+  const withMessages = (url: URL) =>
+    json({
+      object: "session.github.merge_options",
+      methods: ["merge", "squash", "rebase"],
+      default: "squash",
+      ...(url.searchParams.get("include_commit_messages") === "true" && {
+        commit_messages: {
+          merge: { title: "Merge pull request #7 from acme/widget", body: "Ship the widget" },
+          squash: SQUASH_DEFAULT,
+        },
+      }),
+    });
+
+  async function confirmMerge(posts: Post[]) {
+    fireEvent.click(
+      within(screen.getByRole("dialog")).getByRole("button", { name: "Squash and merge" }),
+    );
+    await waitFor(() => expect(posts).toHaveLength(1));
+    return posts[0].body;
+  }
+
+  it("starts from GitHub's default and sends only the field the user changed", async () => {
+    const { posts } = stubFetch(withMessages);
+    renderMerge(pullRequest());
+
+    await openDialog();
+    const title = await screen.findByRole("textbox", { name: "Commit title" });
+    const description = screen.getByRole("textbox", { name: "Commit description" });
+    expect(title).toHaveValue(SQUASH_DEFAULT.title);
+    expect(description).toHaveValue(SQUASH_DEFAULT.body);
+    fireEvent.change(title, { target: { value: "Ship the widget behind a flag (#7)" } });
+
+    const body = await confirmMerge(posts);
+    expect(body).toMatchObject({
+      merge_method: "squash",
+      expected_head: HEAD,
+      commit_title: "Ship the widget behind a flag (#7)",
+    });
+    expect(body).not.toHaveProperty("commit_body");
+  });
+
+  it("leaves an untouched or restored message to GitHub", async () => {
+    const { posts } = stubFetch(withMessages);
+    renderMerge(pullRequest());
+
+    await openDialog();
+    const title = await screen.findByRole("textbox", { name: "Commit title" });
+    fireEvent.change(title, { target: { value: "Something else" } });
+    fireEvent.change(title, { target: { value: SQUASH_DEFAULT.title } });
+
+    const body = await confirmMerge(posts);
+    expect(body).not.toHaveProperty("commit_title");
+    expect(body).not.toHaveProperty("commit_body");
+  });
+
+  it("sends an emptied description, so GitHub doesn't fill in its own", async () => {
+    const { posts } = stubFetch(withMessages);
+    renderMerge(pullRequest());
+
+    await openDialog();
+    fireEvent.change(await screen.findByRole("textbox", { name: "Commit description" }), {
+      target: { value: "" },
+    });
+
+    expect(await confirmMerge(posts)).toMatchObject({ commit_body: "" });
+  });
+
+  it("keeps each method's own default and edits", async () => {
+    stubFetch(withMessages);
+    renderMerge(pullRequest());
+
+    await openDialog();
+    const title = await screen.findByRole("textbox", { name: "Commit title" });
+    fireEvent.change(title, { target: { value: "Squash title" } });
+    fireEvent.click(screen.getByRole("combobox", { name: "Merge method" }));
+    fireEvent.click(screen.getByRole("option", { name: "Create a merge commit" }));
+    expect(screen.getByRole("textbox", { name: "Commit title" })).toHaveValue(
+      "Merge pull request #7 from acme/widget",
+    );
+
+    fireEvent.click(screen.getByRole("combobox", { name: "Merge method" }));
+    fireEvent.click(screen.getByRole("option", { name: "Rebase and merge" }));
+    // A rebase replays the PR's commits, so there is no commit to name.
+    expect(screen.queryByRole("textbox", { name: "Commit title" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("combobox", { name: "Merge method" }));
+    fireEvent.click(screen.getByRole("option", { name: "Squash and merge" }));
+    expect(screen.getByRole("textbox", { name: "Commit title" })).toHaveValue("Squash title");
+  });
+
+  it("holds Merge while the title is blank", async () => {
+    const { posts } = stubFetch(withMessages);
+    renderMerge(pullRequest());
+
+    await openDialog();
+    fireEvent.change(await screen.findByRole("textbox", { name: "Commit title" }), {
+      target: { value: "  " },
+    });
+
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("Enter a commit title.");
+    const confirm = within(dialog).getByRole("button", { name: "Squash and merge" });
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+    expect(posts).toHaveLength(0);
+  });
+
+  it("offers no message where the host can't send one, and merges with GitHub's", async () => {
+    const { posts } = stubFetch(allMethods);
+    renderMerge(pullRequest());
+
+    await openDialog();
+    await waitFor(() =>
+      expect(screen.queryByText("Loading commit message…")).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByRole("textbox", { name: "Commit title" })).not.toBeInTheDocument();
+
+    const body = await confirmMerge(posts);
+    expect(body).not.toHaveProperty("commit_title");
+    expect(body).not.toHaveProperty("commit_body");
+  });
+
+  it("sends the edited message with a merge as a chosen account", async () => {
+    const { posts } = stubFetch(withMessages);
+    renderMerge(pullRequest(), {
+      accounts: {
+        accounts: [
+          { login: "personal", active: true, state: "success", host: "github.com" },
+          { login: "work", active: false, state: "success", host: "github.com" },
+        ],
+        selected_account: "work",
+      },
+    });
+
+    await openDialog();
+    fireEvent.change(await screen.findByRole("textbox", { name: "Commit description" }), {
+      target: { value: "Ships it." },
+    });
+
+    const body = await confirmMerge(posts);
+    expect(posts[0].path).toBe(MERGE_AS_PATH);
+    expect(body).toMatchObject({ account: "work", commit_body: "Ships it." });
+    expect(body).not.toHaveProperty("commit_title");
   });
 });
