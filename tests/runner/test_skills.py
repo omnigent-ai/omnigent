@@ -322,11 +322,15 @@ async def test_invocation_available_skills_empty_without_spec_resolver(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_resolve_session_skill_returns_runner_side_meta_text(tmp_path: Path) -> None:
+@pytest.mark.parametrize("model_invocable", [True, False])
+async def test_resolve_session_skill_returns_runner_side_meta_text(
+    tmp_path: Path, model_invocable: bool
+) -> None:
     """
     ``POST /skills/resolve`` builds the ``<skill>`` meta text on the
     runner: it embeds the runner-side ``<path>`` (resolved from the
     skill's ``skill_dir`` on this filesystem) and the typed arguments.
+    A skill the model may not load still resolves for the person who types it.
     """
     bundle = tmp_path / "bundle"
     skill_dir = bundle / "skills" / "grill-me"
@@ -337,6 +341,7 @@ async def test_resolve_session_skill_returns_runner_side_meta_text(tmp_path: Pat
             description="Stress-test a plan.",
             content="Ask sharp questions one at a time.",
             skill_dir=skill_dir,
+            model_invocable=model_invocable,
         ),
     ]
     app = _make_app(bundle, bundled, "none")
@@ -695,7 +700,7 @@ async def test_invocation_available_skills_excludes_user_invocable_false_bundled
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A user-invocable:false bundled skill is kept out of the composer menu."""
+    """A user-invocable:false bundled skill leaves the composer menu; a manual-only one stays."""
     monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path / "home")
     bundle = tmp_path / "bundle"
     bundle.mkdir()
@@ -704,6 +709,7 @@ async def test_invocation_available_skills_excludes_user_invocable_false_bundled
     bundled = [
         SkillSpec(name="visible", description="Shown.", content="c"),
         SkillSpec(name="internal", description="Hidden.", content="c", user_invocable=False),
+        SkillSpec(name="manual", description="Typed only.", content="c", model_invocable=False),
     ]
     app = _make_app(bundle, bundled, "all", workspace=workspace, harness="claude-native")
 
@@ -712,7 +718,7 @@ async def test_invocation_available_skills_excludes_user_invocable_false_bundled
 
     assert resp.status_code == 404, resp.text
     names = resp.json()["available"]
-    assert "visible" in names
+    assert "visible" in names and "manual" in names
     assert "internal" not in names
 
 

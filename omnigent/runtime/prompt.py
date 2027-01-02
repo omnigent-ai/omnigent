@@ -210,10 +210,11 @@ def _skill_listing(spec: AgentSpec, tool_schemas: Sequence[dict[str, Any]]) -> s
     has_load_skill = any(
         schema.get("function", {}).get("name") == "load_skill" for schema in tool_schemas
     )
-    if not spec.skills or not has_load_skill:
+    model_skills = [skill for skill in spec.skills if skill.model_invocable]
+    if not model_skills or not has_load_skill:
         return None
     skill_lines = ["Available skills (use the load_skill tool to load one):"]
-    for skill in spec.skills:
+    for skill in model_skills:
         skill_lines.append(f"- {skill.name}: {skill.description}")
     return "\n".join(skill_lines)
 

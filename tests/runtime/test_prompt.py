@@ -709,7 +709,13 @@ def test_delivered_instructions_gate_the_fallback_line_per_harness() -> None:
 
 def test_delivered_instructions_report_the_skill_listing_only_when_injected() -> None:
     spec = _spec("Agent prompt")
-    spec.skills = [SkillSpec(name="triage", description="Sort issues.", content="body")]
+    manual_only = SkillSpec(
+        name="deploy", description="Deploy to production.", content="body", model_invocable=False
+    )
+    spec.skills = [
+        SkillSpec(name="triage", description="Sort issues.", content="body"),
+        manual_only,
+    ]
     load_skill = [{"type": "function", "function": {"name": "load_skill"}}]
     listing = "Available skills (use the load_skill tool to load one):\n- triage: Sort issues."
 
@@ -725,3 +731,7 @@ def test_delivered_instructions_report_the_skill_listing_only_when_injected() ->
     # A startup channel carries no listing whatever the turn's tools.
     startup = compose_delivered_instructions(spec, "claude-native", tool_schemas=load_skill)
     assert startup.skill_listing is None
+    # Skills only a person may start leave nothing to list.
+    spec.skills = [manual_only]
+    only_manual = compose_delivered_instructions(spec, "openai-agents", tool_schemas=load_skill)
+    assert only_manual.skill_listing is None

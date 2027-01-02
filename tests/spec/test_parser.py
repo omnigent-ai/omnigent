@@ -804,8 +804,9 @@ def test_parse_skill(agent_dir: Path) -> None:
     assert skill.description == "Search the web for sources."
     assert skill.content == "When asked to research, use search.web."
     assert skill.skill_dir == skill_dir
-    # Absent ``user-invocable`` frontmatter defaults to invocable.
+    # Absent ``user-invocable`` / ``disable-model-invocation`` default to invocable.
     assert skill.user_invocable is True
+    assert skill.model_invocable is True
     # A frontmatter name equal to the directory carries no separate label.
     assert skill.display_name is None
 
@@ -921,6 +922,31 @@ def test_parse_skill_user_invocable_string_and_bool_spellings(
     spec = parse(agent_dir)
     skill = next(s for s in spec.skills if s.name == "flag-skill")
     assert skill.user_invocable is expected
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("true", False),
+        ('"true"', False),
+        ('" Yes "', False),
+        ('"on"', False),
+        ('"1"', False),
+        ('"maybe"', True),
+    ],
+)
+def test_parse_skill_disable_model_invocation_spellings(
+    agent_dir: Path, raw: str, expected: bool
+) -> None:
+    """``disable-model-invocation`` reads YAML and quoted true spellings, leaving the user flag."""
+    skill_dir = agent_dir / "skills" / "flag-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        f"---\nname: flag-skill\ndescription: d\ndisable-model-invocation: {raw}\n---\nBody."
+    )
+    spec = parse(agent_dir)
+    skill = next(s for s in spec.skills if s.name == "flag-skill")
+    assert (skill.model_invocable, skill.user_invocable) == (expected, True)
 
 
 def test_parse_skill_missing_frontmatter(agent_dir: Path) -> None:
