@@ -78,7 +78,8 @@ def test_pi_incomplete_cost_does_not_become_a_resume_baseline(
         store,
     )
     usage = _usage(store, conv.id)
-    assert usage["total_cost_usd"] == (2.0 if catalog_price is not None else 0.75)
+    # Preserve the explicit baseline and price only the next 100 tokens.
+    assert usage["total_cost_usd"] == (1.75 if catalog_price is not None else 0.75)
     assert usage["input_tokens"] == 200
     assert usage.get("native_cost_complete") is not True
     with pytest.raises(OmnigentError, match="cost_complete must be a bool"):
@@ -429,6 +430,314 @@ def test_token_priced_bucket_matches_flat_cost(
     # total_tokens = 200 (input) + 0 (cache) + 50 (output) = 250; cost = 2.50.
     assert usage["total_cost_usd"] == pytest.approx(2.50)
     assert usage["by_model"]["gpt-5.6"]["total_cost_usd"] == pytest.approx(2.50)
+
+
+@pytest.fixture
+def native_prices(monkeypatch: pytest.MonkeyPatch) -> dict[str, ModelPricing | None]:
+    prices: dict[str, ModelPricing | None] = {
+        "model-a": ModelPricing(10e-6, 20e-6, cache_read_per_token=1e-6),
+        "model-b": ModelPricing(1e-6, 2e-6, cache_read_per_token=0.1e-6),
+    }
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing_with_provider",
+        lambda model, **kwargs: prices.get(model),
+    )
+    return prices
+
+
+@pytest.mark.parametrize("models", [("model-a", "model-b"), ("model-b", "model-a")])
+def test_token_priced_model_switch_prices_only_growth(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    native_prices: dict[str, ModelPricing | None],
+    models: tuple[str, str],
+) -> None:
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="token-model-switch", agent_id=_AGENT_ID)
+    owner = "owner@example.com"
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(owner)
+    permissions.grant(owner, conv.id, LEVEL_OWNER)
+    first, second = models
+    first_cost = 10.0 if first == "model-a" else 1.0
+    second_cost = 11.0 - first_cost
+    monkeypatch.setattr("omnigent.db.utils.now_epoch", lambda: 1_784_678_400)
+    _persist_native_cumulative_usage(
+        conv.id, {"cumulative_input_tokens": 1_000_000, "model": first}, store
+    )
+    monkeypatch.setattr("omnigent.db.utils.now_epoch", lambda: 1_784_764_800)
+    report = {"cumulative_input_tokens": 2_000_000, "model": second}
+    _persist_native_cumulative_usage(conv.id, report, store)
+
+    usage = _usage(store, conv.id)
+    assert usage["total_cost_usd"] == pytest.approx(11.0)
+    assert usage["by_model"][first]["total_cost_usd"] == pytest.approx(first_cost)
+    assert usage["by_model"][second]["total_cost_usd"] == pytest.approx(second_cost)
+    assert store.sum_daily_cost(owner, "2026-07-22") == pytest.approx(11.0)
+    assert store.sum_daily_cost(owner, "2026-07-23") == pytest.approx(second_cost)
+
+    # Replays and a model-only change bill nothing; switching back bills new tokens.
+    for replay in (report, {**report, "model": first}, report):
+        _persist_native_cumulative_usage(conv.id, replay, store)
+    assert store.sum_daily_cost(owner, "2026-07-22") == pytest.approx(11.0)
+    _persist_native_cumulative_usage(
+        conv.id, {"cumulative_input_tokens": 3_000_000, "model": first}, store
+    )
+    usage = _usage(store, conv.id)
+    assert usage["total_cost_usd"] == pytest.approx(11.0 + first_cost)
+    assert usage["by_model"][first]["input_tokens"] == 2_000_000
+    assert usage["by_model"][second]["input_tokens"] == 1_000_000
+    assert sum(bucket["total_cost_usd"] for bucket in usage["by_model"].values()) == pytest.approx(
+        usage["total_cost_usd"]
+    )
+    assert store.sum_daily_cost(owner, "2026-07-22") == pytest.approx(usage["total_cost_usd"])
+
+
+def test_token_pricing_lowered_counts_and_cache_recovery_never_rebill(
+    db_uri: str, native_prices: dict[str, ModelPricing | None]
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="token-recovery", agent_id=_AGENT_ID)
+    for model, total, cached, output, expected in [
+        ("model-a", 1_000_000, 600_000, 100_000, 6.6),
+        ("model-b", 500_000, None, 50_000, 6.6),
+        ("model-b", 1_000_000, 600_000, 100_000, 6.6),
+        ("model-b", 1_500_000, 900_000, 200_000, 7.03),
+        ("model-b", 1_500_000, 900_000, 200_000, 7.03),
+        ("model-b", 500_000, None, 50_000, 7.03),
+        ("model-b", 1_500_000, 900_000, 200_000, 7.03),
+    ]:
+        report = {
+            "cumulative_input_tokens": total,
+            "cumulative_output_tokens": output,
+            "model": model,
+        }
+        if cached is not None:
+            report["cumulative_cache_read_input_tokens"] = cached
+        _persist_native_cumulative_usage(conv.id, report, store)
+        assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(expected)
+    usage = _usage(store, conv.id)
+    bucket = usage["by_model"]["model-b"]
+    assert bucket["input_tokens"] == 200_000
+    assert bucket["cache_read_input_tokens"] == 300_000
+    assert bucket["output_tokens"] == 100_000
+    assert bucket["total_tokens"] == 600_000
+    assert bucket["total_cost_usd"] == pytest.approx(0.43)
+    assert usage["input_tokens"] == 600_000
+    assert usage["cache_read_input_tokens"] == 900_000
+
+
+def test_token_pricing_cache_reclassification_does_not_rebill_old_input(
+    db_uri: str, native_prices: dict[str, ModelPricing | None]
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="cache-reclassification", agent_id=_AGENT_ID)
+    for model, total, cached, expected in [
+        ("model-a", 100_000, 90_000, 0.19),
+        ("model-b", 120_000, 0, 0.21),
+        ("model-b", 120_000, 90_000, 0.21),
+        ("model-b", 170_000, 120_000, 0.233),
+    ]:
+        _persist_native_cumulative_usage(
+            conv.id,
+            {
+                "cumulative_input_tokens": total,
+                "cumulative_cache_read_input_tokens": cached,
+                "model": model,
+            },
+            store,
+        )
+        usage = _usage(store, conv.id)
+        assert usage["input_tokens"] == total - cached
+        assert usage["cache_read_input_tokens"] == cached
+        assert usage["total_cost_usd"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("history", "expected"),
+    [
+        ({"total_cost_usd": 4.0}, 5.0),
+        ({}, 2.0),
+        ({"by_model": {"model-a": {"input_tokens": 1_000_000}}}, 1.0),
+        (
+            {
+                "total_cost_usd": 0.75,
+                "by_model": {"model-b": {"input_tokens": 1_000_000, "total_cost_usd": 0.75}},
+            },
+            2.0,
+        ),
+    ],
+    ids=["legacy-priced", "legacy-unpriced", "unpriced-other-model", "single-model-fallback"],
+)
+def test_token_pricing_preserves_available_historical_baselines(
+    db_uri: str,
+    native_prices: dict[str, ModelPricing | None],
+    history: dict,
+    expected: float,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="historical-tokens", agent_id=_AGENT_ID)
+    store.set_session_usage(
+        conv.id, {"input_tokens": 1_000_000, "total_tokens": 1_000_000, **history}
+    )
+    report = {"cumulative_input_tokens": 2_000_000, "model": "model-b"}
+    _persist_native_cumulative_usage(conv.id, report, store)
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(expected)
+    _persist_native_cumulative_usage(conv.id, report, store)
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("initially_priced", [False, True])
+@pytest.mark.parametrize("recovered_input", [2_000_000, 3_000_000])
+def test_token_pricing_recovers_growth_during_an_outage(
+    db_uri: str,
+    native_prices: dict[str, ModelPricing | None],
+    initially_priced: bool,
+    recovered_input: int,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="pricing-outage", agent_id=_AGENT_ID)
+    price = native_prices["model-b"]
+    if not initially_priced:
+        native_prices["model-b"] = None
+    report = {"cumulative_input_tokens": 1_000_000, "model": "model-b"}
+    _persist_native_cumulative_usage(conv.id, report, store)
+    if not initially_priced:
+        assert "total_cost_usd" not in _usage(store, conv.id)
+    native_prices["model-b"] = None
+    _persist_native_cumulative_usage(
+        conv.id, {**report, "cumulative_input_tokens": 2_000_000}, store
+    )
+    assert load_session_usage(conv.id, store).get("total_cost_usd", 0) == float(initially_priced)
+    native_prices["model-b"] = price
+    report["cumulative_input_tokens"] = recovered_input
+    expected = recovered_input / 1_000_000
+    for _ in range(2):
+        _persist_native_cumulative_usage(conv.id, report, store)
+        usage = _usage(store, conv.id)
+        assert usage["total_cost_usd"] == pytest.approx(expected)
+        assert usage["by_model"]["model-b"]["total_cost_usd"] == usage["total_cost_usd"]
+        assert load_session_usage(conv.id, store)["total_cost_usd"] == usage["total_cost_usd"]
+    native_prices["model-b"] = ModelPricing(100e-6, 200e-6)
+    _persist_native_cumulative_usage(conv.id, report, store)
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(expected)
+    report["cumulative_input_tokens"] += 1_000_000
+    _persist_native_cumulative_usage(conv.id, report, store)
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(expected + 100.0)
+
+
+def test_token_pricing_waits_for_each_pending_model_to_report_again(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, native_prices: dict[str, ModelPricing | None]
+) -> None:
+    looked_up: list[str] = []
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing_with_provider",
+        lambda model, **kwargs: looked_up.append(model) or native_prices.get(model),
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="pricing-outage-switch", agent_id=_AGENT_ID)
+    _persist_native_cumulative_usage(
+        conv.id, {"cumulative_input_tokens": 1_000_000, "model": "model-b"}, store
+    )
+    prices = dict(native_prices)
+    native_prices.update({"model-a": None, "model-b": None})
+    _persist_native_cumulative_usage(
+        conv.id, {"cumulative_input_tokens": 2_000_000, "model": "model-b"}, store
+    )
+    report = {"cumulative_input_tokens": 3_000_000, "model": "model-a"}
+    _persist_native_cumulative_usage(conv.id, report, store)
+    assert load_session_usage(conv.id, store)["total_cost_usd"] == pytest.approx(1.0)
+    native_prices["model-a"] = prices["model-a"]
+    _persist_native_cumulative_usage(conv.id, report, store)
+    assert load_session_usage(conv.id, store)["total_cost_usd"] == pytest.approx(11.0)
+    native_prices["model-b"] = prices["model-b"]
+    looked_up.clear()
+    _persist_native_cumulative_usage(conv.id, report, store)
+    assert looked_up == ["model-a"]
+    assert load_session_usage(conv.id, store)["total_cost_usd"] == pytest.approx(11.0)
+    for _ in range(2):
+        _persist_native_cumulative_usage(conv.id, {**report, "model": "model-b"}, store)
+        usage = _usage(store, conv.id)
+        assert load_session_usage(conv.id, store)["total_cost_usd"] == pytest.approx(12.0)
+        assert usage["by_model"]["model-a"]["total_cost_usd"] == pytest.approx(10.0)
+        assert usage["by_model"]["model-b"]["total_cost_usd"] == pytest.approx(2.0)
+
+
+@pytest.mark.parametrize("reported_cost", [0.0, 2.5])
+def test_token_pricing_pending_usage_respects_authoritative_costs(
+    db_uri: str, native_prices: dict[str, ModelPricing | None], reported_cost: float
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="outage-authoritative-cost", agent_id=_AGENT_ID)
+    report = {"cumulative_input_tokens": 1_000_000, "model": "model-b"}
+    _persist_native_cumulative_usage(conv.id, report, store)
+    price = native_prices["model-b"]
+    native_prices["model-b"] = None
+    report["cumulative_input_tokens"] = 2_000_000
+    _persist_native_cumulative_usage(conv.id, report, store)
+    _persist_native_cumulative_usage(
+        conv.id, {**report, "cumulative_cost_usd": reported_cost}, store
+    )
+    native_prices["model-b"] = price
+    for _ in range(2):
+        _persist_native_cumulative_usage(conv.id, report, store)
+        assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(max(2.0, reported_cost))
+    report["cumulative_input_tokens"] = 3_000_000
+    _persist_native_cumulative_usage(conv.id, report, store)
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(max(2.0, reported_cost) + 1.0)
+
+
+@pytest.mark.parametrize("reported_cost", [0.0, 0.75, 2.0])
+def test_token_pricing_first_explicit_baseline_is_not_repriced(
+    db_uri: str, native_prices: dict[str, ModelPricing | None], reported_cost: float
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="explicit-token-baseline", agent_id=_AGENT_ID)
+    report = {"cumulative_input_tokens": 1_000_000, "model": "model-b"}
+    _persist_native_cumulative_usage(
+        conv.id, {**report, "cumulative_cost_usd": reported_cost}, store
+    )
+    for _ in range(2):
+        _persist_native_cumulative_usage(conv.id, report, store)
+        assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(reported_cost)
+    report["cumulative_input_tokens"] = 2_000_000
+    _persist_native_cumulative_usage(conv.id, report, store)
+    assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(reported_cost + 1.0)
+
+
+@pytest.mark.parametrize("same_model", [False, True])
+def test_token_pricing_legacy_baseline_uses_flat_counts_not_inflated_buckets(
+    db_uri: str, native_prices: dict[str, ModelPricing | None], same_model: bool
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="legacy-cache-correction", agent_id=_AGENT_ID)
+    # Older attribution added cache reads without removing their earlier uncached tokens.
+    store.set_session_usage(
+        conv.id,
+        {
+            "input_tokens": 10_000,
+            "cache_read_input_tokens": 90_000,
+            "total_tokens": 100_000,
+            "total_cost_usd": 1.0,
+            "by_model": {
+                "model-a": {
+                    "input_tokens": 100_000,
+                    "cache_read_input_tokens": 90_000,
+                    "total_tokens": 100_000,
+                    "total_cost_usd": 1.0,
+                }
+            },
+        },
+    )
+    model = "model-a" if same_model else "model-b"
+    expected = 1.5 if same_model else 1.05
+    report = {"cumulative_input_tokens": 150_000, "model": model}
+    for _ in range(2):
+        _persist_native_cumulative_usage(conv.id, report, store)
+        assert _usage(store, conv.id)["total_cost_usd"] == pytest.approx(expected)
 
 
 def test_token_report_without_cache_field_keeps_persisted_cache_split(
