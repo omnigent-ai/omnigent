@@ -1633,6 +1633,37 @@ async def test_a_childs_second_spawn_cannot_pin_a_model_the_pane_rejects(
     assert [f.get("model_override") for f in second_forwards] == [None]
 
 
+async def test_native_smart_routing_reads_pane_harness_off_the_event_loop(
+    client: httpx.AsyncClient,
+    db_uri: str,
+) -> None:
+    """Smart-routing dispatch must call ``_native_pane_harness`` off the event-loop thread."""
+    import threading
+
+    child, conv_store = await _native_child(client, db_uri, agent_name="routing-off-loop")
+    loop_thread = threading.get_ident()
+    seen_threads: list[int] = []
+    real_harness = orchestration_module._native_pane_harness
+
+    def _recording_harness(*args: Any, **kwargs: Any) -> str | None:
+        seen_threads.append(threading.get_ident())
+        return real_harness(*args, **kwargs)
+
+    orchestration_module._model_options_cache[child.id] = [
+        {"id": "opus", "model": ROUTED_MODEL},
+    ]
+    try:
+        with patch.object(
+            orchestration_module, "_native_pane_harness", side_effect=_recording_harness
+        ):
+            await _dispatch_native_turn(child, conv_store, model=ROUTED_MODEL)
+    finally:
+        orchestration_module._model_options_cache.pop(child.id, None)
+
+    assert seen_threads
+    assert all(tid != loop_thread for tid in seen_threads)
+
+
 async def _parent_with_native_child_pane(
     client: httpx.AsyncClient,
     db_uri: str,
