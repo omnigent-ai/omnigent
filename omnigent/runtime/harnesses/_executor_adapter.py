@@ -182,11 +182,10 @@ def _keep_turn_usage(event: ExecutorEvent, ctx: TurnContext) -> None:
 
 class InnerExecutorError(RuntimeError):
     """
-    An executor-reported failure with a code or explicit delivery evidence.
+    An executor-reported failure with optional code and delivery evidence.
 
-    Raised by :class:`ExecutorAdapter` when an :class:`ExecutorError` event
-    carries a ``code`` or ``undelivered`` flag. Uncoded failures retain their
-    RuntimeError classification while carrying delivery evidence to the relay.
+    Raised by :class:`ExecutorAdapter` for an :class:`ExecutorError` event so
+    its classification and delivery evidence survive to the relay.
 
     :param message: Human-readable failure text shown to the user.
     :param code: Semantic failure code, or ``None`` for the generic classifier.
@@ -576,17 +575,13 @@ class ExecutorAdapter(HarnessApp):
                         _keep_turn_usage(event, ctx)
                         # Guard: empty message surfaces as "inner executor error: " with no detail.
                         detail = event.message or "no detail reported (see runner/harness logs)"
-                        if event.code or event.undelivered:
-                            # Delivery evidence must survive even when the executor
-                            # leaves classification to the generic error path.
-                            raise InnerExecutorError(
-                                detail if event.code else f"inner executor error: {detail}",
-                                code=event.code,
-                                title=event.title,
-                                remediation=event.remediation,
-                                undelivered=event.undelivered,
-                            )
-                        raise RuntimeError(f"inner executor error: {detail}")
+                        raise InnerExecutorError(
+                            detail if event.code else f"inner executor error: {detail}",
+                            code=event.code,
+                            title=event.title,
+                            remediation=event.remediation,
+                            undelivered=event.undelivered,
+                        )
                 # A kept native session can end its interrupted turn without another event.
                 interrupted_turn_ended = (
                     ctx.cancelled.is_set() and executor.resumes_after_interrupt()
@@ -1574,6 +1569,7 @@ class ExecutorAdapter(HarnessApp):
             HarnessSandboxValidationError,
         )
         from omnigent.runner.launch_failure import (
+            _STORAGE_EXHAUSTED_FRAGMENTS,
             diagnose_client_update_required,
             diagnose_model_unavailable,
         )
@@ -1595,9 +1591,17 @@ class ExecutorAdapter(HarnessApp):
             )
         if isinstance(exception, InnerExecutorError):
             if not exception.code:
-                detail = self._build_error_detail(RuntimeError(str(exception)))
+                message = str(exception)
+                if any(fragment in message.lower() for fragment in _STORAGE_EXHAUSTED_FRAGMENTS):
+                    return ErrorDetail(
+                        code="host_disk_full",
+                        message=message,
+                        undelivered=True if exception.undelivered else None,
+                    )
+                detail = self._build_error_detail(RuntimeError(message))
+                code = "executor_error" if detail.code == "RuntimeError" else detail.code
                 return detail.model_copy(
-                    update={"undelivered": True if exception.undelivered else None}
+                    update={"code": code, "undelivered": True if exception.undelivered else None}
                 )
             return ErrorDetail(
                 code=exception.code,
