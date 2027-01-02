@@ -320,6 +320,18 @@ export function harnessUnconfiguredOnHost(
 }
 
 /**
+ * Whether *host* can't list *harness*'s models before launch. A CLI that missed
+ * its version check still launches, so its catalog stays loadable.
+ */
+export function hostModelCatalogBlocked(
+  harness: string | null | undefined,
+  host: Host | undefined | null,
+): boolean {
+  const reason = harnessUnavailableReasonOnHost(harness, host);
+  return reason !== null && reason !== "cli-unresponsive";
+}
+
+/**
  * Amber-badge text for a not-ready harness in the picker rows.
  *
  * When the setup feature is OFF this is the label — per-reason, matching the
