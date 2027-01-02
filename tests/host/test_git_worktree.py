@@ -446,6 +446,44 @@ def test_remove_worktree_keeps_branch_when_flag_false(git_repo: Path) -> None:
     assert _branch_exists(git_repo, "feature/keep")
 
 
+@pytest.mark.parametrize("change", ["modified", "untracked"])
+def test_unforced_remove_keeps_worktree_with_uncommitted_work(git_repo: Path, change: str) -> None:
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/wip")
+    worktree = Path(created.worktree_path)
+    target = worktree / ("README.md" if change == "modified" else "notes.txt")
+    target.write_text("work in progress\n")
+
+    with pytest.raises(WorktreeError, match="git worktree remove failed"):
+        remove_worktree(
+            worktree_path=created.worktree_path,
+            branch="feature/wip",
+            delete_branch=True,
+            force=False,
+        )
+
+    assert target.read_text() == "work in progress\n"
+    assert _branch_exists(git_repo, "feature/wip")
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_unforced_remove_deletes_only_a_branch_without_commits_of_its_own(
+    git_repo: Path, committed: bool
+) -> None:
+    created = create_worktree(repo_path=str(git_repo), branch_name="feature/work")
+    if committed:
+        _git(Path(created.worktree_path), "commit", "--allow-empty", "-m", "work")
+
+    remove_worktree(
+        worktree_path=created.worktree_path,
+        branch="feature/work",
+        delete_branch=True,
+        force=False,
+    )
+
+    assert not Path(created.worktree_path).exists()
+    assert _branch_exists(git_repo, "feature/work") is committed
+
+
 @pytest.mark.parametrize("branch", ["--all", "feature name", "feature..guard"])
 def test_remove_worktree_rejects_invalid_branch_before_removing(
     git_repo: Path, branch: str

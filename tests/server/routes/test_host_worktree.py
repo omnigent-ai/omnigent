@@ -17,6 +17,7 @@ import pytest
 
 from omnigent.host.frames import (
     CAP_WORKTREE_CREATE_BUDGET,
+    CAP_WORKTREE_REMOVE_IF_UNUSED,
     HostCreateWorktreeFrame,
     HostHelloFrame,
     HostListWorktreesFrame,
@@ -251,6 +252,37 @@ async def test_remove_worktree_failure_surfaced(host_setup: HostRegistry) -> Non
             delete_branch=False,
         )
     assert "worktree path does not exist" in exc.value.message
+
+
+@pytest.mark.parametrize("advertised", [True, False])
+async def test_remove_worktree_if_unused_requires_host_capability(
+    host_setup: HostRegistry, advertised: bool
+) -> None:
+    """``if_unused`` is sent only to a host that honours it; an older host would force-remove."""
+    registry = host_setup
+    registry._remove_reply_for_test.update({"status": "ok", "error": None})  # type: ignore[attr-defined]
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    if advertised:
+        conn.hello.capabilities.append(CAP_WORKTREE_REMOVE_IF_UNUSED)
+    removal = remove_worktree_on_host(
+        host_registry=registry,
+        host_conn=conn,
+        worktree_path="/Users/alice/myrepo-worktrees/feature-login",
+        branch="feature/login",
+        delete_branch=True,
+        if_unused=True,
+    )
+    if advertised:
+        await removal
+        sent = registry._sent_frames_for_test[-1]  # type: ignore[attr-defined]
+        assert isinstance(sent, HostRemoveWorktreeFrame)
+        assert sent.if_unused is True
+    else:
+        with pytest.raises(WorktreeProxyError) as exc:
+            await removal
+        assert "only if it is unused" in exc.value.message
+        assert registry._sent_frames_for_test == []  # type: ignore[attr-defined]
 
 
 async def test_create_worktree_connection_lost_raises_unavailable(

@@ -763,13 +763,14 @@ def remove_worktree(
     branch: str | None = None,
     delete_branch: bool = False,
     deadline: float | None = None,
+    force: bool = True,
 ) -> None:
     """Remove a git worktree and optionally delete its branch.
 
-    Removes the directory with ``--force``, then (if requested) deletes
-    the branch — in that order, since git refuses to delete a branch
-    still checked out in a linked worktree. ``git worktree remove``
-    refuses to remove the main work tree.
+    Removes the directory, then (if requested) deletes the branch — in
+    that order, since git refuses to delete a branch still checked out
+    in a linked worktree. ``git worktree remove`` refuses to remove the
+    main work tree.
 
     :param worktree_path: Canonical absolute root of the worktree to remove,
         e.g. ``"/Users/alice/myrepo-worktrees/feature-login"``.
@@ -783,6 +784,8 @@ def remove_worktree(
         remaining time, which can outlast the metadata bound on a large
         worktree, and every other command keeps its own bound within it.
         ``None`` gives each command :data:`_GIT_TIMEOUT_S`.
+    :param force: When ``False``, refuse a worktree with modified or untracked
+        files, and keep a branch with commits no other ref contains.
     :raises WorktreeError: If the branch name or worktree path is invalid,
         a git command fails, or ``deadline`` passes.
     """
@@ -806,12 +809,28 @@ def remove_worktree(
     if os.path.normcase(root.stdout.strip()) != os.path.normcase(os.path.abspath(worktree_path)):
         raise WorktreeError(f"path is not the expected worktree root: {worktree_path}")
     remove_result = _run_git(
-        ["worktree", "remove", "--force", "--", root.stdout.strip()],
+        ["worktree", "remove", *(["--force"] if force else []), "--", root.stdout.strip()],
         cwd=main_repo,
         timeout=bound(None),
     )
     if remove_result.returncode != 0:
         raise _git_error("git worktree remove failed", remove_result)
+    if delete_branch and branch is not None and not force:
+        unique = _run_git(
+            [
+                "rev-list",
+                "--max-count=1",
+                f"refs/heads/{branch}",
+                "--not",
+                f"--exclude=refs/heads/{branch}",
+                "--all",
+            ],
+            cwd=main_repo,
+            timeout=bound(_GIT_TIMEOUT_S),
+        )
+        if unique.returncode != 0 or unique.stdout.strip():
+            _logger.info("Keeping branch %s: it may have commits no other ref contains", branch)
+            return
     if delete_branch and branch is not None:
         branch_result = _run_git(
             ["branch", "-D", "--end-of-options", branch],

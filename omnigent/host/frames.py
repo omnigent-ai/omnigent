@@ -141,6 +141,9 @@ CAP_CHROME_BROWSER_CONFIG = "chrome_browser_config"
 # The host leaves unread the sessions a re-run lists in ``skip_external_session_ids``
 # (``host.import_local``), and counts them as skipped on its done frame:
 CAP_IMPORT_SKIP_KNOWN = "import_skip_known"
+# The host honours ``HostRemoveWorktreeFrame.if_unused``: it keeps a worktree a live
+# runner uses or that has uncommitted work, and a branch with commits of its own:
+CAP_WORKTREE_REMOVE_IF_UNUSED = "worktree_remove_if_unused"
 
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
@@ -174,6 +177,7 @@ HOST_CAPABILITIES: list[str] = [
     CAP_CHROME_PROFILE_SETUP_CONFIG,
     CAP_CHROME_BROWSER_CONFIG,
     CAP_IMPORT_SKIP_KNOWN,
+    CAP_WORKTREE_REMOVE_IF_UNUSED,
 ]
 # The copy reads Chrome's key from the macOS Keychain, so only Macs offer it.
 if sys.platform == "darwin":
@@ -949,12 +953,18 @@ class HostRemoveWorktreeFrame:
     :param delete_branch: When ``True``, ``git branch -D`` after
         removing the directory; when ``False``, remove only the
         directory.
+    :param if_unused: When ``True``, refuse while a runner on this host uses the
+        worktree or it has uncommitted changes, delete the branch only when its
+        commits are reachable from another ref, and refuse later launches into the
+        removed directory. Sent only to hosts advertising
+        ``CAP_WORKTREE_REMOVE_IF_UNUSED``.
     """
 
     request_id: str
     worktree_path: str
     branch: str | None = None
     delete_branch: bool = False
+    if_unused: bool = False
 
 
 @dataclass
@@ -2568,15 +2578,16 @@ def encode_host_frame(frame: HostFrame) -> str:
             }
         )
     if isinstance(frame, HostRemoveWorktreeFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.REMOVE_WORKTREE.value,
-                "request_id": frame.request_id,
-                "worktree_path": frame.worktree_path,
-                "branch": frame.branch,
-                "delete_branch": frame.delete_branch,
-            }
-        )
+        remove_payload: dict[str, Any] = {
+            "kind": HostFrameKind.REMOVE_WORKTREE.value,
+            "request_id": frame.request_id,
+            "worktree_path": frame.worktree_path,
+            "branch": frame.branch,
+            "delete_branch": frame.delete_branch,
+        }
+        if frame.if_unused:
+            remove_payload["if_unused"] = True
+        return _encode_payload(remove_payload)
     if isinstance(frame, HostRemoveWorktreeResultFrame):
         return _encode_payload(
             {
@@ -4354,6 +4365,7 @@ def _decode_remove_worktree(msg: _JsonObject) -> HostRemoveWorktreeFrame:
         worktree_path=_required_str(msg, "worktree_path"),
         branch=_optional_nullable_str(msg, "branch"),
         delete_branch=delete_branch,
+        if_unused=_optional_bool(msg, "if_unused"),
     )
 
 

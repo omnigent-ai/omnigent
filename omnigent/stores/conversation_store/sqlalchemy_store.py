@@ -9990,48 +9990,16 @@ class SqlAlchemyConversationStore(ConversationStore):
             exists for ``conversation_id``.
         """
 
-        if expected_host_id is not None:
-            expected_host_id = uuid_to_bytes(expected_host_id).hex()
-
         def write(session: Session) -> SqlConversationMetadata:
-            host = (
-                session.get(
-                    SqlHost, (current_workspace_id(), expected_host_id), with_for_update=True
-                )
-                if expected_host_id
-                else None
+            meta, _ = self._clear_host_binding_row(
+                session,
+                conversation_id,
+                expected_host_id=expected_host_id,
+                expected_sandbox_id=expected_sandbox_id,
+                expected_runner_id=expected_runner_id,
+                keep_runner=keep_runner,
+                clear_profile=clear_profile,
             )
-
-            meta = session.get(
-                SqlConversationMetadata,
-                (current_workspace_id(), conversation_id),
-                with_for_update=True,
-            )
-            if meta is None:
-                raise ConversationNotFoundError(
-                    f"conversation {conversation_id!r} does not exist",
-                )
-            if expected_host_id is not None and meta.host_id != expected_host_id:
-                return meta
-            if expected_runner_id is not None and meta.runner_id != expected_runner_id:
-                return meta
-            if expected_sandbox_id is not None and (
-                host is None or host.sandbox_id != expected_sandbox_id
-            ):
-                return meta
-            if not clear_profile and meta.host_id is not None:
-                with self._profile_label_session(session, read_only=True) as labels:
-                    profiled = has_profile_reference(
-                        _fetch_labels(labels, conversation_id, keys=PROFILE_LABEL_KEYS)
-                    )
-                host = session.get(SqlHost, (current_workspace_id(), meta.host_id))
-                if profiled and host is not None and host.deleted_at is None:
-                    return meta
-            meta.host_id = None
-            meta.workspace = None
-            meta.git_branch = None
-            if not keep_runner:
-                _bind_runner(meta, None)
             return meta
 
         meta = run_write_transaction(self._session_immediate, "clear_host_binding", write)
@@ -10045,6 +10013,92 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             labels = _fetch_labels(ap_sess, conversation_id)
         return _to_conversation(ap_row, meta, labels)
+
+    def release_host_binding(
+        self,
+        conversation_id: str,
+        *,
+        expected_host_id: str,
+        expected_runner_id: str,
+        label_keys: Collection[str] = (),
+    ) -> bool:
+        """Clear the binding and its *label_keys* together. See base class for contract."""
+        reject_recovery_labels(label_keys)
+        _prepare_label_updates(dict.fromkeys(label_keys, ""))
+
+        def write(session: Session) -> bool:
+            _, cleared = self._clear_host_binding_row(
+                session,
+                conversation_id,
+                expected_host_id=expected_host_id,
+                expected_runner_id=expected_runner_id,
+            )
+            if cleared and label_keys:
+                with self._profile_label_session(
+                    session, operation="release_host_binding"
+                ) as labels:
+                    labels.execute(
+                        delete(SqlConversationLabel).where(
+                            SqlConversationLabel.workspace_id == current_workspace_id(),
+                            SqlConversationLabel.conversation_id == conversation_id,
+                            SqlConversationLabel.key.in_(tuple(label_keys)),
+                        )
+                    )
+            return cleared
+
+        return run_write_transaction(self._session_immediate, "release_host_binding", write)
+
+    def _clear_host_binding_row(
+        self,
+        session: Session,
+        conversation_id: str,
+        *,
+        expected_host_id: str | None = None,
+        expected_sandbox_id: str | None = None,
+        expected_runner_id: str | None = None,
+        keep_runner: bool = False,
+        clear_profile: bool = False,
+    ) -> tuple[SqlConversationMetadata, bool]:
+        """Lock and unbind the metadata row; return it and whether it was cleared."""
+        if expected_host_id is not None:
+            expected_host_id = uuid_to_bytes(expected_host_id).hex()
+        host = (
+            session.get(SqlHost, (current_workspace_id(), expected_host_id), with_for_update=True)
+            if expected_host_id
+            else None
+        )
+
+        meta = session.get(
+            SqlConversationMetadata,
+            (current_workspace_id(), conversation_id),
+            with_for_update=True,
+        )
+        if meta is None:
+            raise ConversationNotFoundError(
+                f"conversation {conversation_id!r} does not exist",
+            )
+        if expected_host_id is not None and meta.host_id != expected_host_id:
+            return meta, False
+        if expected_runner_id is not None and meta.runner_id != expected_runner_id:
+            return meta, False
+        if expected_sandbox_id is not None and (
+            host is None or host.sandbox_id != expected_sandbox_id
+        ):
+            return meta, False
+        if not clear_profile and meta.host_id is not None:
+            with self._profile_label_session(session, read_only=True) as labels:
+                profiled = has_profile_reference(
+                    _fetch_labels(labels, conversation_id, keys=PROFILE_LABEL_KEYS)
+                )
+            host = session.get(SqlHost, (current_workspace_id(), meta.host_id))
+            if profiled and host is not None and host.deleted_at is None:
+                return meta, False
+        meta.host_id = None
+        meta.workspace = None
+        meta.git_branch = None
+        if not keep_runner:
+            _bind_runner(meta, None)
+        return meta, True
 
     def list_runner_session_statuses(
         self, runner_id: str, *, after: str | None = None, limit: int = 200

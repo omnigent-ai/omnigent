@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -1457,6 +1457,8 @@ class _RunnerHandle:
         alive, used to reject a reused PID before signalling a forked runner.
     :param launch_order: Increases with each handle, so the latest launch for
         a session can be told from an older runner that still names it.
+    :param workspace: Resolved directory the runner was launched in, or ``None``
+        when unknown.
     """
 
     proc: subprocess.Popen[bytes] | ZygoteRunnerProc
@@ -1469,6 +1471,7 @@ class _RunnerHandle:
     exit_observed_during_stop: bool = False
     create_time: float | None = None
     launch_order: int = dataclass_field(default_factory=lambda: next(_RUNNER_LAUNCH_ORDER))
+    workspace: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -1647,6 +1650,12 @@ class HostProcess:
             self._interactive_shells = ["bash"]
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
+        # Worktree roots an if_unused removal is deleting, or has deleted; a launch
+        # into one fails instead of running in a recreated empty directory.
+        self._removing_worktree_roots: set[Path] = set()
+        self._removed_worktree_roots: deque[Path] = deque(maxlen=256)
+        # Workspaces of untracked runners whose termination has not finished.
+        self._stopping_runner_workspaces: dict[object, Path] = {}
         self._session_stops = SessionStopTracking()
         self._disk_paths: set[Path] = set()
         # The server's Chrome browser profile setup (JSON) for this connection;
@@ -2634,6 +2643,12 @@ class HostProcess:
         workspace = Path(frame.workspace).expanduser()
         self._remember_disk_path(workspace)
         workspace_recreated = False
+        if self._in_removed_worktree(workspace):
+            return self._launch_failed(
+                frame,
+                workspace_missing_message(workspace),
+                error_code=WORKSPACE_MISSING_ERROR_CODE,
+            )
         if frame.recovery and not workspace.is_dir():
             return self._launch_failed(
                 frame,
@@ -2788,9 +2803,15 @@ class HostProcess:
                 # Forkserver polls block on control IPC, just like spawning.
                 returncode = await asyncio.to_thread(proc.poll)
             except asyncio.CancelledError:
+                stopping_workspace = Path(os.path.realpath(workspace))
+                self._hold_stopping_workspace(spawn, stopping_workspace)
                 task = asyncio.create_task(
                     self._stop_abandoned_spawn(
-                        spawn, frame.session_id or "", runner_id, stop_evidence=frame.stop_evidence
+                        spawn,
+                        frame.session_id or "",
+                        runner_id,
+                        stop_evidence=frame.stop_evidence,
+                        workspace=stopping_workspace,
                     ),
                     name="host-stop-abandoned-runner-spawn",
                 )
@@ -2859,6 +2880,7 @@ class HostProcess:
             connect_marker=_connect_marker_path(log_path),
             create_time=_proc.process_create_time(proc.pid),
             stop_evidence=frame.stop_evidence,
+            workspace=Path(os.path.realpath(workspace)),
         )
         launch_context = current_scheduled_run()
         with scheduled_run_scope(None, session_id=frame.session_id):
@@ -3067,6 +3089,7 @@ class HostProcess:
         runner_id: str,
         *,
         stop_evidence: bool = False,
+        workspace: Path | None = None,
     ) -> None:
         """Tear down a runner whose launch was cancelled before registration.
 
@@ -3080,29 +3103,32 @@ class HostProcess:
         :param session_id: Session whose cancelled launch spawned the runner.
         :param runner_id: Exact generation being terminated.
         :param stop_evidence: Retain completion only for an opted-in launch.
+        :param workspace: Workspace held under *spawn*, released once the runner exits.
         """
         try:
             proc, _log_path = await asyncio.shield(spawn)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — a failed spawn created nothing to stop
+            self._release_stopping_workspace(spawn, workspace)
             return
         _logger.warning(
             "Launch cancelled after runner spawn (pid=%s); terminating the orphan",
             proc.pid,
         )
+        confirmed = False
         try:
             if stop_evidence:
                 self._session_stops.started(session_id, runner_id)
                 self._session_stops.stopping(session_id, runner_id)
-                await self._session_stops.finish(
+                confirmed = await self._session_stops.finish(
                     session_id,
                     runner_id,
                     self._stop_runner_and_trigger(proc, "runner_spawn_abandoned"),
                     confirmed=bool,
                 )
             else:
-                await self._stop_runner_and_trigger(proc, "runner_spawn_abandoned")
+                confirmed = await self._stop_runner_and_trigger(proc, "runner_spawn_abandoned")
             if isinstance(proc, ZygoteRunnerProc):
                 # No watcher owns an abandoned spawn's retained exit status.
                 await asyncio.to_thread(proc.wait, timeout=5.0)
@@ -3112,6 +3138,7 @@ class HostProcess:
                 proc.pid,
                 exc_info=True,
             )
+        self._release_stopping_workspace_on_exit(spawn, proc, workspace, confirmed=confirmed)
 
     async def _handle_stop(
         self,
@@ -3138,7 +3165,45 @@ class HostProcess:
         handle = self._runners.pop(frame.runner_id, None)
         if handle is not None:
             handle.stop_requested = True
+            self._hold_stopping_workspace(handle.proc, handle.workspace)
         return handle
+
+    def _hold_stopping_workspace(self, key: object, workspace: Path | None) -> None:
+        """Keep *workspace* in use for ``if_unused`` removals until *key*'s runner exits."""
+        if workspace is not None:
+            self._stopping_runner_workspaces[key] = workspace
+
+    def _release_stopping_workspace(self, key: object, workspace: Path | None) -> None:
+        """Release a hold from :meth:`_hold_stopping_workspace`."""
+        if workspace is not None:
+            self._stopping_runner_workspaces.pop(key, None)
+
+    def _release_stopping_workspace_on_exit(
+        self,
+        key: object,
+        proc: subprocess.Popen[bytes] | ZygoteRunnerProc,
+        workspace: Path | None,
+        *,
+        confirmed: bool,
+    ) -> None:
+        """Release *key*'s hold now if *proc*'s exit was confirmed, otherwise once it exits."""
+        if confirmed or workspace is None:
+            self._release_stopping_workspace(key, workspace)
+            return
+        watcher = asyncio.create_task(self._watch_stopping_workspace(key, proc, workspace))
+        self._watcher_tasks.add(watcher)
+        watcher.add_done_callback(self._watcher_tasks.discard)
+
+    async def _watch_stopping_workspace(
+        self, key: object, proc: subprocess.Popen[bytes] | ZygoteRunnerProc, workspace: Path
+    ) -> None:
+        try:
+            while await asyncio.to_thread(proc.poll) is None:
+                await asyncio.sleep(_RUNNER_WATCH_INTERVAL_S)
+        except Exception:  # detached cleanup must be observed
+            _logger.warning("Could not observe runner pid=%s exit", proc.pid, exc_info=True)
+            return
+        self._release_stopping_workspace(key, workspace)
 
     async def _finish_stop(
         self,
@@ -3192,7 +3257,13 @@ class HostProcess:
         # direct-Popen runner, but blocking control-socket exchanges for a
         # zygote-forked one — run them off the loop so a wedged zygote can't
         # freeze the daemon's control handler.
-        confirmed = await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
+        confirmed = False
+        try:
+            confirmed = await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
+        finally:
+            self._release_stopping_workspace_on_exit(
+                handle.proc, handle.proc, handle.workspace, confirmed=confirmed
+            )
         _logger.info("Stopped runner %s", frame.runner_id)
         if self._chrome_browser is not None:
             # Sessions whose current runner this was end; their tabs go with them. A
@@ -3249,16 +3320,19 @@ class HostProcess:
                 self._runners.pop(runner_id)
 
         async def _stop_and_log() -> None:
+            confirmed = False
             try:
                 if stop_evidence:
-                    await self._session_stops.finish(
+                    confirmed = await self._session_stops.finish(
                         handle.session_id or "",
                         runner_id,
                         self._stop_runner_and_trigger(handle.proc, "runner_superseded"),
                         confirmed=bool,
                     )
                 else:
-                    await self._stop_runner_and_trigger(handle.proc, "runner_superseded")
+                    confirmed = await self._stop_runner_and_trigger(
+                        handle.proc, "runner_superseded"
+                    )
                 _logger.info(
                     "Stopped superseded runner %s for session %s",
                     runner_id,
@@ -3273,11 +3347,15 @@ class HostProcess:
                     exc_info=True,
                 )
             finally:
+                self._release_stopping_workspace_on_exit(
+                    handle.proc, handle.proc, handle.workspace, confirmed=confirmed
+                )
                 if stop_evidence:
                     if handle.exit_observed_during_stop and runner_id not in self._runners:
                         self._complete_runner_stop(runner_id, handle)
                     handle.stop_in_progress = False
 
+        self._hold_stopping_workspace(handle.proc, handle.workspace)
         task = asyncio.create_task(_stop_and_log())
         self._retain_runner_stop(runner_id, task)
 
@@ -6239,18 +6317,55 @@ class HostProcess:
             workspace=created.workspace,
         )
 
+    def _in_removed_worktree(self, workspace: Path) -> bool:
+        """Whether *workspace* lies in a worktree an ``if_unused`` removal deletes.
+
+        :param workspace: The launch's workspace, e.g.
+            ``Path("/Users/alice/myrepo-worktrees/feature-login")``.
+        :returns: ``True`` while the removal runs, and afterwards while the
+            directory is still missing.
+        """
+        if not self._removing_worktree_roots and not self._removed_worktree_roots:
+            return False
+        resolved = Path(os.path.realpath(workspace))
+        if any(resolved.is_relative_to(root) for root in self._removing_worktree_roots):
+            return True
+        return not workspace.is_dir() and any(
+            resolved.is_relative_to(root) for root in self._removed_worktree_roots
+        )
+
     async def _handle_remove_worktree(
         self,
         frame: HostRemoveWorktreeFrame,
     ) -> HostRemoveWorktreeResultFrame:
         """Handle a ``host.remove_worktree`` request from the server.
 
-        Runs the blocking git work in a worker thread.
+        Runs the blocking git work in a worker thread. An ``if_unused`` removal
+        is ordered against launches by the runner lifecycle lock, which must stay
+        its first await, as for launches in :meth:`_dispatch_host_frame`.
 
         :param frame: The remove-worktree request frame.
         :returns: Result frame with ``status: "ok"`` on success, or
             ``status: "failed"`` with an error message.
         """
+        root = Path(os.path.realpath(frame.worktree_path)) if frame.if_unused else None
+        if root is not None:
+            async with self._runner_lifecycle_lock:
+                in_use = root in self._removing_worktree_roots or any(
+                    workspace is not None and workspace.is_relative_to(root)
+                    for workspace in (
+                        *(handle.workspace for handle in self._runners.values()),
+                        *self._stopping_runner_workspaces.values(),
+                    )
+                )
+                if not in_use:
+                    self._removing_worktree_roots.add(root)
+            if in_use:
+                return HostRemoveWorktreeResultFrame(
+                    request_id=frame.request_id,
+                    status="failed",
+                    error=f"worktree is in use by a runner: {frame.worktree_path}",
+                )
         try:
             # Pause the orphan reaper while remove_worktree runs git — see
             # _handle_create_worktree above and _reap_orphans_once (#1782).
@@ -6260,6 +6375,7 @@ class HostProcess:
                     worktree_path=frame.worktree_path,
                     branch=frame.branch,
                     delete_branch=frame.delete_branch,
+                    force=not frame.if_unused,
                 )
         except WorktreeError as exc:
             return HostRemoveWorktreeResultFrame(
@@ -6267,6 +6383,11 @@ class HostProcess:
                 status="failed",
                 error=exc.message,
             )
+        finally:
+            if root is not None:
+                self._removing_worktree_roots.discard(root)
+                if not Path(frame.worktree_path).exists():
+                    self._removed_worktree_roots.append(root)
         _logger.info(
             "Removed worktree %s (delete_branch=%s, branch=%s)",
             frame.worktree_path,

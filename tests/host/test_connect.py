@@ -98,6 +98,7 @@ from omnigent.host.frames import (
     HostProbeAccountsResultFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
+    HostRemoveWorktreeFrame,
     HostRunnerExitedFrame,
     HostRunnerStatusFrame,
     HostRunnerStatusResultFrame,
@@ -1489,6 +1490,224 @@ async def test_handle_launch_refuses_when_workspace_parent_missing(
     assert result.workspace_recreated is False
     assert not workspace.exists(), "the host must not create a workspace under a missing parent"
 
+    _cleanup_host(host)
+
+
+def _git_worktree(tmp_path: Path) -> Path:
+    """Create ``myrepo`` with a linked worktree on ``feature/x`` and return its root."""
+    repo = tmp_path / "myrepo"
+    root = tmp_path / "myrepo-worktrees" / "feature-x"
+    repo.mkdir()
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.com")
+    for args in (
+        ("init", "-q", "-b", "main"),
+        (*identity, "commit", "-q", "--allow-empty", "-m", "init"),
+        ("worktree", "add", "-q", "-b", "feature/x", str(root)),
+    ):
+        subprocess.run(["git", *args], cwd=repo, check=True)
+    return root
+
+
+@pytest.mark.parametrize("stopping", [False, True], ids=["running", "stopping"])
+async def test_if_unused_remove_keeps_a_worktree_a_runner_uses(
+    tmp_path: Path, stopping: bool
+) -> None:
+    """A runner keeps its worktree until its process has exited, even once a stop claimed it."""
+    host = _make_host_process()
+    root = _git_worktree(tmp_path)
+    (root / "pkg").mkdir()
+    spawn = subprocess.Popen
+    with patch(
+        "omnigent.host.connect.subprocess.Popen",
+        side_effect=lambda *_args, **_kwargs: spawn(["sleep", "10"]),
+    ):
+        launched = await host._handle_launch(
+            HostLaunchRunnerFrame(
+                request_id="launch", binding_token="token", workspace=str(root / "pkg")
+            )
+        )
+    assert launched.status == "launched", launched.error
+    remove = HostRemoveWorktreeFrame(
+        request_id="rm",
+        worktree_path=str(root),
+        branch="feature/x",
+        delete_branch=True,
+        if_unused=True,
+    )
+    termination_started = threading.Event()
+    release_termination = threading.Event()
+    stop_runner_proc = HostProcess._stop_runner_proc
+
+    def held_termination(proc: Any) -> bool:
+        termination_started.set()
+        release_termination.wait(timeout=10)
+        return stop_runner_proc(proc)
+
+    with patch.object(HostProcess, "_stop_runner_proc", staticmethod(held_termination)):
+        stop = None
+        if stopping:
+            stop = asyncio.create_task(
+                host._handle_stop(
+                    HostStopRunnerFrame(request_id="stop", runner_id=str(launched.runner_id))
+                )
+            )
+            await asyncio.to_thread(termination_started.wait, 10)
+        result = await host._handle_remove_worktree(remove)
+        release_termination.set()
+        if stop is not None:
+            assert (await stop).status == "stopped"
+
+    assert result.status == "failed"
+    assert "in use by a runner" in (result.error or "")
+    assert root.is_dir()
+    if stopping:
+        removed = await host._handle_remove_worktree(remove)
+        assert removed.status == "ok", removed.error
+        assert not root.exists()
+    _cleanup_host(host)
+
+
+class _UnobservedExit(subprocess.Popen[bytes]):
+    """A runner process whose exit ``poll`` and ``wait`` report only once ``observable`` is set."""
+
+    def __init__(self, observable: threading.Event) -> None:
+        super().__init__(["sleep", "10"])
+        self.observable = observable
+
+    def poll(self) -> int | None:
+        return super().poll() if self.observable.is_set() else None
+
+    def wait(self, timeout: float | None = None) -> int:
+        if not self.observable.is_set():
+            raise subprocess.TimeoutExpired(self.args, timeout or 0.0)
+        return super().wait(timeout)
+
+
+@pytest.mark.parametrize("stop_kind", ["stop", "superseded", "abandoned"])
+async def test_if_unused_remove_waits_for_an_unconfirmed_stop_to_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_kind: str
+) -> None:
+    """A stop that cannot confirm its runner's exit keeps the worktree until the exit is seen."""
+    monkeypatch.setattr("omnigent.host.connect._RUNNER_WATCH_INTERVAL_S", 0.01)
+    host = _make_host_process()
+    root = _git_worktree(tmp_path)
+    observable = threading.Event()
+    spawn_entered = threading.Event()
+    release_spawn = threading.Event()
+    if stop_kind != "abandoned":
+        release_spawn.set()
+
+    def spawn(*_args: Any, **_kwargs: Any) -> _UnobservedExit:
+        spawn_entered.set()
+        release_spawn.wait(timeout=10)
+        return _UnobservedExit(observable)
+
+    def launch_frame(token: str, workspace: Path, **fields: Any) -> HostLaunchRunnerFrame:
+        return HostLaunchRunnerFrame(
+            request_id=token,
+            binding_token=token,
+            workspace=str(workspace),
+            session_id="session",
+            **fields,
+        )
+
+    remove = HostRemoveWorktreeFrame(
+        request_id="rm",
+        worktree_path=str(root),
+        branch="feature/x",
+        delete_branch=True,
+        if_unused=True,
+    )
+    try:
+        with patch("omnigent.host.connect.subprocess.Popen", side_effect=spawn):
+            if stop_kind == "abandoned":
+                launch = asyncio.create_task(host._handle_launch(launch_frame("first", root)))
+                await asyncio.to_thread(spawn_entered.wait, 10)
+                launch.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await launch
+                release_spawn.set()
+            else:
+                first = await host._handle_launch(launch_frame("first", root))
+                assert first.status == "launched", first.error
+                if stop_kind == "stop":
+                    stopped = await host._handle_stop(
+                        HostStopRunnerFrame(request_id="stop", runner_id=str(first.runner_id))
+                    )
+                    assert stopped.status == "stopped"
+                else:
+                    replacement = await host._handle_launch(
+                        launch_frame(
+                            "second",
+                            tmp_path / "myrepo",
+                            superseded_runner_ids=(str(first.runner_id),),
+                        )
+                    )
+                    assert replacement.status == "launched", replacement.error
+            await asyncio.gather(*host._runner_stop_tasks)
+
+        kept = await host._handle_remove_worktree(remove)
+        assert kept.status == "failed"
+        assert "in use by a runner" in (kept.error or "")
+
+        observable.set()
+        await poll_until_async(lambda: not host._stopping_runner_workspaces, timeout_s=5)
+        removed = await host._handle_remove_worktree(remove)
+        assert removed.status == "ok", removed.error
+        assert not root.exists()
+    finally:
+        observable.set()
+        release_spawn.set()
+        _cleanup_host(host)
+
+
+@pytest.mark.parametrize("launch_during_removal", [True, False])
+async def test_launch_into_a_worktree_removed_if_unused_is_refused(
+    tmp_path: Path, launch_during_removal: bool
+) -> None:
+    """A launch racing the removal must not recreate an empty directory and run there."""
+    host = _make_host_process()
+    root = _git_worktree(tmp_path)
+    removal_started = threading.Event()
+    release_removal = threading.Event()
+    removals: list[list[str]] = []
+    run = subprocess.run
+
+    def held_git_remove(args: list[str], *run_args: Any, **run_kwargs: Any) -> Any:
+        if args[1:3] == ["worktree", "remove"]:
+            removals.append(args)
+            removal_started.set()
+            release_removal.wait(timeout=10)
+        return run(args, *run_args, **run_kwargs)
+
+    async def _launch() -> HostLaunchRunnerResultFrame:
+        with patch("omnigent.host.connect.subprocess.Popen", side_effect=AssertionError):
+            return await host._handle_launch(
+                HostLaunchRunnerFrame(
+                    request_id="launch", binding_token="token", workspace=str(root)
+                )
+            )
+
+    with patch("omnigent.host.git_worktree.subprocess.run", side_effect=held_git_remove):
+        removal = asyncio.create_task(
+            host._handle_remove_worktree(
+                HostRemoveWorktreeFrame(
+                    request_id="rm", worktree_path=str(root), branch="feature/x", if_unused=True
+                )
+            )
+        )
+        await asyncio.to_thread(removal_started.wait, 10)
+        launched = await _launch() if launch_during_removal else None
+        release_removal.set()
+        removed = await removal
+        if launched is None:
+            launched = await _launch()
+
+    assert removed.status == "ok", removed.error
+    assert "--force" not in removals[0]
+    assert launched.status == "failed"
+    assert launched.error_code == WORKSPACE_MISSING_ERROR_CODE
+    assert not root.exists()
     _cleanup_host(host)
 
 
