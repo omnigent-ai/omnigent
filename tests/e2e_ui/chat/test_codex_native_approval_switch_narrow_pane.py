@@ -8,17 +8,32 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import time
 
 import pytest
 from playwright.sync_api import Browser, ViewportSize, expect
 
+from tests._helpers.polling import poll_until
+from tests.e2e_ui.chat.test_chat_view_native_tmux_attach import _tmux_pane, _window_size
 from tests.e2e_ui.chat.test_claude_native_permission_switch_from_dont_ask import _wait_for_footer
+from tests.e2e_ui.chat.test_hidden_terminal_scrollbar import _select_view
 
 _PHONE_VIEWPORT: ViewportSize = {"width": 320, "height": 844}
 _TARGET_MODE = "approve-for-me"
 _TARGET_LABEL = "Approve for me"
 _CONFIRMATION_MARKERS = ("Permissions updated to", "Permission selection requested:")
+
+
+def _pane_screen(socket: str, target: str) -> str:
+    """Read the pane without attaching, which would resize it to the reader."""
+    return subprocess.run(
+        ["tmux", "-S", socket, "capture-pane", "-p", "-t", target],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    ).stdout
 
 
 @pytest.mark.nightly
@@ -33,15 +48,24 @@ def test_codex_approval_switch_succeeds_in_phone_width_pane(
     """Picking Approve for me at phone width applies without a confirmation timeout."""
     base_url, session_id = native_codex_mock_session
     _wait_for_footer(base_url, session_id, "codex", timeout_s=120.0)
+    socket, target = _tmux_pane(base_url, session_id)
+    wide = _window_size(socket, target)
 
     context = browser.new_context(viewport=_PHONE_VIEWPORT)
     try:
         page = context.new_page()
         page.goto(f"{base_url}/c/{session_id}")
-        # The hidden agent terminal attaching is what narrows Codex's pane.
-        expect(page.get_by_test_id("terminal-view").first).to_have_attribute(
-            "data-state", "connected", timeout=60_000
-        )
+        # Terminal view narrows Codex's pane to the phone; it stays narrow after Chat detaches.
+        _select_view(page, "terminal")
+        sizes: list[str] = []
+
+        def narrowed() -> bool:
+            # xterm fits in steps, so wait for a size that holds.
+            sizes.append(_window_size(socket, target))
+            return sizes[-1] != wide and sizes[-3:] == [sizes[-1]] * 3
+
+        poll_until(narrowed, timeout_s=60.0, interval_s=0.5)
+        _select_view(page, "chat")
         page.get_by_label("Message the agent").click()
         chip = page.get_by_test_id("composer-permission-chip")
         expect(chip).to_be_visible()
@@ -57,8 +81,8 @@ def test_codex_approval_switch_succeeds_in_phone_width_pane(
         expect(chip).to_have_attribute("aria-label", f"Permission mode: {_TARGET_LABEL}")
         deadline = time.monotonic() + 30.0
         screen = ""
-        while (remaining := deadline - time.monotonic()) > 0:
-            screen = _wait_for_footer(base_url, session_id, "permission", timeout_s=remaining)
+        while time.monotonic() < deadline:
+            screen = _pane_screen(socket, target)
             rows = screen.splitlines()
             echo_rows = [
                 index
