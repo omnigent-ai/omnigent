@@ -71,6 +71,7 @@ class _UsageHarness(HarnessApp):
             "output_tokens": 500,
             "total_tokens": 10_800,
             "context_tokens": 5_700,
+            "context_window": 1_000_000,
             "cache_read_input_tokens": 8_000,
             "cache_creation_input_tokens": 2_000,
         }
