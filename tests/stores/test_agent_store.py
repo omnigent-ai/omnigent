@@ -2,23 +2,34 @@
 
 from __future__ import annotations
 
+import json
+import sqlite3
 import threading
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
 from typing import Any
 
+import httpx
 import pytest
+import respx
 import sqlalchemy as sa
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects import mysql
+from sqlalchemy.exc import IntegrityError, StatementError
 
+from omnigent.db import utils as db_utils
 from omnigent.db.db_models import SqlAgent, current_workspace_id, workspace_scope
-from omnigent.db.utils import get_or_create_engine
+from omnigent.db.enum_codecs import encode_agent_kind
+from omnigent.db.query_context import current_query_name
+from omnigent.db.utils import create_small_pool_engine, get_or_create_engine, shared_read_scope
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import OmnigentError, StaleCursorError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature
 from omnigent.stores.agent_store import AgentStore
 from omnigent.stores.agent_store.sqlalchemy_store import (
     _RECOVERY_CURSORS,
@@ -29,6 +40,8 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.util.uuid import InvalidUuidError
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import recorded_statements
 
 
@@ -52,6 +65,320 @@ def test_create_and_get(agent_store: SqlAlchemyAgentStore) -> None:
     assert AgentStore.get_many(agent_store, [agent.id]) == {agent.id: agent}
     with workspace_scope(42):
         assert agent_store.get_many([agent.id]) == {}
+
+
+def _agent_ids(count: int) -> list[str]:
+    return [f"ab{index:030x}" for index in range(count)]
+
+
+def _seed_agents(engine: sa.Engine, ids: list[str]) -> dict[str, Agent]:
+    workspace = current_workspace_id()
+    agents = {}
+    rows = []
+    for index, agent_id in enumerate(ids):
+        kind = "server" if index % 3 == 1 else "user"
+        agent = Agent(
+            id=agent_id,
+            name=f"agent-{workspace}-{index}",
+            created_at=1_700_000_000 + index,
+            bundle_location=f"{agent_id}/hash",
+            kind=kind,
+            created_by="owner@example.com" if kind == "user" else None,
+            project_id=f"{index + 1:032x}" if index % 3 == 0 else None,
+        )
+        agents[agent_id] = agent
+        row = vars(agent).copy()
+        del row["session_id"]
+        rows.append(dict(row, workspace_id=workspace, kind=encode_agent_kind(kind)))
+    with engine.begin() as connection:
+        connection.execute(sa.insert(SqlAgent), rows)
+    return agents
+
+
+def _assert_get_many_parity(
+    store: SqlAlchemyAgentStore,
+    ids: list[str],
+    expected: dict[str, Agent],
+    chunks: list[int],
+    *,
+    include_project: bool = False,
+) -> None:
+    engine = store._engine
+    reads: list[tuple[str, Any, str]] = []
+
+    def capture(
+        _conn: Any, _cursor: Any, sql: str, params: Any, context: Any, _many: bool
+    ) -> None:
+        if "FROM agents" in sql:
+            assert current_query_name() == "omnigent.agent_store.load_agents"
+            mysql_sql = str(context.compiled.statement.compile(dialect=mysql.dialect()))
+            reads.append((sql, params, mysql_sql))
+
+    if not include_project:
+        expected = {key: replace(agent, project_id=None) for key, agent in expected.items()}
+    with serving_features(set()) as active:
+        for bounded in (False, True):
+            if bounded:
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+            reads.clear()
+            sa.event.listen(engine, "before_cursor_execute", capture)
+            try:
+                with recorded_statements(engines=[engine]) as statements:
+                    result = store.get_many(ids, include_project=include_project)
+            finally:
+                sa.event.remove(engine, "before_cursor_execute", capture)
+            assert result == expected
+            if not ids:
+                assert statements == []
+                continue
+
+            # Count the whole operation, excluding only SQLite session setup.
+            setup = {"PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000"}
+            queries = [sql for sql in statements if sql not in setup]
+            assert queries == [sql for sql, _, _ in reads]
+            sizes = chunks if bounded else [len(ids)]
+            assert [len(params) - 1 for _, params, _ in reads] == sizes
+            for sql, params, mysql_sql in reads:
+                assert sql.startswith("SELECT ") and "agents.id IN (" in sql
+                assert ("agents.project_id" in sql) == include_project
+                if not bounded:
+                    assert "FORCE INDEX" not in sql and "FORCE INDEX" not in mysql_sql
+                    continue
+                assert "FORCE INDEX (PRIMARY)" in mysql_sql
+                if engine.dialect.name == "mysql":
+                    assert "FORCE INDEX (PRIMARY)" in sql
+                elif engine.dialect.name == "sqlite":
+                    _assert_agent_pk_lookup(engine, sql, params)
+
+
+def _assert_agent_pk_lookup(engine: sa.Engine, sql: str, params: tuple[Any, ...]) -> None:
+    with engine.connect() as connection:
+        plan = str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+    assert "SEARCH agents USING INDEX sqlite_autoindex_agents_1" in plan, plan
+    assert "workspace_id=? AND id=?" in plan, plan
+    assert "SCAN" not in plan and "TEMP B-TREE" not in plan, plan
+
+
+@pytest.mark.parametrize("include_project", [False, True])
+@pytest.mark.parametrize(
+    ("size", "chunks"),
+    [
+        (0, []),
+        (1, [1]),
+        (199, [199]),
+        (200, [200]),
+        (201, [200, 1]),
+        (400, [200, 200]),
+        (401, [200, 200, 1]),
+        (510, [200, 200, 110]),
+    ],
+)
+def test_get_many_chunk_boundaries(
+    agent_store: SqlAlchemyAgentStore,
+    conversation_store: SqlAlchemyConversationStore,
+    size: int,
+    chunks: list[int],
+    include_project: bool,
+) -> None:
+    ids = _agent_ids(size)
+    expected = {}
+    if ids:
+        known = [key for index, key in enumerate(ids) if index != 2 and index % 9 != 7]
+        expected = _seed_agents(agent_store._engine, known)
+    if size > 2:
+        # Session agents are user rows. Batch reads omit the reverse conversation lookup.
+        session = conversation_store.create_session_with_agent(
+            agent_id=ids[2],
+            agent_name="session",
+            agent_bundle_location=f"{ids[2]}/session",
+            agent_description="Session-scoped agent",
+            created_by="session@example.com",
+        )
+        expected[ids[2]] = replace(session.agent, session_id=None)
+    _assert_get_many_parity(
+        agent_store, ids[::-1], expected, chunks, include_project=include_project
+    )
+
+
+def test_get_many_uuid_spellings(agent_store: SqlAlchemyAgentStore) -> None:
+    ids = _agent_ids(200)
+    expected = _seed_agents(agent_store._engine, ids)
+    aliases = [ids[0].upper(), str(uuid.UUID(ids[1])), f"ag_{ids[2]}"]
+    _assert_get_many_parity(agent_store, aliases, {key: expected[key] for key in ids[:3]}, [3])
+    _assert_get_many_parity(agent_store, ids + aliases + ids[:20], expected, [200])
+
+    short = [" " * 32, " " * 30 + "ab"]
+    _assert_get_many_parity(agent_store, short, {}, [2])
+    _assert_get_many_parity(agent_store, short + ids + aliases, expected, [200, 2])
+
+
+def test_get_many_invalid_uuid(agent_store: SqlAlchemyAgentStore) -> None:
+    with serving_features(set()) as active:
+        for ids in (["not-a-uuid"], [*_agent_ids(200), "not-a-uuid"]):
+            active.clear()
+            with pytest.raises(StatementError) as legacy:
+                agent_store.get_many(ids)
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            with pytest.raises(StatementError) as bounded:
+                agent_store.get_many(ids)
+            assert isinstance(legacy.value.orig, InvalidUuidError)
+            assert isinstance(bounded.value.orig, InvalidUuidError)
+            assert bounded.value.orig.args == legacy.value.orig.args
+
+
+def test_get_many_workspace_isolation(agent_store: SqlAlchemyAgentStore) -> None:
+    ids = _agent_ids(202)
+    local = _seed_agents(agent_store._engine, ids[:-1])
+    with workspace_scope(current_workspace_id() + 1):
+        other = _seed_agents(agent_store._engine, [ids[0], *ids[200:]])
+        _assert_get_many_parity(agent_store, ids, other, [200, 2], include_project=True)
+    _assert_get_many_parity(agent_store, ids, local, [200, 2], include_project=True)
+
+
+@contextmanager
+def _cached_engine(uri: str, engine: sa.Engine) -> Iterator[None]:
+    # All session makers must bind to this pool when the store is constructed.
+    key = db_utils.normalize_database_url(uri)
+    previous = db_utils._engine_cache.get(key)
+    db_utils._engine_cache[key] = engine
+    try:
+        yield
+    finally:
+        if previous is None:
+            db_utils._engine_cache.pop(key, None)
+        else:
+            db_utils._engine_cache[key] = previous
+        engine.dispose()
+
+
+def test_get_many_releases_shared_checkout_before_chunk_transactions(db_uri: str) -> None:
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    with _cached_engine(db_uri, engine):
+        store = SqlAlchemyAgentStore(db_uri)
+        assert store._engine is engine
+        ids = _agent_ids(510)
+        expected = _seed_agents(engine, ids)
+        events: list[str] = []
+
+        @sa.event.listens_for(engine, "checkout")
+        def checkout(*_: object) -> None:
+            events.append("checkout")
+
+        @sa.event.listens_for(engine, "checkin")
+        def checkin(*_: object) -> None:
+            events.append("checkin")
+
+        @sa.event.listens_for(engine, "begin")
+        def begin(*_: object) -> None:
+            events.append("begin")
+
+        @sa.event.listens_for(engine, "commit")
+        @sa.event.listens_for(engine, "rollback")
+        def end(*_: object) -> None:
+            events.append("end")
+
+        @sa.event.listens_for(engine, "before_cursor_execute")
+        def read(_conn: object, _cursor: object, sql: str, params: Any, *_: object) -> None:
+            if "agents.id IN (" in sql:
+                events.append(f"read {len(params) - 1}")
+
+        with serving_features(set()) as active, shared_read_scope():
+            assert store.get(ids[1]) == expected[ids[1]]
+            legacy = store.get_many(ids, include_project=True)
+            assert legacy == expected
+            assert events == ["checkout", "begin", "read 510"]
+            events.clear()
+
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            assert store.get_many(ids, include_project=True) == legacy
+            assert events == ["end", "checkin"] + [
+                event
+                for size in (200, 200, 110)
+                for event in ("checkout", "begin", f"read {size}", "end", "checkin")
+            ]
+            assert store.get(ids[1]) == expected[ids[1]]
+
+
+def test_get_many_observes_deletion_between_chunks(agent_store: SqlAlchemyAgentStore) -> None:
+    engine = agent_store._engine
+    ids = _agent_ids(202)
+    workspace = current_workspace_id()
+    expected = _seed_agents(engine, ids)
+    victim = ids[200]
+    with workspace_scope(workspace + 1):
+        other = _seed_agents(engine, [victim])
+
+    # Hold a second connection so its commit lands exactly between the two reads.
+    with engine.connect() as writer:
+
+        def delete_after_first_chunk(*_: object) -> None:
+            with writer.begin():
+                writer.execute(
+                    sa.delete(SqlAgent).where(
+                        SqlAgent.workspace_id == workspace, SqlAgent.id == victim
+                    )
+                )
+
+        sa.event.listen(engine, "checkin", delete_after_first_chunk, once=True)
+        try:
+            with serving_features({Feature.BOUNDED_STORE_READS_P1}):
+                result = agent_store.get_many(ids, include_project=True)
+        finally:
+            sa.event.remove(engine, "checkin", delete_after_first_chunk)
+
+    del expected[victim]
+    with serving_features(set()):
+        assert result == expected == agent_store.get_many(ids, include_project=True)
+    with workspace_scope(workspace + 1):
+        _assert_get_many_parity(agent_store, [victim], other, [1], include_project=True)
+
+
+def test_get_many_d1_hydration_respects_100_bind_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    base = "http://d1.test/db"
+    uri = "cloudflare_d1://acct:token@db"
+    monkeypatch.setenv("CF_D1_BASE_URL", base)
+    binds: list[int] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, sql
+        if "FROM agents" in sql:
+            assert "agents.id IN (" in sql
+            assert params[0] == current_workspace_id()
+            binds.append(len(params))
+        # D1 auto-commits each request.
+        results: dict[str, Any] = {"columns": [], "rows": []}
+        if sql.lstrip().split()[0].upper() not in {"BEGIN", "COMMIT", "ROLLBACK"}:
+            cursor = backing.execute(sql, params)
+            if cursor.description:
+                results["columns"] = [col[0] for col in cursor.description]
+                results["rows"] = cursor.fetchall()
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": [{"results": results, "meta": {}, "success": True}],
+            },
+        )
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{base}/raw").mock(side_effect=raw)
+        engine = sa.create_engine(uri)
+        with _cached_engine(uri, engine):
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            SqlAgent.metadata.tables["agents"].create(engine)
+            store = SqlAlchemyAgentStore(uri)
+            ids = _agent_ids(105)
+            expected = _seed_agents(engine, ids)
+            with serving_features({Feature.BOUNDED_STORE_READS_P1}):
+                assert store.get_many(ids, include_project=True) == expected
+            assert binds == [100, 7]  # workspace plus 99 and 6 ids
 
 
 def test_get_nonexistent(agent_store: SqlAlchemyAgentStore) -> None:
