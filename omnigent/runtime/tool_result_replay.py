@@ -86,6 +86,7 @@ _MCP_ERROR_PREFIX = "Error: "
 #: and the bare ``data``/``mimeType`` form MCP persists.
 _IMAGE_TYPE_KEY_RE = re.compile(r'"type"\s*:\s*"image"')
 _IMAGE_DATA_KEY_RE = re.compile(r'"data"\s*:')
+_NON_WHITESPACE_RE = re.compile(r"\S")
 #: The exact sentence the compaction storage seam writes over a stripped
 #: payload. The leading token is the block's declared media type, or
 #: ``binary`` when the data URI carried none.
@@ -271,14 +272,16 @@ def _clipped_image_envelope(output: str) -> RehydratedContent | None:
             break
     else:
         return None
-    remaining = output[len(prefix) :].lstrip()
     parsed_blocks: list[object] = []
     decoder = json.JSONDecoder()
-    while remaining:
+    next_block = _NON_WHITESPACE_RE.search(output, len(prefix))
+    while next_block is not None:
+        block_start = next_block.start()
         try:
-            block, end = decoder.raw_decode(remaining)
+            # Slicing each remaining suffix recopies every later payload for every block.
+            block, end = decoder.raw_decode(output, block_start)
         except (json.JSONDecodeError, ValueError):
-            if not _holds_clipped_image_payload(remaining):
+            if not _holds_clipped_image_payload(output[block_start:]):
                 return None
             recovered = blocks_from_parsed_list(parsed_blocks)
             blocks = recovered.blocks or []
@@ -287,10 +290,10 @@ def _clipped_image_envelope(output: str) -> RehydratedContent | None:
             blocks.append({"type": "text", "text": image_omitted_placeholder(None)})
             return RehydratedContent(blocks, dropped_oversized_image=True)
         parsed_blocks.append(block)
-        remaining = remaining[end:].lstrip()
-        if not remaining.startswith(","):
+        delimiter = _NON_WHITESPACE_RE.search(output, end)
+        if delimiter is None or output[delimiter.start()] != ",":
             return None
-        remaining = remaining[1:].lstrip()
+        next_block = _NON_WHITESPACE_RE.search(output, delimiter.end())
     return None
 
 
