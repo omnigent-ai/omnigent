@@ -287,6 +287,7 @@ def test_postgres_rebuilds_an_invalid_concurrent_index(db_uri: str, engine: Engi
         ("project_tickets", "ix_project_tickets_owner", "7a1d9c4e82b6", "e65ac7910b42", True),
         ("project_tickets", "ix_project_tickets_assignee", "7a1d9c4e82b6", "e65ac7910b42", True),
         ("project_tickets", "ix_project_tickets_kind", "7a1d9c4e82b6", "e65ac7910b42", True),
+        ("project_tickets", "ix_project_tickets_ask_open", "a6e8c20d5f91", "9c27d4e8b6a1", True),
         (
             "conversation_items",
             "ix_conversation_items_pending_status_position",
