@@ -166,10 +166,6 @@ _RATE_LIMIT_MAX_HINT_S = 120.0
 _IN_TURN_RATE_LIMIT_CAP_S = 10.0
 _RUNNER_TUNNEL_CLOSE_TIMEOUT_S = 0.25
 _RUNNER_TUNNEL_OPEN_TIMEOUT_S = 10.0
-# In-flight requests can own inference; preserve their existing keepalive tolerance.
-_RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S = (
-    TUNNEL_KEEPALIVE_PING_INTERVAL_S + TUNNEL_KEEPALIVE_PING_TIMEOUT_S
-)
 # Close timeout for a *graceful* (idle-reaper) shutdown. Larger than the
 # snappy reconnect close above because completing the WebSocket close
 # handshake is what confirms the server read our end-of-stream ([DONE])
@@ -1405,7 +1401,6 @@ async def _serve_tunnel_once(
     import websockets
 
     dispatch_tasks: dict[str, asyncio.Task[None]] = {}
-    passive_dispatch_tasks: set[asyncio.Task[None]] = set()
     ws_channels: dict[str, _RunnerWSChannel] = {}
     # Requests whose body is still arriving as chunks; they die with the connection.
     pending_bodies: dict[str, PendingRequestBody] = {}
@@ -1526,10 +1521,21 @@ async def _serve_tunnel_once(
         async def send_text(data: str) -> None:
             await diagnostics.send(ws.send, data)
 
-        async def receive_and_handle_frame() -> None:
+        progress_deadline = asyncio.get_running_loop().time() + RUNNER_TUNNEL_SILENCE_TIMEOUT_S
+
+        def progress_expired() -> bool:
+            return asyncio.get_running_loop().time() >= progress_deadline
+
+        async def receive_and_handle_frame() -> bool:
+            """Handle one frame; ``False`` if it finished past the progress deadline."""
+            nonlocal progress_deadline
             raw = await ws.recv()
             if shutdown_event is not None and shutdown_event.is_set():
-                return
+                return True
+            # A frame buffered across an event-loop stall is stale: the server may
+            # already have dropped this tunnel, so don't start its work here.
+            if progress_expired():
+                return False
             await _handle_tunnel_frame(
                 app,
                 raw,
@@ -1540,60 +1546,42 @@ async def _serve_tunnel_once(
                 report_keep_warm=report_keep_warm,
                 event_dispatcher=event_dispatcher,
                 diagnostics=diagnostics,
-                passive_dispatch_tasks=passive_dispatch_tasks,
                 pending_bodies=pending_bodies,
             )
+            if progress_expired():
+                return False
+            progress_deadline = asyncio.get_running_loop().time() + RUNNER_TUNNEL_SILENCE_TIMEOUT_S
+            return True
 
         async def receive_frame() -> None:
-            """Bound the read and inline pong with one elapsed ownership deadline."""
-            started = asyncio.get_running_loop().time()
-            silence_timeout = RUNNER_TUNNEL_SILENCE_TIMEOUT_S
+            """Bound the read and inline pong by the connection's progress deadline."""
             operation = asyncio.create_task(receive_and_handle_frame())
             try:
-                while True:
-                    diagnostics.settings["app_silence_timeout_s"] = silence_timeout
-                    done, _pending = await asyncio.wait(
-                        {operation},
-                        timeout=max(
-                            0.0, started + silence_timeout - asyncio.get_running_loop().time()
+                done, _pending = await asyncio.wait(
+                    {operation},
+                    timeout=max(0.0, progress_deadline - asyncio.get_running_loop().time()),
+                )
+                if done and operation.result():
+                    return
+                if shutdown_event is None or not shutdown_event.is_set():
+                    _logger.warning(
+                        "Runner %s made no server-frame progress for %.0fs; reconnecting",
+                        runner_id,
+                        RUNNER_TUNNEL_SILENCE_TIMEOUT_S,
+                        extra=debug_event(
+                            "runner_server_silence_timeout",
+                            session_id=runner_primary_session_id(),
+                            runner_id=runner_id,
+                            connection_id=connection_id,
+                            silence_timeout_s=RUNNER_TUNNEL_SILENCE_TIMEOUT_S,
+                            **diagnostics.snapshot(),
                         ),
                     )
-                    if done:
-                        operation.result()
-                        return
-                    # Only event subscriptions are known to detach safely;
-                    # extend the same operation without cancelling a pending pong.
-                    if silence_timeout < _RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S and (
-                        any(
-                            not task.done() and task not in passive_dispatch_tasks
-                            for task in dispatch_tasks.values()
-                        )
-                        or any(
-                            channel.task is None or not channel.task.done()
-                            for channel in ws_channels.values()
-                        )
-                    ):
-                        silence_timeout = _RUNNER_TUNNEL_REQUEST_SILENCE_TIMEOUT_S
-                        continue
-                    if shutdown_event is None or not shutdown_event.is_set():
-                        _logger.warning(
-                            "Runner %s made no server-frame progress for %.0fs; reconnecting",
-                            runner_id,
-                            silence_timeout,
-                            extra=debug_event(
-                                "runner_server_silence_timeout",
-                                session_id=runner_primary_session_id(),
-                                runner_id=runner_id,
-                                connection_id=connection_id,
-                                silence_timeout_s=silence_timeout,
-                                **diagnostics.snapshot(),
-                            ),
-                        )
-                        transport = getattr(ws, "transport", None)
-                        if transport is not None:
-                            with contextlib.suppress(Exception):
-                                transport.abort()
-                    raise ConnectionError("server application ping timeout; reconnecting")
+                    transport = getattr(ws, "transport", None)
+                    if transport is not None:
+                        with contextlib.suppress(Exception):
+                            transport.abort()
+                raise ConnectionError("server application ping timeout; reconnecting")
             finally:
                 operation.cancel()
                 await asyncio.gather(operation, return_exceptions=True)
@@ -1966,7 +1954,6 @@ async def _handle_tunnel_frame(
     report_keep_warm: Callable[[], bool] | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
     diagnostics: TunnelDiagnostics | None = None,
-    passive_dispatch_tasks: set[asyncio.Task[None]] | None = None,
     pending_bodies: dict[str, PendingRequestBody] | None = None,
 ) -> None:
     """Handle one server-to-runner tunnel frame.
@@ -1985,7 +1972,6 @@ async def _handle_tunnel_frame(
     :param report_keep_warm: Optional keep-warm report attached to each pong;
         see :func:`serve_tunnel`.
     :param diagnostics: Connection-local application frame and heartbeat observations.
-    :param passive_dispatch_tasks: Connection-owned subscriptions that can safely reconnect.
     :param pending_bodies: Connection-owned requests waiting for their body chunks;
         ``None`` when this connection doesn't accept chunked bodies.
     :returns: None.
@@ -2026,18 +2012,7 @@ async def _handle_tunnel_frame(
         if frame.encoding == CHUNKED_BODY_ENCODING:
             await _expect_body_chunks(app, frame, send_text, dispatch_tasks, pending_bodies)
             return
-        task = _start_dispatch(app, frame, send_text, dispatch_tasks)
-        path = frame.path.split("?", 1)[0].split("/")
-        if (
-            passive_dispatch_tasks is not None
-            and frame.method == "GET"
-            and len(path) == 5
-            and path[:3] == ["", "v1", "sessions"]
-            and path[3]
-            and path[4] == "stream"
-        ):
-            passive_dispatch_tasks.add(task)
-            task.add_done_callback(passive_dispatch_tasks.discard)
+        _start_dispatch(app, frame, send_text, dispatch_tasks)
     elif isinstance(frame, RequestCancelFrame):
         if on_activity is not None:
             on_activity()
