@@ -203,6 +203,7 @@ export function ProjectAgentFields({
             // the dialog's dismiss guard keeps its close from dismissing the form.
             dropdownModal
             onOpenChange={onDropdownOpenChange}
+            onCloseAutoFocus={preserveModelSearchFocus}
             // Bound the menu height so it scrolls inside the modal instead
             // of running off the bottom; fixed width matches the composer.
             contentClassName="max-h-80 w-80"
