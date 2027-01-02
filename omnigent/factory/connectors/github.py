@@ -3,7 +3,11 @@
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from omnigent.factory.connection_ids import EVENT_IDS
+
 from .types import Item, PageResult, SourceOccurrence, check_response, timestamp
+
+_REVIEW_REQUESTED = EVENT_IDS["github"]["review_requested"]
 
 
 def issue_item(item: dict[str, Any]) -> Item:
@@ -80,7 +84,7 @@ def parse_page(
                     SourceOccurrence(
                         **common,
                         provider="github",
-                        occurrence_id=str(event["id"]),
+                        occurrence_id=_REVIEW_REQUESTED.ids(str(event["id"]), item_id).occurrence,
                         event="review_requested",
                         occurred_at=timestamp(event["created_at"]),
                         attributes={

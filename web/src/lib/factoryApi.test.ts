@@ -2,7 +2,13 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { serveFactoryHttp } from "@/test/factoryHttp";
 import { ApiError } from "./sessionsApi";
-import { listCellTickets, listTickets } from "./factoryApi";
+import {
+  createIdentity,
+  updateIdentity,
+  listCellTickets,
+  listTickets,
+  writeErrorMessage,
+} from "./factoryApi";
 
 const PROJECT = "0123456789abcdef0123456789abcdef";
 
@@ -27,3 +33,19 @@ it.each([
     }),
   );
 });
+
+it.each(["create", "update"] as const)(
+  "shows a disallowed role agent's detail on %s (400)",
+  async (action) => {
+    const detail =
+      "Choose one of this project's agents or a server agent; only the owner chooses one of their personal agents";
+    serveFactoryHttp(() => Response.json({ detail }, { status: 400 }));
+    const write =
+      action === "create"
+        ? createIdentity(PROJECT, { name: "Builder", instructions: "", agent_id: "personal-agent" })
+        : updateIdentity(PROJECT, "role", { agent_id: "personal-agent" });
+    const error = await write.catch((failure: unknown) => failure);
+    expect(error).toMatchObject({ status: 400, message: detail });
+    expect(writeErrorMessage(error)).toBe(detail);
+  },
+);
