@@ -6532,6 +6532,13 @@ def create_runner_app(
         if waiter is not None:
             waiter.cancel()
 
+    def _discard_held_routed_prompt(session_id: str) -> None:
+        """Drop a Smart Routing prompt still held for replay, so nothing sends it later."""
+        # A record an earlier runner process left is untracked, yet a Codex launch recovers it.
+        discard_pending_replay(
+            session_id, bridge_dirs=(_native_runtime.codex_native_bridge_dir(session_id),)
+        )
+
     def _start_claude_prompt_waiter(session_id: str, bridge_dir: Path | None = None) -> None:
         """Resume the native FIFO after its prompt is answered, without a turn timeout."""
         existing = _claude_prompt_waiters.get(session_id)
@@ -10448,7 +10455,7 @@ def create_runner_app(
                 # Stop fences even recovery initialization that has not arrived yet.
                 _recovery_blocked_sessions.add(conversation_id)
                 _cancel_claude_prompt_waiter(conversation_id)
-                discard_pending_replay(conversation_id)
+                _discard_held_routed_prompt(conversation_id)
                 _harness = _session_harness_name(conversation_id)
                 _had_live_turn = _has_live_turn(conversation_id)
                 _interrupt_epoch = _turn_bind_epoch.get(conversation_id, 0)
@@ -10839,7 +10846,7 @@ def create_runner_app(
                 _recovery_blocked_sessions.add(conversation_id)
                 resource_registry.note_terminal_control_request(conversation_id, "stop_session")
                 _cancel_claude_prompt_waiter(conversation_id)
-                discard_pending_replay(conversation_id)
+                _discard_held_routed_prompt(conversation_id)
                 _harness = _session_harness_name(conversation_id)
                 _had_live_turn = _has_live_turn(conversation_id)
                 _interrupt_epoch = _turn_bind_epoch.get(conversation_id, 0)

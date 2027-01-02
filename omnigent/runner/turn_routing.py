@@ -84,7 +84,7 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -913,23 +913,30 @@ def make_server_relay_resolver(
             "turn_id": req.turn_id,
             "model": req.model,
         }
-        try:
-            resp = await server_client.post(
-                SERVER_ROUTE_PATH.format(session_id=urllib.parse.quote(session_id, safe="")),
-                json=body,
-                timeout=timeout_s,
-            )
-            resp.raise_for_status()
-            payload = resp.json()
-        except Exception:  # server hop failures are expected
-            _logger.warning(
-                "route-turn: server relay failed for session=%s", session_id, exc_info=True
-            )
-            return _allow("routing server unreachable")
+        with _fetching_verdict(session_id) as fetch:
+            try:
+                resp = await server_client.post(
+                    SERVER_ROUTE_PATH.format(session_id=urllib.parse.quote(session_id, safe="")),
+                    json=body,
+                    timeout=timeout_s,
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+            except Exception:  # server hop failures are expected
+                _logger.warning(
+                    "route-turn: server relay failed for session=%s", session_id, exc_info=True
+                )
+                return _allow("routing server unreachable")
         if not isinstance(payload, dict):
             return _allow("unreadable verdict from routing server")
         decision = TurnRouteDecision.from_payload(payload)
-        if decision.action == "route":
+        if decision.action == "route" and fetch.discarded:
+            # The hook still blocks the prompt the person stopped; nothing replays it.
+            _logger.info(
+                "route-turn: session=%s was stopped while routing; the prompt is dropped",
+                session_id,
+            )
+        elif decision.action == "route":
             # On disk before the verdict is handed back, so the record is
             # already there when the hook blocks the prompt: from that
             # moment the prompt exists nowhere else.
@@ -1055,6 +1062,28 @@ def clear_pending_replay(bridge_dir: Path) -> None:
 _held_prompts: dict[str, dict[Path, set[asyncio.Task[None]]]] = {}
 
 
+class _VerdictFetch:
+    """A route verdict still in flight; a stop meanwhile drops its prompt."""
+
+    discarded = False
+
+
+_verdict_fetches: dict[str, set[_VerdictFetch]] = {}
+
+
+@contextlib.contextmanager
+def _fetching_verdict(session_id: str) -> Iterator[_VerdictFetch]:
+    fetch = _VerdictFetch()
+    fetches = _verdict_fetches.setdefault(session_id, set())
+    fetches.add(fetch)
+    try:
+        yield fetch
+    finally:
+        fetches.discard(fetch)
+        if not fetches and _verdict_fetches.get(session_id) is fetches:
+            del _verdict_fetches[session_id]
+
+
 def _owns_pending_replay(bridge_dir: Path, session_id: str) -> bool:
     pending = read_pending_replay(bridge_dir)
     return pending is not None and pending.session_id == session_id
@@ -1082,25 +1111,33 @@ def _track_replay(
     return task
 
 
-def discard_pending_replay(session_id: str) -> bool:
+def discard_pending_replay(session_id: str, *, bridge_dirs: Iterable[Path] = ()) -> bool:
     """Drop the routed prompt *session_id* still owes a replay.
 
-    An interrupt or stop while Smart Routing holds the first prompt means
-    the person no longer wants it, so neither the replay nor a later
-    launch's recovery may deliver it.
+    An interrupt or stop while Smart Routing holds the first prompt, or is
+    still picking its model, means the person no longer wants it, so neither
+    the replay nor a later launch's recovery may deliver it.
 
     :param session_id: Session/conversation identifier.
+    :param bridge_dirs: Further dirs whose record this process may not track,
+        such as one a previous runner process wrote before it exited.
     :returns: ``True`` when a pending replay was discarded.
     """
+    fetches = _verdict_fetches.get(session_id, set())
+    for fetch in fetches:
+        fetch.discarded = True
     held = _held_prompts.pop(session_id, {})
-    for bridge_dir, tasks in held.items():
+    for tasks in held.values():
         for task in tasks:
             task.cancel()
+    discarded = bool(fetches or held)
+    for bridge_dir in {*held, *bridge_dirs}:
         if _owns_pending_replay(bridge_dir, session_id):
             clear_pending_replay(bridge_dir)
-    if held:
+            discarded = True
+    if discarded:
         _logger.info("route-turn: discarded the held prompt for session=%s", session_id)
-    return bool(held)
+    return discarded
 
 
 def schedule_replay(

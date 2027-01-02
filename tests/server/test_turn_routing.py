@@ -1009,6 +1009,65 @@ async def test_discarding_a_held_prompt_keeps_a_record_another_session_owns(
     assert pending is not None and pending.session_id == "conv_other"
 
 
+async def test_a_stop_while_the_verdict_is_fetched_arms_no_replay(tmp_path: Path) -> None:
+    """A verdict that lands after the stop still blocks the prompt, but nothing sends it."""
+    release = asyncio.Event()
+
+    class _SlowVerdictClient(_FakeServerClient):
+        async def post(self, url: str, *, json: dict[str, Any], timeout: float) -> _FakeResponse:
+            if url.endswith("/hooks/route-turn") and not release.is_set():
+                self.posts.append((url, json))
+                await release.wait()
+                return _FakeResponse(self.verdict)
+            return await super().post(url, json=json, timeout=timeout)
+
+    client = _SlowVerdictClient(
+        verdict={"action": "route", "model": ROUTED_MODEL, "rationale": "x", "terminal": True}
+    )
+    resolve = make_server_relay_resolver(client, bridge_dir=tmp_path)
+    fetching = asyncio.create_task(resolve("conv_1", _request()))
+    while not client.posts:
+        await asyncio.sleep(0)
+    discarded = discard_pending_replay("conv_1")
+    release.set()
+
+    assert (await fetching).action == "route"
+    assert read_pending_replay(tmp_path) is None
+    assert "conv_1" not in turn_routing._held_prompts
+    assert discarded is True
+    # The stop fenced only the verdict in flight, not the session's later prompts.
+    assert (await resolve("conv_1", _request())).action == "route"
+    assert read_pending_replay(tmp_path) is not None
+    replays = [t for t in asyncio.all_tasks() if t.get_name() == "turn-routing-replay-conv_1"]
+    assert discard_pending_replay("conv_1") is True
+    await asyncio.wait(replays, timeout=5)
+
+
+async def test_discarding_clears_an_untracked_record_in_a_given_bridge_dir(tmp_path: Path) -> None:
+    """A record an earlier runner process left is not tracked, yet a launch would recover it."""
+    own_dir, fork_dir = tmp_path / "own", tmp_path / "fork"
+    for bridge_dir, session_id in ((own_dir, "conv_1"), (fork_dir, "conv_other")):
+        bridge_dir.mkdir()
+        _mark(bridge_dir, session_id=session_id)
+        write_pending_replay(bridge_dir, session_id=session_id, prompt="hi", blocked_turn_id="t")
+    assert discard_pending_replay("conv_1") is False
+    assert read_pending_replay(own_dir) is not None
+
+    assert discard_pending_replay("conv_1", bridge_dirs=[own_dir, fork_dir]) is True
+    assert read_pending_replay(own_dir) is None
+    fork_pending = read_pending_replay(fork_dir)
+    assert fork_pending is not None and fork_pending.session_id == "conv_other"
+    assert (
+        schedule_pending_replay_recovery(
+            "conv_1",
+            bridge_dir=own_dir,
+            server_client=_FakeServerClient(items=[]),
+            ready=lambda: True,
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize("left_by", ["failed_delivery", "readiness_timeout", "unchecked_recovery"])
 async def test_discarding_clears_a_record_a_finished_task_left_for_the_next_launch(
     tmp_path: Path,

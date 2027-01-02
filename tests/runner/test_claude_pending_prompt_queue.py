@@ -20,6 +20,7 @@ from fastapi import FastAPI
 
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+from omnigent.harnesses.codex_native import bridge as codex_native_bridge
 from omnigent.runner import app as runner_app
 from omnigent.runner import create_runner_app, turn_routing
 from omnigent.runner._entry import _run_inactivity_monitor
@@ -497,6 +498,37 @@ async def test_stop_and_failed_controls_discard_a_held_routed_prompt(
     assert replay.cancelled()
     assert turn_routing.read_pending_replay(tmp_path) is None
     assert harness.posted_bodies == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "control"), [("interrupt", "inject_interrupt"), ("stop_session", "kill_session")]
+)
+async def test_stop_clears_a_held_prompt_an_earlier_runner_left_for_codex_recovery(
+    action: str,
+    control: str,
+    monkeypatch: pytest.MonkeyPatch,
+    pending_prompt: dict[str, bool],
+    tmp_path: Path,
+) -> None:
+    """No task tracks a record from a previous runner process, yet the next launch recovers it."""
+    pending_prompt["pending"] = False
+    monkeypatch.setattr(claude_native_bridge, control, lambda *_a, **_k: None)
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-native")
+    app, _harness = _build_app()
+    sid = uuid.uuid4().hex
+    bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(sid)
+    bridge_dir.mkdir(parents=True)
+    turn_routing.write_turn_routing_marker(bridge_dir, session_id=sid, decision_id="d1")
+    turn_routing.write_pending_replay(
+        bridge_dir, session_id=sid, prompt="held", blocked_turn_id=None
+    )
+    async with _runner_client(app) as client:
+        await client.post("/v1/sessions", json={"session_id": sid, "agent_id": uuid.uuid4().hex})
+        response = await client.post(f"/v1/sessions/{sid}/events", json={"type": action})
+        assert response.status_code == 204
+
+    assert turn_routing.read_pending_replay(bridge_dir) is None
 
 
 @pytest.mark.asyncio
