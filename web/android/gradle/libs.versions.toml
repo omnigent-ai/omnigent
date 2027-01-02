@@ -2,7 +2,7 @@
 # CI runs Gradle and Robolectric on JDK 21; app bytecode targets Java 17.
 [versions]
 agp = "9.5.3"
-androidxCore = "1.19.1"
+androidxCore = "1.20.0"
 androidxActivity = "1.12.4"
 androidxWebkit = "1.18.0"
 androidxBrowser = "1.10.0"
