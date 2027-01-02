@@ -111,6 +111,7 @@ import {
   useUnlinkSessionPr,
 } from "@/hooks/useSessionPullRequests";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { ChecksHeading, useCiBabysitAction } from "./PullRequestCiBabysit";
 import { gitProviderCopy, type GitProviderCopy } from "@/lib/gitProviders";
 import {
   PULL_REQUEST_PANEL_FIELDS,
@@ -659,6 +660,7 @@ function PullRequestSummaryTab({
   milestone,
   merge,
   checks,
+  ciBabysit,
   checksSupported,
   checksUnavailableHint,
   description,
@@ -669,11 +671,12 @@ function PullRequestSummaryTab({
   milestone: React.ReactNode;
   merge: React.ReactNode;
   checks: PullRequestChecks;
+  ciBabysit: React.ReactNode;
   checksSupported: boolean;
   checksUnavailableHint?: string;
   description: React.ReactNode;
 }) {
-  const showChecks = checks.total > 0 || checks.partial || !checksSupported;
+  const showChecks = checks.total > 0 || checks.partial || !checksSupported || !!ciBabysit;
   const showReviewers = !!reviewers;
   const showTriage = !!labels || !!projects || !!milestone;
   const showPeople = showReviewers || showTriage;
@@ -703,9 +706,10 @@ function PullRequestSummaryTab({
         <div className="space-y-3 p-3">
           {showChecks && (
             <section className="space-y-1.5">
-              <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
-                Checks
-              </h3>
+              <ChecksHeading
+                className="text-xs font-medium tracking-wide text-muted-foreground uppercase"
+                action={ciBabysit}
+              />
               {!checksSupported ? (
                 <p role="status" className="text-ui text-muted-foreground">
                   {checksUnavailableHint ?? "Checks can’t be read with the signed-in account."}
@@ -1865,6 +1869,7 @@ export function PullRequestPanelDetails({
 
   // Mutation responses seed the query cache raw, so normalize before reading.
   const normalized = info.data && normalizePullRequestInfo(info.data);
+  const ciBabysit = useCiBabysitAction(conversationId, normalized);
   const copy = gitProviderCopy(
     normalized?.provider ?? null,
     normalized?.auth.hint,
@@ -2186,6 +2191,7 @@ export function PullRequestPanelDetails({
               )
             }
             checks={checks}
+            ciBabysit={ciBabysit}
             checksSupported={pr.checks_supported !== false}
             checksUnavailableHint={copy.checksUnavailableHint}
             description={

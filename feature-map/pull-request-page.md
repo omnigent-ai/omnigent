@@ -10,6 +10,10 @@ answer, how a pending review is finished or discarded, and the commit history.
 
 ## Sub-features
 
+- `ci-babysit` lets the session owner monitor their own linked GitHub PR. **Babysit CI**
+  shows what the agent may retry or push. **Babysitting CI** shows how many times the
+  agent has run, which commit last triggered it and **Stop babysitting**. Drafts wait until
+  ready for review.
 - `host-recovery`: Before the pull request has loaded, a session's machine
   that reconnects shows **Reconnecting to this session’s machine…**. One that
   doesn't answer shows **Can’t reach this session’s machine** and a **Check
@@ -111,6 +115,8 @@ answer, how a pending review is finished or discarded, and the commit history.
 
 ## How to get to it (user POV)
 
+- `ci-babysit` is beside **Checks** in **Overview** and the classic panel's **Summary**.
+  The session's selected GitHub account must match the PR author and have access to checks.
 - `tabs-sidebar`: Start the server with
   `OMNIGENT_FEATURES=workspace_sidebar_v2,pull_requests_v2`, in a desktop app
   or a desktop browser. Open a session whose host serves the pull request
@@ -140,6 +146,12 @@ No E2E test drives the page yet. For each sub-feature, the tests named first
 cover its logic, but not every label in this file or the Discard dialog. The
 manual steps after them check the labels.
 
+- `ci-babysit` has component coverage in `web/src/shell/PullRequestCiBabysit.test.tsx`.
+  Enable `session_timers,ci_babysit` on a server with the built-in database scheduler.
+  In a top-level session, link a disposable PR with a failing check. Choose **Babysit CI**
+  → **Start babysitting**, close the tab and leave the machine online. Reopen the session
+  to see the agent's report. Choose **Babysitting CI** → **Stop babysitting** and reload
+  to verify the control returns to **Babysit CI**.
 - `host-recovery`: `web/src/newPullRequestPage/shell/PullRequestPanel.test.tsx`.
   Manually, stop the session's host, then open or reload the page. Confirm the
   reconnecting and **Can’t reach this session’s machine** states. Start the

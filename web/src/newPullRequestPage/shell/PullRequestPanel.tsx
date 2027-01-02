@@ -276,6 +276,7 @@ import {
 } from "./PullRequestDetails";
 import { PullRequestAuthorAvatar, pullRequestAuthorHues } from "../../shell/PullRequestAvatar";
 import { PullRequestChecksSection } from "../../shell/PullRequestChecks";
+import { useCiBabysitAction } from "../../shell/PullRequestCiBabysit";
 import {
   MergeReadinessBadge,
   PullRequestMergeReadinessSection,
@@ -3477,6 +3478,7 @@ export function PullRequestPanelDetails({
   };
   // Mutation responses seed the query cache raw, so normalize before reading.
   const normalized = info.data && normalizePullRequestInfo(info.data);
+  const ciBabysit = useCiBabysitAction(conversationId, normalized);
   const copy = gitProviderCopy(
     normalized?.provider ?? null,
     normalized?.auth.hint,
@@ -4177,6 +4179,7 @@ export function PullRequestPanelDetails({
   );
   const checksProps = {
     checks,
+    ciBabysit,
     supported: pr.checks_supported !== false,
     unavailableHint: copy.checksUnavailableHint,
     providerLabel: copy.label,
