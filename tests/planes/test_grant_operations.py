@@ -33,6 +33,7 @@ from omnigent.planes.grant_operations import (
     TrustedGrantConfirmation,
     TrustedHostBinding,
     TrustedRevokeEvidence,
+    _VerifiedRevokeEvidence,
     compare_grant_expiry,
 )
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ
@@ -1361,6 +1362,26 @@ def pending_recovery(scenario):
     return corrected, proof
 
 
+def test_public_execution_refuses_portable_recovery_evidence(scenario, pending_recovery):
+    store, operations, _, host, owner = scenario
+    corrected, proof = pending_recovery
+    portable = _VerifiedRevokeEvidence(
+        proof.revision,
+        proof.pending_operation,
+        proof.approval.intent,
+        proof.observation.grant.version,
+        store.record,
+        store.project_clock_bound_us,
+        lambda: pytest.fail("caller-supplied proof was consumed"),
+    )
+    before = store.record, dict(store.receipts), list(store.audit), store.commit_calls
+    lookups = len(store.lookups)
+    with pytest.raises(GrantOperationError, match=r"^unverified_recovery$"):
+        operations.execute(authenticated(owner), corrected, recovery=portable)
+    assert (store.record, store.receipts, store.audit, store.commit_calls) == before
+    assert len(store.lookups) == lookups and not host.calls
+
+
 @pytest.mark.parametrize(
     "fault",
     [
@@ -1867,6 +1888,7 @@ def test_portable_reply_uses_one_lookup_and_conditional_receipt(scenario, shorte
     reply = portable_confirmation(
         intent, earliest=approved_us - shortening_us, latest=approved_us, host_bound=1
     )
+    original_record = store.record
     lookups, commits = len(store.lookups), store.commit_calls
     receipt = operations.confirm(
         authenticated(reviewer), store.key, approval.operation_id, "ack", reply
@@ -1884,18 +1906,82 @@ def test_portable_reply_uses_one_lookup_and_conditional_receipt(scenario, shorte
         assert result.confirmation == "pending"
     before = (store.record, store.commit_calls)
     assert (
-        operations.confirm(authenticated(reviewer), store.key, approval.operation_id, "ack", reply)
-        == receipt
-    )
-    assert (store.record, store.commit_calls) == before
-    with pytest.raises(GrantOperationError, match="conflicting_operation_id"):
         operations.confirm(
             authenticated(reviewer),
             store.key,
             approval.operation_id,
             "ack",
-            replace(reply, version=reply.version + 1),
+            reply,
+            expected_record=original_record,
+            attempt_is_current=lambda: False,
         )
+        == receipt
+    )
+    assert (store.record, store.commit_calls) == before
+    for conflict in (
+        replace(reply, version=reply.version + 1),
+        replace(
+            reply, intent=replace(intent, expires_at=intent.expires_at + timedelta(seconds=1))
+        ),
+        replace(
+            reply,
+            intent=replace(
+                intent,
+                destination=replace(
+                    intent.destination,
+                    host_launch=replace(intent.destination.host_launch, runner_id="other"),
+                ),
+            ),
+        ),
+    ):
+        with pytest.raises(GrantOperationError, match=r"^conflicting_operation_id$"):
+            operations.confirm(
+                authenticated(reviewer),
+                store.key,
+                approval.operation_id,
+                "ack",
+                conflict,
+                expected_record=original_record,
+                attempt_is_current=lambda: False,
+            )
+    assert (store.record, store.commit_calls) == before
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [("approval", "authority_lost"), ("permission", "unauthorized"), ("account", "stale_account")],
+)
+def test_saved_confirmation_rechecks_current_authority(scenario, fault, reason):
+    store, operations, _, host, _ = scenario
+    reviewer, approval, _ = request_and_approve(scenario)
+    original_record = store.record
+    approved_us = (
+        original_record.intent.expires_at - datetime(1970, 1, 1, tzinfo=UTC)
+    ) // timedelta(microseconds=1)
+    reply = portable_confirmation(original_record.intent, earliest=approved_us, latest=approved_us)
+    operations.confirm(authenticated(reviewer), store.key, approval.operation_id, "ack", reply)
+    if fault == "approval":
+        store.current = replace(store.current, eligible_reviewer_ids=frozenset())
+    elif fault == "permission":
+        store.actors[reviewer.key] = replace(
+            reviewer, caller=replace(reviewer.caller, level=LEVEL_READ)
+        )
+    else:
+        store.generations[reviewer.key.principal_id] = "account-2"
+    before = store.record, dict(store.receipts), list(store.audit), store.commit_calls
+    lookups = len(store.lookups)
+    with pytest.raises(GrantOperationError, match=f"^{reason}$"):
+        operations.confirm(
+            authenticated(reviewer),
+            store.key,
+            approval.operation_id,
+            "ack",
+            reply,
+            expected_record=original_record,
+            attempt_is_current=lambda: False,
+        )
+    assert (store.record, store.receipts, store.audit, store.commit_calls) == before
+    assert len(store.lookups) == lookups + 1 and not host.calls
 
 
 def test_missing_host_bound_blocks_renewal_dispatch(scenario):
