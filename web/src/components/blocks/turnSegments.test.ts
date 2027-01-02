@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import type { RenderItem } from "@/lib/renderItems";
-import { foldNoticeRuns, type TaskMarkerItem, type TurnSegment } from "./turnSegments";
+import {
+  backReferencedWork,
+  foldNoticeRuns,
+  pointsBackward,
+  type TaskMarkerItem,
+  type TurnSegment,
+} from "./turnSegments";
 
 function notice(itemId: string): TaskMarkerItem {
   return { kind: "subagent_activity", itemId, data: {} };
@@ -256,5 +262,99 @@ describe("foldNoticeRuns", () => {
       ...Array.from({ length: count }, (_, index) => `notice-${count - index - 1}`),
       ...Array.from({ length: count }, (_, index) => `work-${index}`),
     ]);
+  });
+});
+
+describe("pointsBackward", () => {
+  it.each([
+    "Scroll up for the full report.",
+    "See above.",
+    "I printed it above.",
+    "The output is above.",
+    "Above is the full report.",
+    "The log shown above the summary has the details.",
+    "The test output above shows the failure.",
+    "Here you go\n\nAbove is the full log.",
+  ])("matches a pointer back to earlier output: %s", (message) => {
+    expect(pointsBackward(message)).toBe(true);
+  });
+
+  it.each([
+    "CPU usage stayed above 90% during the run.",
+    "Latency is above the threshold.",
+    "Latency was above-average today.",
+    "Above all, the build is green.",
+    "Error logs above 1GB were rotated.",
+    "Results above the baseline were flagged.",
+    "The results are above expectations.",
+    "Results above average were flagged.",
+    "The table above lists each step.",
+    "CPU usage stayed well above.",
+    "Requires Python 3.10 and above.",
+    "Set the threshold to 90% or above.",
+    "Is it above?",
+    "Latency was above, then dropped.",
+    "CPU usage was shown above 90%.",
+    "Items listed above $100 were dropped.",
+    "Latency posted above the SLA.",
+    "I fixed scrolling up in the chat view.",
+    "Latency is above.",
+    "Temperatures are above.",
+    "CPU stayed at or climbed above.",
+    "Memory spiked above, then recovered.",
+  ])("ignores a comparison or a pointer within the message: %s", (message) => {
+    expect(pointsBackward(message)).toBe(false);
+  });
+
+  it("checks long blank runs in linear time", () => {
+    const blankRun = "\n".repeat(100_000);
+    const start = performance.now();
+    expect(pointsBackward(`Report:${blankRun}x`)).toBe(false);
+    expect(pointsBackward(`Report.${" \n".repeat(50_000)}x`)).toBe(false);
+    expect(pointsBackward(`Report:${blankRun}Above is the full log.`)).toBe(true);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+});
+
+describe("backReferencedWork", () => {
+  const pointer = (itemId: string, final = true): RenderItem => ({
+    kind: "text",
+    itemId,
+    text: "The output is above.",
+    final,
+  });
+
+  it("finds the nearest earlier work past cards and task markers", () => {
+    const earlier = run("work", 0, work("first"));
+    const nearest = run("work", 2, work("second"));
+    const segments: TurnSegment[] = [
+      earlier,
+      run("text", 1, text("progress")),
+      nearest,
+      { kind: "exempt", item: work("card"), index: 3 },
+      marker(4),
+      run("text", 5, pointer("answer")),
+    ];
+    expect([...backReferencedWork(segments)]).toEqual([nearest]);
+  });
+
+  it("stops at a visible message between the work and the pointer", () => {
+    const segments: TurnSegment[] = [
+      run("work", 0, work("first")),
+      run("text", 1, text("summary")),
+      { kind: "exempt", item: work("card"), index: 2 },
+      run("text", 3, pointer("answer")),
+    ];
+    expect(backReferencedWork(segments).size).toBe(0);
+  });
+
+  const blank: RenderItem = { kind: "text", itemId: "blank", text: " ", final: true };
+  it.each([
+    ["an unfinished pointer", [pointer("streaming", false)], false],
+    ["a pointer after another message in its run", [text("summary"), pointer("answer")], false],
+    ["a pointer after a blank message", [blank, pointer("answer")], true],
+  ])("checks whether to open the run before %s", (_case, messages, selected) => {
+    const first = run("work", 0, work("first"));
+    expect(backReferencedWork([first, run("text", 1, ...messages)]).has(first)).toBe(selected);
   });
 });

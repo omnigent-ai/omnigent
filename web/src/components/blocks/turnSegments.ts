@@ -62,3 +62,39 @@ export function foldNoticeRuns(segments: TurnSegment[]): TurnSegment[] {
   }
   return folded;
 }
+
+const BACKWARD_REFERENCE = new RegExp(
+  [
+    // "above" ending a clause after output or a pronoun: "in my update above.", "I printed it above."
+    String.raw`\b(?:it|them|from|(?:output|report|results?|logs?|summary|update|message|details)(?:\s+(?:is|are))?)\s+above(?=\s*(?:[.,;:!)]|$))`,
+    String.raw`\b(?:shown|printed|displayed|listed|posted|noted|mentioned|described|see)\s+above\b(?!\s*[\d$%€£]|\s+(?:the\s+)?(?:threshold|baseline|limit|average|target|sla|budget|expected|normal)\b)`,
+    // A noun then a verb, so comparisons like "results above the baseline" don't match.
+    String.raw`\b(?:output|report|results?|logs?|summary|update|message)\s+above\s+(?:shows?|has|have|lists?|contains?|confirms?|is|are|was|were)\b`,
+    // `[^\S\n]` keeps long blank runs linear; `\s` would rescan them from each newline.
+    String.raw`(?:^|[.!?]\s+|\n[^\S\n]*)above(?:\s+(?:is|are)\b|\s*:)`,
+    // Directions to scroll, not a description of scrolling ("fixed scrolling up in the chat").
+    String.raw`\bscroll(?:ing)?\s+up\b(?=\s*(?:to\b|for\b|[.,;:!)]|$))`,
+  ].join("|"),
+  "i",
+);
+
+/** Whether a message sends the reader back to earlier output ("printed above", "scroll up"). */
+export function pointsBackward(text: string): boolean {
+  return BACKWARD_REFERENCE.test(text);
+}
+
+/** The work run just before each finished message that points back, past cards and task markers. */
+export function backReferencedWork(segments: TurnSegment[]): Set<TurnSegment> {
+  const referenced = new Set<TurnSegment>();
+  let previous: TurnSegment | undefined;
+  for (const segment of segments) {
+    if (segment.kind === "work") previous = segment;
+    if (segment.kind !== "text") continue;
+    // A later message in the same run points past the first one, not to the work.
+    const first = segment.items.find((item) => item.kind === "text" && item.text.trim());
+    const pointsBack = first?.kind === "text" && first.final && pointsBackward(first.text);
+    if (pointsBack && previous?.kind === "work") referenced.add(previous);
+    previous = segment;
+  }
+  return referenced;
+}

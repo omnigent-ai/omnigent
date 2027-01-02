@@ -798,7 +798,7 @@ describe("BlockRenderer dispatch", () => {
   );
 
   describe("settled-turn process fold (Worked row)", () => {
-    const tool = (n: number, name = `tool_${n}`): RenderItem => ({
+    const tool = (n: number, name = `tool_${n}`, output = "ok"): RenderItem => ({
       kind: "tool",
       itemId: `fc_${n}`,
       execution: {
@@ -808,9 +808,9 @@ describe("BlockRenderer dispatch", () => {
         callId: `c_${n}`,
         agentName: "nessie",
         executedBy: "server",
-        output: "ok",
+        output,
       },
-      output: "ok",
+      output,
       state: "output-available",
       startedAt: null,
       duration: undefined,
@@ -1205,6 +1205,179 @@ describe("BlockRenderer dispatch", () => {
       expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(2);
       expect(screen.getByText("Adding the case.")).toBeDefined();
       expect(screen.queryByText("Reading the tests.")).toBeNull();
+    });
+
+    it("keeps tool output the answer points back to readable", () => {
+      const report = "REPORT build 7f3a\ntests: 42 passed, 0 failed\nlint: clean\n";
+      const items: RenderItem[] = [
+        tool(1, "Bash", report),
+        {
+          kind: "text",
+          itemId: "m1",
+          text: "Done. The full report is printed above; scroll up to read it.",
+          final: true,
+        },
+      ];
+      render(
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer items={items} sessionStatus="idle" workedForS={2} />
+        </FileViewerContext.Provider>,
+        { wrapper: TooltipProvider },
+      );
+      expect(screen.getByText(/printed above/)).toBeDefined();
+      expect(screen.queryAllByText(/tests: 42 passed, 0 failed/)).not.toHaveLength(0);
+    });
+
+    it.each([undefined, "final_answer"] as const)(
+      "keeps Codex commentary the answer points back to readable (answer phase %s)",
+      (answerPhase) => {
+        const summary = "Service summary: api healthy, worker healthy, scheduler degraded.";
+        const items: RenderItem[] = [
+          { kind: "text", itemId: "m0", text: summary, final: true, phase: "commentary" },
+          tool(1, "Bash"),
+          {
+            kind: "text",
+            itemId: "m1",
+            text: "Done. The service summary is in my update above.",
+            final: true,
+            phase: answerPhase,
+          },
+        ];
+        render(
+          <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+            <BlockRenderer items={items} sessionStatus="idle" workedForS={3} />
+          </FileViewerContext.Provider>,
+          { wrapper: TooltipProvider },
+        );
+        expect(screen.getByText(/in my update above/)).toBeDefined();
+        expect(screen.queryAllByText(summary)).not.toHaveLength(0);
+      },
+    );
+
+    it.each(["final_answer", undefined] as const)(
+      "opens the run an answer points back to in place, with only its latest output (answer phase %s)",
+      (answerPhase) => {
+        const work: RenderItem[] = [
+          {
+            kind: "text",
+            itemId: "m0",
+            text: "Running the suite.",
+            final: true,
+            phase: "commentary",
+          },
+          tool(1, "Bash", "warming cache"),
+          tool(2, "Bash", "tests: 42 passed, 0 failed"),
+        ];
+        const answer: RenderItem = {
+          kind: "text",
+          itemId: "m1",
+          text: "The output is above.",
+          final: true,
+          phase: answerPhase,
+        };
+        const view = (items: RenderItem[], status: "running" | "idle") => (
+          <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+            <BlockRenderer items={items} sessionStatus={status} workedForS={3} />
+          </FileViewerContext.Provider>
+        );
+        vi.useFakeTimers();
+        try {
+          const { rerender } = render(view(work, "running"), { wrapper: TooltipProvider });
+          rerender(view([...work, answer], "idle"));
+          // Without an answer phase the fold waits for the settle debounce.
+          act(() => vi.advanceTimersByTime(1_000));
+        } finally {
+          vi.useRealTimers();
+        }
+
+        expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+        const worked = screen.getByRole("button", { name: "Worked for 3s" });
+        expect(worked).toHaveAttribute("aria-expanded", "true");
+        expect(screen.getAllByText("Running the suite.")).toHaveLength(1);
+        expect(screen.getByRole("button", { name: "Ran 2 shell commands" })).toHaveAttribute(
+          "aria-expanded",
+          "true",
+        );
+        expect(screen.getAllByText(/tests: 42 passed/)).toHaveLength(1);
+        expect(screen.queryByText(/warming cache/)).toBeNull();
+
+        fireEvent.click(worked);
+        expect(worked).toHaveAttribute("aria-expanded", "false");
+        expect(screen.queryByText(/tests: 42 passed/)).toBeNull();
+        expect(screen.getByText("The output is above.")).toBeDefined();
+      },
+    );
+
+    it.each([
+      ["opened the fold", ["Worked for 3s"], true],
+      ["opened the fold and its run", ["Worked for 3s", "Ran 2 shell commands"], true],
+      [
+        "closed the run again",
+        ["Worked for 3s", "Ran 2 shell commands", "Ran 2 shell commands"],
+        false,
+      ],
+    ])(
+      "shows the latest output only if the reader left it open when the answer settles: %s",
+      (_opened, headings, opens) => {
+        const work = [tool(1, "Bash", "warming cache"), tool(2, "Bash", "tests: 42 passed")];
+        const view = (final: boolean) => (
+          <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+            <BlockRenderer
+              items={[...work, { kind: "text", itemId: "m1", text: "The output is above.", final }]}
+              sessionStatus="idle"
+              workedForS={3}
+            />
+          </FileViewerContext.Provider>
+        );
+        const { rerender } = render(view(false), { wrapper: TooltipProvider });
+        for (const name of headings) fireEvent.click(screen.getByRole("button", { name }));
+        expect(screen.queryByText(/tests: 42 passed/)).toBeNull();
+
+        rerender(view(true));
+        expect(screen.getByRole("button", { name: "Ran 2 shell commands" })).toHaveAttribute(
+          "aria-expanded",
+          String(opens),
+        );
+        expect(screen.queryAllByText(/tests: 42 passed/)).toHaveLength(opens ? 1 : 0);
+        expect(screen.queryByText(/warming cache/)).toBeNull();
+      },
+    );
+
+    it("opens the shell run an answer points back to past a dispatch card", () => {
+      const items: RenderItem[] = [
+        tool(1, "Bash", "tests: 42 passed"),
+        tool(2, "sys_session_send", "sent"),
+        { kind: "text", itemId: "m1", text: "The output is above.", final: true },
+      ];
+      render(
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer items={items} sessionStatus="idle" workedForS={2} />
+        </FileViewerContext.Provider>,
+        { wrapper: TooltipProvider },
+      );
+      expect(screen.getByRole("button", { name: "Ran 1 shell command" })).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      );
+      expect(screen.getAllByText(/tests: 42 passed/)).toHaveLength(1);
+    });
+
+    it("keeps the run folded when the answer only compares with above", () => {
+      const items: RenderItem[] = [
+        tool(1, "Bash"),
+        { kind: "text", itemId: "m1", text: "CPU stayed above 90% during the run.", final: true },
+      ];
+      render(
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer items={items} sessionStatus="idle" workedForS={2} />
+        </FileViewerContext.Provider>,
+        { wrapper: TooltipProvider },
+      );
+      expect(screen.getByRole("button", { name: "Worked for 2s" })).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+      expect(screen.queryByText(/Ran 1 shell command/)).toBeNull();
     });
 
     describe("with foldNarration", () => {
