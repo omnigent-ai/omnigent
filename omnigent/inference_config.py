@@ -294,6 +294,8 @@ def load_runtime_inference_config(
     if overlay is not None:
         for key in ("providers", "inference"):
             base[key] = copy.deepcopy(overlay.get(key, {}))
+        if overlay.get("model_policy") is True:
+            base["model_policy"] = True
     return base
 
 

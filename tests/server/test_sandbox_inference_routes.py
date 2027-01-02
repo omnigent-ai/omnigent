@@ -77,6 +77,7 @@ class _Catalog:
         harness: str,
         user_id: str | None,
         agent_auth: object = None,
+        agent_profile: str | None = None,
     ) -> dict[str, Any]:
         self.calls.append((provider, harness, user_id))
         return {
@@ -288,6 +289,166 @@ async def test_gateway_preview_needs_no_host_or_inference_binding(env: _Env, row
     target.default_model_options.assert_awaited_once_with("codex-native", None)
     assert env.persisted() == before
     env.launch.assert_not_called()
+
+
+async def test_gateway_policy_refuses_unsupported_binding_before_launch(env: _Env, monkeypatch):
+    from omnigent.inference_config import HarnessInferenceBinding
+    from omnigent.server.inference_catalog import SandboxInferenceService
+
+    env.app.state.sandbox_config.default.host_config = None
+    service = SandboxInferenceService(env.app.state)
+    env.app.state.inference_catalog = service
+    policy = HarnessInferenceBinding("Gateway", "custom.main")
+    monkeypatch.setattr(
+        service,
+        "model_policy",
+        AsyncMock(return_value=(policy, [{"id": "custom.main"}], "DEFAULT")),
+    )
+    preview = await env.client.get(
+        "/v1/sandbox-providers/agent_sandbox/harnesses/cursor-native/model-options"
+    )
+    assert preview.json()["status"] == "unavailable"
+    assert preview.json()["models"] == []
+    assert "does not support inference bindings" in preview.json()["error"]
+    agent = await create_test_agent(
+        env.client,
+        executor={"type": "omnigent", "config": {"harness": "cursor-native"}},
+        include_llm=False,
+    )
+    created = await env.client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "host_type": "managed",
+            "sandbox_provider": "agent_sandbox",
+        },
+    )
+    assert created.status_code == 400, created.text
+    assert preview.json()["error"] in created.text
+    env.launch.assert_not_called()
+
+
+@pytest.mark.parametrize("harness", ["claude-sdk", "claude-native", "codex", "codex-native"])
+async def test_gateway_policy_binds_first_prompt_and_switches(
+    env: _Env, harness: str, monkeypatch
+):
+    from omnigent.inference_config import (
+        HarnessInferenceBinding,
+        ModelNotAllowedError,
+        inference_config_scope,
+        load_runtime_inference_config,
+        resolve_bound_model,
+        resolve_bound_provider,
+    )
+    from omnigent.server.inference_catalog import SandboxInferenceService
+    from omnigent.server.managed_hosts import deployment_with_inference_snapshot
+
+    target = env.app.state.sandbox_config.default
+    target.host_config = None
+    target.default_model_options = AsyncMock(
+        return_value=[
+            {"id": "public"},
+            {"id": "invalid id"},
+            {"id": None},
+            {},
+            {"id": "custom.first", "displayName": "First", "unrelated": "discard"},
+            {"id": "custom.preferred", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]},
+        ]
+    )
+    service = SandboxInferenceService(env.app.state)
+    policy = HarnessInferenceBinding(
+        "Gateway", "custom.preferred", ("custom.first", "custom.preferred", "hidden")
+    )
+
+    async def model_policy(provider, harness, user_id):
+        return policy, await target.default_model_options(harness, user_id), "DEFAULT"
+
+    monkeypatch.setattr(service, "model_policy", model_policy)
+    env.app.state.inference_catalog = service
+    preview = await env.client.get(
+        f"/v1/sandbox-providers/agent_sandbox/harnesses/{harness}/model-options"
+    )
+    catalog = preview.json()
+    assert catalog["configured"] is True
+    assert catalog["models"] == [
+        {"id": "custom.first", "displayName": "First", "isDefault": False},
+        {
+            "id": "custom.preferred",
+            "isDefault": True,
+            "supportedReasoningEfforts": [{"reasoningEffort": "low"}],
+        },
+    ]
+    agent = await create_test_agent(
+        env.client,
+        executor={"type": "omnigent", "config": {"harness": harness}},
+        include_llm=False,
+    )
+    body = {
+        "agent_id": agent["id"],
+        "host_type": "managed",
+        "sandbox_provider": "agent_sandbox",
+        "inference_configuration_revision": catalog["configuration_revision"],
+    }
+    invalid = await env.client.post("/v1/sessions", json={**body, "model_override": "public"})
+    assert invalid.status_code == 400, invalid.text
+    env.launch.assert_not_called()
+    created = await env.client.post("/v1/sessions", json=body)
+    assert created.status_code == 201, created.text
+    session_id = created.json()["id"]
+    saved = env.store.get_conversation(session_id)
+    assert saved.model_override == "custom.preferred"
+    deployment = env.app.state.sandbox_config
+    assert deployment_with_inference_snapshot(deployment, saved.inference_snapshot) is deployment
+    with inference_config_scope(saved.inference_snapshot["runtime_config"]):
+        runtime = load_runtime_inference_config({})
+        assert runtime["model_policy"] is True
+        provider = resolve_bound_provider(runtime, harness)
+        assert provider.kind == "databricks" and provider.profile == "DEFAULT"
+        assert resolve_bound_model(runtime, harness, None) == "custom.preferred"
+        with pytest.raises(ModelNotAllowedError):
+            resolve_bound_model(runtime, harness, "hidden")
+    other = await create_test_agent(
+        env.client,
+        executor={"type": "omnigent", "config": {"harness": harness, "profile": "private"}},
+        include_llm=False,
+    )
+    conflict = await env.client.post("/v1/sessions", json={**body, "agent_id": other["id"]})
+    assert conflict.status_code == 400, conflict.text
+    assert "credentials conflict" in conflict.text
+    child = await env.client.post(
+        "/v1/sessions", json={"parent_session_id": session_id, "agent_id": other["id"]}
+    )
+    assert child.status_code == 400, child.text
+    assert "credentials conflict" in child.text
+    fork = await env.client.post(f"/v1/sessions/{session_id}/fork", json={"agent_id": other["id"]})
+    assert fork.status_code == 400, fork.text
+    assert "saved gateway policy" in fork.text
+    denied = await env.client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "public"}
+    )
+    assert denied.status_code == 400, denied.text
+    assert "configured model list" in denied.text
+    explicit = await env.client.post(
+        "/v1/sessions", json={**body, "model_override": "custom.first"}
+    )
+    assert explicit.status_code == 201, explicit.text
+    assert env.store.get_conversation(explicit.json()["id"]).model_override == "custom.first"
+    target.default_model_options.return_value = [{"id": "custom.preferred"}]
+    assert (await env.client.post("/v1/sessions", json=body)).status_code == 409
+    switched = await env.client.patch(
+        f"/v1/sessions/{session_id}", json={"model_override": "custom.first", "silent": True}
+    )
+    assert switched.status_code == 200, switched.text
+    compatible = await env.client.post(f"/v1/sessions/{session_id}/fork", json={})
+    assert compatible.status_code == 201, compatible.text
+    for current_id in (session_id, compatible.json()["id"]):
+        current = env.store.get_conversation(current_id)
+        assert current.model_override == "custom.first"
+        assert current.inference_snapshot == saved.inference_snapshot
+    target.default_model_options.return_value = [{"id": "custom.first"}]
+    unavailable = await env.client.post("/v1/sessions", json=body)
+    assert unavailable.status_code == 400, unavailable.text
+    assert "gateway default" in unavailable.text
 
 
 async def test_gateway_preview_bursts_share_only_inflight_provider_discovery(env: _Env):

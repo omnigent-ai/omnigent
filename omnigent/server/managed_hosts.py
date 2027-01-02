@@ -1846,7 +1846,16 @@ def deployment_with_inference_snapshot(
     """Restore saved inference settings while retaining current sandbox lifecycle settings."""
     from omnigent.inference_config import snapshot_runtime_config
 
-    runtime = snapshot_runtime_config(snapshot)
+    if snapshot and snapshot.get("model_policy"):
+        if not any(
+            (entry.host_config or {}).get(key)
+            for entry in deployment.configs
+            for key in ("inference", "providers")
+        ):
+            return deployment
+        runtime = {"inference": {}, "providers": {}}
+    else:
+        runtime = snapshot_runtime_config(snapshot)
     if runtime is None:
         if not any((entry.host_config or {}).get("inference") for entry in deployment.configs):
             return deployment
