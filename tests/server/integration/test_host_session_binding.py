@@ -6580,11 +6580,13 @@ async def test_shutdown_during_a_failed_launch_rollback_does_not_hand_off_the_ho
         future.cancel()
 
 
+@pytest.mark.parametrize("shared_streaks", [False, True])
 @pytest.mark.parametrize("provider_fails", [False, True])
 async def test_managed_session_deleted_during_provision_terminates_sandbox(
     managed_session_env: ManagedSessionEnv,
     monkeypatch: pytest.MonkeyPatch,
     provider_fails: bool,
+    shared_streaks: bool,
 ) -> None:
     """
     Deleting a managed session mid-provision tears the sandbox down.
@@ -6603,6 +6605,11 @@ async def test_managed_session_deleted_during_provision_terminates_sandbox(
     from omnigent.server.routes._sessions.common import _managed_launch_tasks
 
     env = managed_session_env
+    if shared_streaks:
+        # The launch outcome then saves to the session's labels, which must not outlive it.
+        env.app.state.feature_flags = FeatureFlags(
+            env.app.state.feature_flags.enabled_features | {Feature.SHARED_LAUNCH_FAILURE_STREAKS}
+        )
     monkeypatch.setattr("omnigent.server.managed_hosts.MANAGED_HOST_ONLINE_TIMEOUT_S", 10)
     loop = asyncio.get_running_loop()
     gate = threading.Event()
@@ -6647,6 +6654,7 @@ async def test_managed_session_deleted_during_provision_terminates_sandbox(
         await env.app.state.startup_inputs.record_launch_failure(
             session_id, "provider failed after the session was deleted"
         )
+    await env.app.state.managed_launches.drain_streak_saves()
     with env.conv_store._conv_session("test_deleted_session_labels") as session:
         assert (
             session.scalar(

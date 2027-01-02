@@ -3973,6 +3973,8 @@ def create_app(
             await cancel_managed_launch_tasks(
                 drain_s=sandbox_config.shutdown_drain_s if sandbox_config is not None else 0.0
             )
+            # After the launches settle, so a cancelled launch's outcome is saved too.
+            await app_inst.state.managed_launches.drain_streak_saves()
             if startup_inputs is not None:
                 await startup_inputs.shutdown()
             if factory_inputs is not None and factory_inputs is not startup_inputs:
@@ -4775,7 +4777,7 @@ def create_app(
     # it regardless of whether managed hosts are configured.
     from omnigent.server.managed_hosts import ManagedLaunchTracker
 
-    app.state.managed_launches = ManagedLaunchTracker()
+    app.state.managed_launches = ManagedLaunchTracker(streak_store=conversation_store)
     app.state.server_metrics = server_metrics
     app.state.server_metrics_otel = server_metrics_otel
     # Optional deployment-configured host liveness window. A zero-arg callable is
