@@ -1271,6 +1271,18 @@ browser.
   give each nested session its own card in its own lane, naming its family head;
   open boards regroup at once (`web/src/projectHome/projectKanban.test.ts`,
   `tests/e2e_ui/sessions/test_project_kanban_nested_cards.py`).
+  Drag a personal board's card to any other lane, or choose **Move to** in its ⋯ menu
+  (listed inline on phones, which show one lane at a time), to file it there. Done
+  marks it read and Unread marks it unread; a muted session can't go to Unread. A card
+  whose live state alone puts it elsewhere, such as a failed session moved to Done,
+  stays in the chosen lane on this device until the session changes: a new turn,
+  activity after a turn ends, an approval, terminal prompt, background work or failure,
+  or marking the card read or unread, returns it to its live lane. Output while a
+  session runs doesn't; its turn ending does. Moving it back to its live lane clears
+  the choice. Approvals still wait
+  in the Inbox, and the sidebar's Status groups keep the live state
+  (`web/src/projectHome/projectKanban.test.ts`,
+  `tests/e2e_ui/sessions/test_project_kanban_lane_moves.py`).
 
 - For an opted-in Factory project with automations on, choose **Automations** in the
   board's tool rail (`?tool=automations`), or on a phone open the project's ⋯ menu and

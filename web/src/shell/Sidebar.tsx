@@ -6562,6 +6562,7 @@ const NO_DESKTOP_COMMANDS: ReadonlySet<DesktopCommand> = new Set();
 export function ConversationMenuItems({
   components: C = dropdownBundle,
   kanbanCard = false,
+  leadingItems,
   conversation,
   sessionShortcuts = NO_DESKTOP_COMMANDS,
   onNavigate,
@@ -6594,6 +6595,8 @@ export function ConversationMenuItems({
   components?: MenuComponents;
   /** On a kanban card, only actions that change the board: no nested agent, grid, new window, pin, share or automation. */
   kanbanCard?: boolean;
+  /** The caller's own items above the shared actions; left out of the phone's in-place pickers. */
+  leadingItems?: ReactNode;
   conversation: Conversation;
   /** Session menu commands whose chords to list (the open session's row only). */
   sessionShortcuts?: ReadonlySet<DesktopCommand>;
@@ -6777,6 +6780,7 @@ export function ConversationMenuItems({
 
   return (
     <>
+      {leadingItems}
       {!kanbanCard && isOwner && !isArchived && info !== "loading" && info.sibling_sessions && (
         <>
           <C.Item asChild data-testid="add-sibling-session">

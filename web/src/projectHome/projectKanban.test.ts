@@ -4,15 +4,22 @@ import {
   DEFAULT_AUTOMATION_PROJECT,
   SCHEDULED_TASK_LAUNCH_LABEL_KEY,
 } from "@/lib/automationSessions";
+import type { ProjectKanbanPlacements } from "@/lib/projectKanbanPreferences";
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import { statusBucket, type StatusBucket } from "@/shell/sidebarNav";
 import {
   filterKanbanCards,
+  KANBAN_COLUMNS,
   kanbanColumns,
-  kanbanDropAction,
+  kanbanDrop,
+  kanbanPlacementKey,
   nestedAttentionLabel,
+  placedKanbanColumn,
+  placeKanbanCard,
   projectBoardRows,
+  releasedKanbanPlacements,
   takeArrivals,
+  withoutKanbanPlacements,
 } from "./projectKanban";
 
 const family = { id: "family", representative_id: "parent", pinned: false };
@@ -229,35 +236,237 @@ describe("project kanban", () => {
     expect(nestedAttentionLabel(card)).toBeNull();
   });
 
-  it("moves cards only between Unread and Done", () => {
-    const card = (column: StatusBucket) => ({
-      conversation: row("a", 1),
-      members: [],
+  it("accepts a card on any other lane, but never a muted session in Unread", () => {
+    const muted = { ...row("m", 1), labels: { [MUTED_LABEL_KEY]: "1" } } as Conversation;
+    const card = (column: StatusBucket, conversation = row("a", 1)) => ({
+      conversation,
+      members: [conversation],
       column,
       attentionMembers: [],
     });
-    expect(kanbanDropAction(card("Unread"), "Done")).toBe("mark_read");
-    expect(kanbanDropAction(card("Done"), "Unread")).toBe("mark_unread");
-    expect(kanbanDropAction(card("Unread"), "Working")).toBeNull();
-    expect(kanbanDropAction(card("Done"), "Draft")).toBeNull();
-    expect(kanbanDropAction(card("Needs attention"), "Done")).toBeNull();
+    expect(kanbanDrop(card("Unread"), "Done")).toEqual({ readChange: "mark_read" });
+    expect(kanbanDrop(card("Needs attention"), "Done")).toEqual({ readChange: "mark_read" });
+    expect(kanbanDrop(card("Done"), "Unread")).toEqual({ readChange: "mark_unread" });
+    expect(kanbanDrop(card("Unread"), "Working")).toEqual({ readChange: null });
+    expect(kanbanDrop(card("Done"), "Draft")).toEqual({ readChange: null });
+    expect(kanbanDrop(card("Working"), "Needs attention")).toEqual({ readChange: null });
+    for (const column of KANBAN_COLUMNS) expect(kanbanDrop(card(column), column)).toBeNull();
+    expect(kanbanDrop(card("Done", muted), "Unread")).toBeNull();
+    expect(kanbanDrop(card("Needs attention", muted), "Unread")).toBeNull();
+    // Clearing unread output stays available.
+    expect(kanbanDrop(card("Unread", muted), "Done")).toEqual({ readChange: "mark_read" });
   });
 
-  it("never drops a muted session into Unread", () => {
-    const muted = { ...row("a", 1), labels: { [MUTED_LABEL_KEY]: "1" } } as Conversation;
-    expect(
-      kanbanDropAction(
-        { conversation: muted, members: [muted], column: "Done", attentionMembers: [] },
-        "Unread",
-      ),
-    ).toBeNull();
-    // Clearing unread output stays available.
-    expect(
-      kanbanDropAction(
-        { conversation: muted, members: [muted], column: "Unread", attentionMembers: [] },
+  describe("placements", () => {
+    const failed = (overrides: Partial<Conversation> = {}) =>
+      ({
+        ...row("failed", 1),
+        status: "failed",
+        updated_at: 10,
+        labels: { "omnigent.last_task_error_at": "10" },
+        ...overrides,
+      }) as Conversation;
+    const liveColumnOf = (c: Conversation) => statusBucket(c, false, false);
+    const cardOf = (...members: Conversation[]) => ({
+      conversation: members[0],
+      members,
+      column: liveColumnOf(members[0]),
+      attentionMembers: [],
+    });
+
+    const notFlagged = () => false;
+
+    it("holds a failed session in Done until it is seen in another state", () => {
+      const session = failed({ pending_elicitations_revision: 3 });
+      const placements = placeKanbanCard({}, cardOf(session), "Done", liveColumnOf, notFlagged, 5);
+      expect(placements).toEqual({
+        failed: {
+          lane: "Done",
+          key: kanbanPlacementKey(session),
+          readStateOf: "failed",
+          unread: false,
+          placedAt: 5,
+        },
+      });
+      expect(placedKanbanColumn(session, "Needs attention", placements, notFlagged)).toBe("Done");
+      expect(releasedKanbanPlacements([session], placements, notFlagged)).toEqual([]);
+      // Each change to what decides the live lane releases the placement.
+      const changes: Partial<Conversation>[] = [
+        { status: "running" },
+        { updated_at: 11 },
+        { pending_elicitations_count: 1 },
+        { blocked_on: "terminal" },
+        { background_work_running: true },
+        { labels: { "omnigent.last_task_error_at": "12" } },
+      ];
+      // Without pending approvals the per-process revision is ignored, so a reset keeps it.
+      for (const revision of [0, undefined]) {
+        const reset = { ...session, pending_elicitations_revision: revision } as Conversation;
+        expect(placedKanbanColumn(reset, "Needs attention", placements, notFlagged)).toBe("Done");
+      }
+      for (const change of changes) {
+        const changed = { ...session, ...change } as Conversation;
+        expect(placedKanbanColumn(changed, "Needs attention", placements, notFlagged)).toBe(
+          "Needs attention",
+        );
+        expect(releasedKanbanPlacements([changed], placements, notFlagged)).toEqual(["failed"]);
+      }
+      // Only the released placement goes; others on the board stay.
+      const both = placeKanbanCard(
+        placements,
+        cardOf(failed({ id: "other" })),
         "Done",
-      ),
-    ).toBe("mark_read");
+        liveColumnOf,
+        notFlagged,
+        6,
+      );
+      expect(Object.keys(withoutKanbanPlacements(both, ["failed"]))).toEqual(["other"]);
+      // Moving it back to its live lane drops the placement.
+      expect(
+        placeKanbanCard(
+          placements,
+          cardOf(session),
+          "Needs attention",
+          liveColumnOf,
+          notFlagged,
+          7,
+        ),
+      ).toEqual({});
+    });
+
+    it("releases the whole card when its head is read or marked unread", () => {
+      const flagged = new Set<string>();
+      const isFlaggedUnread = (id: string) => flagged.has(id);
+      const head = { ...row("parent", 1, true), status: "idle", updated_at: 10 } as Conversation;
+      const nested = { ...failed(), id: "nested", family } as Conversation;
+      // A drop on Unread flags the head, which puts it in Unread itself.
+      flagged.add("parent");
+      const liveWithFlags = (c: Conversation) => statusBucket(c, flagged.has(c.id), false);
+      const placements = placeKanbanCard(
+        {},
+        cardOf(head, nested),
+        "Unread",
+        liveWithFlags,
+        isFlaggedUnread,
+        5,
+      );
+      expect(Object.keys(placements)).toEqual(["nested"]);
+      expect(placedKanbanColumn(nested, "Needs attention", placements, isFlaggedUnread)).toBe(
+        "Unread",
+      );
+      // Reading the head returns the nested session to its live lane.
+      flagged.delete("parent");
+      expect(placedKanbanColumn(nested, "Needs attention", placements, isFlaggedUnread)).toBe(
+        "Needs attention",
+      );
+      expect(releasedKanbanPlacements([head, nested], placements, isFlaggedUnread)).toEqual([
+        "nested",
+      ]);
+      // Flagging a card held in Done unread releases it too.
+      const done = placeKanbanCard({}, cardOf(nested), "Done", liveColumnOf, isFlaggedUnread, 6);
+      flagged.add("nested");
+      expect(placedKanbanColumn(nested, "Needs attention", done, isFlaggedUnread)).toBe(
+        "Needs attention",
+      );
+    });
+
+    it("keeps a running session's placement while its activity advances", () => {
+      const running = { ...row("run", 1), status: "running", updated_at: 10 } as Conversation;
+      const placements = placeKanbanCard({}, cardOf(running), "Done", liveColumnOf, notFlagged, 5);
+      expect(
+        placedKanbanColumn({ ...running, updated_at: 20 }, "Working", placements, notFlagged),
+      ).toBe("Done");
+      expect(
+        placedKanbanColumn(
+          { ...running, status: "idle", updated_at: 20 },
+          "Unread",
+          placements,
+          notFlagged,
+        ),
+      ).toBe("Unread");
+      // An approval answered and another asked keeps the count but not the revision.
+      const asking = {
+        ...running,
+        pending_elicitations_count: 1,
+        pending_elicitations_revision: 3,
+      };
+      const held = placeKanbanCard({}, cardOf(asking), "Done", liveColumnOf, notFlagged, 5);
+      expect(placedKanbanColumn(asking, "Needs attention", held, notFlagged)).toBe("Done");
+      expect(
+        placedKanbanColumn(
+          { ...asking, pending_elicitations_revision: 4 },
+          "Needs attention",
+          held,
+          notFlagged,
+        ),
+      ).toBe("Needs attention");
+    });
+
+    it("places every member of a family card, so the whole card moves", () => {
+      const head = { ...row("parent", 1, true), status: "idle", updated_at: 10 } as Conversation;
+      const nested = { ...failed(), id: "nested", family } as Conversation;
+      const card = cardOf(head, nested);
+      const placements = placeKanbanCard({}, card, "Draft", liveColumnOf, notFlagged, 5);
+      const [moved] = kanbanColumns([head, nested], (c) =>
+        placedKanbanColumn(c, liveColumnOf(c), placements, notFlagged),
+      ).get("Draft")!;
+      expect(moved.members.map((member) => member.id)).toEqual(["parent", "nested"]);
+      // A member already in the target lane needs no placement.
+      expect(Object.keys(placeKanbanCard({}, card, "Done", liveColumnOf, notFlagged, 5))).toEqual([
+        "nested",
+      ]);
+      // Moved away and back to the family's live lane, no member keeps a placement,
+      // so the card follows the nested session when it later succeeds.
+      const boardCard = (rows: Conversation[], held: ProjectKanbanPlacements) =>
+        [
+          ...kanbanColumns(rows, (c) => placedKanbanColumn(c, liveColumnOf(c), held, notFlagged)),
+        ].flatMap(([, cards]) => cards)[0];
+      const away = placeKanbanCard(
+        {},
+        boardCard([head, nested], {}),
+        "Done",
+        liveColumnOf,
+        notFlagged,
+        5,
+      );
+      expect(boardCard([head, nested], away).column).toBe("Done");
+      const back = placeKanbanCard(
+        away,
+        boardCard([head, nested], away),
+        "Needs attention",
+        liveColumnOf,
+        notFlagged,
+        6,
+      );
+      expect(back).toEqual({});
+      const succeeded = { ...nested, status: "idle", updated_at: 20, labels: {} } as Conversation;
+      expect(boardCard([head, succeeded], back).column).toBe("Done");
+    });
+
+    it("never shows a muted session in Unread on its own card", () => {
+      const flaggedUnread = () => true;
+      const session = { ...failed(), labels: {} } as Conversation;
+      const muted = { ...session, labels: { [MUTED_LABEL_KEY]: "1" } } as Conversation;
+      const own = placeKanbanCard({}, cardOf(session), "Unread", liveColumnOf, flaggedUnread, 5);
+      expect(placedKanbanColumn(session, "Needs attention", own, flaggedUnread)).toBe("Unread");
+      expect(placedKanbanColumn(muted, "Needs attention", own, flaggedUnread)).toBe(
+        "Needs attention",
+      );
+      // A muted nested session follows its family head instead.
+      const head = { ...row("parent", 1, true), status: "running" } as Conversation;
+      const nestedMuted = { ...muted, family } as Conversation;
+      const familyPlacements = placeKanbanCard(
+        {},
+        cardOf(head, nestedMuted),
+        "Unread",
+        liveColumnOf,
+        flaggedUnread,
+        5,
+      );
+      expect(
+        placedKanbanColumn(nestedMuted, "Needs attention", familyPlacements, flaggedUnread),
+      ).toBe("Unread");
+    });
   });
 
   it("keeps cards with any session matching the search, ignoring case and padding", () => {

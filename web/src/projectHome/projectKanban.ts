@@ -1,4 +1,8 @@
 import type { Conversation } from "@/hooks/useConversations";
+import type {
+  ProjectKanbanPlacement,
+  ProjectKanbanPlacements,
+} from "@/lib/projectKanbanPreferences";
 import { canFlagUnread } from "@/lib/sessionMute";
 import { sessionFamilyGroups } from "@/lib/sessionFamilies";
 import {
@@ -53,6 +57,37 @@ function nestedFamilyHeadLabel(
   return head.id === family.representative_id
     ? conversationDisplayLabel(head)
     : family.representative_title || null;
+}
+
+/**
+ * A family's lane: its most urgent member's, except that a nested failure older
+ * than the family's latest activity doesn't count. `counted` lists the nested
+ * members that do count, with their lanes.
+ */
+function familyLane(
+  members: readonly Conversation[],
+  columnOf: (row: Conversation) => StatusBucket,
+): {
+  column: StatusBucket;
+  headColumn: StatusBucket;
+  counted: { member: Conversation; bucket: StatusBucket }[];
+} {
+  const [head, ...nested] = members;
+  const headColumn = columnOf(head);
+  const counted = nested.flatMap((member) => {
+    const bucket = columnOf(member);
+    return bucket === "Needs attention" && isStaleNestedFailure(member, members)
+      ? []
+      : [{ member, bucket }];
+  });
+  const column =
+    STATUS_BUCKETS[
+      Math.min(
+        STATUS_BUCKETS.indexOf(headColumn),
+        ...counted.map(({ bucket }) => STATUS_BUCKETS.indexOf(bucket)),
+      )
+    ];
+  return { column, headColumn, counted };
 }
 
 /** The board's left-to-right lanes, so a finished turn moves right into Unread beside Done. */
@@ -113,21 +148,8 @@ export function kanbanColumns(
     if (placed.has(row.id)) continue;
     const members = row.family ? families.get(row.family.id)! : [row];
     for (const member of members) placed.add(member.id);
-    const [head, ...nested] = members;
-    const headColumn = columnOf(head);
-    const counted = nested.flatMap((member) => {
-      const bucket = columnOf(member);
-      return bucket === "Needs attention" && isStaleNestedFailure(member, members)
-        ? []
-        : [{ member, bucket }];
-    });
-    const column =
-      STATUS_BUCKETS[
-        Math.min(
-          STATUS_BUCKETS.indexOf(headColumn),
-          ...counted.map(({ bucket }) => STATUS_BUCKETS.indexOf(bucket)),
-        )
-      ];
+    const head = members[0];
+    const { column, headColumn, counted } = familyLane(members, columnOf);
     const attentionMembers =
       headColumn === "Needs attention"
         ? []
@@ -178,15 +200,132 @@ export function takeArrivals(
   return arrivals;
 }
 
-export type KanbanDropAction = "mark_read" | "mark_unread";
+/** How a drop changes the card's read state: Done marks it read, Unread marks it unread. */
+export type KanbanReadChange = "mark_read" | "mark_unread";
+
+export interface KanbanDrop {
+  readChange: KanbanReadChange | null;
+}
 
 /**
- * What dropping a card on a column does; null snaps it back. Columns follow live
- * session status, so only the read state can move a card: Unread ⇄ Done.
+ * What dropping a card on a lane does; null snaps it back. Any lane but the
+ * card's own accepts it, except Unread for a session that can't be flagged unread.
  */
-export function kanbanDropAction(card: KanbanCard, target: StatusBucket): KanbanDropAction | null {
-  if (card.column === "Unread" && target === "Done") return "mark_read";
-  if (card.column === "Done" && target === "Unread" && canFlagUnread(card.conversation))
-    return "mark_unread";
-  return null;
+export function kanbanDrop(card: KanbanCard, target: StatusBucket): KanbanDrop | null {
+  if (card.column === target) return null;
+  if (target === "Unread" && !canFlagUnread(card.conversation)) return null;
+  if (target === "Done") return { readChange: "mark_read" };
+  if (target === "Unread") return { readChange: "mark_unread" };
+  return { readChange: null };
+}
+
+/**
+ * The state a placement holds for: the inputs to the session's live lane, and
+ * its last activity unless it is running, when its end changes the status instead.
+ */
+export function kanbanPlacementKey(row: Conversation): string {
+  const running = row.status === "running" || Boolean(row.background_work_running);
+  const pending = row.pending_elicitations_count ?? 0;
+  return JSON.stringify([
+    row.status ?? null,
+    pending,
+    // The revision catches a same-count approval swap. It is per server process,
+    // so a reset can only send a card with pending approvals back to Needs attention.
+    pending > 0 ? (row.pending_elicitations_revision ?? null) : null,
+    row.blocked_on ?? null,
+    Boolean(row.background_work_running),
+    row.labels?.["omnigent.last_task_error_at"] ?? null,
+    running ? null : row.updated_at,
+  ]);
+}
+
+/** Whether the viewer has the session unread: unseen output, or flagged unread by hand. */
+export type IsUnread = (sessionId: string) => boolean;
+
+/**
+ * Whether the placement still applies: the session's state is unchanged and its
+ * card head is still unread, or still read. A session that can't be flagged
+ * unread never holds its own Unread placement.
+ */
+function placementHolds(
+  row: Conversation,
+  placement: ProjectKanbanPlacement,
+  isUnread: IsUnread,
+): boolean {
+  if (placement.key !== kanbanPlacementKey(row)) return false;
+  if (isUnread(placement.readStateOf) !== placement.unread) return false;
+  return !(placement.lane === "Unread" && placement.readStateOf === row.id && !canFlagUnread(row));
+}
+
+/** The lane the viewer moved the session to while its state is unchanged, or its live lane. */
+export function placedKanbanColumn(
+  row: Conversation,
+  liveColumn: StatusBucket,
+  placements: ProjectKanbanPlacements,
+  isUnread: IsUnread,
+): StatusBucket {
+  const placement = placements[row.id];
+  if (placement === undefined || !placementHolds(row, placement, isUnread)) {
+    return liveColumn;
+  }
+  return placement.lane;
+}
+
+/**
+ * Ids of placed sessions among `rows` whose state has changed since. Dropping
+ * them keeps a later return to the same state, such as failing again, from reviving them.
+ */
+export function releasedKanbanPlacements(
+  rows: readonly Conversation[],
+  placements: ProjectKanbanPlacements,
+  isUnread: IsUnread,
+): string[] {
+  return rows.flatMap((row) => {
+    const placement = placements[row.id];
+    return placement !== undefined && !placementHolds(row, placement, isUnread) ? [row.id] : [];
+  });
+}
+
+/**
+ * The placements after moving the card to `target`, once the drop's read change
+ * has applied. A card moved back to its live lane drops every member's placement,
+ * so it follows that lane again; otherwise each member whose own live lane isn't
+ * `target` is held there. Every member follows the head's read state, so reading
+ * the head releases the card.
+ */
+export function placeKanbanCard(
+  placements: ProjectKanbanPlacements,
+  card: KanbanCard,
+  target: StatusBucket,
+  liveColumnOf: (row: Conversation) => StatusBucket,
+  isUnread: IsUnread,
+  placedAt: number,
+): ProjectKanbanPlacements {
+  const next: Record<string, ProjectKanbanPlacement> = withoutKanbanPlacements(
+    placements,
+    card.members.map((member) => member.id),
+  );
+  if (familyLane(card.members, liveColumnOf).column === target) return next;
+  const readStateOf = card.conversation.id;
+  const unread = isUnread(readStateOf);
+  for (const member of card.members) {
+    if (liveColumnOf(member) === target) continue;
+    next[member.id] = {
+      lane: target,
+      key: kanbanPlacementKey(member),
+      readStateOf,
+      unread,
+      placedAt,
+    };
+  }
+  return next;
+}
+
+/** The placements without those of the sessions in `ids`. */
+export function withoutKanbanPlacements(
+  placements: ProjectKanbanPlacements,
+  ids: readonly string[],
+): Record<string, ProjectKanbanPlacement> {
+  const removed = new Set(ids);
+  return Object.fromEntries(Object.entries(placements).filter(([id]) => !removed.has(id)));
 }
