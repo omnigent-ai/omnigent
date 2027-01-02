@@ -24,9 +24,15 @@ DEFAULT_PI_AGENT_DIR = Path.home() / ".pi" / "agent"
 _PI_RESOURCE_TYPES = ("extensions", "skills", "prompts", "themes")
 # Pi loads the first of these per directory unless ``--no-context-files`` is set.
 PI_CONTEXT_FILE_NAMES = ("AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD")
+# Pi's project-trust decisions, shared so they apply to and persist across sessions.
+_PI_TRUST_STORE = "trust.json"
+# Pi reads any size; this only keeps an absurd file, around a million trusted folders, from
+# filling the runner's memory at session start.
+_PI_TRUST_STORE_MAX_BYTES = 64 * 1024 * 1024
 _PI_AGENT_RESOURCES = (
     *_PI_RESOURCE_TYPES,
     *PI_CONTEXT_FILE_NAMES,
+    _PI_TRUST_STORE,
     "npm",
     "git",
     "mcp.json",
@@ -102,6 +108,30 @@ def _relocate_resource_settings(
     return settings
 
 
+def _pi_can_use_trust_store(path: Path) -> bool:
+    """Whether Pi can read and save the trust store at *path*, or create it if absent."""
+    from omnigent.inner.pi_claude_plugins import _read_bytes
+
+    try:
+        if not path.exists():
+            # Refuse a dangling or looping link rather than check where it points.
+            return (
+                not path.is_symlink() and path.parent.is_dir() and os.access(path.parent, os.W_OK)
+            )
+        # Non-blocking and bounded, so a FIFO, device or huge file cannot stall session start.
+        data = _read_bytes(path, _PI_TRUST_STORE_MAX_BYTES, follow_symlinks=True)
+        if data is None:
+            return False
+        decisions = json.loads(data.decode("utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(decisions, dict)
+        and all(value is None or isinstance(value, bool) for value in decisions.values())
+        and os.access(path, os.W_OK)
+    )
+
+
 def _symlink_agent_resources(
     managed_dir: Path,
     global_agent_dir: Path,
@@ -111,15 +141,20 @@ def _symlink_agent_resources(
         source = global_agent_dir / name
         target = managed_dir / name
         try:
+            # Keep a session's own file without inspecting the shared one.
+            if target.exists() and not target.is_symlink():
+                continue
+            # Linking the trust store before Pi creates it lets the first answer persist.
+            linkable = (
+                _pi_can_use_trust_store(source) if name == _PI_TRUST_STORE else source.exists()
+            )
             # A reused managed dir may still link to a previous root or a removed source.
             # Resolving rather than comparing paths keeps case-insensitive aliases stable.
             if target.is_symlink():
-                if source.exists() and target.exists() and target.samefile(source):
+                if linkable and source.exists() and target.exists() and target.samefile(source):
                     continue
                 target.unlink()
-            elif target.exists():
-                continue
-            if source.exists():
+            if linkable:
                 target.symlink_to(source, target_is_directory=source.is_dir())
         except OSError as exc:
             _logger.warning(
@@ -152,7 +187,9 @@ def prepare_managed_pi_agent_dir(
     :func:`omnigent.inner.pi_claude_plugins.add_claude_plugin_resources`).
     Global context files (``AGENTS.md`` et al.) are linked so Pi applies them
     unless ``--no-context-files`` is set; ``SYSTEM.md``, ``APPEND_SYSTEM.md``
-    and model credentials are not linked.
+    and model credentials are not linked. ``trust.json`` is linked, even before
+    Pi creates it, so trust decisions are shared with standalone Pi; a store Pi
+    could not read or save is left out, because Pi would exit.
 
     Project-scoped ``.pi/settings.json`` at the session cwd is still read by
     Pi at runtime and overrides these global settings per Pi's normal rules.
