@@ -458,6 +458,57 @@ async def test_children_keep_the_lowest_parent_cap(client_for: Any, db_uri: str,
     assert store.get_conversation(descendant_id).labels.get(TURN_LEVEL_CAP_LABEL) == str(cap)
 
 
+@pytest.mark.parametrize("transport", ["json", "multipart"])
+@pytest.mark.parametrize("forwarded", [False, True], ids=["immutable", "forwarded"])
+async def test_children_keep_an_intermediate_ancestors_cap(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    transport: str,
+    forwarded: bool,
+):
+    """At depth three, full authorization rows retain either kind of ancestor cap."""
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server.factory_turn_cap import reserve_input
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+    from tests._helpers.session import bundle_files, post_session_bundle
+    from tests.server.routes.test_factory_identity_sessions import _spec
+
+    client = client_for("factory,factory_forwarded_turn_caps")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    root = await _created_session(client, db_uri, project_id, None)
+    store = client._transport.app.state.factory.conversation_store
+    parent_id = root[ORCHESTRATION_SOURCE_HEADER]
+    for depth in range(3):
+        parent_id = store.create_conversation(
+            agent_id=IDENTITY_AGENT_ID,
+            parent_conversation_id=parent_id,
+            project_id=project_id,
+        ).id
+        if depth == 0:
+            if forwarded:
+                reserve_input(store, parent_id, "a" * 32, LEVEL_READ)
+            else:
+                store.set_labels(parent_id, {TURN_LEVEL_CAP_LABEL: str(LEVEL_READ)})
+
+    if transport == "json":
+        created = await client.post(
+            "/v1/sessions",
+            json={"agent_id": IDENTITY_AGENT_ID, "parent_session_id": parent_id},
+            headers=HEADERS,
+        )
+    else:
+        created = await post_session_bundle(
+            client.post,
+            "/v1/sessions",
+            bundle_files({"config.yaml": _spec("worker", "harness: claude-sdk")}),
+            metadata={"parent_session_id": parent_id},
+            headers=HEADERS,
+        )
+    assert created.status_code == 201, created.text
+    session_id = created.json()["session_id" if transport == "multipart" else "id"]
+    assert store.get_conversation(session_id).labels.get(TURN_LEVEL_CAP_LABEL) == str(LEVEL_READ)
+
+
 @pytest.mark.parametrize("ancestry", ["missing", "cycle", "depth"])
 async def test_unresolved_parent_caps_allow_only_viewer_access(
     client_for: Any,  # noqa: F811
@@ -521,10 +572,15 @@ async def _older_child(client, db_uri, project_id, cap):
     }
 
 
-async def test_parent_access_precedes_cap_ancestry_reads(client_for: Any, db_uri: str):  # noqa: F811
+@pytest.mark.parametrize("flag_on", [False, True], ids=["off", "on"])
+async def test_parent_access_precedes_cap_ancestry_reads(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    flag_on: bool,
+):
     from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
 
-    client = client_for("factory,factory_forwarded_turn_caps")
+    client = client_for("factory,factory_forwarded_turn_caps" if flag_on else "factory")
     await _project_with_identity(client, db_uri, factory_on=True)
     store = client._transport.app.state.factory.conversation_store
     ancestor = store.create_conversation(agent_id=IDENTITY_AGENT_ID)
@@ -560,7 +616,7 @@ async def test_parent_access_precedes_cap_ancestry_reads(client_for: Any, db_uri
     assert parent.id in bound_ids, bound_ids
     assert ancestor.id not in bound_ids, bound_ids
     reads = [sql for sql in statements if "FROM conversations" in sql]
-    assert len(reads) == 2, reads
+    assert len(reads) == (1 if flag_on else 2), reads
 
 
 @pytest.mark.parametrize("flag_on", [False, True], ids=["off", "on"])
@@ -649,7 +705,16 @@ async def test_project_cap_statement_budget(client_for: Any, db_uri: str, flag_o
 @pytest.mark.parametrize("flag_on", [False, True], ids=["off", "on"])
 @pytest.mark.parametrize("depth", [1, 3])
 @pytest.mark.parametrize("legacy_id", [False, True], ids=["canonical", "legacy"])
-@pytest.mark.parametrize("orchestration", [False, True], ids=["child", "orchestration"])
+@pytest.mark.parametrize(
+    ("orchestration", "transport", "admin"),
+    [
+        pytest.param(False, "json", False, id="child-json"),
+        pytest.param(False, "multipart", False, id="child-multipart"),
+        pytest.param(False, "json", True, id="admin-json"),
+        pytest.param(False, "multipart", True, id="admin-multipart"),
+        pytest.param(True, "json", False, id="orchestration"),
+    ],
+)
 async def test_create_cap_statement_budget(
     client_for: Any,  # noqa: F811
     db_uri: str,
@@ -657,6 +722,8 @@ async def test_create_cap_statement_budget(
     depth: int,
     legacy_id: bool,
     orchestration: bool,
+    transport: str,
+    admin: bool,
 ):
     import asyncio
     from contextlib import suppress
@@ -695,6 +762,7 @@ async def test_create_cap_statement_budget(
     else:
         body["parent_session_id"] = source_form
 
+    app.state.permission_store.set_admin(ALICE, admin)
     host_id = uuid4().hex
     _register_online_host(app, host_id, ALICE)
     store.set_host_id(source_id, host_id, workspace="/work/helper")
@@ -708,25 +776,48 @@ async def test_create_cap_statement_budget(
     host = asyncio.create_task(answer_host_frames())
     try:
         with recorded_statements(db_uri, own_work_only=True) as statements:
-            created = await client.post("/v1/sessions", headers=headers, json=body)
+            if transport == "json":
+                created = await client.post("/v1/sessions", headers=headers, json=body)
+            else:
+                from tests._helpers.session import bundle_files, post_session_bundle
+                from tests.server.routes.test_factory_identity_sessions import _spec
+
+                created = await post_session_bundle(
+                    client.post,
+                    "/v1/sessions",
+                    bundle_files({"config.yaml": _spec("worker", "harness: claude-sdk")}),
+                    metadata={"parent_session_id": source_form},
+                    headers=headers,
+                )
     finally:
         host.cancel()
         with suppress(asyncio.CancelledError):
             await host
     assert created.status_code == 201, created.text
-    assert store.get_conversation(created.json()["id"]).labels.get(TURN_LEVEL_CAP_LABEL) == (
-        str(LEVEL_READ) if flag_on else None
-    )
+    assert store.get_conversation(
+        created.json()["session_id" if transport == "multipart" else "id"]
+    ).labels.get(TURN_LEVEL_CAP_LABEL) == (str(LEVEL_READ) if flag_on else None)
     reads = [sql for sql in statements if "FROM conversations" in sql]
     if orchestration:
         expected_reads, expected_statements = {1: (17, 180), 3: (25, 220)}[depth]
-    else:
+    elif admin:
         expected_reads, expected_statements = {
-            (1, False): (16, 121),
-            (1, True): (17, 126),
-            (3, False): (26, 170),
-            (3, True): (29, 185),
-        }[depth, flag_on]
+            ("json", 1, False): (14, 114),
+            ("json", 1, True): (15, 119),
+            ("json", 3, False): (22, 157),
+            ("json", 3, True): (25, 172),
+            ("multipart", 1, False): (12, 96),
+            ("multipart", 1, True): (13, 101),
+            ("multipart", 3, False): (20, 139),
+            ("multipart", 3, True): (23, 154),
+        }[transport, depth, flag_on]
+    elif transport == "multipart":
+        expected_reads, expected_statements = {1: (13, 100), 3: (23, 149)}[depth]
+        if legacy_id:
+            expected_reads += 1
+            expected_statements += 3
+    else:
+        expected_reads, expected_statements = {1: (16, 121), 3: (26, 170)}[depth]
     assert (len(reads), len(statements)) == (expected_reads, expected_statements)
 
 

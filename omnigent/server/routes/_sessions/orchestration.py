@@ -16826,8 +16826,12 @@ async def _create_session_from_existing_agent(
     # otherwise a forged parent link lets them inherit runner
     # bindings and establish a parent-child relationship with a
     # session they don't control.
+    parent_ancestry: dict[str, Conversation | None] | None = None
     if body.parent_session_id is not None:
         from omnigent.factory.runtime import capture_parent_project
+        from omnigent.server.factory_turn_cap import enabled
+
+        parent_ancestry = {} if enabled(request.app, user_id) else None
 
         with capture_parent_project(request):
             await _require_access(
@@ -16836,6 +16840,7 @@ async def _create_session_from_existing_agent(
                 LEVEL_READ,
                 permission_store,
                 conversation_store,
+                ancestry=parent_ancestry,
             )
 
     from omnigent.factory.role_launch import (
@@ -16850,13 +16855,12 @@ async def _create_session_from_existing_agent(
         else None
     )
     if body.parent_session_id is not None:
-        from omnigent.server.factory_turn_cap import enabled
-
-        if enabled(request.app, user_id):
+        if parent_ancestry is not None:
             parent_cap = await asyncio.to_thread(
                 request.app.state.agent_session_scope.inherited_level_cap,
                 body.parent_session_id,
                 loaded=_parent_for_routing,
+                cache=parent_ancestry,
             )
             if parent_cap is not None:
                 level_cap = min(level_cap, parent_cap) if level_cap is not None else parent_cap
