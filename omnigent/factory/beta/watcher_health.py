@@ -12,6 +12,7 @@ from omnigent.factory.beta.watcher_ownership import is_current_watcher, watcher_
 from omnigent.factory.managed_tasks import (
     ConnectionProvider,
     WatcherTarget,
+    connection_label,
     start_failed_reason,
     watcher_target,
 )
@@ -46,6 +47,15 @@ def manager_operation_expired(operation: Any, now: float) -> bool:
     )
 
 
+def holds_manager_operation(payload: Mapping[str, Any] | None, operation: Any, now: float) -> bool:
+    """Whether the connection *payload* still holds *operation*, the caller's, unexpired."""
+    return (
+        payload is not None
+        and payload.get("manager_operation") == operation
+        and not manager_operation_expired(operation, now)
+    )
+
+
 def _first_start_deadline(task: ScheduledTask) -> int:
     """A marked first start's timeout counts from its first scheduled fire: under the legacy
     scheduler or a custom ``on_fire``, a watcher first fires on the hour, not at creation."""
@@ -61,6 +71,17 @@ class WatcherHealth:
     state: WatcherState
     action: WatcherAction | None = None
     reason: str | None = None
+
+
+# A watcher Repair rebuilds; the one repair shape every connection's health starts from.
+NEEDS_REPAIR = WatcherHealth("needs_repair", "repair_watcher")
+
+
+def health_view(health: WatcherHealth, *, can_manage: bool) -> dict[str, Any]:
+    """A connection's health as its reader sees it; only a manager sees the action and why."""
+    if not can_manage:
+        return {"state": health.state}
+    return {"state": health.state, "action": health.action, "reason": health.reason}
 
 
 def watcher_matches(
@@ -229,7 +250,7 @@ def watcher_health(
     """
 
     def decide() -> WatcherHealth:
-        repair = WatcherHealth("needs_repair", "repair_watcher")
+        repair = NEEDS_REPAIR
         operation = payload.get("manager_operation")
         # A start or Repair holds polling while it runs, before its watcher may exist.
         if operation is not None and (task is None or is_current_watcher(provider, payload, task)):
@@ -306,5 +327,5 @@ def run_refusal(provider: ConnectionProvider, health: WatcherHealth) -> str | No
     if health.state in ("healthy", "lead_not_started", "starting"):
         return None
     if health.state == "paused":
-        return f"This {provider.name} link is paused in Connections."
+        return f"This {connection_label(provider)} is paused in Connections."
     return health.reason or f"Use Connections to repair this {provider.name} watcher."

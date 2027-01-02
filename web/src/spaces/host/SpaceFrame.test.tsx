@@ -1155,6 +1155,18 @@ describe("SpaceFrame", () => {
   });
 
   describe("the viewer's sessions", () => {
+    let now: number;
+    beforeEach(() => {
+      now = Date.now();
+      vi.spyOn(Date, "now").mockImplementation(() => now);
+    });
+    afterEach(() => vi.mocked(Date.now).mockRestore());
+
+    function answerAfterArming(button: HTMLElement) {
+      now += SPACE_PENDING_INPUT_ARM_DELAY_MS;
+      fireEvent.click(button);
+    }
+
     function connectWithSessions({
       app = APP,
       content = {},
@@ -1218,7 +1230,7 @@ describe("SpaceFrame", () => {
       expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
       // Nothing is read before the viewer answers.
       expect(fetchMock).not.toHaveBeenCalled();
-      fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+      answerAfterArming(screen.getByRole("button", { name: "Allow" }));
       await waitFor(() => expect(responseFor("r1")).toMatchObject({ ok: true }));
       const [url] = fetchMock.mock.calls[0] as unknown as [string];
       expect(String(url)).toContain("/v1/sessions?");
@@ -1240,7 +1252,7 @@ describe("SpaceFrame", () => {
       vi.stubGlobal("fetch", fetchMock);
       const { list, responseFor } = connectWithSessions();
       list("r1");
-      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
       await waitFor(() => expect(responseFor("r1")).toMatchObject({ ok: true }));
 
       const frame = () => document.querySelector("iframe") as HTMLIFrameElement;
@@ -1283,7 +1295,7 @@ describe("SpaceFrame", () => {
       vi.stubGlobal("fetch", fetchMock);
       const { list } = connectWithSessions();
       list("r1");
-      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+      answerAfterArming(await screen.findByRole("button", { name: "Don’t allow" }));
 
       const frame = () => document.querySelector("iframe") as HTMLIFrameElement;
       // Loads until the space's document leaves its page and the frame is stopped.
@@ -1325,7 +1337,7 @@ describe("SpaceFrame", () => {
       );
       const first = connectWithSessions();
       first.list("r1");
-      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
       await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: true }));
       first.view.unmount();
 
@@ -1349,7 +1361,7 @@ describe("SpaceFrame", () => {
       const owned = { ...APP, owner_id: APP.viewer_id };
       const first = connectWithSessions({ app: owned });
       first.list("r1");
-      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
       await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: true }));
       first.view.unmount();
 
@@ -1376,7 +1388,7 @@ describe("SpaceFrame", () => {
         content: { capabilities: ["data.read", "sessions.read"] },
       });
       first.list("r1");
-      fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+      answerAfterArming(await screen.findByRole("button", { name: "Allow" }));
       await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: true }));
       first.view.unmount();
 
@@ -1396,14 +1408,14 @@ describe("SpaceFrame", () => {
       vi.stubGlobal("fetch", fetchMock);
       const first = connectWithSessions();
       first.list("r1");
-      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+      answerAfterArming(await screen.findByRole("button", { name: "Don’t allow" }));
       await waitFor(() => expect(first.responseFor("r1")).toMatchObject({ ok: false }));
       first.view.unmount();
 
       const second = connectWithSessions();
       second.list("r2");
       expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
-      fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+      answerAfterArming(screen.getByRole("button", { name: "Not now" }));
       await waitFor(() => expect(second.responseFor("r2")).toMatchObject({ ok: false }));
       second.view.unmount();
 
@@ -1419,7 +1431,7 @@ describe("SpaceFrame", () => {
       const { list, responseFor } = connectWithSessions();
 
       list("r1");
-      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+      answerAfterArming(await screen.findByRole("button", { name: "Don’t allow" }));
       await waitFor(() =>
         expect(responseFor("r1")).toMatchObject({
           ok: false,
@@ -1435,7 +1447,7 @@ describe("SpaceFrame", () => {
       const { list, responseFor } = connectWithSessions();
 
       list("r1");
-      fireEvent.click(await screen.findByRole("button", { name: "Don’t allow" }));
+      answerAfterArming(await screen.findByRole("button", { name: "Don’t allow" }));
       await waitFor(() => expect(responseFor("r1")).toMatchObject({ ok: false }));
 
       list("r2");
@@ -1463,7 +1475,7 @@ describe("SpaceFrame", () => {
       const { list, responseFor } = connectWithSessions();
 
       list("r1");
-      fireEvent.click(await screen.findByRole("button", { name: "Not now" }));
+      answerAfterArming(await screen.findByRole("button", { name: "Not now" }));
       await waitFor(() =>
         expect(responseFor("r1")).toMatchObject({
           ok: false,
@@ -1473,7 +1485,7 @@ describe("SpaceFrame", () => {
 
       list("r2");
       expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
-      fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+      answerAfterArming(screen.getByRole("button", { name: "Allow" }));
       await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: true }));
     });
 
@@ -1492,6 +1504,7 @@ describe("SpaceFrame", () => {
 
       list("r1");
       await screen.findByText("Let this space see your sessions?");
+      now += SPACE_PENDING_INPUT_ARM_DELAY_MS;
       fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
       await waitFor(() =>
         expect(responseFor("r1")).toMatchObject({
@@ -1502,17 +1515,21 @@ describe("SpaceFrame", () => {
 
       list("r2");
       expect(await screen.findByText("Let this space see your sessions?")).toBeVisible();
-      fireEvent.click(screen.getByRole("button", { name: "Allow" }));
+      answerAfterArming(screen.getByRole("button", { name: "Allow" }));
       await waitFor(() => expect(responseFor("r2")).toMatchObject({ ok: true }));
     });
   });
 
   describe("the viewer's sessions waiting for input", () => {
+    let clockOffset: number;
     const PROMPT = {
       elicitation_id: "eli_1",
       params: { message: "Deploy to staging?", mode: "form", requested_schema: {} },
     };
     beforeEach(() => {
+      clockOffset = 0;
+      const realNow = Date.now.bind(Date);
+      vi.spyOn(Date, "now").mockImplementation(() => realNow() + clockOffset);
       // The page has transient activation, as after any click in Omnigent.
       Object.defineProperty(navigator, "userActivation", {
         value: { isActive: true },
@@ -1527,6 +1544,7 @@ describe("SpaceFrame", () => {
       );
     });
     afterEach(() => {
+      vi.mocked(Date.now).mockRestore();
       Reflect.deleteProperty(navigator, "userActivation");
     });
 
@@ -1610,7 +1628,9 @@ describe("SpaceFrame", () => {
       const eventsOf = (event: string) => posted().filter((message) => message.event === event);
       const allow = async (id: string, params: Record<string, unknown> = { subscribe: true }) => {
         call(id, "sessions.v1.pendingInput", params);
-        fireEvent.click(await screen.findByRole("button", { name: "Allow" }));
+        const button = await screen.findByRole("button", { name: "Allow" });
+        clockOffset += SPACE_PENDING_INPUT_ARM_DELAY_MS;
+        fireEvent.click(button);
         await waitFor(() => expect(responseFor(id)).toMatchObject({ ok: true }));
       };
       const show = async (id: string, sessionId: string) => {
@@ -3723,7 +3743,11 @@ describe("frame error reports and open timing", () => {
       "data-component-id",
       "spaces.sessions_access.decline",
     );
+    const clock = vi
+      .spyOn(Date, "now")
+      .mockReturnValue(Date.now() + SPACE_PENDING_INPUT_ARM_DELAY_MS);
     fireEvent.click(screen.getByRole("button", { name: "Don’t allow" }));
+    clock.mockRestore();
 
     await waitFor(() =>
       expect(reported()).toHaveBeenCalledWith("app-1", {

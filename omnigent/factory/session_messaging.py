@@ -10,7 +10,6 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError, RateLimitedError
-from omnigent.factory.instructions import fenced_data
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -193,5 +192,9 @@ def came_through_link(text: str, project_id: str, binding_id: str) -> bool:
 
 
 def forwarded_message(context: str, message: str) -> str:
-    """Fence the manager's whole message, including its claimed metadata."""
-    return f"{context}\n\n{fenced_data('SLACK_REQUEST', 'Slack channel member', message)}"
+    """Fence the manager's message, including its claimed metadata, cut at the length a
+    ticket quote is; the manager's forwards begin with the title and sender lines."""
+    # The responder imports modules that import this one.
+    from omnigent.factory.responder import fenced
+
+    return f"{context}\n\n{fenced('SLACK_REQUEST', 'Slack channel member', message)}"

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
+import re
 from typing import Any, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -55,15 +56,21 @@ from omnigent.factory.beta.source_access import supported_instance
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.beta.watcher_health import (
     WatcherHealth,
+    health_view,
     observed_watcher_health,
     unsupported_watcher,
     watcher_session_label_keys,
 )
 from omnigent.factory.connectors.types import RuleProvider
-from omnigent.factory.managed_tasks import LIVE_RULE_PROVIDERS, PROVIDERS, ConnectionProvider
+from omnigent.factory.managed_tasks import (
+    LIVE_RULE_PROVIDERS,
+    PROVIDERS,
+    ConnectionProvider,
+    lead_not_started_reason,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.slack_trigger import ManagerPlacement
-from omnigent.factory.team import FactoryTeam, require_factory_team
+from omnigent.factory.team import FactoryTeam, project_team
 from omnigent.factory.ticket_store import parse_id
 from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
@@ -131,7 +138,7 @@ def rule_view(
         "destination": {"kind": "lead"},
         "desired_state": rule.desired_state,
         "post_ticket_link": False,
-        "health": {"state": health.state},
+        "health": health_view(health, can_manage=can_manage),
         "can_manage": can_manage,
         **reply_view(provider, rule.extra, factory, team),
     }
@@ -143,7 +150,6 @@ def rule_view(
             destination={"kind": "lead", "stage_id": None},
             destination_project_id=rule.project_id,
             revision=rule.revision,
-            health={"state": health.state, "action": health.action, "reason": health.reason},
             account_user_id=rule.account_ref.principal_user_id,
         )
     return result
@@ -245,11 +251,19 @@ class RuleBody(ReplySettingsBody):
 
 
 def _new_rule(caller: BetaCaller, body: RuleBody, now: int) -> ConnectionRule:
-    """The rule *body* asks for on one source, keyed by that source's stable id alone."""
+    """The rule *body* asks for on one source, keyed by that source's stable id alone, with
+    the fields its items' URLs need."""
     provider = PROVIDERS[body.provider]
     id_field = SOURCE_ID_FIELDS[body.provider]
-    names = (id_field, provider.source_name)
+    names = (id_field, provider.source_name, *provider.url_scope_fields)
     scope = {name: body.source_scope[name] for name in names if name in body.source_scope}
+    for name, pattern in provider.url_scope_fields.items():
+        value = scope.get(name)
+        if value is not None and not (isinstance(value, str) and re.fullmatch(pattern, value)):
+            raise OmnigentError(
+                f"Give the source's {name} as {provider.name} writes it",
+                code=ErrorCode.INVALID_INPUT,
+            )
     scope_key = source_scope_key(body.provider, scope)
     if (
         scope_key is None
@@ -294,7 +308,7 @@ async def _placement(
     """Beside the Lead, as a Slack link's manager runs; refused before anything is written."""
     placement = await check_manager_host(request, caller, payload, team=team)
     if placement is None:
-        raise OmnigentError("Start the Lead, then try again", code=ErrorCode.CONFLICT)
+        raise OmnigentError(lead_not_started_reason(provider), code=ErrorCode.CONFLICT)
     if placement.execution_target == "managed_sandbox":
         raise OmnigentError(
             f"A {provider.name} watcher can't run beside a sandbox Lead yet",
@@ -350,9 +364,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         # Read once for the page, and not at all for an empty one.
         team = None
         if page.items:
-            team = await asyncio.to_thread(
-                require_factory_team, request.app.state.factory, caller.project
-            )
+            team = await asyncio.to_thread(project_team, request.app.state.factory, caller.project)
         return {
             "object": "list",
             "data": await views(request, caller, page.items, team),
@@ -368,9 +380,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         """One rule; a rule the list would skip as unreadable is not found here either."""
         rules = ConnectionRuleStore(request.app.state.factory.beta)
         rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
-        team = await asyncio.to_thread(
-            require_factory_team, request.app.state.factory, caller.project
-        )
+        team = await asyncio.to_thread(project_team, request.app.state.factory, caller.project)
         return (await views(request, caller, [rule], team))[0]
 
     async def rule_view_after(
