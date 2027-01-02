@@ -158,6 +158,10 @@ def pytest_configure(config: pytest.Config) -> None:
 
     _run_test_environment_guardrails(config)
 
+    from tests._helpers.crdb_schema_template import start_schema_template_bootstrap_from_env
+
+    start_schema_template_bootstrap_from_env()
+
 
 def _run_test_environment_guardrails(config: pytest.Config) -> None:
     """Enforce test-environment guardrails at session start.
@@ -965,6 +969,7 @@ def _worker_db_uri() -> Generator[str, None, None]:
     When ``OMNIGENT_TEST_DB_URI`` is set, creates one database per worker
     (``omnigent_test_w0``, ``omnigent_test_w1``, …), runs Alembic migrations
     exactly once per worker session, then tears the database down at the end.
+    CockroachDB workers clone a template schema bootstrapped once per process.
     This avoids migrating hundreds of times — one migration run per worker
     instead of one per test.
 
@@ -985,21 +990,24 @@ def _worker_db_uri() -> Generator[str, None, None]:
 
     root_engine = _sa.create_engine(base_uri, isolation_level="AUTOCOMMIT")
     dialect = root_engine.dialect.name
-    with root_engine.connect() as conn:
-        if dialect == "mysql":
-            conn.execute(
-                _sa.text(
-                    f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
-                    "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+    if dialect == "cockroachdb":
+        root_engine.dispose()
+        from tests._helpers.crdb_schema_template import clone_schema_template
+
+        clone_schema_template(base_uri, db_name)
+    else:
+        with root_engine.connect() as conn:
+            if dialect == "mysql":
+                conn.execute(
+                    _sa.text(
+                        f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
+                        "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                    )
                 )
-            )
-        elif dialect == "cockroachdb":
-            conn.execute(_sa.text(f'DROP DATABASE IF EXISTS "{db_name}" CASCADE'))
-            conn.execute(_sa.text(f'CREATE DATABASE "{db_name}"'))
-        else:
-            conn.execute(_sa.text(f'DROP DATABASE IF EXISTS "{db_name}"'))
-            conn.execute(_sa.text(f'CREATE DATABASE "{db_name}"'))
-    root_engine.dispose()
+            else:
+                conn.execute(_sa.text(f'DROP DATABASE IF EXISTS "{db_name}"'))
+                conn.execute(_sa.text(f'CREATE DATABASE "{db_name}"'))
+        root_engine.dispose()
 
     engine = get_or_create_engine(uri)
     yield uri

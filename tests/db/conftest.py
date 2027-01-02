@@ -77,6 +77,15 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
 
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_protocol(item: pytest.Item) -> Iterator[None]:
+    if _uses_cockroachdb():
+        from tests._helpers.crdb_schema_template import (
+            template_bootstrap_is_active,
+            wait_for_schema_template,
+        )
+
+        # Wait before the schema lock: bootstrap holds that lock while it runs.
+        if template_bootstrap_is_active():
+            wait_for_schema_template(os.environ["OMNIGENT_TEST_DB_URI"])
     if not _uses_cockroachdb() or not _runs_schema_ddl(item):
         yield
         return
