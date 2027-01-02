@@ -34,6 +34,7 @@ import {
   useDeleteProject,
   useProjects,
   useProjectConfig,
+  useProjectConfigRecord,
   useProjectSessions,
   useRenameProject,
   useUpdateProjectConfig,
@@ -4090,6 +4091,52 @@ describe("useProjects", () => {
   });
 });
 
+describe("project config readers", () => {
+  it("shares one record, cache writes and invalidations between config and settings readers", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client }, children);
+    const project = { id: "p_shared", name: "Work", shared: true, config: {} };
+    fetchMock.mockResolvedValue(mockResponse(project));
+    const { result } = renderHook(
+      () => ({
+        config: useProjectConfig("p_shared"),
+        record: useProjectConfigRecord("p_shared"),
+        save: useUpdateProjectConfig(),
+      }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.record.isSuccess).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.current.config.data).toEqual({});
+    expect(result.current.record.data).toEqual(project);
+    act(() =>
+      client.setQueryData(["project-config", "p_shared"], {
+        ...project,
+        config: { workspace: "/work/example" },
+      }),
+    );
+    await waitFor(() => expect(result.current.config.data).toEqual({ workspace: "/work/example" }));
+    expect(result.current.record.data?.config).toEqual({ workspace: "/work/example" });
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: ["project-config", "p_shared"] });
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    await waitFor(() => expect(result.current.record.data).toEqual(project));
+    client.setQueryData(["projects"], []);
+    // Hold the post-save refetch so the cache shows only the save's merge.
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ id: project.id, name: project.name, config: {} }))
+      .mockReturnValueOnce(new Promise(() => {}));
+    act(() => result.current.save.mutate({ id: project.id, name: project.name, config: {} }));
+    await waitFor(() => expect(result.current.save.isSuccess).toBe(true));
+    expect(client.getQueryData<{ shared?: boolean }>(["project-config", "p_shared"])?.shared).toBe(
+      true,
+    );
+    expect(client.getQueryData(["projects"])).toEqual([]);
+  });
+});
+
 describe("useUpdateProjectConfig cache seeding", () => {
   it("seeds the fresh config + upserts the projects list on success (no stale read)", async () => {
     // The composer prefill settles once from the cache, so a save must write
@@ -4097,7 +4144,7 @@ describe("useUpdateProjectConfig cache seeding", () => {
     // staleTime window reads the old config and drops the just-saved defaults.
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     queryClient.setQueryData(["projects"], [{ id: "p_new", name: "Work" }]);
-    queryClient.setQueryData(["project-config", "p_new"], {});
+    queryClient.setQueryData(["project-config", "p_new"], { shared: false });
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
     fetchMock.mockResolvedValueOnce(
@@ -4108,10 +4155,14 @@ describe("useUpdateProjectConfig cache seeding", () => {
     result.current.mutate({ id: "p_new", name: "Work", config: { agent_id: "ag_x", muted: true } });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
+    expect(
+      queryClient.getQueryData<{ shared?: boolean }>(["project-config", "p_new"])?.shared,
+    ).toBe(false);
     // The config cache holds the fresh value keyed by the NEW id.
-    expect(queryClient.getQueryData(["project-config", "p_new"])).toEqual({
-      agent_id: "ag_x",
-      muted: true,
+    expect(queryClient.getQueryData(["project-config", "p_new"])).toMatchObject({
+      id: "p_new",
+      name: "Work",
+      config: { agent_id: "ag_x", muted: true },
     });
     // The cached project reflects its newly saved mute setting.
     expect(queryClient.getQueryData(["projects"])).toEqual([
