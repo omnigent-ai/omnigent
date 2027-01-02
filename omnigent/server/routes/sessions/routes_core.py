@@ -5138,7 +5138,9 @@ def register_core_routes(
                         is not None
                     ]
                 if connection is not None and agent_scope_enabled(connection):
-                    hidden = connection.app.state.agent_session_scope.hidden_ids(connection, convs)
+                    hidden = connection.app.state.agent_session_scope.hidden_ids(
+                        connection, convs, fresh_identity=True
+                    )
                     convs = [conv for conv in convs if conv.id not in hidden]
                 from omnigent.server.session_families import project_families
 
