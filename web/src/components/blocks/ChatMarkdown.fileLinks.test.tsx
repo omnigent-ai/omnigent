@@ -32,6 +32,9 @@ import { FilePathAwareMessageResponse } from "./ChatMarkdown";
 import { ToolCard } from "./ToolCard";
 import type * as EditorLinksModule from "@/lib/editorLinks";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
+import { useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 
 const { launchEditorLinkMock, editorHost } = vi.hoisted(() => ({
   launchEditorLinkMock: vi.fn(),
@@ -127,6 +130,18 @@ function dirListing(paths: string[]): Response {
 
 const WORKSPACE = "/home/u/ws";
 
+async function settleQueries(): Promise<void> {
+  for (let tick = 0; tick < 5; tick += 1) {
+    // oxlint-disable-next-line no-await-in-loop
+    await act(
+      () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        }),
+    );
+  }
+}
+
 // Module scope so the provider value is a constant (jsx-no-constructed-context-values);
 // `renderMarkdown` swaps the changed-file list and resets the spy per test.
 const openFile = vi.fn();
@@ -152,6 +167,14 @@ const FILE_VIEWER_WITH_SESSION = {
 
 /** A server with the tabs sidebar on, whose window-wide host runs file actions. */
 const TABS_SIDEBAR_SERVER = { features: { workspace_sidebar_v2: true } } as unknown as ServerInfo;
+
+function textUnderPointer(container: Element, word: string) {
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  while (node && !node.textContent!.includes(word)) node = walker.nextNode();
+  const link = node?.parentElement?.closest('[data-streamdown="link"]');
+  return { node: node!, target: link ?? container };
+}
 
 function renderMarkdown(
   markdown: string,
@@ -1190,7 +1213,7 @@ describe("links to folders", () => {
     expect(document.querySelectorAll("video")).toHaveLength(0);
   });
 
-  it("keeps an inline-code folder path as plain code", async () => {
+  it("opens an inline-code folder path in the Files tree", async () => {
     fetchMock.mockResolvedValue(folderListing());
     renderMarkdown(
       "`experimental/data/summary.md` and `experimental/data/mobile-touch-targets`",
@@ -1200,8 +1223,10 @@ describe("links to folders", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "experimental/data/summary.md" }));
     expect(openFile).toHaveBeenCalledWith("experimental/data/summary.md");
-    expect(screen.getByText("experimental/data/mobile-touch-targets").tagName).toBe("CODE");
-    expect(openFolder).not.toHaveBeenCalled();
+    fireEvent.click(
+      await screen.findByRole("button", { name: "experimental/data/mobile-touch-targets" }),
+    );
+    expect(openFolder).toHaveBeenCalledWith(FOLDER);
     expect(toastMock).not.toHaveBeenCalled();
   });
 });
@@ -1582,13 +1607,13 @@ describe("file path menus across chat output", () => {
     copyTextMock.mockClear();
     renderMarkdown('{"error": "/home/u/x.txt: permission denied"}');
     const output = screen.getByText((_, element) => element?.tagName === "P");
-    const textNode = output.firstChild!;
+    const { node: textNode, target } = textUnderPointer(output, word);
     Object.defineProperty(document, "caretPositionFromPoint", {
       configurable: true,
       value: () => ({ offsetNode: textNode, offset: textNode.textContent!.indexOf(word) + 1 }),
     });
     try {
-      const opened = !fireEvent.contextMenu(output, { clientX: 30, clientY: 40 });
+      const opened = !fireEvent.contextMenu(target, { clientX: 30, clientY: 40 });
       expect(opened).toBe(offers);
       if (offers) {
         fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
@@ -1607,13 +1632,13 @@ describe("file path menus across chat output", () => {
     copyTextMock.mockClear();
     renderMarkdown('{"command": "/usr/bin/python3 script.py"}');
     const output = screen.getByText((_, element) => element?.tagName === "P");
-    const textNode = output.firstChild!;
+    const { node: textNode, target } = textUnderPointer(output, word);
     Object.defineProperty(document, "caretPositionFromPoint", {
       configurable: true,
       value: () => ({ offsetNode: textNode, offset: textNode.textContent!.indexOf(word) + 1 }),
     });
     try {
-      expect(!fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(copied !== null);
+      expect(!fireEvent.contextMenu(target, { clientX: 30, clientY: 40 })).toBe(copied !== null);
       if (copied !== null) {
         fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
         await waitFor(() => expect(copyTextMock).toHaveBeenCalledTimes(1));
@@ -1654,9 +1679,10 @@ describe("file path menus across chat output", () => {
   it("keeps the native menu when the pointer is outside the text", () => {
     renderMarkdown("Created docs/notes.md");
     const output = screen.getByText("Created docs/notes.md");
+    const { node } = textUnderPointer(output, "notes");
     Object.defineProperty(document, "caretPositionFromPoint", {
       configurable: true,
-      value: () => ({ offsetNode: output.firstChild!, offset: 15 }),
+      value: () => ({ offsetNode: node, offset: node.textContent!.indexOf("notes") + 2 }),
     });
     try {
       expect(fireEvent.contextMenu(output, { clientX: 500, clientY: 40 })).toBe(true);
@@ -1714,7 +1740,10 @@ describe("file path menus across chat output", () => {
     beforeEach(() => {
       Object.defineProperty(document, "caretPositionFromPoint", {
         configurable: true,
-        value: () => ({ offsetNode: target().firstChild!, offset: surface === "output" ? 12 : 4 }),
+        value: () => {
+          const { node } = textUnderPointer(target(), "notes");
+          return { offsetNode: node, offset: node.textContent!.indexOf("notes") + 1 };
+        },
       });
     });
     afterEach(() => {
@@ -1804,13 +1833,14 @@ describe("file path menus across chat output", () => {
       const pending = { ...FILE_VIEWER, workspaceRoot: null, pendingWorkspaceRoot: WORKSPACE };
       if (surface === "output") {
         renderMarkdown("Created docs/notes.md", [], pending);
-        const output = screen.getByText("Created docs/notes.md");
+        const output = screen.getByText((_, element) => element?.tagName === "P");
+        const { node, target } = textUnderPointer(output, "notes");
         Object.defineProperty(document, "caretPositionFromPoint", {
           configurable: true,
-          value: () => ({ offsetNode: output.firstChild!, offset: 12 }),
+          value: () => ({ offsetNode: node, offset: node.textContent!.indexOf("notes") }),
         });
         try {
-          fireEvent.contextMenu(output, { clientX: 30, clientY: 40 });
+          fireEvent.contextMenu(target, { clientX: 30, clientY: 40 });
           fireEvent.click(await screen.findByRole("menuitem", { name: "Copy path" }));
         } finally {
           Reflect.deleteProperty(document, "caretPositionFromPoint");
@@ -1883,14 +1913,17 @@ describe("file path menus across chat output", () => {
         },
       );
       if (surface !== "chat") fireEvent.click(screen.getByRole("button", { name: "Lookup" }));
-      const output = await screen.findByText(text);
-      const node = output.firstChild!;
+      const output =
+        surface === "chat"
+          ? screen.getByText((_, element) => element?.tagName === "P")
+          : await screen.findByText(text);
+      const { node, target } = textUnderPointer(output, "notes");
       Object.defineProperty(document, "caretPositionFromPoint", {
         configurable: true,
-        value: () => ({ offsetNode: node, offset: text.indexOf("notes") }),
+        value: () => ({ offsetNode: node, offset: node.textContent!.indexOf("notes") }),
       });
       try {
-        expect(fireEvent.contextMenu(output, { clientX: 30, clientY: 40 })).toBe(false);
+        expect(fireEvent.contextMenu(target, { clientX: 30, clientY: 40 })).toBe(false);
         await screen.findByRole("menuitem", { name: "Copy path" });
         expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
           "Copy path",
@@ -1905,4 +1938,265 @@ describe("file path menus across chat output", () => {
       }
     },
   );
+});
+
+describe("file references beyond backticks and links", () => {
+  function listing(paths: string[]): Response {
+    return jsonResponse({
+      object: "list",
+      data: paths.map((path) => ({ name: path.split("/").pop(), path, type: "file", bytes: 5 })),
+      has_more: false,
+    });
+  }
+
+  function routeFetch(listed: string[], found: string[] = []): void {
+    fetchMock.mockImplementation(async (url: string) =>
+      listing(url.includes("/search?") ? found : listed),
+    );
+  }
+
+  it("links a bare prose path at its cited line, leaving the sentence punctuation", () => {
+    renderMarkdown("I edited docs/notes.md:12.", ["docs/notes.md"]);
+
+    const link = screen.getByRole("button", { name: "docs/notes.md:12" });
+    expect(link.parentElement).toHaveTextContent("I edited docs/notes.md:12.");
+    fireEvent.click(link);
+    expect(openFile).toHaveBeenCalledWith("docs/notes.md", { line: 12 });
+  });
+
+  it("links the longest stretch of a spaced prose path that names a file", async () => {
+    routeFetch(["My Notes/plan final.md"]);
+    renderMarkdown(
+      `Saved ${WORKSPACE}/My Notes/plan final.md for review.`,
+      [],
+      FILE_VIEWER_WITH_SESSION,
+    );
+
+    const link = await screen.findByRole("button", { name: `${WORKSPACE}/My Notes/plan final.md` });
+    expect(link.parentElement).toHaveTextContent(
+      `Saved ${WORKSPACE}/My Notes/plan final.md for review.`,
+    );
+    fireEvent.click(link);
+    expect(openFile).toHaveBeenCalledWith("My Notes/plan final.md");
+  });
+
+  it("checks nothing for slash-words, fractions and routes in prose", () => {
+    renderMarkdown(
+      "Use pub/sub over ALB/NLB, 1/2 the time, then run /merge.",
+      [],
+      FILE_VIEWER_WITH_SESSION,
+    );
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("leaves a path inside an external link's text to that link", () => {
+    renderMarkdown("[docs/notes.md](https://example.com/notes)", ["docs/notes.md"]);
+
+    expect(screen.getByRole("link", { name: "docs/notes.md" })).toHaveAttribute(
+      "href",
+      "https://example.com/notes",
+    );
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("finds a bare file name cited at a range below the working folder", async () => {
+    routeFetch([], ["omnigent/cli_auth.py", "omnigent/other.py"]);
+    renderMarkdown("`cli_auth.py:753-755`", [], FILE_VIEWER_WITH_SESSION);
+
+    fireEvent.click(await screen.findByRole("button", { name: "cli_auth.py:753-755" }));
+    expect(openFile).toHaveBeenCalledWith("omnigent/cli_auth.py", { line: 753, endLine: 755 });
+  });
+
+  it("opens inline code at the lines cited in a note right after it", () => {
+    renderMarkdown("`session_import/openui.py` (lines 104–106)", ["session_import/openui.py"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "session_import/openui.py" }));
+    expect(openFile).toHaveBeenCalledWith("session_import/openui.py", { line: 104, endLine: 106 });
+  });
+
+  it("opens a Codex angle-bracketed link to a path with spaces at its line", () => {
+    renderMarkdown(`[My Report.md](<${WORKSPACE}/My Project/My Report.md:3>)`, [
+      "My Project/My Report.md",
+    ]);
+
+    fireEvent.click(screen.getByRole("button", { name: "My Report.md" }));
+    expect(openFile).toHaveBeenCalledWith("My Project/My Report.md", { line: 3 });
+  });
+
+  it("keeps a file name as plain code when several files share it", async () => {
+    routeFetch([], ["omnigent/cli_auth.py", "a/index.ts", "b/index.ts"]);
+    renderMarkdown("`index.ts:4` and `cli_auth.py:1`", [], FILE_VIEWER_WITH_SESSION);
+
+    await screen.findByRole("button", { name: "cli_auth.py:1" });
+    await settleQueries();
+    expect(screen.getByText("index.ts:4").tagName).toBe("CODE");
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+  });
+});
+
+describe("a link to a changed file while the changed-files list loads", () => {
+  it("waits for the list instead of searching the workspace", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const markdown = "[Line 100](src/citation_target.py:100)";
+    const tree = (viewer: typeof FILE_VIEWER_WITH_SESSION & { changedPathsLoading: boolean }) => (
+      <QueryClientProvider client={client}>
+        <FileViewerContext.Provider value={viewer}>
+          <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>
+    );
+    fetchMock.mockResolvedValue(jsonResponse({ object: "list", data: [], has_more: false }));
+    const { rerender } = render(tree({ ...FILE_VIEWER_WITH_SESSION, changedPathsLoading: true }));
+    await waitFor(() =>
+      expect(client.getQueryState(["workspace-dir-listing", "conv_1", "src"])?.status).toBe(
+        "success",
+      ),
+    );
+    await act(async () => {});
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    changedPaths = ["src/citation_target.py"];
+    rerender(tree({ ...FILE_VIEWER_WITH_SESSION, changedPathsLoading: false }));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Line 100" }));
+    expect(openFile).toHaveBeenCalledWith("src/citation_target.py", { line: 100 });
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/search?"))).toBe(false);
+  });
+});
+
+describe("references to files the agent writes", () => {
+  const SPACED = "Architecture & Migration/2026-10-27-glue-federation-improvement-options.md";
+  const PLAN = "accounts/acme/account-factory/research/2026-12-01-perf-skills-plan.md";
+  const initialChat = useChatStore.getState();
+  let workspaceFiles: string[] = [];
+  let failListings = false;
+
+  afterEach(() => {
+    cleanup();
+    conversationRegistry.clear();
+    useChatStore.setState(initialChat, true);
+  });
+
+  function relativeListing(paths: string[]): Response {
+    return jsonResponse({
+      object: "list",
+      data: paths.map((path) => ({ name: path.split("/").pop(), path, type: "file", bytes: 5 })),
+      has_more: false,
+    });
+  }
+
+  // Lists and searches `workspaceFiles`; a folder holding none of them is absent.
+  function serveWorkspace(files: string[]): void {
+    workspaceFiles = files;
+    failListings = false;
+    fetchMock.mockImplementation(async (url: string) => {
+      const { pathname, searchParams } = new URL(url, "http://localhost");
+      const route = pathname.split("/environments/default/")[1] ?? "";
+      if (route === "search") {
+        const name = searchParams.get("q");
+        return relativeListing(workspaceFiles.filter((path) => path.split("/").pop() === name));
+      }
+      if (!route.startsWith("filesystem")) return jsonResponse({ detail: "Not Found" }, 404);
+      if (failListings) return jsonResponse({ detail: "Internal Server Error" }, 500);
+      const segment = decodeURIComponent(route.replace(/^filesystem\/?/, ""));
+      const host = searchParams.get("base") === "host";
+      const folder = host ? `/${segment}` : segment;
+      const listed = workspaceFiles.filter(
+        (path) => path.slice(0, Math.max(path.lastIndexOf("/"), 0)) === folder,
+      );
+      if (!listed.length) return jsonResponse({ detail: "Not Found" }, 404);
+      return host ? dirListing(listed) : relativeListing(listed);
+    });
+  }
+
+  function SessionPane() {
+    useWorkspaceChangedFiles("conv_1");
+    return null;
+  }
+
+  function renderReply(markdown: string): QueryClient {
+    changedPaths = [];
+    openFile.mockClear();
+    useChatStore.setState({ conversationId: "conv_1", sessionStatus: "running" });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <SessionPane />
+        <FileViewerContext.Provider value={FILE_VIEWER_WITH_SESSION}>
+          <FilePathAwareMessageResponse>{markdown}</FilePathAwareMessageResponse>
+        </FileViewerContext.Provider>
+      </QueryClientProvider>,
+    );
+    return client;
+  }
+
+  it("opens inline code whose first folder has spaces and an ampersand", async () => {
+    serveWorkspace([SPACED]);
+    renderReply(`The doc is ready at \`${SPACED}\`.`);
+
+    fireEvent.click(await screen.findByRole("button", { name: SPACED }));
+    expect(openFile).toHaveBeenCalledWith(SPACED);
+  });
+
+  it("opens a path cited relative to a folder below the working folder", async () => {
+    serveWorkspace([`notes/${PLAN}`, "notes/other.md"]);
+    renderReply(`The plan is at \`${PLAN}\`.`);
+
+    fireEvent.click(await screen.findByRole("button", { name: PLAN }));
+    expect(openFile).toHaveBeenCalledWith(`notes/${PLAN}`);
+  });
+
+  it.each([
+    ["below the working folder", PLAN, `notes/${PLAN}`],
+    [
+      "outside the workspace",
+      "/tmp/lodge/notes/e8/344-review.md",
+      "/tmp/lodge/notes/e8/344-review.md",
+    ],
+  ])(
+    "opens a path cited before its file was written %s once the turn ends",
+    async (_, cited, stored) => {
+      serveWorkspace(["notes/other.md"]);
+      renderReply(`I'll write it to \`${cited}\`.`);
+      await settleQueries();
+      expect(screen.queryByRole("button", { name: cited })).toBeNull();
+
+      workspaceFiles = [...workspaceFiles, stored];
+      await act(
+        () =>
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 5);
+          }),
+      );
+      expect(screen.queryByRole("button", { name: cited })).toBeNull();
+      act(() => useChatStore.setState({ sessionStatus: "idle" }));
+
+      fireEvent.click(await screen.findByRole("button", { name: cited }));
+      expect(openFile).toHaveBeenCalledWith(stored);
+    },
+  );
+
+  it("keeps a verified path clickable when a refresh of its folder fails", async () => {
+    serveWorkspace(["docs/plan.md"]);
+    const client = renderReply("See `docs/plan.md`.");
+    await screen.findByRole("button", { name: "docs/plan.md" });
+
+    failListings = true;
+    await act(() => client.refetchQueries({ queryKey: ["workspace-dir-listing", "conv_1"] }));
+    expect(client.getQueryState(["workspace-dir-listing", "conv_1", "docs"])?.status).toBe("error");
+    await settleQueries();
+    fireEvent.click(screen.getByRole("button", { name: "docs/plan.md" }));
+    expect(openFile).toHaveBeenCalledWith("docs/plan.md");
+  });
+
+  it("leaves a word of a missing spaced file name unlinked, but links a later path", async () => {
+    serveWorkspace(["final.md", "docs/b.md"]);
+    renderReply("See /home/u/missing/My final.md and docs/b.md.");
+
+    await screen.findByRole("button", { name: "docs/b.md" });
+    await settleQueries();
+    expect(screen.getAllByRole("button")).toHaveLength(1);
+  });
 });

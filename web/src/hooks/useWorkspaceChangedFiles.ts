@@ -14,9 +14,10 @@
 // gracefully when the runner has no OS environment for the session
 // (e.g. cloud-only agents).
 
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   type DefaultOptions,
+  type Query,
   type QueryClient,
   type UseQueryResult,
   useQueries,
@@ -109,6 +110,27 @@ export function useTrailingInvalidate(
     if (typeof invalidate === "function") invalidate(queryClient, conversationId);
     else void queryClient.invalidateQueries({ queryKey: [invalidate, conversationId] });
   }, [conversationId, sessionActive, queryClient, invalidate]);
+}
+
+const turnEndedAt = new Map<string, number>();
+const turnEndListeners = new Set<() => void>();
+
+function subscribeTurnEnds(listener: () => void): () => void {
+  turnEndListeners.add(listener);
+  return () => turnEndListeners.delete(listener);
+}
+
+/** When this tab last saw the session's agent turn end, or 0 before it has. */
+export function useSessionTurnEndedAt(conversationId: string | undefined): number {
+  return useSyncExternalStore(subscribeTurnEnds, () =>
+    conversationId ? (turnEndedAt.get(conversationId) ?? 0) : 0,
+  );
+}
+
+function invalidateChangedFilesAfterTurn(queryClient: QueryClient, conversationId: string): void {
+  turnEndedAt.set(conversationId, Date.now());
+  turnEndListeners.forEach((listener) => listener());
+  void queryClient.invalidateQueries({ queryKey: ["workspace-changed-files", conversationId] });
 }
 
 // The primary workspace environment is always "default".  Terminals also each
@@ -355,7 +377,7 @@ export function useWorkspaceChangedFiles(
     enabled: queryEnabled,
   });
   const sessionActive = useSessionActive(conversationId);
-  useTrailingInvalidate(conversationId, sessionActive, "workspace-changed-files");
+  useTrailingInvalidate(conversationId, sessionActive, invalidateChangedFilesAfterTurn);
   return useQuery({
     queryKey: ["workspace-changed-files", conversationId],
     queryFn: ({ signal }) => fetchWorkspaceChangedFiles(conversationId!, signal),
@@ -815,7 +837,7 @@ export class IgnoredFilesSearchError extends Error {
 // One cap for both routes, so the API and REST return the same matches.
 const FILE_SEARCH_LIMIT = 500;
 
-async function fetchWorkspaceFileSearch(
+export async function fetchWorkspaceFileSearch(
   conversationId: string,
   query: string,
   include: string,
@@ -1116,7 +1138,7 @@ function hasUnsafeSegments(rel: string): boolean {
 }
 
 /** A bounded parent-directory listing and whether more entries remain. */
-interface DirListingPage {
+export interface DirListingPage {
   files: WorkspaceFile[];
   /** True when the listing was truncated (`has_more`), so a file missing
    * from `files` may simply live past the page limit — absence unproven. */
@@ -1191,7 +1213,7 @@ const EXISTENCE_LISTING_STALE_MS = 30_000;
  * and for an absolute path its parent with the leading slash kept ("/etc/hosts" → "/etc",
  * "/foo" → "/") so the fetch routes via base=host.
  */
-function existenceParentDir(path: string): string {
+export function existenceParentDir(path: string): string {
   if (path.startsWith("/")) return path.slice(0, path.lastIndexOf("/")) || "/";
   return path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";
 }
@@ -1307,29 +1329,57 @@ export function useWorkspaceFileExists(
   const serveable = useWorkspaceServeable(conversationId);
   const runnerOnline = useSessionRunnerOnline(conversationId);
   const candidate = path && (trusted || looksLikeWorkspaceFilePath(path)) ? path : null;
-  const parentDir = candidate === null ? null : existenceParentDir(candidate);
   const queryClient = useQueryClient();
-  const query = useQuery({
-    ...existenceListingQuery(queryClient, conversationId ?? "", parentDir ?? ""),
-    enabled: !!conversationId && parentDir !== null && serveable !== false,
-    // A kept listing goes stale once the runner reports online and re-lists at the next
-    // natural trigger.
-    staleTime: (q) =>
-      q.state.data?.fromCache && runnerOnline === true ? 0 : EXISTENCE_LISTING_STALE_MS,
-  });
+  const parentDir = candidate ? existenceParentDir(candidate) : null;
+  const query = useQuery(
+    workspaceDirListingQuery(
+      conversationId,
+      parentDir,
+      !!conversationId && parentDir !== null && serveable !== false,
+      queryClient,
+      runnerOnline,
+    ),
+  );
   // No candidate = the check was SKIPPED (not path-shaped and untrusted),
   // not run-and-found-nothing — it must never read as "verified absent".
   if (!candidate) return { exists: false, isDirectory: false, settled: false };
-  const listing = query.data ?? null;
-  const entry = listing?.files.find((e) => e.path === candidate);
-  // Only a listing that genuinely completed proves absence: errors and
-  // unavailable-runner responses (data === null) leave the answer open. A
-  // hit settles even a truncated page, but a miss on a truncated page
-  // doesn't — the file may simply live past the page limit.
+  const verdict = workspaceListingVerdict(query.data, candidate);
+  return { ...verdict, settled: query.isSuccess && verdict.settled };
+}
+
+/** {@link existenceListingQuery} for a hook: enabled only with a session and directory. */
+export function workspaceDirListingQuery(
+  conversationId: string | undefined,
+  parentDir: string | null,
+  enabled: boolean,
+  queryClient: QueryClient,
+  runnerOnline: boolean | null | undefined,
+) {
+  return {
+    ...existenceListingQuery(queryClient, conversationId ?? "", parentDir ?? ""),
+    enabled: enabled && !!conversationId && parentDir !== null,
+    // A kept listing goes stale once the runner reports online and re-lists at the next
+    // natural trigger.
+    staleTime: (query: Query<DirListingPage | null>) =>
+      query.state.data?.fromCache && runnerOnline === true ? 0 : EXISTENCE_LISTING_STALE_MS,
+  };
+}
+
+/**
+ * What the latest parent listing (or null before one loaded) says about `path`.
+ * A hit settles even a truncated page, but a miss on one doesn't — the file may
+ * lie past the limit. Callers settle a miss only when the query succeeded: a
+ * failed refresh keeps the earlier hits but proves nothing absent.
+ */
+export function workspaceListingVerdict(
+  listing: DirListingPage | null | undefined,
+  path: string,
+): WorkspaceFileExistence {
+  const entry = listing?.files.find((e) => e.path === path);
   return {
     exists: entry?.type === "file",
     isDirectory: entry?.type === "directory",
-    settled: query.isSuccess && listing !== null && (!!entry || !listing.truncated),
+    settled: !!listing && (!!entry || !listing.truncated),
   };
 }
 

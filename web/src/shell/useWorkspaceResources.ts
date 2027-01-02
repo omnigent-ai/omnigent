@@ -58,6 +58,12 @@ export function useWorkspaceResources({
     changedCount: changedFiles.data?.data.length ?? 0,
     changedFiles: changedFiles.data?.data ?? NO_CHANGED_FILES,
     isChangedPath,
+    changedPathsLoading:
+      canBrowseWorkspace &&
+      environmentQuery.data?.available !== false &&
+      !environmentQuery.isError &&
+      !changedFiles.isSuccess &&
+      !changedFiles.isError,
     terminals,
     agentTerminal,
     openTerminals,
