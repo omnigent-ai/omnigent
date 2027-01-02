@@ -462,6 +462,85 @@ def _shell_segments(command: str) -> list[ShellSegment]:
     return [step for step in steps if isinstance(step, ShellSegment)]
 
 
+_CAPTURED_CREATE_ASSIGNMENT = re.compile(
+    r"\s*(?:export[ \t]+)?[A-Za-z_][A-Za-z0-9_]*=(?P<substitution>\$\(|`)"
+)
+_CREATE_VALUE_FLAGS = frozenset(
+    {
+        "--title",
+        "-t",
+        "--body",
+        "-b",
+        "--body-file",
+        "-F",
+        "--base",
+        "-B",
+        "--head",
+        "-H",
+        "--label",
+        "-l",
+        "--reviewer",
+        "-r",
+        "--assignee",
+        "-a",
+        "--milestone",
+        "-m",
+        "--project",
+        "-p",
+        "--repo",
+        "-R",
+        "--template",
+        "-T",
+    }
+)
+_CREATE_SWITCH_FLAGS = frozenset(
+    {"--fill", "-f", "--fill-first", "--fill-verbose", "--draft", "-d", "--no-maintainer-edit"}
+)
+
+
+def _only_creating_flags(arguments: Sequence[str]) -> bool:
+    """Accept only known create flags, consuming each value flag's argument."""
+    remaining = iter(arguments)
+    for token in remaining:
+        if token.startswith("--") and "=" in token:
+            name = token.split("=", 1)[0]
+            if name not in _CREATE_VALUE_FLAGS and name not in _CREATE_SWITCH_FLAGS:
+                return False
+        elif token in _CREATE_VALUE_FLAGS:
+            if next(remaining, None) is None:
+                return False
+        elif token not in _CREATE_SWITCH_FLAGS:
+            return False
+    return True
+
+
+def _captured_segments(command: str) -> list[ShellSegment]:
+    """Capture only a first-statement create assignment; nothing before it can skip it
+    or wrap it in quotes, expansions, here-docs, functions or control flow.
+    """
+    match = _CAPTURED_CREATE_ASSIGNMENT.match(command)
+    if match is None:
+        return []
+    start = match.start("substitution")
+    if command.startswith("$((", start):
+        return []
+    end = skip_command_substitution(command, start)
+    if end is None or re.match(r"[ \t]*(?:$|;|\n|&&)", command[end:]) is None:
+        return []
+    body = command[start + (1 if command[start] == "`" else 2) : end - 1]
+    if any(marker in body for marker in ("$", "`", "\\", "\n", "<", ">", "*", "?", "[", "{")):
+        return []
+    items = _shell_items(body)
+    if items is None or len(items) != 1 or not isinstance(items[0], list):
+        return []
+    segments = _shell_segments(body)
+    if len(segments) != 1 or segments[0].raw_tokens[:3] != ("gh", "pr", "create"):
+        return []
+    if not _only_creating_flags(segments[0].raw_tokens[3:]):
+        return []
+    return [replace(segments[0], captured=True)]
+
+
 def _flat_shell_segments(command: str, depth: int = 0) -> list[ShellSegment]:
     """The flat parse for commands with unmodeled shell syntax.
 
@@ -613,9 +692,15 @@ def _shell_operations(
     command = arguments.get("command", arguments.get("cmd"))
     if not isinstance(command, str) or len(command) > 100_000:
         return []
-    segments = _shell_segments(command)
+    outer = _shell_segments(command)
+    with_captured = [*outer, *_captured_segments(command)]
+    # Only the GitHub observer knows captured output is not the tool's stdout.
     return [
-        (facet.provider_id, op) for facet in facets for op in facet.shell_pr_operations(segments)
+        (facet.provider_id, op)
+        for facet in facets
+        for op in facet.shell_pr_operations(
+            with_captured if facet.provider_id == "github" else outer
+        )
     ]
 
 

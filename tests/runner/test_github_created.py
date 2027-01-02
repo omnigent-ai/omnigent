@@ -79,11 +79,14 @@ def _drained_lookups(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 @pytest.fixture
 def observe_create(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, gh: list[list[str]]
-) -> Callable[[str, str], dict[str, str]]:
-    """Report a Claude Bash call whose metadata names NEWER as created; return the registry."""
+) -> Callable[..., dict[str, str]]:
+    """Report a Claude Bash call with optional creation metadata; return the registry."""
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
 
-    def observe(command: str, stdout: str) -> dict[str, str]:
+    def observe(command: str, stdout: str, *, metadata_url: str | None = NEWER) -> dict[str, str]:
+        response: dict[str, object] = {"stdout": stdout, "stderr": "", "interrupted": False}
+        if metadata_url is not None:
+            response["gitOperation"] = {"pr": {"url": metadata_url, "action": "created"}}
         with _drained_lookups(monkeypatch):
             observe_hook(
                 "conv_create",
@@ -91,12 +94,7 @@ def observe_create(
                     "hook_event_name": "PostToolUse",
                     "tool_name": "Bash",
                     "tool_input": {"command": command},
-                    "tool_response": {
-                        "stdout": stdout,
-                        "stderr": "",
-                        "interrupted": False,
-                        "gitOperation": {"pr": {"url": NEWER, "action": "created"}},
-                    },
+                    "tool_response": response,
                     "tool_use_id": "create",
                 },
             )
@@ -166,25 +164,33 @@ def test_candidates_share_one_deadline(
 
 
 @pytest.mark.parametrize(
-    "command,stdout",
+    "command,stdout,metadata_url",
     [
         (
             # A read shares stdout, so the immediate scan skips it.
             "gh api repos/example/one --jq '.permissions.push' && "
             'create() { (cd /work && gh pr create --head "$1" --fill); }; create a; create b',
             f"true\n{NEW}\n{NEWER}",
+            NEWER,
         ),
         # Claude's metadata names only the last PR a repeated create opened.
-        ('for head in a b; do cd /work && gh pr create --head "$head"; done', f"{NEW}\n{NEWER}"),
+        (
+            'for head in a b; do cd /work && gh pr create --head "$head"; done',
+            f"{NEW}\n{NEWER}",
+            NEWER,
+        ),
         # An old PR printed beside the create stays out.
-        (f"printf '%s\\n' {OLD} && gh pr create --fill", f"{OLD}\n{NEWER}"),
+        (f"printf '%s\\n' {OLD} && gh pr create --fill", f"{OLD}\n{NEWER}", NEWER),
+        ('pr=$(gh pr create --fill); echo "$pr"', NEW + "\n", NEW),
     ],
 )
 def test_batched_creates_record_every_new_pr(
-    observe_create: Callable[[str, str], dict[str, str]], command: str, stdout: str
+    observe_create: Callable[..., dict[str, str]], command: str, stdout: str, metadata_url: str
 ) -> None:
-    expected = [NEWER] if OLD in stdout else [NEW, NEWER]
-    assert observe_create(command, stdout) == dict.fromkeys(expected, "created")
+    expected = [url for url in (NEW, NEWER) if url in stdout]
+    assert observe_create(command, stdout, metadata_url=metadata_url) == dict.fromkeys(
+        expected, "created"
+    )
 
 
 @pytest.mark.parametrize(
@@ -285,3 +291,75 @@ def test_unparsable_pr_selectors_keep_the_created_pr(
     """A selector the observer cannot read as a PR number must not hide the call's create."""
     relationships = observe_create(f"{selector}; cd /work && gh pr create --fill", NEWER)
     assert relationships == {NEWER: "created"}
+
+
+@pytest.mark.parametrize(
+    "command,url",
+    [
+        ('PR=$(gh pr view --json url -q .url); gh pr edit "$PR" --add-label x', NEW),
+    ],
+)
+def test_a_captured_command_keeps_the_outer_commands_link(
+    observe_create: Callable[..., dict[str, str]], command: str, url: str
+) -> None:
+    assert observe_create(command, f"{url}\n", metadata_url=None) == {url: "worked_on"}
+
+
+@pytest.mark.parametrize(
+    "command,stdout",
+    [
+        ('pr=$(gh pr create --fill); echo "$pr"', f"{NEW}\n"),
+        (
+            "pr=$(gh pr create -R owner/repo --head me:branch --title example "
+            '--body-file body.md); echo "$pr"',
+            f"{NEW}\n",
+        ),
+        ('export PR=$(gh pr create --fill) && echo "$PR"', f"{NEW}\n"),
+        ("pr=`gh pr create --fill`; echo $pr", f"{NEW}\n"),
+    ],
+)
+def test_creates_inside_substitutions_record_the_printed_pr(
+    observe_create: Callable[..., dict[str, str]],
+    gh: list[list[str]],
+    command: str,
+    stdout: str,
+) -> None:
+    assert observe_create(command, stdout, metadata_url=None) == {NEW: "created"}
+    assert _pr_lookups(gh) == ["repos/example/one/pulls/41"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo '$(gh pr create --fill)'",
+        "cat > create.sh <<'EOF'\npr=$(gh pr create --fill)\nEOF\necho " + NEW,
+        'pr=$(gh pr create --fill) || echo "$pr"',
+        "unused() { pr=$(gh pr create --fill); }\necho " + NEW,
+        "echo $'it\\'s $(gh pr create --fill)'",
+        'echo "${x:-$(gh pr create --fill)}"',
+        'pr=$(false && gh pr create --fill); echo "$pr"',
+        'false && pr=$(gh pr create --fill); echo "$pr"',
+        "echo " + NEW + "\nexit 0\npr=$(gh pr create --fill)",
+        "false &\\\n& pr=$(gh pr create --fill)\necho " + NEW,
+        "x=present\necho \"${x:-'}'$(gh pr create --fill)}\"\necho " + NEW,
+        'x=present\necho "${x:-${y:-fallback}$(gh pr create --fill)}"\necho ' + NEW,
+        'echo hi; pr=$(gh pr create --fill); echo "$pr"',
+        "PR=$(env --help gh pr create); echo " + NEW,
+        "PR=$(command -v gh pr create); echo " + NEW,
+        "PR=$(gh pr create --help); echo " + NEW,
+        "PR=$(gh pr create --fill <&9); echo " + NEW,
+        "PR=$(gh pr create --fill --dry-run); echo " + NEW,
+        "PR=$(gh pr create --web); echo " + NEW,
+        "PR=$(gh pr create --help=true); echo " + NEW,
+        "PR=$(gh pr create -fw); echo " + NEW,
+        "PR=$(gh pr create --title x --editor); echo " + NEW,
+        "PR=$(gh pr create --title $x); echo " + NEW,
+        "PR=$(gh pr create --title *); echo " + NEW,
+        "PR=$(gh pr create --title {--help,x}); echo " + NEW,
+    ],
+)
+def test_substitutions_without_a_create_record_nothing(
+    observe_create: Callable[..., dict[str, str]], gh: list[list[str]], command: str
+) -> None:
+    assert observe_create(command, f"{NEW}\n", metadata_url=None) == {}
+    assert _pr_lookups(gh) == []

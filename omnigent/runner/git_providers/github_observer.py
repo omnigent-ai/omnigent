@@ -573,6 +573,8 @@ def _graphql_output_eligible(segments: Sequence[ShellSegment]) -> bool:
     """Require known output producers and preserve checkout setup before PR operations."""
     seen_pr = False
     for segment in segments:
+        if segment.captured:
+            continue
         if not segment.output_eligible:
             return False
         tokens = _gh_arguments(segment)
@@ -594,9 +596,13 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
     known stdout producers and a stream without redirects or pipes.
     """
     commands: list[tuple[list[str], str | None, str]] = []
+    captured_create = False
     for segment in segments:
         tokens = _gh_arguments(segment)
         if not tokens or tokens[0] not in {"pr", "api"}:
+            continue
+        if segment.captured:
+            captured_create = True
             continue
         field = _graphql_create_field(tokens)
         projection = (_flag(tokens, "--jq", "-q", last=True) or "").strip()
@@ -650,11 +656,15 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
     from omnigent.runner.git_providers.github_created import created_lookup
     from omnigent.runner.git_providers.github_push import push_operation
 
-    if any(op.creates and op.target is None for op in ops):
-        # Reads beside a create make its printed URLs ambiguous; verify them instead.
+    immediate_create = any(
+        _creates_pr(tokens) and _command_target(tokens) is None for tokens, _, _ in commands
+    )
+    if captured_create or immediate_create:
+        # Captured creates and reads make printed URLs ambiguous; verify them instead.
         ops.append(
             created_lookup(
-                mixed=any(not op.tracks or op.content_only for op in ops),
+                mixed=captured_create or any(not op.tracks or op.content_only for op in ops),
+                metadata_recorded=immediate_create,
                 excluded=explicit_targets,
                 excluded_numbers=frozenset(
                     number
@@ -664,7 +674,7 @@ def shell_pr_operations(segments: Sequence[ShellSegment]) -> list[ShellPrOp]:
                 ),
             )
         )
-    if push := push_operation(segments):
+    if push := push_operation([segment for segment in segments if not segment.captured]):
         ops.append(push)
     return ops
 

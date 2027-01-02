@@ -603,14 +603,15 @@ def test_graphql_projection_does_not_read_metadata_without_output(field: str) ->
     "projection",
     [".data.createPullRequest.pullRequest", ".data.createPullRequest.pullRequest.url"],
 )
+@pytest.mark.parametrize("prefix", ["", "pr=$(gh pr create --fill); "])
 def test_ambiguous_projected_results_are_not_attributed(
-    created: bool, reverse: bool, projection: str
+    created: bool, reverse: bool, projection: str, prefix: str
 ) -> None:
     unrelated = creation_output(projection, "https://github.com/example/another/pull/7")
     outputs = [creation_output(projection, URL if created else None), unrelated]
     references, _ = extract_prs(
         "shell",
-        {"command": command(projection=projection)},
+        {"command": prefix + command(projection=projection)},
         "\n".join(reversed(outputs) if reverse else outputs),
     )
     assert not references

@@ -405,11 +405,14 @@ class ShellSegment:
         drops those prefixes. Never empty.
     :ivar output_eligible: False when redirection, piping, or background execution
         prevents assigning the shared output to this invocation.
+    :ivar captured: The command ran inside a ``$(...)`` or backtick substitution,
+        so its stdout went to the enclosing command, not to the tool output.
     """
 
     raw_tokens: tuple[str, ...]
     invocation_tokens: tuple[str, ...]
     output_eligible: bool = True
+    captured: bool = False
 
 
 @dataclass(frozen=True)

@@ -21,12 +21,14 @@ _MAX_CANDIDATES = 20
 def created_lookup(
     *,
     mixed: bool,
+    metadata_recorded: bool = True,
     excluded: frozenset[str] = frozenset(),
     excluded_numbers: frozenset[int] = frozenset(),
 ) -> ShellPrOp:
     """Describe a deferred check of stdout PR URLs without changing stdout attribution.
 
     :param mixed: Reads share the call's stdout, so the immediate scan skipped it.
+    :param metadata_recorded: The immediate scan already recorded the metadata's PR.
     :param excluded: URLs of PRs the call's commands name, which existed before it.
     :param excluded_numbers: Numbers of named PRs whose repository is implicit; any
         candidate with one is skipped.
@@ -37,7 +39,11 @@ def created_lookup(
         target=None,
         content_only=True,
         resolve_result=functools.partial(
-            created_prs, mixed=mixed, excluded=excluded, excluded_numbers=excluded_numbers
+            created_prs,
+            mixed=mixed,
+            metadata_recorded=metadata_recorded,
+            excluded=excluded,
+            excluded_numbers=excluded_numbers,
         ),
     )
 
@@ -46,6 +52,7 @@ def created_prs(
     result: object,
     *,
     mixed: bool = True,
+    metadata_recorded: bool = True,
     excluded: frozenset[str] = frozenset(),
     excluded_numbers: frozenset[int] = frozenset(),
 ) -> list[PullRequestRef]:
@@ -73,7 +80,7 @@ def created_prs(
         if len(line.split()) == 1 and (reference := pr_reference(line.strip())):
             if reference.provider == "github" and reference.number not in excluded_numbers:
                 candidates[reference.url] = reference
-    for url in {*excluded, *([metadata.url] if metadata else [])}:
+    for url in {*excluded, *([metadata.url] if metadata and metadata_recorded else [])}:
         candidates.pop(url, None)
     if not candidates or len(candidates) > _MAX_CANDIDATES:
         return []
