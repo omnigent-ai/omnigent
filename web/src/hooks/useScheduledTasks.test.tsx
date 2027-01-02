@@ -1314,6 +1314,106 @@ describe("useScheduledTaskRunPullRequests", () => {
     }
   });
 
+  it("refreshes changed sessions across pages without waking unrelated settled history", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    try {
+      const { wrapper } = makeWrapper();
+      const history = Array.from({ length: 61 }, (_, index) => ({
+        ...(index === 0 ? RUNNING_RUN : SUCCEEDED_RUN),
+        id: `run_${index}`,
+        conversationId: index === 40 ? "c_0" : `c_${index}`,
+      }));
+      const requests = vi
+        .mocked(api.listScheduledTaskRunPullRequests)
+        .mockImplementation(async (_id, { after }) => page([], after === "run_59"));
+      const { rerender } = renderHook(
+        ({ current }) => useScheduledTaskRunPullRequests("st_1", current, true),
+        { wrapper, initialProps: { current: history } },
+      );
+      await tick(0);
+      expect(requests).toHaveBeenCalledTimes(4);
+
+      requests.mockClear();
+      const settled = history.map((run) =>
+        run.id === "run_0"
+          ? { ...run, status: "succeeded" as const, conversationStatus: "idle" }
+          : run,
+      );
+      rerender({ current: settled });
+      await tick(0);
+      expect(requests.mock.calls.map(([, { after }]) => after)).toEqual([
+        undefined,
+        "run_39",
+        "run_59",
+      ]);
+
+      requests.mockClear();
+      const updated = settled.map((run) =>
+        run.id === "run_20" ? { ...run, conversationUpdatedAt: 1_700_000_900 } : run,
+      );
+      rerender({ current: updated });
+      await tick(0);
+      expect(requests.mock.calls.map(([, { after }]) => after)).toEqual(["run_19", "run_59"]);
+
+      requests.mockClear();
+      rerender({ current: updated.map((run) => ({ ...run, viewerUnread: true })) });
+      await tick(0);
+      expect(requests).not.toHaveBeenCalled();
+
+      const reassigned = updated.map((run) =>
+        run.id === "run_0" ? { ...run, conversationId: "c_20" } : run,
+      );
+      rerender({ current: reassigned });
+      await tick(0);
+      expect(requests.mock.calls.map(([, { after }]) => after)).toEqual([
+        undefined,
+        "run_19",
+        "run_39",
+        "run_59",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("still refreshes mutable and failed pages when an unrelated run changes", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    try {
+      const { wrapper } = makeWrapper();
+      const history = Array.from({ length: 100 }, (_, index) => ({
+        ...(index === 60 ? SUCCEEDED_CONV_RUNNING_RUN : SUCCEEDED_RUN),
+        id: `run_${index}`,
+        conversationId: `c_${index}`,
+        finishedAt: index === 80 ? Math.floor(Date.now() / 1000) : 1_700_000_000,
+      }));
+      const requests = vi
+        .mocked(api.listScheduledTaskRunPullRequests)
+        .mockResolvedValueOnce(page([]))
+        .mockResolvedValueOnce(page(["OPEN"]))
+        .mockRejectedValueOnce(new Error("server unavailable"))
+        .mockResolvedValue(page([]));
+      const { rerender } = renderHook(
+        ({ current }) => useScheduledTaskRunPullRequests("st_1", current, true),
+        { wrapper, initialProps: { current: history } },
+      );
+      await tick(0);
+      requests.mockClear();
+      rerender({
+        current: [{ ...history[0]!, conversationUpdatedAt: 1_700_000_900 }, ...history.slice(1)],
+      });
+      await tick(0);
+      expect(requests.mock.calls.map(([, { after }]) => after)).toEqual([
+        undefined,
+        "run_19",
+        "run_39",
+        "run_59",
+        "run_79",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the PRs it has when asking again fails, and asks until the server is back", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: false });
     try {
