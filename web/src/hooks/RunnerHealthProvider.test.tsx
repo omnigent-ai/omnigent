@@ -6,7 +6,7 @@ import {
 
 vi.mock("@/hooks/useSidebarData", () => ({ useLoadedConversations: () => useTestConversations() }));
 import { cleanup, render, screen } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { type ReactNode, memo } from "react";
 import { MemoryRouter } from "react-router-dom";
 
 import type { RunnerHealthInput, SessionLiveness } from "@/hooks/useRunnerHealth";
@@ -244,6 +244,82 @@ describe("RunnerHealthProvider map identity", () => {
     rerender();
     expect(maps.at(-1)).not.toBe(maps[0]);
     expect(maps.at(-1)?.get("conv_a")).toBe(false);
+  });
+});
+
+describe("RunnerHealthProvider per-session readers", () => {
+  it("re-renders only the readers whose session's liveness changed", () => {
+    const renders: Record<string, number> = {};
+    // Memoized like a sidebar row, so only a liveness change can re-render it.
+    const Row = memo(function Row({ sessionId }: { sessionId: string }) {
+      renders[sessionId] = (renders[sessionId] ?? 0) + 1;
+      const runner = useSessionRunnerOnline(sessionId);
+      const host = useSessionHostOnline(sessionId);
+      return <span data-testid={sessionId}>{`${String(runner)}/${String(host)}`}</span>;
+    });
+    const rows = (bRunner: boolean, bHost: boolean) => ({
+      data: {
+        pages: [
+          {
+            data: [
+              { id: "conv_a", runner_online: true, host_online: true },
+              { id: "conv_b", runner_online: bRunner, host_online: bHost },
+            ],
+          },
+        ],
+      },
+    });
+    const ui = () => (
+      <MemoryRouter initialEntries={["/"]}>
+        <RunnerHealthProvider>
+          <Row sessionId="conv_a" />
+          <Row sessionId="conv_b" />
+        </RunnerHealthProvider>
+      </MemoryRouter>
+    );
+    useConvMock.mockReturnValue(rows(true, true) as unknown as ReturnType<typeof useConversations>);
+    const view = render(ui());
+    expect(renders).toEqual({ conv_a: 1, conv_b: 1 });
+
+    useConvMock.mockReturnValue(
+      rows(false, true) as unknown as ReturnType<typeof useConversations>,
+    );
+    view.rerender(ui());
+    expect(screen.getByTestId("conv_b").textContent).toBe("false/true");
+    expect(renders).toEqual({ conv_a: 1, conv_b: 2 });
+
+    useConvMock.mockReturnValue(
+      rows(false, false) as unknown as ReturnType<typeof useConversations>,
+    );
+    view.rerender(ui());
+    expect(screen.getByTestId("conv_b").textContent).toBe("false/false");
+    expect(screen.getByTestId("conv_a").textContent).toBe("true/true");
+    expect(renders).toEqual({ conv_a: 1, conv_b: 3 });
+  });
+
+  it("updates a reader whose session id changes to one with a different value", () => {
+    useConvMock.mockReturnValue({
+      data: {
+        pages: [
+          {
+            data: [
+              { id: "conv_a", runner_online: true },
+              { id: "conv_b", runner_online: false },
+            ],
+          },
+        ],
+      },
+    } as unknown as ReturnType<typeof useConversations>);
+    const view = renderInProvider(<OnlineProbe sessionId="conv_a" />);
+    expect(screen.getByTestId("probe").textContent).toBe("true");
+    view.rerender(
+      <MemoryRouter initialEntries={["/"]}>
+        <RunnerHealthProvider>
+          <OnlineProbe sessionId="conv_b" />
+        </RunnerHealthProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.getByTestId("probe").textContent).toBe("false");
   });
 });
 
