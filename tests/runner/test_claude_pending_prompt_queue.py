@@ -14,13 +14,15 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from fastapi import FastAPI
 
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
+from omnigent.harnesses.codex_native import bridge as codex_native_bridge
 from omnigent.runner import app as runner_app
-from omnigent.runner import create_runner_app
+from omnigent.runner import create_runner_app, turn_routing
 from omnigent.runner._entry import _run_inactivity_monitor
 from omnigent.scheduled_context import SCHEDULED_RUN_HEADER
 from omnigent.spec.types import AgentSpec, ExecutorSpec
@@ -382,6 +384,151 @@ async def test_stop_during_drain_probe_does_not_restart_session(
         assert sid not in app.state.claude_prompt_waiters
         assert sid not in app.state.session_message_buffers
         assert harness.posted_bodies == []
+
+
+class _RoutingServer:
+    """Server stand-in that routes the first prompt and records event deliveries."""
+
+    def __init__(self) -> None:
+        self.deliveries: list[dict[str, Any]] = []
+
+    async def post(self, url: str, *, json: dict[str, Any], timeout: float) -> httpx.Response:
+        del timeout
+        request = httpx.Request("POST", url)
+        if url.endswith("/events"):
+            self.deliveries.append(json)
+            return httpx.Response(202, request=request)
+        verdict = {"action": "route", "model": "claude-opus-4-8", "rationale": "escalate"}
+        return httpx.Response(200, json=verdict, request=request)
+
+
+@pytest.mark.asyncio
+async def test_interrupt_discards_a_routed_prompt_awaiting_replay(
+    monkeypatch: pytest.MonkeyPatch, pending_prompt: dict[str, bool], tmp_path: Path
+) -> None:
+    """Interrupting while Smart Routing holds the first prompt must not replay it later."""
+    pending_prompt["pending"] = False
+    monkeypatch.setattr(claude_native_bridge, "_TRUSTED_PARENT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path / "claude-native")
+    monkeypatch.setattr(claude_native_bridge, "inject_interrupt", lambda *_a, **_k: None)
+    monkeypatch.setattr(claude_native_bridge, "inject_slash_command", lambda *_a, **_k: None)
+    pane_ready = threading.Event()
+    monkeypatch.setattr(claude_native_bridge, "claude_pane_ready", lambda _: pane_ready.is_set())
+    monkeypatch.setattr(turn_routing, "REPLAY_POLL_S", 0.01)
+    app, harness = _build_app()
+    sid = uuid.uuid4().hex
+    bridge_dir = claude_native_bridge.bridge_dir_for_bridge_id(sid)
+    bridge_dir.mkdir(parents=True)
+    server = _RoutingServer()
+    resolve = turn_routing.make_server_relay_resolver(
+        server, bridge_dir=bridge_dir, harness="claude-native"
+    )
+    async with _runner_client(app) as client:
+        await client.post("/v1/sessions", json={"session_id": sid, "agent_id": uuid.uuid4().hex})
+        prompt = turn_routing.TurnRouteRequest(
+            harness="claude-native", prompt="Explain what `main.py` does.", model="sonnet"
+        )
+        assert (await resolve(sid, prompt)).action == "route"
+        turn_routing.write_turn_routing_marker(bridge_dir, session_id=sid, decision_id="d1")
+        replays = [
+            task for task in asyncio.all_tasks() if task.get_name() == f"turn-routing-replay-{sid}"
+        ]
+        assert len(replays) == 1
+
+        response = await client.post(f"/v1/sessions/{sid}/events", json={"type": "interrupt"})
+        assert response.status_code == 204
+        pane_ready.set()
+        await asyncio.wait(replays, timeout=5)
+
+    assert all(task.done() for task in replays)
+    assert server.deliveries == []
+    assert harness.posted_bodies == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "control", "control_fails"),
+    [
+        ("stop_session", "kill_session", False),
+        ("interrupt", "inject_interrupt", True),
+        ("stop_session", "kill_session", True),
+    ],
+)
+async def test_stop_and_failed_controls_discard_a_held_routed_prompt(
+    action: str,
+    control: str,
+    control_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    pending_prompt: dict[str, bool],
+    tmp_path: Path,
+) -> None:
+    """Stop, and a control whose terminal action fails, still drop the held routed prompt."""
+    pending_prompt["pending"] = False
+
+    def run_control(*_args: Any, **_kwargs: Any) -> None:
+        if control_fails:
+            raise RuntimeError("tmux target is unavailable")
+
+    monkeypatch.setattr(claude_native_bridge, control, run_control)
+    monkeypatch.setattr(turn_routing, "REPLAY_POLL_S", 0.01)
+    app, harness = _build_app()
+    sid = uuid.uuid4().hex
+    server = _RoutingServer()
+    turn_cleared = threading.Event()
+    turn_routing.write_turn_routing_marker(tmp_path, session_id=sid, decision_id="d1")
+    turn_routing.write_pending_replay(
+        tmp_path, session_id=sid, prompt="held", blocked_turn_id=None
+    )
+    async with _runner_client(app) as client:
+        await client.post("/v1/sessions", json={"session_id": sid, "agent_id": uuid.uuid4().hex})
+        replay = turn_routing.schedule_replay(
+            sid,
+            prompt="held",
+            bridge_dir=tmp_path,
+            blocked_turn_id=None,
+            server_client=server,
+            idle=lambda _turn: turn_cleared.is_set(),
+        )
+        response = await client.post(f"/v1/sessions/{sid}/events", json={"type": action})
+        assert response.status_code == (503 if control_fails else 204)
+        turn_cleared.set()
+        await asyncio.wait([replay], timeout=5)
+
+    assert server.deliveries == []
+    assert replay.cancelled()
+    assert turn_routing.read_pending_replay(tmp_path) is None
+    assert harness.posted_bodies == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("action", "control"), [("interrupt", "inject_interrupt"), ("stop_session", "kill_session")]
+)
+async def test_stop_clears_a_held_prompt_an_earlier_runner_left_for_codex_recovery(
+    action: str,
+    control: str,
+    monkeypatch: pytest.MonkeyPatch,
+    pending_prompt: dict[str, bool],
+    tmp_path: Path,
+) -> None:
+    """No task tracks a record from a previous runner process, yet the next launch recovers it."""
+    pending_prompt["pending"] = False
+    monkeypatch.setattr(claude_native_bridge, control, lambda *_a, **_k: None)
+    monkeypatch.setattr(codex_native_bridge, "_BRIDGE_ROOT", tmp_path / "codex-native")
+    app, _harness = _build_app()
+    sid = uuid.uuid4().hex
+    bridge_dir = codex_native_bridge.bridge_dir_for_bridge_id(sid)
+    bridge_dir.mkdir(parents=True)
+    turn_routing.write_turn_routing_marker(bridge_dir, session_id=sid, decision_id="d1")
+    turn_routing.write_pending_replay(
+        bridge_dir, session_id=sid, prompt="held", blocked_turn_id=None
+    )
+    async with _runner_client(app) as client:
+        await client.post("/v1/sessions", json={"session_id": sid, "agent_id": uuid.uuid4().hex})
+        response = await client.post(f"/v1/sessions/{sid}/events", json={"type": action})
+        assert response.status_code == 204
+
+    assert turn_routing.read_pending_replay(bridge_dir) is None
 
 
 @pytest.mark.asyncio
