@@ -51,8 +51,6 @@ class ConnectionProvider:
     kind: WatcherKind
     #: "link" or "connection", as messages name it.
     noun: str
-    #: The Connections action that removes it: "unlink" or "disconnect".
-    remove: str
     #: The document field naming a watcher the connection created, which it may delete.
     created_task_field: str
     #: The audit stream for its watcher's lifecycle, if it has one.
@@ -94,7 +92,6 @@ def _rule(source: str, name: str, source_name: str, **details: Any) -> Connectio
         name,
         "connection_rule",
         "connection",
-        "disconnect",
         "manager_task_id",
         None,
         source_name=source_name,
@@ -130,7 +127,6 @@ PROVIDERS = {
             "Slack",
             "slack_binding",
             "link",
-            "unlink",
             "created_manager_task_id",
             "slack_audit",
             mcp_services=("slack",),
@@ -280,6 +276,11 @@ def start_failed_reason(provider: ConnectionProvider, reason: str) -> str:
     )
 
 
+def lead_not_started_reason(provider: ConnectionProvider) -> str:
+    """Why a watcher can't be set up or run while the project's Lead isn't running."""
+    return f"Start the Lead, then try again: the {provider.name} manager runs beside it."
+
+
 def manager_mutation_guard(request: Any, task: Any, action: str) -> Callable[[Any], None] | None:
     """Lock a watcher's Automations changes to its connection; None when nothing is locked."""
     target = watcher_target(task.prompt)
@@ -331,13 +332,18 @@ def managed_task_message(provider: str | None) -> str:
     known = PROVIDERS[provider]
     return (
         f"This automation is run by the project's {known.name} {known.noun}. "
-        f"Use Connections to pause, resume, repair or {known.remove} it."
+        "Use Connections to pause, resume, repair or disconnect it."
     )
+
+
+def unverified_ownership() -> dict[str, Any]:
+    """The ``managed_by`` of a marked task whose ownership the server can't verify."""
+    return {"kind": UNVERIFIED, "message": managed_task_message(None)}
 
 
 def unverified_watchers(tasks: list[Any]) -> dict[str, dict[str, Any]]:
     """Marked tasks whose ownership wasn't read; the guard refuses changes to them."""
-    return {task.id: {"kind": UNVERIFIED} for task in tasks if watcher_target(task.prompt)}
+    return {task.id: unverified_ownership() for task in tasks if watcher_target(task.prompt)}
 
 
 def request_managed_tasks(request: Any, tasks: list[Any]) -> dict[str, dict[str, Any]]:

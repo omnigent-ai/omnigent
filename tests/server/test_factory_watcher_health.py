@@ -15,7 +15,9 @@ from omnigent.factory.beta.watcher_health import (
     MANAGER_OPERATION_TIMEOUT_SECONDS,
     GrantObservation,
     WatcherHealth,
+    holds_manager_operation,
     manager_session_matches,
+    run_refusal,
     watcher_health,
 )
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
@@ -275,3 +277,22 @@ def test_read_only_view_has_no_actions_or_identities(watcher: Any, mode: str) ->
     for identity in (task.id, task.session_id, rule.account_ref.principal_user_id):
         if identity is not None:
             assert identity not in repr(reader)
+
+
+def test_a_paused_watcher_names_its_connection() -> None:
+    paused = WatcherHealth("paused")
+    assert [run_refusal(PROVIDERS[source], paused) for source in ("slack", "github")] == [
+        "This Slack link is paused in Connections.",
+        "This GitHub connection is paused in Connections.",
+    ]
+
+
+def test_a_held_operation_is_the_callers_until_it_expires() -> None:
+    now = time.time()
+    held = {"token": "mine", "started_at": int(now)}
+    stale = {**held, "started_at": int(now) - MANAGER_OPERATION_TIMEOUT_SECONDS}
+    assert holds_manager_operation({"manager_operation": held}, held, now)
+    other = {**held, "token": "other"}
+    assert not holds_manager_operation({"manager_operation": other}, held, now)
+    assert not holds_manager_operation({"manager_operation": stale}, stale, now)
+    assert not holds_manager_operation(None, held, now)

@@ -65,12 +65,13 @@ from omnigent.factory.beta.store import (
     day_of,
     held_claim,
 )
-from omnigent.factory.beta.watcher_health import manager_operation_expired
+from omnigent.factory.beta.watcher_health import holds_manager_operation, manager_operation_expired
 from omnigent.factory.managed_tasks import (
     SLACK,
     ConnectionProvider,
     WatcherTarget,
     connection_label,
+    lead_not_started_reason,
     target_provider,
 )
 from omnigent.factory.mentions import person_display_name
@@ -435,6 +436,12 @@ def _claim_link(
     return _link_json(binding_id, payload, factory, team)
 
 
+def _lead_not_started(link: dict[str, Any]) -> dict[str, Any]:
+    """*link*'s view when its manager can't be set up because the Lead isn't running."""
+    reason = lead_not_started_reason(SLACK)
+    return {**link, "manager_state": "lead_not_started", "manager_reason": reason}
+
+
 @contextmanager
 def manager_operation(
     store: SqlAlchemyBetaFactoryStore, target: WatcherTarget, *, deleting: bool = False
@@ -466,7 +473,7 @@ def manager_operation(
         current = store.get_doc(*key)
         if current is None:
             raise OmnigentError(f"This project has no such {label}", code=ErrorCode.NOT_FOUND)
-        if current.payload.get("manager_operation") != marker:
+        if not holds_manager_operation(current.payload, marker, store.now()):
             raise OmnigentError(f"The {label} changed; retry", code=ErrorCode.CONFLICT)
         try:
             yield current.payload
@@ -925,11 +932,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise placement_error
             if saved_task is None and (existing is not None or not found.get("manager_task_id")):
                 if placement is None:
-                    found["manager_state"] = "lead_not_started"
-                    found["manager_reason"] = (
-                        "Start the Lead, then use Repair to set up its Slack manager"
-                    )
-                    return found
+                    return _lead_not_started(found)
                 started = await request.app.state.factory.slack_manager_executor.run(
                     ensure_manager,
                     request.app.state.factory,
@@ -1050,11 +1053,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise OmnigentError(
                     "This project has no such Slack link", code=ErrorCode.NOT_FOUND
                 )
-            binding["manager_state"] = "lead_not_started"
-            binding["manager_reason"] = (
-                "Start the Lead, then use Repair to set up its Slack manager"
-            )
-            return binding
+            return _lead_not_started(binding)
         loop = asyncio.get_running_loop()
 
         def interrupt(session_id: str) -> None:

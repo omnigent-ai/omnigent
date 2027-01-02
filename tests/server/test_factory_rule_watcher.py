@@ -44,6 +44,7 @@ from tests.server.test_factory_beta_slack_link import (
     _accounts,
     _connection_usage,
     _fire,
+    _link,
     _manager,
     _reply,
     _team_project,
@@ -627,6 +628,14 @@ async def test_a_watcher_with_no_place_to_run_saves_nothing(
     assert response.status_code == 409, response.text
     assert ConnectionRuleStore(app.state.factory.beta).list_by_project(project).items == []
     assert watchers(app) == []
+    if placement is None:
+        # A rule and a Slack link say the same thing while the Lead isn't running.
+        linked = (await _link(client, project)).json()
+        assert [response.json()["error"]["message"], linked["manager_reason"]] == [
+            f"Start the Lead, then try again: the {name} manager runs beside it."
+            for name in ("GitHub", "Slack")
+        ]
+        assert linked["manager_state"] == "lead_not_started"
 
 
 @pytest.mark.asyncio

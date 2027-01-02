@@ -61,7 +61,12 @@ from omnigent.factory.beta.watcher_health import (
     watcher_session_label_keys,
 )
 from omnigent.factory.connectors.types import RuleProvider
-from omnigent.factory.managed_tasks import LIVE_RULE_PROVIDERS, PROVIDERS, ConnectionProvider
+from omnigent.factory.managed_tasks import (
+    LIVE_RULE_PROVIDERS,
+    PROVIDERS,
+    ConnectionProvider,
+    lead_not_started_reason,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.team import FactoryTeam, require_factory_team
@@ -294,7 +299,7 @@ async def _placement(
     """Beside the Lead, as a Slack link's manager runs; refused before anything is written."""
     placement = await check_manager_host(request, caller, payload, team=team)
     if placement is None:
-        raise OmnigentError("Start the Lead, then try again", code=ErrorCode.CONFLICT)
+        raise OmnigentError(lead_not_started_reason(provider), code=ErrorCode.CONFLICT)
     if placement.execution_target == "managed_sandbox":
         raise OmnigentError(
             f"A {provider.name} watcher can't run beside a sandbox Lead yet",

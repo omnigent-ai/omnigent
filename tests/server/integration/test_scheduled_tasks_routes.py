@@ -439,7 +439,8 @@ async def test_create_lists_and_gets(
         listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
         assert listed.status_code == 200, listed.text
         by_id = {task["id"]: task for task in listed.json()["scheduled_tasks"]}
-        for task, managed_by in ((malformed, {"kind": "unverified"}), (personal, None)):
+        unverified = connection_rule_ownership.UNVERIFIED_OWNER
+        for task, managed_by in ((malformed, unverified), (personal, None)):
             assert by_id[task.id]["managed_by"] == managed_by
             detail = await auth_client.get(f"/v1/scheduled-tasks/{task.id}", headers=_headers())
             assert detail.status_code == 200, detail.text
