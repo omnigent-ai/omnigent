@@ -20,7 +20,11 @@ is missing or unsupported, as CI's ``E2E Harness (opencode)`` job does.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import signal
+import subprocess
+import time
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -169,6 +173,45 @@ def _gate_pending(mock_url: str) -> bool:
     response = httpx.get(f"{mock_url}/gate/pending", timeout=5.0)
     response.raise_for_status()
     return bool(response.json().get("pending"))
+
+
+def _tui_pane(client: httpx.Client, session_id: str) -> tuple[str, str]:
+    """The tmux socket and target of the session's OpenCode TUI."""
+    resources = client.get(f"/v1/sessions/{session_id}/resources").json()["data"]
+    metadata = next(
+        r["metadata"] for r in resources if r.get("id") == terminal_resource_id("opencode", "main")
+    )
+    return metadata["tmux_socket"], metadata["tmux_target"]
+
+
+def _tui_screen(pane: tuple[str, str]) -> str:
+    socket, target = pane
+    return subprocess.run(
+        ["tmux", "-S", socket, "capture-pane", "-p", "-t", target],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    ).stdout
+
+
+def _tui_wait(pane: tuple[str, str], needle: str, *, timeout_s: float = _TURN_TIMEOUT_S) -> None:
+    try:
+        poll_until(lambda: needle in _tui_screen(pane), timeout_s=timeout_s, interval_s=0.25)
+    except AssertionError:
+        raise AssertionError(f"the TUI never showed {needle!r}:\n{_tui_screen(pane)}") from None
+
+
+def _tui_submit(pane: tuple[str, str], text: str) -> None:
+    """Type *text* into the OpenCode TUI and press Enter, as a user at the terminal does."""
+    socket, target = pane
+    subprocess.run(
+        ["tmux", "-S", socket, "send-keys", "-t", target, "-l", text], check=True, timeout=10
+    )
+    _tui_wait(pane, text, timeout_s=15.0)
+    subprocess.run(
+        ["tmux", "-S", socket, "send-keys", "-t", target, "Enter"], check=True, timeout=10
+    )
 
 
 def test_reply_reaches_the_bound_mock_and_renders_once(
@@ -447,3 +490,119 @@ def test_compact_finishes_and_the_next_turn_works(
     assert oc.assistant_texts(items)[-1] == f"OK-{after}", oc.transcript(items)
     next_request = json.dumps(_requests_with(mock_url, after)[0])
     assert fact in next_request, "the post-compaction request lost the summary"
+
+
+def test_web_message_during_a_busy_tui_turn_keeps_the_session_running(
+    opencode_host: oc.OpenCodeHost, mock_url: str
+) -> None:
+    """`working-status`: a web message sent during a busy TUI turn keeps the web working."""
+    client = opencode_host.client
+    session_id = opencode_host.create_session(opencode_host.workspace("tui-busy"))
+    pane = _tui_pane(client, session_id)
+    _tui_wait(pane, _MODEL)
+    tui_marker = _marker("TUI-HOLD")
+    _script(
+        mock_url,
+        tui_marker,
+        [_shell_call("true"), {"text": f"HELD-{tui_marker}", "block": True}],
+    )
+    web_marker = _marker("WEB-BUSY")
+    _script(mock_url, web_marker, [{"text": f"WEB-{web_marker}"}])
+    _tui_submit(pane, f"Run a quick command, then take your time. {tui_marker}")
+    # The second model call is held, after the first step opened the turn.
+    poll_until(
+        lambda: (
+            _gate_pending(mock_url)
+            and oc.session(client, session_id).get("status") == "running"
+            and "esc interrupt" in _tui_screen(pane)
+        ),
+        timeout_s=60.0,
+        interval_s=0.25,
+    )
+
+    oc.send(client, session_id, f"Hello from the web. {web_marker}")
+    statuses: list[object] = []
+    for _ in range(20):
+        statuses.append(oc.session(client, session_id).get("status"))
+        time.sleep(0.25)
+    # The held reply keeps the TUI busy for every sample.
+    assert _gate_pending(mock_url) and "esc interrupt" in _tui_screen(pane), _tui_screen(pane)
+    assert set(statuses) == {"running"}, statuses
+    release_mock_gate(mock_url)
+    _tui_wait(pane, f"HELD-{tui_marker}")
+    poll_until(
+        lambda: f"WEB-{web_marker}" in oc.assistant_texts(oc.session_items(client, session_id)),
+        timeout_s=60.0,
+    )
+
+
+def test_tui_turns_after_new_session_reach_the_web(
+    opencode_host: oc.OpenCodeHost, mock_url: str
+) -> None:
+    """After ``/new`` in the TUI, the web and a relaunched TUI both follow its new session."""
+    client = opencode_host.client
+    session_id = opencode_host.create_session(opencode_host.workspace("tui-new"))
+    pane = _tui_pane(client, session_id)
+    _tui_wait(pane, _MODEL)
+    first = _marker("TUI-FIRST")
+    _script(mock_url, first, [{"text": f"FIRST-{first}"}])
+    _tui_submit(pane, f"Say hello. {first}")
+    oc.wait_for_idle_after(client, session_id, min_assistant=1)
+
+    _tui_submit(pane, "/new")
+    poll_until(lambda: f"FIRST-{first}" not in _tui_screen(pane), timeout_s=30.0)
+    second = _marker("TUI-SECOND")
+    _script(mock_url, second, [{"text": f"SECOND-{second}"}])
+    _tui_submit(pane, f"Say hello again. {second}")
+    _tui_wait(pane, f"SECOND-{second}")
+    try:
+        poll_until(
+            lambda: f"SECOND-{second}" in oc.assistant_texts(oc.session_items(client, session_id)),
+            timeout_s=30.0,
+        )
+    except AssertionError:
+        items = oc.session_items(client, session_id)
+        raise AssertionError(
+            f"the TUI's turn after /new never reached the web:\n{oc.transcript(items)}"
+        ) from None
+
+    web = _marker("WEB-AFTER-NEW")
+    _script(mock_url, web, [{"text": f"WEB-{web}"}])
+    oc.send(client, session_id, f"Hello from the web. {web}")
+    _tui_wait(pane, f"WEB-{web}")
+
+    oc.wait_for_idle_after(client, session_id, min_assistant=3)
+    terminal_id = terminal_resource_id("opencode", "main")
+    client.delete(
+        f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}", timeout=60.0
+    ).raise_for_status()
+    client.post(
+        f"/v1/sessions/{session_id}/resources/terminals",
+        json={"terminal": "opencode", "session_key": "main", "ensure_native_terminal": True},
+        timeout=120.0,
+    ).raise_for_status()
+    _tui_wait(_tui_pane(client, session_id), f"Say hello again. {second}")
+
+
+def test_server_death_during_a_tui_turn_reports_why_it_failed(
+    opencode_host: oc.OpenCodeHost, mock_url: str
+) -> None:
+    """`working-status`: when ``opencode serve`` dies mid-turn, the failed turn says why."""
+    client = opencode_host.client
+    session_id = opencode_host.create_session(opencode_host.workspace("server-death"))
+    pane = _tui_pane(client, session_id)
+    _tui_wait(pane, _MODEL)
+    marker = _marker("TUI-LONG")
+    _script(mock_url, marker, [_shell_call("sleep 40"), {"text": f"SLEPT-{marker}"}])
+    _tui_submit(pane, f"Run the long shell command. {marker}")
+    _tui_wait(pane, "sleep 40")
+    poll_until(lambda: oc.session(client, session_id).get("status") == "running", timeout_s=30.0)
+
+    state = opencode_bridge.read_bridge_state(oc.bridge_dir(client, session_id))
+    assert state is not None and state.server_pid, "no OpenCode server pid in the bridge state"
+    os.kill(state.server_pid, signal.SIGKILL)
+    poll_until(lambda: oc.session(client, session_id).get("status") != "running", timeout_s=30.0)
+
+    snapshot = oc.session(client, session_id)
+    assert snapshot.get("status") == "failed", snapshot.get("status")
+    assert snapshot.get("last_task_error"), "the turn failed without an error the web can show"

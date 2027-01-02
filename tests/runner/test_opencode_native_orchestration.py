@@ -13,6 +13,8 @@ from omnigent.harnesses.opencode_native import bridge as opencode_bridge
 from omnigent.harnesses.opencode_native.bridge import (
     OpenCodeNativeBridgeState,
     opencode_db_path_for_bridge_dir,
+    retire_bridge_state,
+    update_opencode_session_id,
     write_bridge_state,
 )
 from omnigent.runner.native.orchestration import (
@@ -96,35 +98,51 @@ def bridge_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path / "opencode-native"
 
 
-def _seed_source(workspace: str) -> None:
+def _seed_source(workspace: str, bridge_session: str = "ses_src") -> None:
     import sqlite3
 
     source_dir = opencode_bridge.prepare_bridge_dir("conv_source")
     with sqlite3.connect(opencode_db_path_for_bridge_dir(source_dir)) as conn:
         conn.execute("CREATE TABLE session_v2 (id TEXT PRIMARY KEY, time_suspended INTEGER)")
         conn.execute("INSERT INTO session_v2 VALUES ('ses_src', NULL)")
+        # The source's server still claims the session its TUI is on.
+        conn.execute("INSERT OR IGNORE INTO session_v2 VALUES (?, 1)", (bridge_session,))
     conn.close()
     write_bridge_state(
         source_dir,
         OpenCodeNativeBridgeState(
             session_id="conv_source",
             server_base_url="http://127.0.0.1:1",
-            opencode_session_id="ses_src",
+            opencode_session_id=bridge_session,
             workspace=workspace,
         ),
     )
 
 
-def test_prepare_native_fork_copies_source_db(bridge_root: Path) -> None:
-    _seed_source("/repo")
+@pytest.mark.parametrize(
+    "bridge_session,relaunching",
+    [("ses_src", False), ("ses_switched_in_tui", False), ("ses_switched_in_tui", True)],
+)
+def test_prepare_native_fork_copies_source_db(
+    bridge_root: Path, bridge_session: str, relaunching: bool
+) -> None:
+    """The clone forks the session the source's TUI is on, not its first one."""
+    import sqlite3
+
+    _seed_source("/repo", bridge_session)
+    if relaunching:
+        retire_bridge_state(opencode_bridge.bridge_dir_for_bridge_id("conv_source"))
     clone_dir = opencode_bridge.prepare_bridge_dir("conv_clone")
 
     source_session = _prepare_opencode_native_fork(
         _fork_config(), bridge_dir=clone_dir, workspace="/repo"
     )
 
-    assert source_session == "ses_src"
-    assert opencode_db_path_for_bridge_dir(clone_dir).is_file()
+    assert source_session == bridge_session
+    with sqlite3.connect(opencode_db_path_for_bridge_dir(clone_dir)) as conn:
+        claims = dict(conn.execute("SELECT id, time_suspended FROM session_v2").fetchall())
+    conn.close()
+    assert source_session in claims and claims[source_session] is None
 
 
 @pytest.mark.parametrize(
@@ -152,8 +170,11 @@ def test_prepare_native_fork_skips_without_directive(
     assert not opencode_db_path_for_bridge_dir(clone_dir).exists()
 
 
-def test_prepare_native_fork_skips_other_workspace(bridge_root: Path) -> None:
+@pytest.mark.parametrize("relaunching", [False, True])
+def test_prepare_native_fork_skips_other_workspace(bridge_root: Path, relaunching: bool) -> None:
     _seed_source("/elsewhere")
+    if relaunching:
+        retire_bridge_state(opencode_bridge.bridge_dir_for_bridge_id("conv_source"))
     clone_dir = opencode_bridge.prepare_bridge_dir("conv_clone")
 
     assert (
@@ -167,23 +188,32 @@ def test_prepare_native_fork_keeps_an_existing_clone_db(bridge_root: Path) -> No
     """A relaunch before the clone saved its session id must not wipe its turns."""
     import sqlite3
 
-    _seed_source("/repo")
+    _seed_source("/repo", "ses_switched_in_tui")
     clone_dir = opencode_bridge.prepare_bridge_dir("conv_clone")
-    assert _prepare_opencode_native_fork(_fork_config(), bridge_dir=clone_dir, workspace="/repo")
+    assert (
+        _prepare_opencode_native_fork(_fork_config(), bridge_dir=clone_dir, workspace="/repo")
+        == "ses_switched_in_tui"
+    )
     clone_db = opencode_db_path_for_bridge_dir(clone_dir)
     with sqlite3.connect(clone_db) as conn:
         conn.execute("INSERT INTO session_v2 VALUES ('ses_clone', NULL)")
     conn.close()
+    # Before the retry, the source's TUI switches to a session the staged copy lacks.
+    source_dir = opencode_bridge.bridge_dir_for_bridge_id("conv_source")
+    with sqlite3.connect(opencode_db_path_for_bridge_dir(source_dir)) as conn:
+        conn.execute("INSERT INTO session_v2 VALUES ('ses_after_staging', 1)")
+    conn.close()
+    update_opencode_session_id(source_dir, "ses_after_staging")
 
     relaunched = _prepare_opencode_native_fork(
         _fork_config(), bridge_dir=clone_dir, workspace="/repo"
     )
 
-    assert relaunched == "ses_src"
+    assert relaunched == "ses_switched_in_tui"
     with sqlite3.connect(clone_db) as conn:
         ids = {row[0] for row in conn.execute("SELECT id FROM session_v2")}
     conn.close()
-    assert ids == {"ses_src", "ses_clone"}
+    assert ids == {"ses_src", "ses_switched_in_tui", "ses_clone"}
 
 
 def test_prepare_native_fork_skips_unreachable_source(bridge_root: Path) -> None:

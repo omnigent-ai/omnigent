@@ -23,14 +23,20 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from io import StringIO
 from pathlib import Path
-from typing import Any, TypeAlias, TypedDict
+from typing import Any, NamedTuple, TypeAlias, TypedDict
 from urllib.parse import quote
 
 import httpx
 
-from omnigent.harnesses.opencode_native.bridge import update_active_message_id
+from omnigent.harnesses.opencode_native.bridge import (
+    read_bridge_state,
+    sessions_before,
+    update_active_message_id,
+    update_opencode_session_id,
+)
 from omnigent.harnesses.opencode_native.client import (
     OpenCodeClient,
+    OpenCodeClientError,
     OpenCodeEvent,
     OpenCodeListenerOwnershipError,
 )
@@ -83,6 +89,8 @@ _MAX_DEDUPE_KEYS = 8192
 _MAX_BLOCKED_ON_CHARS = 200
 # Usage callbacks must not park the event consumer behind an unlimited read timeout.
 _USAGE_POST_TIMEOUT_SECONDS = 30.0
+# Failed passes over left roots' history, per connection, before usage posts without them.
+_LEFT_ROOT_RESTORE_ATTEMPTS = 3
 
 _JsonMapping: TypeAlias = Mapping[str, object]
 
@@ -234,6 +242,53 @@ class _UsageTotals(TypedDict):
     tokens: _JsonObject
 
 
+class _UsageSums(NamedTuple):
+    cost_usd: float
+    input_tokens: int
+    output_tokens: int
+    cache_read_tokens: int
+
+
+@dataclass
+class _RootUsage:
+    """Usage one root session reported, kept after the TUI switches away from it."""
+
+    # assistantMessageID -> step usage.
+    steps: dict[str, _AssistantUsage] = field(default_factory=dict)
+    # Compaction message id -> its billed usage; never the context ring's latest step.
+    compactions: dict[str, _AssistantUsage] = field(default_factory=dict)
+    # Authoritative cumulative totals from ``session.usage.updated``.
+    totals: _UsageTotals | None = None
+
+
+def _step_usage(data: Mapping[str, Any], model: str | None) -> _AssistantUsage | None:
+    """One assistant message's ``cost`` (USD), ``tokens`` and model, if it reports any."""
+    tokens = data.get("tokens")
+    cost = data.get("cost")
+    if not isinstance(tokens, Mapping) and not isinstance(cost, (int, float)):
+        return None
+    return {
+        "cost": float(cost) if isinstance(cost, (int, float)) else 0.0,
+        "tokens": {key: value for key, value in tokens.items() if isinstance(key, str)}
+        if isinstance(tokens, Mapping)
+        else {},
+        "model": model,
+        "model_id": model.split("/", 1)[1] if model else None,
+    }
+
+
+def _usage_totals(data: Mapping[str, Any]) -> _UsageTotals | None:
+    """A ``session.usage.updated`` payload's cumulative ``cost`` (USD) and ``tokens``."""
+    tokens = data.get("tokens")
+    cost = data.get("cost")
+    if not isinstance(tokens, Mapping) or not isinstance(cost, (int, float)):
+        return None
+    return {
+        "cost": float(cost),
+        "tokens": {key: value for key, value in tokens.items() if isinstance(key, str)},
+    }
+
+
 def _int_or_zero(value: object) -> int:
     """Coerce an OpenCode token count (int or float) to a non-negative int."""
     if isinstance(value, bool):
@@ -241,6 +296,30 @@ def _int_or_zero(value: object) -> int:
     if isinstance(value, (int, float)) and value >= 0:
         return int(value)
     return 0
+
+
+def _usage_sums(usage: _RootUsage) -> _UsageSums:
+    """Cumulative usage of one root: its session totals, else its summed steps."""
+    if usage.totals is not None:
+        totals = usage.totals["tokens"]
+        cache = totals.get("cache")
+        return _UsageSums(
+            cost_usd=usage.totals["cost"],
+            input_tokens=_int_or_zero(totals.get("input")),
+            output_tokens=_int_or_zero(totals.get("output")),
+            cache_read_tokens=_int_or_zero(cache.get("read")) if isinstance(cache, Mapping) else 0,
+        )
+    cost = 0.0
+    input_tokens = output_tokens = cache_read_tokens = 0
+    for entry in [*usage.steps.values(), *usage.compactions.values()]:
+        cost += entry["cost"]
+        tokens = entry["tokens"]
+        input_tokens += _int_or_zero(tokens.get("input"))
+        output_tokens += _int_or_zero(tokens.get("output"))
+        cache = tokens.get("cache")
+        if isinstance(cache, Mapping):
+            cache_read_tokens += _int_or_zero(cache.get("read"))
+    return _UsageSums(cost, input_tokens, output_tokens, cache_read_tokens)
 
 
 def _user_file_block(file: Mapping[str, Any]) -> _JsonObject:
@@ -581,10 +660,11 @@ class OpenCodeNativeForwarder:
         self._answered_elsewhere: set[str] = set()
         # Request/form id -> session and turn generation showing a failed reply.
         self._blocked_replies: dict[str, tuple[str, int]] = {}
-        # assistantMessageID -> step usage (root session only).
-        self._usage_by_message: dict[str, _AssistantUsage] = {}
-        # Authoritative session totals from ``session.usage.updated``.
-        self._session_totals: _UsageTotals | None = None
+        # Root session id -> its usage, including roots the TUI switched away from.
+        self._usage_by_root: dict[str, _RootUsage] = {}
+        # Left roots whose history read failed; usage posts wait while attempts remain.
+        self._unrestored_roots: set[str] = set()
+        self._restore_attempts_left = _LEFT_ROOT_RESTORE_ATTEMPTS
         self._last_usage_signature: tuple[tuple[str, object], ...] | None = None
         # Last model mirrored to Omnigent (``provider/id``), to dedupe switches.
         self._last_model: str | None = None
@@ -592,8 +672,12 @@ class OpenCodeNativeForwarder:
         self._inbox_items: dict[str, _JsonObject] = {}
         # Child session id -> subagent start details until its conversation exists.
         self._pending_children: dict[str, _PendingChild] = {}
+        # Subagents a left root spawned; their requests are answered but not mirrored.
+        self._left_children: set[str] = set()
         # Newest history message known settled; the reconnect catch-up cursor.
         self._last_seen_message_id: str | None = None
+        # Prompt a followed root joined at while its history was unreadable.
+        self._join_prompt_id: str | None = None
         # Set when any request or stream observes listener-ownership loss so an
         # open SSE stream and detached reply tasks terminate together.
         self._ownership_lost: asyncio.Event = asyncio.Event()
@@ -641,7 +725,7 @@ class OpenCodeNativeForwarder:
             if turn.terminal_extra:
                 merged.update(turn.terminal_extra)
             elif observed_status is None:
-                merged["error"] = "OpenCode server exited or lost listener ownership"
+                merged["output"] = "OpenCode server exited or lost listener ownership"
             try:
                 await self._post_status(turn, final_status, extra=merged)
             except Exception:
@@ -773,7 +857,10 @@ class OpenCodeNativeForwarder:
 
         :param event: A decoded ``/api/event`` frame.
         """
+        if event.type == "session.inbox.enqueued":
+            await self._follow_prompted_root(event)
         if not self._event_targets_session(event):
+            await self._count_left_root_usage(event)
             return
         handler = _HANDLERS.get(event.type)
         if handler is None:
@@ -791,16 +878,32 @@ class OpenCodeNativeForwarder:
 
         Events carry ``data.sessionID`` (``form.created`` nests it under
         ``form``). The root session and known subagent children pass; a
-        ``session.created`` whose ``parentID`` is mirrored passes so the child
-        can be registered. Events without a session id pass through.
+        ``session.created`` whose ``parentID`` is mirrored or left passes so the
+        child can be registered. Events without a session id pass through, as do
+        requests from a root the TUI left or its subagents, which can still be
+        running, and answers to requests still parked from them.
         """
         session_id = _event_session_id(event)
         if session_id is None or session_id in self._turns:
             return True
+        if event.type in ("permission.asked", "form.created"):
+            return self._is_left_session(session_id)
+        if event.type == "permission.replied":
+            return _str_field(event.data, "requestID") in self._permission_tasks
+        if event.type in ("form.replied", "form.cancelled"):
+            return _str_field(event.data, "id") in self._form_tasks
         if event.type == "session.created":
             parent_id = _str_field(event.data, "parentID")
-            return parent_id is not None and parent_id in self._turns
+            return parent_id is not None and (
+                parent_id in self._turns or self._is_left_session(parent_id)
+            )
         return False
+
+    def _is_left_session(self, session_id: str) -> bool:
+        """Whether *session_id* is an unmirrored root the TUI left or a subagent one spawned."""
+        if session_id in self._turns:
+            return False
+        return session_id in self._usage_by_root or session_id in self._left_children
 
     async def _active_turn(self, event: OpenCodeEvent) -> _SessionTurn | None:
         """Return the event's session state once its Omnigent conversation exists."""
@@ -824,6 +927,11 @@ class OpenCodeNativeForwarder:
         :returns: ``"opencode:<root sessionID>:<part>:..."``.
         """
         return "opencode:" + ":".join((self._opencode_session_id, *parts))
+
+    @staticmethod
+    def _request_key(kind: str, request_id: str) -> str:
+        """Dedupe key for a permission or form, unique by id and stable across root switches."""
+        return f"opencode:{kind}:{request_id}"
 
     async def _post_event(
         self,
@@ -1088,7 +1196,7 @@ class OpenCodeNativeForwarder:
         message_id = _str_field(event.data, "assistantMessageID")
         if message_id is None or not self._is_root(turn):
             return
-        self._record_step_usage(message_id, event.data, turn.step_model)
+        self._record_step_usage(turn.session_id, message_id, event.data, turn.step_model)
         await self._post_session_usage()
 
     async def _on_reasoning_delta(self, event: OpenCodeEvent) -> None:
@@ -1285,35 +1393,56 @@ class OpenCodeNativeForwarder:
         )
 
     def _record_step_usage(
-        self, message_id: str, data: Mapping[str, Any], model: str | None
+        self, root_id: str, message_id: str, data: Mapping[str, Any], model: str | None
     ) -> None:
-        """Cache one assistant message's ``cost`` (USD) + ``tokens`` + model."""
-        tokens = data.get("tokens")
-        cost = data.get("cost")
-        if not isinstance(tokens, Mapping) and not isinstance(cost, (int, float)):
+        """Cache one assistant message's ``cost`` (USD) + ``tokens`` + model for *root_id*."""
+        usage = _step_usage(data, model)
+        if usage is not None:
+            self._usage_by_root.setdefault(root_id, _RootUsage()).steps[message_id] = usage
+
+    def _record_history_usage(self, root_id: str, message: Mapping[str, Any]) -> None:
+        """Record a history record's usage; assistant plus compaction records sum to billing."""
+        message_id = _str_field(message, "id")
+        kind = message.get("type")
+        if message_id is None or kind not in ("assistant", "compaction"):
             return
-        self._usage_by_message[message_id] = {
-            "cost": float(cost) if isinstance(cost, (int, float)) else 0.0,
-            "tokens": {key: value for key, value in tokens.items() if isinstance(key, str)}
-            if isinstance(tokens, Mapping)
-            else {},
-            "model": model,
-            "model_id": model.split("/", 1)[1] if model else None,
-        }
+        usage = _step_usage(message, _model_ref(message.get("model")))
+        if usage is None:
+            return
+        root = self._usage_by_root.setdefault(root_id, _RootUsage())
+        (root.steps if kind == "assistant" else root.compactions)[message_id] = usage
 
     async def _on_usage_updated(self, event: OpenCodeEvent) -> None:
         """Handle ``session.usage.updated`` — authoritative cumulative totals."""
         turn = await self._active_turn(event)
         if turn is None or not self._is_root(turn):
             return
-        tokens = event.data.get("tokens")
-        cost = event.data.get("cost")
-        if not isinstance(tokens, Mapping) or not isinstance(cost, (int, float)):
+        totals = _usage_totals(event.data)
+        if totals is None:
             return
-        self._session_totals = {
-            "cost": float(cost),
-            "tokens": {key: value for key, value in tokens.items() if isinstance(key, str)},
-        }
+        self._usage_by_root.setdefault(turn.session_id, _RootUsage()).totals = totals
+        await self._post_session_usage()
+
+    async def _count_left_root_usage(self, event: OpenCodeEvent) -> None:
+        """Count usage a root the TUI left still bills, such as a reply it was finishing."""
+        root_id = _event_session_id(event) or ""
+        usage = self._usage_by_root.get(root_id)
+        if usage is None:
+            return
+        if event.type == "session.usage.updated":
+            totals = _usage_totals(event.data)
+            if totals is None:
+                return
+            usage.totals = totals
+            self._unrestored_roots.discard(root_id)
+        elif event.type in ("session.step.ended", "session.step.failed"):
+            message_id = _str_field(event.data, "assistantMessageID")
+            step = _step_usage(event.data, None)
+            if message_id is None or step is None:
+                return
+            usage.steps[message_id] = step
+        else:
+            return
         await self._post_session_usage()
 
     async def _post_session_usage(self) -> None:
@@ -1322,35 +1451,25 @@ class OpenCodeNativeForwarder:
         Cumulative fields come from ``session.usage.updated`` when seen, else
         the sum of per-step usage; the latest step's input + cache tokens drive
         the context ring. Deduped so repeated edges don't spam identical posts.
+        Withheld while a left root's usage is unknown and restore attempts remain.
         """
-        if not self._usage_by_message and self._session_totals is None:
+        if self._unrestored_roots and self._restore_attempts_left > 0:
+            await self._restore_left_root_usage()
+            if self._unrestored_roots and self._restore_attempts_left > 0:
+                return
+        if not any(
+            usage.steps or usage.compactions or usage.totals is not None
+            for usage in self._usage_by_root.values()
+        ):
             return
-        latest = next(reversed(self._usage_by_message.values()), None)
-        if self._session_totals is not None:
-            totals = self._session_totals["tokens"]
-            cum_cost = self._session_totals["cost"]
-            cum_in = _int_or_zero(totals.get("input"))
-            cum_out = _int_or_zero(totals.get("output"))
-            totals_cache = totals.get("cache")
-            cum_cache = (
-                _int_or_zero(totals_cache.get("read")) if isinstance(totals_cache, Mapping) else 0
-            )
-        else:
-            cum_cost = 0.0
-            cum_in = cum_out = cum_cache = 0
-            for entry in self._usage_by_message.values():
-                cum_cost += entry["cost"]
-                tokens = entry["tokens"]
-                cum_in += _int_or_zero(tokens.get("input"))
-                cum_out += _int_or_zero(tokens.get("output"))
-                cache = tokens.get("cache")
-                if isinstance(cache, Mapping):
-                    cum_cache += _int_or_zero(cache.get("read"))
+        current = self._usage_by_root.get(self._opencode_session_id)
+        latest = next(reversed(current.steps.values()), None) if current is not None else None
+        sums = [_usage_sums(usage) for usage in self._usage_by_root.values()]
         data: _JsonObject = {
-            "cumulative_cost_usd": round(cum_cost, 6),
-            "cumulative_input_tokens": cum_in,
-            "cumulative_output_tokens": cum_out,
-            "cumulative_cache_read_input_tokens": cum_cache,
+            "cumulative_cost_usd": round(sum(entry.cost_usd for entry in sums), 6),
+            "cumulative_input_tokens": sum(entry.input_tokens for entry in sums),
+            "cumulative_output_tokens": sum(entry.output_tokens for entry in sums),
+            "cumulative_cache_read_input_tokens": sum(entry.cache_read_tokens for entry in sums),
         }
         if latest is not None:
             latest_tokens = latest["tokens"]
@@ -1610,7 +1729,7 @@ class OpenCodeNativeForwarder:
         request = parse_permission_request(event.data)
         if request is None:
             return
-        if not self.state.mark(self._key("perm", request.request_id)):
+        if not self.state.mark(self._request_key("perm", request.request_id)):
             return
         turn = self._turns.get(request.session_id or self._opencode_session_id)
         turn_generation = turn.generation if turn is not None else None
@@ -1639,7 +1758,7 @@ class OpenCodeNativeForwarder:
         # ``ask`` means no human resolution was obtained upstream: fail closed.
         reply = decision_to_reply(decision) or "reject"
         # Marked before replying so our own ``permission.replied`` echo is ignored.
-        self.state.mark(self._key("perm-replied", request.request_id))
+        self.state.mark(self._request_key("perm-replied", request.request_id))
         try:
             # No reply message: in v2 a reject message tells the model to continue.
             await self._opencode.reply_permission(
@@ -1729,7 +1848,7 @@ class OpenCodeNativeForwarder:
         request_id = _str_field(event.data, "requestID")
         if request_id is None:
             return
-        if not self.state.mark(self._key("perm-replied", request_id)):
+        if not self.state.mark(self._request_key("perm-replied", request_id)):
             await self._note_resolved_after_our_mark(request_id)
             return
         task = self._permission_tasks.pop(request_id, None)
@@ -1751,7 +1870,7 @@ class OpenCodeNativeForwarder:
         session_id = _str_field(form, "sessionID")
         if form_id is None or session_id is None:
             return
-        if not self.state.mark(self._key("form", form_id)):
+        if not self.state.mark(self._request_key("form", form_id)):
             return
         turn = self._turns.get(session_id)
         turn_generation = turn.generation if turn is not None else None
@@ -1789,7 +1908,7 @@ class OpenCodeNativeForwarder:
                 return
             if not questions:
                 # Marked before replying so our own form.replied echo is ignored.
-                self.state.mark(self._key("form-replied", form_id))
+                self.state.mark(self._request_key("form-replied", form_id))
                 await self._opencode.reply_form(session_id, form_id, {})
                 return
             title = _str_field(form, "title")
@@ -1809,7 +1928,7 @@ class OpenCodeNativeForwarder:
                 await self._cancel_form_quietly(session_id, form_id)
                 return
             # Marked before replying so our own form.replied echo is ignored.
-            self.state.mark(self._key("form-replied", form_id))
+            self.state.mark(self._request_key("form-replied", form_id))
             await self._opencode.reply_form(session_id, form_id, answer)
         except asyncio.CancelledError:
             raise
@@ -1834,7 +1953,7 @@ class OpenCodeNativeForwarder:
     async def _cancel_form_quietly(self, session_id: str, form_id: str) -> None:
         """Best-effort cancel a form; a TUI answer commonly makes this 404."""
         # Marked before cancelling so our own form.cancelled echo is ignored.
-        self.state.mark(self._key("form-replied", form_id))
+        self.state.mark(self._request_key("form-replied", form_id))
         try:
             await self._opencode.cancel_form(session_id, form_id)
         except asyncio.CancelledError:
@@ -1905,7 +2024,7 @@ class OpenCodeNativeForwarder:
         form_id = _str_field(event.data, "id")
         if form_id is None:
             return
-        if not self.state.mark(self._key("form-replied", form_id)):
+        if not self.state.mark(self._request_key("form-replied", form_id)):
             await self._note_resolved_after_our_mark(form_id)
             return
         task = self._form_tasks.pop(form_id, None)
@@ -1914,11 +2033,108 @@ class OpenCodeNativeForwarder:
             await asyncio.gather(task, return_exceptions=True)
         await self._post_event(_EXTERNAL_ELICITATION_RESOLVED, {"elicitation_id": form_id})
 
+    async def _follow_prompted_root(self, event: OpenCodeEvent) -> None:
+        """Follow the TUI to another root session (``/new`` or a picked session) it prompts."""
+        session_id = _event_session_id(event)
+        prompt_id = _str_field(event.data, "inboxID")
+        item = event.data.get("item")
+        if (
+            session_id is None
+            or prompt_id is None
+            or session_id in self._turns
+            or not isinstance(item, Mapping)
+            or item.get("type") != "user"
+        ):
+            return
+        # A web prompt sent just before the switch can land in the root the TUI left.
+        state = (
+            await asyncio.to_thread(read_bridge_state, self._bridge_dir)
+            if self._bridge_dir is not None
+            else None
+        )
+        if state is not None and prompt_id in state.web_prompt_ids:
+            return
+        try:
+            session = await self._opencode.get_session(session_id)
+        except OpenCodeListenerOwnershipError:
+            raise
+        except Exception:
+            _logger.warning(
+                "OpenCode forwarder could not look up prompted session=%s",
+                session_id,
+                exc_info=True,
+            )
+            return
+        if session is not None and session.parent_id is None:
+            await self._switch_root(session_id, prompt_id=prompt_id)
+
+    async def _switch_root(self, root_id: str, *, prompt_id: str) -> None:
+        """Mirror *root_id* into this conversation instead of the root the TUI left."""
+        previous = self._turns[self._opencode_session_id]
+        await self._finish_turn(previous)
+        # The root left keeps its usage, so later billing counts and a return resumes it.
+        self._usage_by_root.setdefault(previous.session_id, _RootUsage())
+        del self._turns[previous.session_id]
+        self._opencode_session_id = root_id
+        self._turns[root_id] = _SessionTurn(session_id=root_id, conversation_id=self._session_id)
+        self._last_seen_message_id = None
+        self._join_prompt_id = prompt_id
+        await self._resolve_join_cursor()
+        if self._bridge_dir is not None:
+            await asyncio.to_thread(update_opencode_session_id, self._bridge_dir, root_id)
+        _logger.info(
+            "OpenCode TUI switched session=%s to opencode session=%s", self._session_id, root_id
+        )
+
+    async def _resolve_join_cursor(self) -> bool:
+        """
+        Point the reconnect cursor at the newest settled message before the joining prompt.
+
+        Content before the prompt is marked as seen, so catch-up never posts it,
+        even from a message that was still running at the join.
+
+        :returns: ``False`` while the root's history is unreadable; the prompt
+            is kept so a later catch-up can retry instead of replaying it all.
+        """
+        prompt_id = self._join_prompt_id
+        if prompt_id is None:
+            return True
+        try:
+            messages = await self._opencode.list_messages(self._opencode_session_id)
+        except OpenCodeListenerOwnershipError:
+            raise
+        except Exception:
+            _logger.debug(
+                "OpenCode forwarder could not read session=%s",
+                self._opencode_session_id,
+                exc_info=True,
+            )
+            return False
+        cursor: str | None = None
+        settled_prefix = True
+        for message in messages:
+            if not isinstance(message, Mapping):
+                continue
+            message_id = _str_field(message, "id")
+            if message_id == prompt_id:
+                break
+            self._mark_history_message(message)
+            if settled_prefix and message_id is not None and _history_message_settled(message):
+                cursor = message_id
+            else:
+                settled_prefix = False
+        self._last_seen_message_id = cursor
+        self._join_prompt_id = None
+        return True
+
     async def _on_session_created(self, event: OpenCodeEvent) -> None:
         """Handle ``session.created {parentID}`` — register a subagent child session."""
         child_id = _str_field(event.data, "sessionID")
         parent_id = _str_field(event.data, "parentID")
         if child_id is None or parent_id is None or child_id in self._turns:
+            return
+        if self._is_left_session(parent_id):
+            self._left_children.add(child_id)
             return
         self._turns[child_id] = _SessionTurn(session_id=child_id, conversation_id=None)
         self._pending_children[child_id] = _PendingChild(
@@ -1973,6 +2189,7 @@ class OpenCodeNativeForwarder:
         Best effort: a history failure leaves the dedupe set empty. Rebuilds
         cumulative usage and the last mirrored model from assistant messages.
         """
+        await self._seed_prior_root_usage()
         try:
             messages = await self._opencode.list_messages(self._opencode_session_id)
         except OpenCodeListenerOwnershipError:
@@ -1985,6 +2202,8 @@ class OpenCodeNativeForwarder:
             if not isinstance(message, Mapping):
                 continue
             self._mark_history_message(message)
+            if message.get("type") == "assistant":
+                self._last_model = _model_ref(message.get("model")) or self._last_model
             message_id = _str_field(message, "id")
             if settled_prefix and message_id is not None and _history_message_settled(message):
                 self._last_seen_message_id = message_id
@@ -1999,6 +2218,43 @@ class OpenCodeNativeForwarder:
                 "OpenCode forwarder could not re-post usage after seeding", exc_info=True
             )
 
+    async def _seed_prior_root_usage(self) -> None:
+        """Remember the roots the TUI left before a relaunch; the next usage post restores them."""
+        if self._bridge_dir is None:
+            return
+        state = await asyncio.to_thread(read_bridge_state, self._bridge_dir)
+        for root_id in sessions_before(state, self._opencode_session_id) if state else ():
+            if root_id not in self._usage_by_root:
+                self._usage_by_root[root_id] = _RootUsage()
+                self._unrestored_roots.add(root_id)
+
+    async def _restore_left_root_usage(self) -> None:
+        """Merge left roots' history usage; a failed pass uses up one restore attempt."""
+        for root_id in list(self._unrestored_roots):
+            try:
+                messages = await self._opencode.list_messages(root_id)
+            except OpenCodeListenerOwnershipError:
+                raise
+            except Exception as exc:
+                # A deleted session has no history left to restore.
+                if isinstance(exc, OpenCodeClientError) and exc.status_code == 404:
+                    self._unrestored_roots.discard(root_id)
+                _logger.debug(
+                    "OpenCode forwarder could not read usage of session=%s", root_id, exc_info=True
+                )
+                continue
+            self._unrestored_roots.discard(root_id)
+            for message in messages:
+                if isinstance(message, Mapping):
+                    self._record_history_usage(root_id, message)
+        if self._unrestored_roots:
+            self._restore_attempts_left -= 1
+            if self._restore_attempts_left == 0:
+                _logger.warning(
+                    "OpenCode forwarder is reporting usage without unreadable sessions=%s",
+                    sorted(self._unrestored_roots),
+                )
+
     def _mark_history_message(self, message: Mapping[str, Any]) -> None:
         """Pre-mark one history message's dedupe keys and record its usage."""
         message_id = _str_field(message, "id")
@@ -2008,12 +2264,9 @@ class OpenCodeNativeForwarder:
         if kind == "user":
             self.state.mark(self._key("user", message_id))
             return
+        self._record_history_usage(self._opencode_session_id, message)
         if kind != "assistant":
             return
-        model = _model_ref(message.get("model"))
-        self._record_step_usage(message_id, message, model)
-        if model is not None:
-            self._last_model = model
         content = message.get("content")
         text_ordinal = 0
         for item in content if isinstance(content, list) else []:
@@ -2039,8 +2292,11 @@ class OpenCodeNativeForwarder:
         The live stream never replays missed events, so after a reconnect the
         forwarder re-reads ``GET /api/session/{id}/message`` past the cursor
         and feeds unseen content through the normal post paths; dedupe keys
-        suppress anything already posted.
+        suppress anything already posted. Each connection retries left roots' usage.
         """
+        self._restore_attempts_left = _LEFT_ROOT_RESTORE_ATTEMPTS
+        if not await self._resolve_join_cursor():
+            return
         try:
             messages = await self._opencode.list_messages(
                 self._opencode_session_id, after_id=self._last_seen_message_id
@@ -2090,9 +2346,9 @@ class OpenCodeNativeForwarder:
         if kind == "user":
             await self._post_user_payload(turn, message_id, message)
             return
+        self._record_history_usage(turn.session_id, message)
         if kind != "assistant":
             return
-        self._record_step_usage(message_id, message, _model_ref(message.get("model")))
         content = message.get("content")
         text_ordinal = 0
         for item in content if isinstance(content, list) else []:
@@ -2165,12 +2421,21 @@ class OpenCodeNativeForwarder:
         Answer permission requests and forms raised while the stream was down.
 
         Neither event is persisted in message history, and OpenCode blocks on
-        each until it is answered. Dedupe keys make a request already handled
-        live a no-op. Best effort per session.
+        each until it is answered, including in roots the TUI left and their
+        subagents. Dedupe keys make a request already handled live a no-op.
+        Best effort per session.
         """
-        for session_id, turn in list(self._turns.items()):
-            if turn.conversation_id is None:
-                continue
+        mirrored = [
+            session_id
+            for session_id, turn in self._turns.items()
+            if turn.conversation_id is not None
+        ]
+        left = [
+            session_id
+            for session_id in (*self._usage_by_root, *self._left_children)
+            if self._is_left_session(session_id)
+        ]
+        for session_id in [*mirrored, *left]:
             try:
                 permissions = await self._opencode.list_pending_permissions(session_id)
                 forms = await self._opencode.list_pending_forms(session_id)

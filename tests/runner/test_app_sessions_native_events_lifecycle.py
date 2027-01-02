@@ -1475,7 +1475,7 @@ async def test_opencode_model_switch_records_last_applied_model(
                 json={"type": "model_change", "model": "openai/gpt-5#high"},
             )
             assert response.status_code == 200, response.text
-            assert record.call_args.args[1] == "openai/gpt-5#high"
+            assert record.call_args.args[1:] == ("openai/gpt-5#high", "ses_live")
 
             record.reset_mock()
 
@@ -4845,28 +4845,36 @@ def test_interrupted_sessions_isolated_per_app_instance() -> None:
     )
 
 
+@pytest.mark.parametrize("harness_name", ["antigravity-native", "opencode-native"])
 @pytest.mark.parametrize(
     ("reader_before", "reader_statuses", "runner_idle"),
     [
         ([], [], True),
         ([], ["running"], False),
         ([], ["running", "idle"], True),
-        # The web turn steers into a turn agy's reader already had open.
+        # The web turn steers into a turn the native agent already had open.
         (["running"], [], False),
     ],
-    ids=["agy-never-ran", "reader-closes-it", "reader-already-closed", "steered-into-open-turn"],
+    ids=["agent-never-ran", "reader-closes-it", "reader-already-closed", "steered-into-open-turn"],
 )
 @pytest.mark.asyncio
-async def test_antigravity_native_turn_end_publishes_idle_only_when_agy_reader_has_no_turn(
-    reader_before: list[str], reader_statuses: list[str], runner_idle: bool
+async def test_native_turn_end_publishes_idle_only_when_forwarder_has_no_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    harness_name: str,
+    reader_before: list[str],
+    reader_statuses: list[str],
+    runner_idle: bool,
 ) -> None:
     """
-    A web turn agy never ran, such as ``/clear``, still ends with the session idle.
+    A web turn the native agent never ran, such as agy's ``/clear``, still ends idle.
 
-    agy's reader closes a turn it saw start, so the runner leaves that idle to it.
+    The forwarder closes a turn it saw start, so the runner leaves that idle to it.
     """
+    from omnigent.runner import app as runner_app_module
     from omnigent.runner.app import _session_event_queues_ref
     from tests.runner.conftest import _BlockingHarnessClient, _sse
+
+    monkeypatch.setattr(runner_app_module, "_launch_native_terminal", AsyncMock(return_value=True))
 
     conv_id = "7d3f1a9c2b4e4f6a8c0e2d4b6f8a1c3e"
     harness = _BlockingHarnessClient(
@@ -4876,7 +4884,7 @@ async def test_antigravity_native_turn_end_publishes_idle_only_when_agy_reader_h
         ],
         asyncio.Event(),
     )
-    spec = _harness_spec("antigravity-native")
+    spec = _harness_spec(harness_name)
 
     async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
         del agent_id, session_id

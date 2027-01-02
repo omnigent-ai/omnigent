@@ -49,6 +49,11 @@ class _FakeOpenCodeClient:
         self.list_fails = False
         self.rejected_keys: set[str] = set()
         self.aclosed = False
+        self.sessions: dict[str, OpenCodeSession] = {}
+
+    async def get_session(self, session_id: str) -> OpenCodeSession | None:
+        """Return a session the server still has."""
+        return self.sessions.get(session_id)
 
     async def list_integrations(self) -> list[dict[str, object]]:
         """Load the integrations before the first connection attempt."""
@@ -291,7 +296,7 @@ async def test_launch_adopts_managed_connect_providers_plugins_and_model(
 
 
 async def _launch_with_client(
-    monkeypatch: pytest.MonkeyPatch, client: _FakeOpenCodeClient
+    monkeypatch: pytest.MonkeyPatch, client: _FakeOpenCodeClient, **kwargs: Any
 ) -> str | None:
     """Return the persisted session ID after a launch without a real terminal."""
     monkeypatch.setattr(
@@ -304,10 +309,50 @@ async def _launch_with_client(
     )
     monkeypatch.setattr(registry, "launch_auxiliary_terminal", AsyncMock(return_value=view))
 
-    await orchestration._auto_create_opencode_terminal("conv_launch", registry, Mock())
+    await orchestration._auto_create_opencode_terminal("conv_launch", registry, Mock(), **kwargs)
 
     state = bridge.read_bridge_state(bridge.bridge_dir_for_bridge_id("conv_launch"))
     return state.opencode_session_id if state is not None else None
+
+
+@pytest.mark.parametrize(
+    "fresh,failed_launch_first,expected_session,expected_prior",
+    [
+        (False, False, "ses_switched", ("ses_first",)),
+        (False, True, "ses_switched", ("ses_first",)),
+        (True, False, "ses_launch", ()),
+    ],
+    ids=["relaunch", "after-failed-launch", "clear"],
+)
+async def test_relaunch_keeps_the_sessions_the_tui_left(
+    launch_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fresh: bool,
+    failed_launch_first: bool,
+    expected_session: str,
+    expected_prior: tuple[str, ...],
+) -> None:
+    """A relaunch, even after one that failed to boot, keeps the roots the TUI left."""
+    bridge_dir = bridge.prepare_bridge_dir("conv_launch")
+    bridge.write_bridge_state(
+        bridge_dir,
+        bridge.OpenCodeNativeBridgeState(
+            session_id="conv_launch",
+            server_base_url="http://127.0.0.1:1",
+            opencode_session_id="ses_first",
+        ),
+    )
+    bridge.update_opencode_session_id(bridge_dir, "ses_switched")
+    client = _FakeOpenCodeClient()
+    client.sessions["ses_switched"] = OpenCodeSession(id="ses_switched")
+    if failed_launch_first:
+        await _launch_until_boot()
+        assert bridge.read_bridge_state(bridge_dir) is None
+
+    assert await _launch_with_client(monkeypatch, client, fresh=fresh) == expected_session
+    state = bridge.read_bridge_state(bridge_dir)
+    assert state is not None
+    assert state.prior_opencode_session_ids == expected_prior
 
 
 async def test_launch_connects_env_provider_keys_before_resolving_session(

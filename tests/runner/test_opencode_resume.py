@@ -134,17 +134,17 @@ class _FakeSessionClient:
     def __init__(
         self,
         *,
-        existing: str | None = None,
+        existing: str | set[str] | None = None,
         fork_error: Exception | None = None,
     ) -> None:
-        self._existing = existing
+        self._existing = {existing} if isinstance(existing, str) else existing or set()
         self._fork_error = fork_error
         self.created: list[dict[str, Any]] = []
         self.forked: list[tuple[str, str | None]] = []
         self.seeded: list[tuple[str, str]] = []
 
     async def get_session(self, session_id: str) -> OpenCodeSession | None:
-        return OpenCodeSession(id=session_id) if session_id == self._existing else None
+        return OpenCodeSession(id=session_id) if session_id in self._existing else None
 
     async def create_session(self, **kwargs: Any) -> OpenCodeSession:
         self.created.append(kwargs)
@@ -178,6 +178,7 @@ async def _resolve(
     *,
     fork_source_session_id: str | None = None,
     fresh: bool = False,
+    bridge_session_id: str | None = None,
 ) -> str:
     return await _resolve_opencode_session(
         client=client,  # type: ignore[arg-type]
@@ -187,6 +188,7 @@ async def _resolve(
         server_client=_FakeServerClient(_ITEMS),  # type: ignore[arg-type]
         fork_source_session_id=fork_source_session_id,
         fresh=fresh,
+        bridge_session_id=bridge_session_id,
     )
 
 
@@ -194,6 +196,23 @@ async def test_resolve_resumes_existing_session() -> None:
     client = _FakeSessionClient(existing="ses_old")
     assert await _resolve(client, _config(external_session_id="ses_old")) == "ses_old"
     assert client.created == [] and client.seeded == []
+
+
+async def test_resolve_resumes_the_session_the_tui_switched_to() -> None:
+    client = _FakeSessionClient(existing={"ses_old", "ses_switched"})
+    session_id = await _resolve(
+        client, _config(external_session_id="ses_old"), bridge_session_id="ses_switched"
+    )
+    assert session_id == "ses_switched"
+    assert client.created == [] and client.seeded == []
+
+
+async def test_resolve_falls_back_when_the_bridge_session_is_gone() -> None:
+    client = _FakeSessionClient(existing="ses_old")
+    session_id = await _resolve(
+        client, _config(external_session_id="ses_old"), bridge_session_id="ses_gone"
+    )
+    assert session_id == "ses_old"
 
 
 async def test_resolve_lost_session_creates_and_seeds() -> None:
@@ -240,12 +259,13 @@ async def test_resolve_fork_failure_falls_back_to_preamble(error: Exception) -> 
 
 
 async def test_resolve_fresh_ignores_resume_and_fork() -> None:
-    client = _FakeSessionClient(existing="ses_old")
+    client = _FakeSessionClient(existing={"ses_old", "ses_switched"})
     session_id = await _resolve(
         client,
         _config(external_session_id="ses_old", fork_carry_history=True),
         fork_source_session_id="ses_src",
         fresh=True,
+        bridge_session_id="ses_switched",
     )
     assert session_id == "ses_new"
     assert client.forked == [] and client.seeded == []

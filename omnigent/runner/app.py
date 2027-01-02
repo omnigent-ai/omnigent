@@ -2238,7 +2238,7 @@ def create_runner_app(
     _native_pane_status: dict[str, str] = {}
     app.state.native_pane_status = _native_pane_status
     # Sessions whose forwarder reported a running edge it has not closed yet. A web turn
-    # can steer into a turn agy's reader already holds open, so a new turn keeps the mark.
+    # can steer into a turn the native agent already runs, so a new turn keeps the mark.
     _forwarder_turn_open: set[str] = set()
     # Detached watchers answering a /model confirm dialog that pops after
     # the active turn settles (a mid-turn switch queues in the composer).
@@ -5572,10 +5572,10 @@ def create_runner_app(
             return
         if status == "idle" and harness == "codex-native":
             return
-        # agy's reader closes a turn it saw start, but never sees one agy did not run (/clear).
+        # The forwarder closes a turn it saw start, but never sees one the agent did not run.
         if (
             status == "idle"
-            and harness == "antigravity-native"
+            and harness in {"antigravity-native", "opencode-native"}
             and conv_id in _forwarder_turn_open
         ):
             return

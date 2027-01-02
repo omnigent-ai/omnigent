@@ -14,7 +14,17 @@ import httpx
 import pytest
 
 import omnigent.harnesses.opencode_native.forwarder as fwd_mod
-from omnigent.harnesses.opencode_native.client import OpenCodeClientError, OpenCodeEvent
+from omnigent.harnesses.opencode_native.bridge import (
+    OpenCodeNativeBridgeState,
+    read_bridge_state,
+    record_web_prompt_id,
+    write_bridge_state,
+)
+from omnigent.harnesses.opencode_native.client import (
+    OpenCodeClientError,
+    OpenCodeEvent,
+    OpenCodeSession,
+)
 from omnigent.harnesses.opencode_native.permissions import evaluate_elicitation_id
 from tests.opencode_v2_fixtures import events_of_type, load_events, load_messages
 
@@ -47,6 +57,10 @@ class _FakeOpenCodeClient:
 
     def __init__(self) -> None:
         self.messages: list[dict[str, Any]] = []
+        # session id -> its history; other sessions serve ``messages``.
+        self.history: dict[str, list[dict[str, Any]]] = {}
+        # session id -> errors its upcoming history reads raise, in order.
+        self.history_errors: dict[str, list[Exception]] = {}
         self.after_ids: list[str | None] = []
         self.permission_replies: list[tuple[str, str, str]] = []
         self.form_replies: list[tuple[str, str, dict[str, Any]]] = []
@@ -55,6 +69,10 @@ class _FakeOpenCodeClient:
         # session id -> requests still awaiting an answer (REST listings).
         self.pending_permissions: dict[str, list[dict[str, Any]]] = {}
         self.pending_forms: dict[str, list[dict[str, Any]]] = {}
+        self.sessions: dict[str, OpenCodeSession] = {}
+
+    async def get_session(self, session_id: str) -> OpenCodeSession | None:
+        return self.sessions.get(session_id)
 
     async def list_pending_permissions(self, session_id: str) -> list[dict[str, Any]]:
         return self.pending_permissions.get(session_id, [])
@@ -65,8 +83,10 @@ class _FakeOpenCodeClient:
     async def list_messages(
         self, session_id: str, *, after_id: str | None = None
     ) -> list[dict[str, Any]]:
+        if self.history_errors.get(session_id):
+            raise self.history_errors[session_id].pop(0)
         self.after_ids.append(after_id)
-        return self.messages
+        return self.history.get(session_id, self.messages)
 
     async def reply_permission(
         self, session_id: str, request_id: str, decision: str, message: str | None = None
@@ -847,6 +867,7 @@ async def test_authoritative_usage_does_not_rescan_step_history(
     fwd = _forwarder(server, opencode)
     for index in range(history_size):
         fwd._record_step_usage(
+            _SESSION,
             f"msg_{index}",
             {
                 "cost": 0.01,
@@ -891,6 +912,7 @@ async def test_usage_keeps_latest_inserted_step_when_an_older_step_changes() -> 
     fwd = _forwarder(server, opencode)
     for message_id, input_tokens in [("msg_first", 10), ("msg_last", 20), ("msg_first", 30)]:
         fwd._record_step_usage(
+            _SESSION,
             message_id,
             {"cost": 0.01, "tokens": {"input": input_tokens, "output": 1}},
             None,
@@ -1322,9 +1344,12 @@ async def test_compaction_failed_posts_failed() -> None:
 # --- user prompts -----------------------------------------------------------
 
 
-def _enqueued(inbox_id: str, text: str, **payload: Any) -> OpenCodeEvent:
+def _enqueued(
+    inbox_id: str, text: str, *, session_id: str = _SESSION, **payload: Any
+) -> OpenCodeEvent:
     return _event(
         "session.inbox.enqueued",
+        sessionID=session_id,
         inboxID=inbox_id,
         item={"type": "user", "payload": {"text": text, **payload}, "delivery": "steer"},
     )
@@ -1367,6 +1392,265 @@ async def test_cancelled_inbox_prompt_is_never_posted() -> None:
     await fwd.handle_event(_event("session.inbox.cancelled", inboxID="msg_u"))
     await fwd.handle_event(_event("session.inbox.delivered", inboxID="msg_u"))
     assert _items(server.posts) == []
+
+
+# --- TUI session switch -----------------------------------------------------
+
+
+def _tokens(count: int) -> dict[str, Any]:
+    return {"input": count, "output": 1, "reasoning": 0, "cache": {"read": 0, "write": 0}}
+
+
+def _bridge_on(bridge_dir: Path, opencode_session_id: str) -> None:
+    write_bridge_state(
+        bridge_dir,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1",
+            server_base_url="http://127.0.0.1:1",
+            opencode_session_id=opencode_session_id,
+        ),
+    )
+
+
+async def _tui_turn(
+    fwd: fwd_mod.OpenCodeNativeForwarder,
+    session_id: str,
+    prompt_id: str,
+    reply_id: str,
+    **step: Any,
+) -> None:
+    """Drive one TUI prompt and reply in *session_id*."""
+    await fwd.handle_event(_enqueued(prompt_id, f"prompt {prompt_id}", session_id=session_id))
+    await fwd.handle_event(_event("session.execution.started", sessionID=session_id))
+    await fwd.handle_event(
+        _event("session.inbox.delivered", sessionID=session_id, inboxID=prompt_id)
+    )
+    await fwd.handle_event(_step_started(reply_id, sessionID=session_id))
+    await fwd.handle_event(
+        _event(
+            "session.text.ended",
+            sessionID=session_id,
+            assistantMessageID=reply_id,
+            ordinal=0,
+            text=f"reply {reply_id}",
+        )
+    )
+    await fwd.handle_event(_step_ended(reply_id, sessionID=session_id, **step))
+    await fwd.handle_event(_event("session.execution.succeeded", sessionID=session_id))
+
+
+async def test_tui_prompt_into_another_root_mirrors_that_session(tmp_path: Path) -> None:
+    """After ``/new`` or picking a session, the TUI's prompt moves the mirror to that root."""
+    _bridge_on(tmp_path, _SESSION)
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
+    opencode.messages = [
+        {"id": "msg_earlier", "type": "user"},
+        _assistant_message("msg_earlier_reply"),
+        {"id": "msg_u2", "type": "user"},
+    ]
+    fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+    await fwd.handle_event(_event("session.execution.started"))
+    await fwd.handle_event(_step_started("msg_a1", model={"id": "model-a", "providerID": "acme"}))
+
+    await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2")
+    await fwd.handle_event(_event("session.execution.started"))
+    await fwd.handle_event(_step_started("msg_stale"))
+
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    assert (state.opencode_session_id, state.prior_opencode_session_ids) == ("ses_2", (_SESSION,))
+    assert [(edge["status"], edge["response_id"]) for edge in _status_edges(server.posts)] == [
+        ("running", "msg_a1"),
+        ("idle", "msg_a1"),
+        ("running", "msg_a2"),
+        ("idle", "msg_a2"),
+    ]
+    assert [item["item_data"]["content"] for item in _items(server.posts)] == [
+        [{"type": "input_text", "text": "prompt msg_u2"}],
+        [{"type": "output_text", "text": "reply msg_a2"}],
+    ]
+    # The web still shows the left root's model, so the joined root's model is reported.
+    assert _datas(server.posts, "external_model_change") == [
+        {"model": "anthropic/claude-sonnet-4-5"}
+    ]
+    # A reconnect replays the new root from its last message before the prompt.
+    assert opencode.after_ids == [None]
+    assert fwd._last_seen_message_id == "msg_earlier_reply"
+
+
+async def test_prompt_into_a_child_session_keeps_the_root(tmp_path: Path) -> None:
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions["ses_child"] = OpenCodeSession(id="ses_child", parent_id="ses_elsewhere")
+    fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+    await _tui_turn(fwd, "ses_child", "msg_u", "msg_a")
+    assert fwd._opencode_session_id == _SESSION
+    assert server.posts == []
+
+
+async def test_web_prompt_landing_in_the_root_the_tui_left_keeps_the_mirror(
+    tmp_path: Path,
+) -> None:
+    """A web prompt sent before the TUI switched runs in the old root without moving the mirror."""
+    _bridge_on(tmp_path, _SESSION)
+    record_web_prompt_id(tmp_path, "msg_web")
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions = {
+        "ses_2": OpenCodeSession(id="ses_2"),
+        _SESSION: OpenCodeSession(id=_SESSION),
+    }
+    fwd = _forwarder(server, opencode, bridge_dir=tmp_path)
+
+    await fwd.handle_event(_enqueued("msg_u2", "prompt msg_u2", session_id="ses_2"))
+    await fwd.handle_event(_event("session.execution.started", sessionID="ses_2"))
+    await fwd.handle_event(_event("session.inbox.delivered", sessionID="ses_2", inboxID="msg_u2"))
+    await fwd.handle_event(_step_started("msg_a2", sessionID="ses_2"))
+    await _tui_turn(fwd, _SESSION, "msg_web", "msg_a3", cost=0.01, tokens=_tokens(10))
+    assert [edge["status"] for edge in _status_edges(server.posts)] == ["running"]
+    await fwd.handle_event(
+        _event(
+            "session.text.ended",
+            sessionID="ses_2",
+            assistantMessageID="msg_a2",
+            ordinal=0,
+            text="reply msg_a2",
+        )
+    )
+    await fwd.handle_event(_step_ended("msg_a2", sessionID="ses_2"))
+    await fwd.handle_event(_event("session.execution.succeeded", sessionID="ses_2"))
+
+    state = read_bridge_state(tmp_path)
+    assert state is not None
+    assert (state.opencode_session_id, state.prior_opencode_session_ids) == ("ses_2", (_SESSION,))
+    assert fwd._opencode_session_id == "ses_2"
+    assert [(edge["status"], edge["response_id"]) for edge in _status_edges(server.posts)] == [
+        ("running", "msg_a2"),
+        ("idle", "msg_a2"),
+    ]
+    assert [item["item_data"]["content"] for item in _items(server.posts)] == [
+        [{"type": "input_text", "text": "prompt msg_u2"}],
+        [{"type": "output_text", "text": "reply msg_a2"}],
+    ]
+    # The reply it ran in the old root still bills.
+    assert _datas(server.posts, "external_session_usage")[-1]["cumulative_cost_usd"] == 0.01
+
+
+async def test_usage_accumulates_across_tui_session_switches() -> None:
+    """Each root's usage counts once, including usage it bills after the TUI left it."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions = {
+        "ses_2": OpenCodeSession(id="ses_2"),
+        _SESSION: OpenCodeSession(id=_SESSION),
+    }
+    fwd = _forwarder(server, opencode)
+
+    # The TUI switches away while the first root is still replying.
+    await fwd.handle_event(_enqueued("msg_u1", "prompt msg_u1"))
+    await fwd.handle_event(_event("session.execution.started"))
+    await fwd.handle_event(_event("session.inbox.delivered", inboxID="msg_u1"))
+    await fwd.handle_event(_step_started("msg_a1"))
+    await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2", cost=0.02, tokens=_tokens(20))
+    await fwd.handle_event(_step_ended("msg_a1", cost=0.01, tokens=_tokens(100)))
+    late = _datas(server.posts, "external_session_usage")[-1]
+    assert (late["cumulative_cost_usd"], late["cumulative_input_tokens"]) == (0.03, 120)
+
+    await _tui_turn(fwd, _SESSION, "msg_u3", "msg_a3", cost=0.04, tokens=_tokens(3))
+    # The returned-to root's session totals replace its steps rather than adding to them.
+    await fwd.handle_event(
+        _event("session.usage.updated", cost=0.05, tokens={**_tokens(103), "output": 2})
+    )
+
+    usage = _datas(server.posts, "external_session_usage")[-1]
+    assert usage["cumulative_cost_usd"] == 0.07
+    assert usage["cumulative_input_tokens"] == 123
+    assert usage["cumulative_output_tokens"] == 3
+
+
+@pytest.mark.parametrize(
+    "left_root_history",
+    ["read", "reconnect", "late_usage", "deleted", "unreadable_then_reconnect"],
+)
+async def test_relaunch_after_a_tui_switch_keeps_the_usage_of_the_root_it_left(
+    tmp_path: Path, left_root_history: str
+) -> None:
+    """A relaunched forwarder on the root the TUI switched to still counts the root it left."""
+    # The root left is the captured session; its history includes a billed compaction.
+    _bridge_on(tmp_path, _FIX_SESSION)
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
+    fwd = _forwarder(server, opencode, opencode_session_id=_FIX_SESSION, bridge_dir=tmp_path)
+    final_usage = _fixture("session.usage.updated", -1)
+    await fwd.handle_event(final_usage)
+    await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2", cost=0.02, tokens=_tokens(20))
+    opencode.history = {
+        _FIX_SESSION: list(reversed(load_messages()["data"])),
+        "ses_2": [
+            {"id": "msg_u2", "type": "user"},
+            _assistant_message("msg_a2", cost=0.02, tokens=_tokens(20)),
+        ],
+    }
+    unavailable = httpx.ConnectError("history unavailable")
+    opencode.history_errors[_FIX_SESSION] = {
+        "read": [],
+        "reconnect": [unavailable],
+        "late_usage": [unavailable] * 9,
+        "deleted": [OpenCodeClientError("not found", status_code=404)],
+        "unreadable_then_reconnect": [unavailable] * 9,
+    }[left_root_history]
+
+    relaunched_server = _RecordingServerClient()
+    relaunched = _forwarder(
+        relaunched_server, opencode, opencode_session_id="ses_2", bridge_dir=tmp_path
+    )
+    await relaunched.seed_dedupe_from_history()
+    if left_root_history == "reconnect":
+        await relaunched.catch_up_from_history()
+    await _tui_turn(relaunched, "ses_2", "msg_u3", "msg_a3", cost=0.04, tokens=_tokens(3))
+    if left_root_history in ("late_usage", "unreadable_then_reconnect"):
+        # Posts resume without the root after a few failed reads per connection.
+        repeated_edge = _step_ended("msg_a3", sessionID="ses_2", cost=0.04, tokens=_tokens(3))
+        await relaunched.handle_event(repeated_edge)
+        failed_reads = 9 - len(opencode.history_errors[_FIX_SESSION])
+        assert failed_reads == fwd_mod._LEFT_ROOT_RESTORE_ATTEMPTS
+    if left_root_history == "late_usage":
+        await relaunched.handle_event(final_usage)
+    elif left_root_history == "unreadable_then_reconnect":
+        opencode.history_errors[_FIX_SESSION].clear()
+        await relaunched.catch_up_from_history()
+
+    def cumulative(post: dict[str, Any]) -> tuple[float, int, int, int]:
+        return (
+            post["cumulative_cost_usd"],
+            post["cumulative_input_tokens"],
+            post["cumulative_output_tokens"],
+            post["cumulative_cache_read_input_tokens"],
+        )
+
+    totals = final_usage.data
+    tokens = totals["tokens"]
+    before_relaunch = (
+        round(totals["cost"] + 0.02, 6),
+        tokens["input"] + 20,
+        tokens["output"] + 1,
+        tokens["cache"]["read"],
+    )
+    after_relaunch = (
+        round(totals["cost"] + 0.06, 6),
+        tokens["input"] + 23,
+        tokens["output"] + 2,
+        tokens["cache"]["read"],
+    )
+    expected = {
+        "read": [before_relaunch, after_relaunch],
+        "reconnect": [before_relaunch, after_relaunch],
+        "late_usage": [(0.06, 23, 2, 0), after_relaunch],
+        "deleted": [(0.02, 20, 1, 0), (0.06, 23, 2, 0)],
+        "unreadable_then_reconnect": [(0.06, 23, 2, 0), after_relaunch],
+    }[left_root_history]
+    assert cumulative(_datas(server.posts, "external_session_usage")[-1]) == before_relaunch
+    relaunched_posts = _datas(relaunched_server.posts, "external_session_usage")
+    assert [cumulative(post) for post in relaunched_posts] == expected
+    assert relaunched_posts[-1]["context_tokens"] == 3
 
 
 # --- permissions ------------------------------------------------------------
@@ -2088,6 +2372,101 @@ async def test_form_cancelled_clears_card() -> None:
     assert _datas(server.posts, "external_elicitation_resolved") == [{"elicitation_id": "frm_9"}]
 
 
+@pytest.mark.parametrize("replayed_after_switch", [False, True])
+@pytest.mark.parametrize("resolution", ["permission.replied", "form.replied", "form.cancelled"])
+async def test_tui_answer_in_a_left_root_withdraws_its_parked_card(
+    resolution: str, replayed_after_switch: bool
+) -> None:
+    """A request parked in the root the TUI left is withdrawn when the TUI answers it there."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
+    record_post = server.post
+    handlers_started: list[str] = []
+
+    async def park_hook(url: str, *, json: dict[str, Any]) -> httpx.Response:
+        if url.endswith("/hooks/native-permission-request"):
+            handlers_started.append(url)
+            await asyncio.Event().wait()
+        return await record_post(url, json=json)
+
+    async def parked(_normalized: Any) -> dict[str, Any]:
+        handlers_started.append("policy")
+        await asyncio.Event().wait()
+        return {"decision": "allow"}
+
+    server.post = park_hook  # type: ignore[method-assign]
+    fwd = _forwarder(server, opencode, policy_evaluator=parked)
+    if resolution == "permission.replied":
+        request = _asked("per_a")
+        await fwd.handle_event(request)
+        task, card = fwd._permission_tasks["per_a"], evaluate_elicitation_id("per_a")
+        opencode.pending_permissions[_SESSION] = [request.data]
+        answer = _event(resolution, requestID="per_a", reply="once")
+    else:
+        request = _form_event("frm_a", _SINGLE)
+        await fwd.handle_event(request)
+        task, card = fwd._form_tasks["frm_a"], "frm_a"
+        opencode.pending_forms[_SESSION] = [request.data["form"]]
+        answer = _event(resolution, id="frm_a")
+    await asyncio.sleep(0)
+
+    await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2")
+    if replayed_after_switch:
+        await fwd.replay_pending_requests()
+        await asyncio.sleep(0)
+    await fwd.handle_event(answer)
+
+    assert len(handlers_started) == 1
+    assert task.cancelled()
+    assert _datas(server.posts, "external_elicitation_resolved") == [{"elicitation_id": card}]
+    assert opencode.permission_replies == []
+    assert opencode.form_replies == opencode.form_cancels == []
+
+
+@pytest.mark.parametrize("requester", [_SESSION, "ses_late_child"])
+@pytest.mark.parametrize("delivery", ["live", "replayed"])
+@pytest.mark.parametrize("request_kind", ["permission", "form"])
+async def test_new_request_in_a_left_root_is_still_answered(
+    request_kind: str, delivery: str, requester: str
+) -> None:
+    """A left root can keep running, so a request it or a new subagent raises is answered."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    opencode.sessions["ses_2"] = OpenCodeSession(id="ses_2")
+    server.hook_response = {"action": "accept", "content": {"q0": "Tabs"}}
+
+    async def allow(_normalized: Any) -> dict[str, Any]:
+        return {"decision": "allow"}
+
+    fwd = _forwarder(server, opencode, policy_evaluator=allow)
+    await _tui_turn(fwd, "ses_2", "msg_u2", "msg_a2")
+    if requester != _SESSION:
+        await fwd.handle_event(_child_created(requester, parent_id=_SESSION))
+    if request_kind == "permission":
+        request = _asked("per_a", sessionID=requester)
+    else:
+        request = _form_event("frm_a", _SINGLE)
+        request.data["form"]["sessionID"] = requester
+    if delivery == "live":
+        await fwd.handle_event(request)
+    elif request_kind == "permission":
+        opencode.pending_permissions[requester] = [request.data]
+        await fwd.replay_pending_requests()
+    else:
+        opencode.pending_forms[requester] = [request.data["form"]]
+        await fwd.replay_pending_requests()
+    await _drain(fwd)
+
+    if request_kind == "permission":
+        assert opencode.permission_replies == [(requester, "per_a", "once")]
+    else:
+        assert opencode.form_replies == [(requester, "frm_a", {"q0": "Tabs"})]
+        cards = [url for url, _ in server.posts if url.endswith("/native-permission-request")]
+        assert cards == ["/v1/sessions/conv_1/hooks/native-permission-request"]
+    assert fwd._permission_tasks == fwd._form_tasks == {}
+    assert fwd._opencode_session_id == "ses_2"
+    assert _datas(server.posts, "external_subagent_start") == []
+
+
 async def test_form_replied_echo_of_our_own_reply_is_ignored() -> None:
     """Our own reply's echo must not cancel the parked task or post twice."""
     server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
@@ -2341,6 +2720,35 @@ async def test_seed_rebuilds_usage_and_model() -> None:
     # The next step on the same model is not reported as a switch.
     await fwd.handle_event(_step_started("msg_3"))
     assert "external_model_change" not in _types(server.posts)
+
+
+@pytest.mark.parametrize("rebuild", ["seed", "catch_up"])
+async def test_history_rebuild_counts_the_current_roots_compaction(rebuild: str) -> None:
+    """Rebuilding the current root from history bills its compaction like its own totals do."""
+    server, opencode = _RecordingServerClient(), _FakeOpenCodeClient()
+    history = list(reversed(load_messages()["data"]))
+    opencode.messages = history
+    fwd = _forwarder(server, opencode, opencode_session_id=_FIX_SESSION)
+    if rebuild == "seed":
+        await fwd.seed_dedupe_from_history()
+    else:
+        await fwd.catch_up_from_history()
+
+    totals = _fixture("session.usage.updated", -1).data
+    usage = _datas(server.posts, "external_session_usage")[-1]
+    assert (
+        usage["cumulative_cost_usd"],
+        usage["cumulative_input_tokens"],
+        usage["cumulative_output_tokens"],
+        usage["cumulative_cache_read_input_tokens"],
+    ) == (
+        round(totals["cost"], 6),
+        totals["tokens"]["input"],
+        totals["tokens"]["output"],
+        totals["tokens"]["cache"]["read"],
+    )
+    last_step = [message for message in history if message["type"] == "assistant"][-1]["tokens"]
+    assert usage["context_tokens"] == last_step["input"] + last_step["cache"]["read"]
 
 
 async def test_seed_cursor_stops_at_first_unsettled_message() -> None:

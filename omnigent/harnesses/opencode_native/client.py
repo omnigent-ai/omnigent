@@ -21,6 +21,8 @@ import asyncio
 import json
 import logging
 import os
+import secrets
+import time
 import urllib.parse
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -62,6 +64,24 @@ _MAX_MESSAGE_PAGES = 1000
 # Permission decisions Omnigent sends; "always" would persist an OpenCode rule
 # that later tool calls bypass policy with.
 _PERMISSION_DECISIONS = frozenset({"once", "reject"})
+
+_ID_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+
+def new_message_id() -> str:
+    """
+    Mint a client-chosen ``msg_`` id laid out like the ids OpenCode creates.
+
+    OpenCode 2.x writes 48 bits of ``milliseconds * 0x1000 + counter`` as hex,
+    then 14 random base62 characters, so ids sort by creation time. The
+    sub-millisecond microseconds stand in for its per-process counter.
+
+    :returns: An id such as ``"msg_0ddd82649001SdBAotpbnyOiDx"``.
+    """
+    now_ns = time.time_ns()
+    stamp = (now_ns // 1_000_000 * 0x1000 + now_ns // 1_000 % 1_000) & 0xFFFF_FFFF_FFFF
+    suffix = "".join(secrets.choice(_ID_ALPHABET) for _ in range(14))
+    return f"msg_{stamp:012x}{suffix}"
 
 
 def _unwrap(body: object) -> object:

@@ -1966,7 +1966,9 @@ def _prepare_opencode_native_fork(
     Stage a same-harness native fork before the clone's server starts.
 
     Copies the source conversation's OpenCode DB into *bridge_dir* so the
-    clone's ``opencode serve`` can fork the source session. Only an unbound
+    clone's ``opencode serve`` can fork the source session, the one its bridge
+    state last targeted after any TUI switch. A retry forks the session its
+    earlier copy was staged for. Only an unbound
     clone whose source ran opencode in the same workspace qualifies; every
     other case returns ``None`` and the launch falls back to the preamble.
 
@@ -1979,7 +1981,8 @@ def _prepare_opencode_native_fork(
         bridge_dir_for_bridge_id,
         copy_opencode_database_for_fork,
         opencode_db_path_for_bridge_dir,
-        read_bridge_state,
+        read_last_published_bridge_state,
+        staged_fork_source_session,
     )
 
     source_conversation = launch_config.fork_source_id
@@ -1993,15 +1996,18 @@ def _prepare_opencode_native_fork(
     ):
         return None
     source_bridge_dir = bridge_dir_for_bridge_id(source_conversation)
-    source_state = read_bridge_state(source_bridge_dir)
+    source_state = read_last_published_bridge_state(source_bridge_dir)
     # A forked session inherits the parent's directory, so only fork in place.
     if source_state is not None and source_state.workspace not in (None, workspace):
         return None
     # A relaunch before the clone recorded its own session id finds the earlier
     # copy in place; re-copying would delete the turns run on it since the fork.
+    # The source's TUI may have switched since; an older runner's copy used the label.
     if opencode_db_path_for_bridge_dir(bridge_dir).exists():
-        return source_session
-    if not copy_opencode_database_for_fork(source_bridge_dir, bridge_dir):
+        return staged_fork_source_session(bridge_dir) or source_session
+    if source_state is not None:
+        source_session = source_state.opencode_session_id
+    if not copy_opencode_database_for_fork(source_bridge_dir, bridge_dir, source_session):
         return None
     return source_session
 
@@ -2015,13 +2021,15 @@ async def _resolve_opencode_session(
     server_client: httpx.AsyncClient | None,
     fork_source_session_id: str | None,
     fresh: bool = False,
+    bridge_session_id: str | None = None,
 ) -> str:
     """
     Resume, fork, or create the conversation's OpenCode session.
 
-    Order: resume the persisted session; else fork the staged source session;
-    else create a session that asks for every permission and, for a lost
-    session or a forked clone, seed the Omnigent transcript as context.
+    Order: resume the session the previous launch's bridge targeted, then the
+    persisted session; else fork the staged source session; else create a
+    session that asks for every permission and, for a lost session or a forked
+    clone, seed the Omnigent transcript as context.
 
     :param client: Client bound to the conversation's ``opencode serve``.
     :param launch_config: The conversation's launch config.
@@ -2031,11 +2039,22 @@ async def _resolve_opencode_session(
     :param fork_source_session_id: Source session staged by
         :func:`_prepare_opencode_native_fork`, or ``None``.
     :param fresh: ``True`` for ``/clear``: always create an unseeded session.
+    :param bridge_session_id: Session id from the previous launch's bridge
+        state, e.g. ``"ses_abc123"``. It follows TUI session switches, which
+        the write-once ``external_session_id`` cannot record.
     :returns: The OpenCode session id to attach.
     """
     from omnigent.harnesses.opencode_native.client import OpenCodeClientError
     from omnigent.harnesses.opencode_native.provider import ASK_ALL_PERMISSIONS
 
+    if (
+        not fresh
+        and bridge_session_id is not None
+        and bridge_session_id != launch_config.external_session_id
+    ):
+        existing = await client.get_session(bridge_session_id)
+        if existing is not None:
+            return existing.id
     resume_lost_history = False
     if not fresh and launch_config.external_session_id is not None:
         existing = await client.get_session(launch_config.external_session_id)
@@ -2141,8 +2160,10 @@ async def _auto_create_opencode_terminal(
         connect_env_provider_keys,
         prepare_bridge_dir,
         restore_user_api_keys,
+        retire_bridge_state,
         seed_opencode_auth,
         seeded_provider_ids,
+        sessions_before,
         write_bridge_state,
         write_opencode_policy_plugin,
         write_relay_bridge_config,
@@ -2170,7 +2191,12 @@ async def _auto_create_opencode_terminal(
     if leftover is not None:
         with contextlib.suppress(Exception):
             await leftover.close()
-    await to_thread_joined(clear_bridge_state, bridge_dir)
+    # /clear starts over; other launches keep the roots the TUI switched between.
+    previous_bridge_state: OpenCodeNativeBridgeState | None = None
+    if fresh:
+        await to_thread_joined(clear_bridge_state, bridge_dir)
+    else:
+        previous_bridge_state = await to_thread_joined(retire_bridge_state, bridge_dir)
 
     model_override = launch_config.model_override or _opencode_native_model_from_spec(agent_spec)
     # executor.variant pins the bundle's own model, so a session/CLI override drops it.
@@ -2426,6 +2452,11 @@ async def _auto_create_opencode_terminal(
                 server_client=server_client,
                 fork_source_session_id=fork_source_session_id,
                 fresh=fresh,
+                bridge_session_id=(
+                    previous_bridge_state.opencode_session_id
+                    if previous_bridge_state is not None
+                    else None
+                ),
             )
             # Persist a newly created or forked session id so a relaunch resumes it.
             if (
@@ -2442,6 +2473,11 @@ async def _auto_create_opencode_terminal(
         finally:
             await client.aclose()
 
+        prior_session_ids = (
+            sessions_before(previous_bridge_state, opencode_session_id)
+            if previous_bridge_state is not None
+            else ()
+        )
         # Joined: a cancelled launch must not publish state after its server closes.
         await to_thread_joined(
             write_bridge_state,
@@ -2457,6 +2493,7 @@ async def _auto_create_opencode_terminal(
                 workspace=workspace,
                 server_pid=server.process.pid if server.process is not None else None,
                 server_start_id=getattr(server, "process_start_id", None),
+                prior_opencode_session_ids=prior_session_ids,
             ),
         )
     except BaseException:

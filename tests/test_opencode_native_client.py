@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 from collections.abc import Callable
 
 import httpx
@@ -14,6 +16,7 @@ from omnigent.harnesses.opencode_native.client import (
     OpenCodeEvent,
     OpenCodeSession,
     _unwrap,
+    new_message_id,
 )
 
 Handler = Callable[[httpx.Request], httpx.Response]
@@ -549,6 +552,18 @@ async def test_prompt_posts_v2_body_and_unwraps() -> None:
     }
     assert result["id"] == "msg_1"
     await client.aclose()
+
+
+def test_new_message_id_sorts_by_creation_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Minted ids use OpenCode's layout, so they order with the ids it creates."""
+    readings = iter(
+        [1_700_000_000_000_001_000, 1_700_000_000_000_002_000, 1_700_000_000_001_000_000]
+    )
+    monkeypatch.setattr(time, "time_ns", lambda: next(readings))
+    ids = [new_message_id() for _ in range(3)]
+    assert ids[0].startswith(f"msg_{(1_700_000_000_000 * 0x1000 + 1) & 0xFFFF_FFFF_FFFF:012x}")
+    assert all(re.fullmatch(r"msg_[0-9a-f]{12}[0-9A-Za-z]{14}", message_id) for message_id in ids)
+    assert ids == sorted(ids)
 
 
 async def test_prompt_defaults_to_steer_without_files() -> None:

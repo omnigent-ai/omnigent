@@ -28,11 +28,16 @@ from omnigent.harnesses.opencode_native.bridge import (
     opencode_db_path_for_bridge_dir,
     prepare_bridge_dir,
     read_bridge_state,
+    read_last_published_bridge_state,
+    record_web_prompt_id,
+    retire_bridge_state,
     snapshot_opencode_database,
+    staged_fork_source_session,
     update_active_message_id,
     update_last_applied_model,
     update_last_event_id,
     update_model_override,
+    update_opencode_session_id,
     user_opencode_config_paths,
     write_bridge_state,
     write_cost_popup_config,
@@ -111,6 +116,30 @@ def test_clear_state_removes_file(bridge_dir: Path) -> None:
     clear_bridge_state(bridge_dir)
 
 
+def test_retired_state_outlives_a_launch_that_never_publishes(bridge_dir: Path) -> None:
+    write_bridge_state(bridge_dir, _state(bridge_dir))
+    update_opencode_session_id(bridge_dir, "ses_switched")
+    retired = retire_bridge_state(bridge_dir)
+    assert retired is not None
+    assert (retired.opencode_session_id, retired.prior_opencode_session_ids) == (
+        "ses_switched",
+        ("ses_abc",),
+    )
+    assert read_bridge_state(bridge_dir) is None
+    assert read_last_published_bridge_state(bridge_dir) == retired
+    # The next launch still finds it, and a published state then replaces it.
+    assert retire_bridge_state(bridge_dir) == retired
+    write_bridge_state(bridge_dir, _state(bridge_dir, opencode_session_id="ses_relaunched"))
+    published = read_last_published_bridge_state(bridge_dir)
+    assert published is not None and published.opencode_session_id == "ses_relaunched"
+    relaunched = retire_bridge_state(bridge_dir)
+    assert relaunched is not None
+    assert relaunched.opencode_session_id == "ses_relaunched"
+    clear_bridge_state(bridge_dir)
+    assert retire_bridge_state(bridge_dir) is None
+    assert read_last_published_bridge_state(bridge_dir) is None
+
+
 def test_update_active_message_id(bridge_dir: Path) -> None:
     write_bridge_state(bridge_dir, _state(bridge_dir))
     update_active_message_id(bridge_dir, "msg_1", status="busy")
@@ -123,6 +152,39 @@ def test_update_active_message_id(bridge_dir: Path) -> None:
     assert loaded is not None
     assert loaded.active_message_id is None
     assert loaded.status == "idle"
+
+
+def test_update_opencode_session_id_clears_the_previous_sessions_model(bridge_dir: Path) -> None:
+    write_bridge_state(
+        bridge_dir, _state(bridge_dir, last_applied_model="anthropic/claude-opus-4")
+    )
+    update_opencode_session_id(bridge_dir, "ses_next")
+    loaded = read_bridge_state(bridge_dir)
+    assert loaded is not None
+    assert loaded.opencode_session_id == "ses_next"
+    assert loaded.last_applied_model is None
+
+
+def test_update_opencode_session_id_records_each_root_left_once(bridge_dir: Path) -> None:
+    write_bridge_state(bridge_dir, _state(bridge_dir))
+    for root_id in ("ses_b", "ses_c", "ses_abc"):
+        update_opencode_session_id(bridge_dir, root_id)
+    loaded = read_bridge_state(bridge_dir)
+    assert loaded is not None
+    assert loaded.opencode_session_id == "ses_abc"
+    assert loaded.prior_opencode_session_ids == ("ses_b", "ses_c")
+
+
+def test_record_web_prompt_id_keeps_the_most_recent(bridge_dir: Path) -> None:
+    record_web_prompt_id(bridge_dir, "msg_without_state")
+    assert read_bridge_state(bridge_dir) is None
+    write_bridge_state(bridge_dir, _state(bridge_dir))
+    for index in range(40):
+        record_web_prompt_id(bridge_dir, f"msg_{index}")
+    update_opencode_session_id(bridge_dir, "ses_next")
+    loaded = read_bridge_state(bridge_dir)
+    assert loaded is not None
+    assert loaded.web_prompt_ids == tuple(f"msg_{index}" for index in range(8, 40))
 
 
 def test_update_model_override(bridge_dir: Path) -> None:
@@ -572,6 +634,16 @@ def test_update_last_applied_model(bridge_dir: Path) -> None:
     assert loaded is not None
     assert loaded.last_applied_model is None
 
+    assert update_last_applied_model(bridge_dir, "acme/model-a", "ses_other") is False
+    loaded = read_bridge_state(bridge_dir)
+    assert loaded is not None
+    assert loaded.last_applied_model is None
+
+    assert update_last_applied_model(bridge_dir, "acme/model-b", "ses_abc") is True
+    loaded = read_bridge_state(bridge_dir)
+    assert loaded is not None
+    assert loaded.last_applied_model == "acme/model-b"
+
 
 class _KeyClient:
     def __init__(self, *, fail: str | None = None) -> None:
@@ -778,8 +850,9 @@ def test_copy_opencode_database_for_fork_releases_claims(tmp_path: Path) -> None
     )
     writer.commit()
 
-    assert copy_opencode_database_for_fork(source_dir, dest_dir) is True
+    assert copy_opencode_database_for_fork(source_dir, dest_dir, "ses_src") is True
 
+    assert staged_fork_source_session(dest_dir) == "ses_src"
     dest = opencode_db_path_for_bridge_dir(dest_dir)
     with sqlite3.connect(dest) as conn:
         rows = conn.execute("SELECT id, time_suspended FROM session_v2").fetchall()
@@ -826,7 +899,7 @@ def test_copy_opencode_database_for_fork_preserves_uncheckpointed_source_wal(
     }
     assert "-wal" in before, "the fixture must leave rows sitting in an uncheckpointed WAL"
 
-    assert copy_opencode_database_for_fork(source_dir, dest_dir) is True
+    assert copy_opencode_database_for_fork(source_dir, dest_dir, "ses_src") is True
 
     with sqlite3.connect(opencode_db_path_for_bridge_dir(dest_dir)) as conn:
         rows = conn.execute("SELECT id FROM session_v2").fetchall()
@@ -844,8 +917,11 @@ def test_copy_opencode_database_for_fork_preserves_uncheckpointed_source_wal(
 
 def test_copy_opencode_database_for_fork_missing_source(tmp_path: Path) -> None:
     (tmp_path / "dest").mkdir()
-    assert copy_opencode_database_for_fork(tmp_path / "source", tmp_path / "dest") is False
+    assert (
+        copy_opencode_database_for_fork(tmp_path / "source", tmp_path / "dest", "ses_src") is False
+    )
     assert not opencode_db_path_for_bridge_dir(tmp_path / "dest").exists()
+    assert staged_fork_source_session(tmp_path / "dest") is None
 
 
 def test_copy_opencode_database_for_fork_unknown_schema_leaves_no_copy(tmp_path: Path) -> None:
@@ -857,7 +933,7 @@ def test_copy_opencode_database_for_fork_unknown_schema_leaves_no_copy(tmp_path:
         conn.execute("CREATE TABLE unrelated (id TEXT)")
     conn.close()
 
-    assert copy_opencode_database_for_fork(source_dir, dest_dir) is False
+    assert copy_opencode_database_for_fork(source_dir, dest_dir, "ses_src") is False
     assert not opencode_db_path_for_bridge_dir(dest_dir).exists()
 
 

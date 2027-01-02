@@ -23,9 +23,10 @@ from omnigent.harnesses.opencode_native.app_server import (
 )
 from omnigent.harnesses.opencode_native.bridge import (
     read_bridge_state,
+    record_web_prompt_id,
     update_last_applied_model,
 )
-from omnigent.harnesses.opencode_native.client import OpenCodeClient
+from omnigent.harnesses.opencode_native.client import OpenCodeClient, new_message_id
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
 from omnigent.native.native_server_transport import (
     NativeEvent,
@@ -240,11 +241,17 @@ class OpenCodeHttpTransport:
         try:
             if prompt.model:
                 await self._apply_model(client, session_id, prompt.model)
+            message_id: str | None = None
+            if self._bridge_dir is not None:
+                # Recorded before sending so the forwarder knows this is not a TUI prompt.
+                message_id = new_message_id()
+                await to_thread_joined(record_web_prompt_id, self._bridge_dir, message_id)
             return await client.prompt(
                 session_id,
                 text=payload["text"],
                 files=payload["files"],
                 delivery=payload["delivery"],
+                message_id=message_id,
             )
         finally:
             await client.aclose()
@@ -276,7 +283,7 @@ class OpenCodeHttpTransport:
         self._last_applied_model = model
         if self._bridge_dir is not None:
             # Joined: a cancelled turn must not let a later switch land before this write.
-            await to_thread_joined(update_last_applied_model, self._bridge_dir, model)
+            await to_thread_joined(update_last_applied_model, self._bridge_dir, model, session_id)
 
     async def abort(self, session_id: str) -> bool:
         """Interrupt active work via ``POST /api/session/{id}/interrupt``."""

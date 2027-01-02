@@ -8,6 +8,7 @@ opencode-native HTTP/SSE wire surface stays covered without a live server.
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,7 @@ import pytest
 from omnigent.harnesses.opencode_native.bridge import (
     OpenCodeNativeBridgeState,
     read_bridge_state,
+    update_opencode_session_id,
     write_bridge_state,
 )
 from omnigent.harnesses.opencode_native.http_transport import (
@@ -157,7 +159,7 @@ async def test_send_prompt_builds_payload_and_closes() -> None:
     assert out == {"id": "msg_1"}
     assert (
         "prompt",
-        ("ses_1", {"text": "hi", "files": [], "delivery": "steer"}),
+        ("ses_1", {"text": "hi", "files": [], "delivery": "steer", "message_id": None}),
     ) in client.calls
     assert client.closed
 
@@ -169,8 +171,35 @@ async def test_send_prompt_honors_queue_delivery() -> None:
     )
     assert client.calls[-1] == (
         "prompt",
-        ("ses_1", {"text": "later", "files": [], "delivery": "queue"}),
+        ("ses_1", {"text": "later", "files": [], "delivery": "queue", "message_id": None}),
     )
+
+
+async def test_send_prompt_records_its_id_before_sending(tmp_path: Path) -> None:
+    """The forwarder can tell a web prompt from a TUI prompt by the id recorded first."""
+    write_bridge_state(
+        tmp_path,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id="ses_1"
+        ),
+    )
+    client = _FakeClient()
+    recorded: list[tuple[str, ...]] = []
+
+    async def prompt(session_id: str, **kwargs: Any) -> dict[str, Any]:
+        state = read_bridge_state(tmp_path)
+        assert state is not None
+        recorded.append(state.web_prompt_ids)
+        return await _FakeClient.prompt(client, session_id, **kwargs)
+
+    client.prompt = prompt  # type: ignore[method-assign]
+    transport = OpenCodeHttpTransport(bridge_dir=tmp_path, client_factory=lambda: client)
+    await transport.send_prompt("ses_1", NativePrompt(text="a"))
+    await transport.send_prompt("ses_1", NativePrompt(text="b"))
+
+    sent = [call[1][1]["message_id"] for call in client.calls if call[0] == "prompt"]
+    assert recorded == [tuple(sent[:1]), tuple(sent)]
+    assert all(re.fullmatch(r"msg_[0-9a-f]{12}[0-9A-Za-z]{14}", message_id) for message_id in sent)
 
 
 async def test_send_prompt_drops_system_prompt() -> None:
@@ -282,4 +311,37 @@ async def test_cancelled_model_switch_finishes_its_cache_write_before_returning(
     assert [call[1] for call in client.calls if call[0] == "set_model"] == [
         ("ses_1", "acme", "model-a"),
         ("ses_1", "acme", "model-b"),
+    ]
+
+
+async def test_model_switch_racing_a_tui_session_switch_is_not_recorded(tmp_path: Path) -> None:
+    """A model applied to the session the TUI just left still reaches the new one."""
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    write_bridge_state(
+        bridge_dir,
+        OpenCodeNativeBridgeState(
+            session_id="conv_1", server_base_url="http://127.0.0.1:1", opencode_session_id="ses_1"
+        ),
+    )
+
+    class _SwitchingClient(_FakeClient):
+        async def set_model(self, session_id: str, **kwargs: Any) -> None:
+            await super().set_model(session_id, **kwargs)
+            if session_id == "ses_1":
+                update_opencode_session_id(bridge_dir, "ses_2")
+
+    client = _SwitchingClient()
+    transport = OpenCodeHttpTransport(bridge_dir=bridge_dir, client_factory=lambda: client)
+    await transport.send_prompt("ses_1", NativePrompt(text="a", model="acme/model-a"))
+    state = read_bridge_state(bridge_dir)
+    assert state is not None
+    assert (state.opencode_session_id, state.last_applied_model) == ("ses_2", None)
+
+    await transport.send_prompt("ses_2", NativePrompt(text="b", model="acme/model-a"))
+    state = read_bridge_state(bridge_dir)
+    assert state is not None and state.last_applied_model == "acme/model-a"
+    assert [call[1] for call in client.calls if call[0] == "set_model"] == [
+        ("ses_1", "acme", "model-a"),
+        ("ses_2", "acme", "model-a"),
     ]

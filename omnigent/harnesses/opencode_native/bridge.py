@@ -67,6 +67,10 @@ OPENCODE_DB_ENV_VAR = "OPENCODE_DB"
 OPENCODE_DB_FILENAME = "opencode.db"
 
 _STATE_FILE = "state.json"
+# The last published state, kept while a relaunch runs so a failed launch loses nothing.
+_RETIRED_STATE_FILE = "state.retired.json"
+# The source session a staged fork copy was taken for, so a retry forks the same one.
+_FORK_SOURCE_FILE = "fork_source_session"
 _AUTH_SECRET_FILE = "auth.secret"
 _XDG_DATA_DIR = "xdg-data"
 _XDG_CONFIG_DIR = "xdg-config"
@@ -343,6 +347,10 @@ class OpenCodeNativeBridgeState:
     :param last_applied_model: Model most recently pushed to the OpenCode
         session via ``POST /api/session/{id}/model``, e.g.
         ``"opencode/big-pickle"``; ``None`` until the first switch.
+    :param prior_opencode_session_ids: Root sessions the TUI left for
+        ``opencode_session_id``, oldest first, so their usage still counts.
+    :param web_prompt_ids: Recent ``msg_`` ids of prompts the web sent, oldest
+        first, so the forwarder never follows one into another session.
     """
 
     session_id: str
@@ -359,6 +367,8 @@ class OpenCodeNativeBridgeState:
     last_applied_model: str | None = None
     server_pid: int | None = None
     server_start_id: str | None = None
+    prior_opencode_session_ids: tuple[str, ...] = ()
+    web_prompt_ids: tuple[str, ...] = ()
 
     def auth_headers(self) -> dict[str, str]:
         """
@@ -612,20 +622,50 @@ def snapshot_opencode_database(source: Path, dest_bridge_dir: Path) -> bool:
     return True
 
 
-def copy_opencode_database_for_fork(source_bridge_dir: Path, dest_bridge_dir: Path) -> bool:
+def copy_opencode_database_for_fork(
+    source_bridge_dir: Path, dest_bridge_dir: Path, source_session_id: str
+) -> bool:
     """
     Snapshot a source conversation's OpenCode DB into a fork's bridge dir.
 
     The fork's own ``opencode serve`` must see the source session to run
     ``POST /api/session/{id}/fork``; see :func:`snapshot_opencode_database`.
+    *source_session_id* is recorded with the copy for
+    :func:`staged_fork_source_session`.
 
     :param source_bridge_dir: Bridge dir of the conversation being forked.
     :param dest_bridge_dir: Bridge dir of the new (forked) conversation.
-    :returns: ``True`` when the copy is in place, else ``False``.
+    :param source_session_id: Source session the fork will copy, e.g.
+        ``"ses_abc123"``.
+    :returns: ``True`` when the copy and its source session are in place,
+        else ``False`` with no copy left behind.
     """
-    return snapshot_opencode_database(
+    dest = opencode_db_path_for_bridge_dir(dest_bridge_dir)
+    if not snapshot_opencode_database(
         opencode_db_path_for_bridge_dir(source_bridge_dir), dest_bridge_dir
-    )
+    ):
+        return False
+    try:
+        _atomic_write_text(dest_bridge_dir / _FORK_SOURCE_FILE, source_session_id)
+    except OSError:
+        _remove_database_files(dest)
+        return False
+    return True
+
+
+def staged_fork_source_session(bridge_dir: Path) -> str | None:
+    """
+    Return the source session a fork copy in *bridge_dir* was staged for.
+
+    :param bridge_dir: Bridge dir of the forked conversation.
+    :returns: The session :func:`copy_opencode_database_for_fork` recorded,
+        or ``None`` when there is none (e.g. a copy an older runner staged).
+    """
+    try:
+        session_id = (bridge_dir / _FORK_SOURCE_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return session_id or None
 
 
 def user_opencode_config_paths() -> list[Path]:
@@ -915,6 +955,8 @@ def _write_bridge_state_unlocked(bridge_dir: Path, state: OpenCodeNativeBridgeSt
                     "last_applied_model": state.last_applied_model,
                     "server_pid": state.server_pid,
                     "server_start_id": state.server_start_id,
+                    "prior_opencode_session_ids": list(state.prior_opencode_session_ids),
+                    "web_prompt_ids": list(state.web_prompt_ids),
                 },
                 handle,
                 sort_keys=True,
@@ -947,6 +989,7 @@ def clear_bridge_state(bridge_dir: Path) -> None:
     id, but the old ``state.json`` may point at a server URL from a
     previous process. Clear it under the cross-process bridge lock so an
     in-flight state update cannot recreate ``state.json`` after a clear.
+    The copy :func:`retire_bridge_state` kept is removed too.
 
     :param bridge_dir: Native OpenCode bridge directory.
     :returns: None.
@@ -954,10 +997,29 @@ def clear_bridge_state(bridge_dir: Path) -> None:
     if not bridge_dir.is_dir():
         return
     with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
-        try:
-            state_path(bridge_dir).unlink()
-        except FileNotFoundError:
-            return
+        state_path(bridge_dir).unlink(missing_ok=True)
+        (bridge_dir / _RETIRED_STATE_FILE).unlink(missing_ok=True)
+
+
+def retire_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
+    """
+    Clear ``state.json`` for a relaunch and return the state last published.
+
+    Like :func:`clear_bridge_state`, web prompts wait for the new launch. The
+    state moves to a retired copy instead of being deleted, so a launch that
+    fails before publishing still lets the next one resume the session the TUI
+    last switched to and count the roots it left.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :returns: The newest published state, or ``None`` when none exists.
+    """
+    if not bridge_dir.is_dir():
+        return None
+    retired = bridge_dir / _RETIRED_STATE_FILE
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        with contextlib.suppress(FileNotFoundError):
+            os.replace(state_path(bridge_dir), retired)
+        return _read_state_file(retired)
 
 
 def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
@@ -970,7 +1032,23 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
     :param bridge_dir: Native OpenCode bridge directory.
     :returns: Parsed state, or ``None`` when no valid state exists.
     """
-    path = state_path(bridge_dir)
+    return _read_state_file(state_path(bridge_dir))
+
+
+def read_last_published_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
+    """
+    Read the current state, or during a relaunch the copy :func:`retire_bridge_state` kept.
+
+    A retired copy's server details are stale; use it only for its session and workspace.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :returns: The newest published state, or ``None`` when none exists.
+    """
+    return read_bridge_state(bridge_dir) or _read_state_file(bridge_dir / _RETIRED_STATE_FILE)
+
+
+def _read_state_file(path: Path) -> OpenCodeNativeBridgeState | None:
+    """Parse one bridge state file; ``None`` when it is missing or invalid."""
     if not path.is_file():
         return None
     try:
@@ -992,6 +1070,12 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
     def _opt_str(key: str) -> str | None:
         value = raw.get(key)
         return value if isinstance(value, str) and value else None
+
+    def _str_tuple(key: str) -> tuple[str, ...]:
+        value = raw.get(key)
+        if not isinstance(value, list):
+            return ()
+        return tuple(item for item in value if isinstance(item, str) and item)
 
     raw_pid = raw.get("server_pid")
     server_pid = (
@@ -1015,7 +1099,21 @@ def read_bridge_state(bridge_dir: Path) -> OpenCodeNativeBridgeState | None:
         last_applied_model=_opt_str("last_applied_model"),
         server_pid=server_pid,
         server_start_id=_opt_str("server_start_id"),
+        prior_opencode_session_ids=_str_tuple("prior_opencode_session_ids"),
+        web_prompt_ids=_str_tuple("web_prompt_ids"),
     )
+
+
+def sessions_before(state: OpenCodeNativeBridgeState, opencode_session_id: str) -> tuple[str, ...]:
+    """
+    List the roots *state*'s conversation mirrored before *opencode_session_id*.
+
+    :param state: Bridge state recorded before the switch or relaunch.
+    :param opencode_session_id: Root mirrored from now on, e.g. ``"ses_abc123"``.
+    :returns: Earlier root ids, oldest first, without *opencode_session_id*.
+    """
+    roots = (*state.prior_opencode_session_ids, state.opencode_session_id)
+    return tuple(dict.fromkeys(root for root in roots if root != opencode_session_id))
 
 
 def update_active_message_id(
@@ -1049,6 +1147,64 @@ def update_active_message_id(
                 status=status if status is not None else state.status,
             ),
         )
+
+
+def update_opencode_session_id(bridge_dir: Path, opencode_session_id: str) -> None:
+    """
+    Point web prompts and controls at the OpenCode session the TUI switched to.
+
+    The model last applied belonged to the previous session, so it is cleared
+    and the next web prompt applies its model to the new session. The previous
+    session joins ``prior_opencode_session_ids`` so a relaunch still counts it.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :param opencode_session_id: Root session id, e.g. ``"ses_abc123"``.
+    :returns: None.
+    """
+    if not bridge_dir.is_dir():
+        return
+    import dataclasses
+
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return
+        _write_bridge_state_unlocked(
+            bridge_dir,
+            dataclasses.replace(
+                state,
+                opencode_session_id=opencode_session_id,
+                last_applied_model=None,
+                prior_opencode_session_ids=sessions_before(state, opencode_session_id),
+            ),
+        )
+
+
+# Enough for prompts still in flight when the TUI switches sessions.
+_WEB_PROMPT_IDS_KEPT = 32
+
+
+def record_web_prompt_id(bridge_dir: Path, message_id: str) -> None:
+    """
+    Record a prompt the web is about to send, before OpenCode receives it.
+
+    A web prompt can land in a session the TUI left after the web resolved
+    it. The forwarder skips recorded prompts when following the TUI.
+
+    :param bridge_dir: Native OpenCode bridge directory.
+    :param message_id: Client-chosen prompt id, e.g. ``"msg_0ddd82649001SdBAotpbnyOiDx"``.
+    :returns: None.
+    """
+    if not bridge_dir.is_dir():
+        return
+    import dataclasses
+
+    with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
+        state = read_bridge_state(bridge_dir)
+        if state is None:
+            return
+        recent = (*state.web_prompt_ids, message_id)[-_WEB_PROMPT_IDS_KEPT:]
+        _write_bridge_state_unlocked(bridge_dir, dataclasses.replace(state, web_prompt_ids=recent))
 
 
 def update_last_event_id(bridge_dir: Path, last_event_id: str) -> None:
@@ -1103,15 +1259,19 @@ def update_model_override(bridge_dir: Path, model_override: str | None) -> bool:
         return True
 
 
-def update_last_applied_model(bridge_dir: Path, model: str | None) -> bool:
+def update_last_applied_model(
+    bridge_dir: Path, model: str | None, opencode_session_id: str | None = None
+) -> bool:
     """
     Record the model most recently applied to the OpenCode session.
 
     :param bridge_dir: Native OpenCode bridge directory.
     :param model: Qualified model id that ``POST /api/session/{id}/model``
         accepted, e.g. ``"opencode/big-pickle"``, or ``None`` to clear.
+    :param opencode_session_id: Session the model was applied to. When the TUI
+        has since switched sessions, nothing is recorded.
     :returns: ``True`` when the state existed and was updated, ``False`` when
-        no bridge state is present.
+        no bridge state is present or it points at another session.
     """
     if not bridge_dir.is_dir():
         return False
@@ -1120,6 +1280,8 @@ def update_last_applied_model(bridge_dir: Path, model: str | None) -> bool:
     with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
         state = read_bridge_state(bridge_dir)
         if state is None:
+            return False
+        if opencode_session_id is not None and state.opencode_session_id != opencode_session_id:
             return False
         normalized = model.strip() if isinstance(model, str) else None
         _write_bridge_state_unlocked(
