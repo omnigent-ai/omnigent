@@ -81,6 +81,8 @@ public final class WebView {
   @ObservationIgnored public let layerHost = LayerHost()
   /// Called for events that are not state, such as blocked features.
   @ObservationIgnored public var onEvent: ((WebViewEvent) -> Void)?
+  /// Page navigation, file chooser and drag events for the embedding application's input adapter.
+  @ObservationIgnored public var onPageDebuggerEvent: ((_ method: String, _ parametersJSON: String) -> Void)?
   /// Receives dialogs, permission prompts, file choosers, downloads, popups and the rest of the
   /// browser UI a page asks for. Without one, those requests are denied (protocol 1.0 behavior).
   @ObservationIgnored public weak var uiDelegate: (any WebViewUIDelegate)?

@@ -31,6 +31,8 @@ struct HostOptions {
 struct SessionConfig {
   std::string root_cache_path;
   std::string locale;
+  int proxy_port = 0;
+  std::string proxy_password;
   std::string keychain_service;
   int remote_debugging_port = 0;
   bool use_mock_keychain = false;
