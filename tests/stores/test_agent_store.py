@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import threading
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
@@ -12,13 +14,18 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.dialects import mysql
+from sqlalchemy.exc import IntegrityError, StatementError
 
+from omnigent.db import utils as db_utils
 from omnigent.db.db_models import SqlAgent, current_workspace_id, workspace_scope
-from omnigent.db.utils import get_or_create_engine
+from omnigent.db.enum_codecs import encode_agent_kind
+from omnigent.db.query_context import current_query_name
+from omnigent.db.utils import create_small_pool_engine, get_or_create_engine, shared_read_scope
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import OmnigentError, StaleCursorError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import Feature
 from omnigent.stores.agent_store import AgentStore
 from omnigent.stores.agent_store.sqlalchemy_store import (
     _RECOVERY_CURSORS,
@@ -29,6 +36,8 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.util.uuid import InvalidUuidError
+from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import recorded_statements
 
 
@@ -548,7 +557,296 @@ def test_get_names_omits_missing_ids(agent_store: SqlAlchemyAgentStore) -> None:
 
 def test_get_names_empty_input(agent_store: SqlAlchemyAgentStore) -> None:
     """get_names with empty list returns empty dict without hitting DB."""
-    assert agent_store.get_names([]) == {}
+    with serving_features(set()) as active:
+        with recorded_statements(engines=[agent_store._engine]) as statements:
+            assert agent_store.get_names([]) == {}
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            assert agent_store.get_names([]) == {}
+        assert statements == []
+
+
+def _seed_agent_names(engine: sa.Engine, ids: list[str]) -> dict[str, str]:
+    names = {aid: f"agent-{current_workspace_id()}-{i}" for i, aid in enumerate(ids)}
+    with engine.begin() as conn:
+        conn.execute(
+            sa.insert(SqlAgent),
+            [
+                {
+                    "id": aid,
+                    "name": name,
+                    "created_at": 1000,
+                    "bundle_location": f"{aid}/hash",
+                    "kind": encode_agent_kind("user" if i % 2 else "server"),
+                }
+                for i, (aid, name) in enumerate(names.items())
+            ],
+        )
+    return names
+
+
+def _assert_name_reads(
+    store: SqlAlchemyAgentStore,
+    ids: list[str],
+    expected: dict[str, str],
+    chunks: list[int],
+) -> None:
+    engine = store._engine
+    reads: list[tuple[str, Any, str]] = []
+
+    def capture(
+        _conn: Any, _cursor: Any, sql: str, params: Any, context: Any, _many: bool
+    ) -> None:
+        if sql.lstrip().startswith("SELECT"):
+            assert current_query_name() == "omnigent.agent_store.select_agent_names"
+            mysql_sql = str(context.compiled.statement.compile(dialect=mysql.dialect()))
+            reads.append((sql, params, mysql_sql))
+
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with serving_features(set()) as active:
+            with recorded_statements(engines=[engine]) as statements:
+                legacy = store.get_names(ids)
+            assert legacy == expected
+            # Count the whole call, including queries unrelated to the agents table.
+            assert len(reads) == 1
+            legacy_sql, legacy_params, legacy_mysql = reads.pop()
+            assert [s for s in statements if not s.startswith("PRAGMA ")] == [legacy_sql]
+            assert all("FORCE INDEX" not in s for s in [*statements, legacy_mysql])
+            assert len(legacy_params) == len(ids) + 1
+
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            assert store.get_names(ids) == legacy
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+
+    assert [len(params) - 1 for _, params, _ in reads] == chunks
+    if engine.dialect.name == "sqlite":
+        # Include misses and short byte strings, which result equality alone cannot check.
+        bound = [bytes(value) for _, params, _ in reads for value in params[1:]]
+        assert sorted(bound) == sorted({bytes(value) for value in legacy_params[1:]})
+    for sql, _, mysql_sql in reads:
+        assert "agents.id IN (" in sql
+        assert "FROM agents FORCE INDEX (PRIMARY)" in mysql_sql
+        if engine.dialect.name == "mysql":
+            assert "FORCE INDEX (PRIMARY)" in sql
+        else:
+            assert "FORCE INDEX" not in sql
+
+
+@pytest.mark.parametrize(
+    ("count", "chunks"),
+    [
+        (1, [1]),
+        (199, [199]),
+        (200, [200]),
+        (201, [200, 1]),
+        (400, [200, 200]),
+        (401, [200, 200, 1]),
+        (510, [200, 200, 110]),
+    ],
+)
+def test_get_names_chunk_boundaries(
+    agent_store: SqlAlchemyAgentStore, count: int, chunks: list[int]
+) -> None:
+    ids = [f"a{i:031x}" for i in range(count)]
+    known = [aid for i, aid in enumerate(ids) if i % 7 != 3]
+    expected = _seed_agent_names(agent_store._engine, known)
+    _assert_name_reads(agent_store, ids[::-1], expected, chunks)
+
+
+def test_get_names_uuid_spellings(agent_store: SqlAlchemyAgentStore) -> None:
+    ids = [f"abc{i:029x}" for i in range(200)]
+    expected = _seed_agent_names(agent_store._engine, ids)
+    # Each spelling must also work without a bare copy in the input.
+    aliases = [ids[0].upper(), str(uuid.UUID(ids[1])), f"ag_{ids[2]}"]
+    mixed = [*aliases, *ids[3:], ids[3].upper(), f"ag_{ids[4]}", str(uuid.UUID(ids[5]))]
+    _assert_name_reads(agent_store, mixed + mixed, expected, [200])
+
+    # These decode to zero and one byte respectively. Preserve both legacy binds.
+    short = [" " * 32, " " * 30 + "ab"]
+    _assert_name_reads(agent_store, short, {}, [2])
+    _assert_name_reads(agent_store, [*mixed, *short], expected, [200, 2])
+
+
+@pytest.mark.parametrize("valid_count", [0, 200])
+def test_get_names_invalid_uuid(agent_store: SqlAlchemyAgentStore, valid_count: int) -> None:
+    ids = [f"{i:032x}" for i in range(valid_count)] + ["not-a-uuid"]
+    with serving_features(set()) as active:
+        with pytest.raises(StatementError) as legacy:
+            agent_store.get_names(ids)
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with pytest.raises(StatementError) as bounded:
+            agent_store.get_names(ids)
+    assert isinstance(legacy.value.orig, InvalidUuidError)
+    assert isinstance(bounded.value.orig, InvalidUuidError)
+    assert bounded.value.orig.args == legacy.value.orig.args
+
+
+def test_get_names_isolates_workspaces_across_chunks(agent_store: SqlAlchemyAgentStore) -> None:
+    ids = [f"{i:032x}" for i in range(202)]
+    ws = current_workspace_id()
+    local = _seed_agent_names(agent_store._engine, ids[:-1])
+    with workspace_scope(ws + 1):
+        other = _seed_agent_names(agent_store._engine, [ids[0], ids[-1]])
+        _assert_name_reads(agent_store, ids, other, [200, 2])
+    _assert_name_reads(agent_store, ids, local, [200, 2])
+
+
+def test_get_names_sqlite_primary_key_lookup(agent_store: SqlAlchemyAgentStore) -> None:
+    engine = agent_store._engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("SQLite query plan")
+    # SQLite can prefer scanning the workspace's covering name index for a small table.
+    ids = [f"{i:032x}" for i in range(4000)]
+    expected = _seed_agent_names(engine, ids)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ANALYZE agents")
+    plans: list[str] = []
+
+    def explain(conn: sa.Connection, _cursor: Any, sql: str, params: Any, *_: Any) -> None:
+        if sql.startswith("SELECT"):
+            plans.append(str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()))
+
+    sa.event.listen(engine, "before_cursor_execute", explain)
+    try:
+        with serving_features({Feature.BOUNDED_STORE_READS_P1}):
+            assert agent_store.get_names(ids[:201]) == {aid: expected[aid] for aid in ids[:201]}
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", explain)
+    assert len(plans) == 2
+    for plan in plans:
+        assert "SEARCH agents USING INDEX sqlite_autoindex_agents_" in plan, plan
+        assert "(workspace_id=? AND id=?)" in plan, plan
+
+
+@contextmanager
+def _agent_store_with_engine(db_uri: str, engine: sa.Engine) -> Iterator[SqlAlchemyAgentStore]:
+    key = db_utils.normalize_database_url(db_uri)
+    previous = db_utils._engine_cache.get(key)
+    db_utils._engine_cache[key] = engine
+    try:
+        yield SqlAlchemyAgentStore(db_uri)
+    finally:
+        if previous is None:
+            db_utils._engine_cache.pop(key, None)
+        else:
+            db_utils._engine_cache[key] = previous
+        engine.dispose()
+
+
+def test_get_names_releases_shared_read_and_observes_inter_chunk_update(db_uri: str) -> None:
+    writer = get_or_create_engine(db_uri)
+    ids = [f"abc{i:029x}" for i in range(401)]
+    expected = _seed_agent_names(writer, ids)
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    events: list[str] = []
+
+    def begin(_conn: sa.Connection) -> None:
+        events.append("begin")
+
+    def end(_conn: sa.Connection) -> None:
+        events.append("end")
+
+    def read(_conn: Any, _cursor: Any, sql: str, *_: Any) -> None:
+        if sql.startswith("SELECT"):
+            events.append("read")
+
+    def returned(*_: Any) -> None:
+        events.append("return")
+        # The warmed checkout returns first, then the completed first batch.
+        if events.count("return") == 2:
+            with writer.begin() as conn:
+                conn.execute(
+                    sa.update(SqlAgent)
+                    .where(
+                        SqlAgent.workspace_id == current_workspace_id(),
+                        SqlAgent.id.in_([ids[0], ids[-1]]),
+                    )
+                    .values(name=SqlAgent.name + "-renamed")
+                )
+
+    with (
+        _agent_store_with_engine(db_uri, engine) as store,
+        serving_features({Feature.BOUNDED_STORE_READS_P1}),
+        shared_read_scope(),
+    ):
+        sa.event.listen(engine, "begin", begin)
+        sa.event.listen(engine, "rollback", end)
+        sa.event.listen(engine, "commit", end)
+        sa.event.listen(engine, "before_cursor_execute", read)
+        sa.event.listen(engine, "checkin", returned)
+        assert store.get(ids[0]) is not None
+        assert events == ["begin", "read"]
+        events.clear()
+        result = store.get_names([*ids, f"ag_{ids[0]}"])
+        assert events == ["end", "return"] + ["begin", "read", "end", "return"] * 3
+        # A duplicate spelling must not overwrite the first batch's original name.
+        assert result == {**expected, ids[-1]: expected[ids[-1]] + "-renamed"}
+        assert store.get_names([ids[0]]) == {ids[0]: expected[ids[0]] + "-renamed"}
+
+
+def test_get_names_cloudflare_d1_bind_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import json
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    base_url = "http://d1.test/db"
+    monkeypatch.setenv("CF_D1_BASE_URL", base_url)
+    uri = "cloudflare_d1://acct:token@db"
+    ids = [f"abc{i:029x}" for i in range(105)]
+    expected = {aid: f"agent-{i}" for i, aid in enumerate(ids)}
+    ws = current_workspace_id()
+    requests: list[list[Any]] = []
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as api,
+    ):
+        # D1's REST dialect sends binary UUIDs as base64 text.
+        backing.execute(
+            "CREATE TABLE agents (workspace_id INTEGER, id TEXT, name TEXT, updated_at INTEGER)"
+        )
+        backing.executemany(
+            "INSERT INTO agents VALUES (?, ?, ?, NULL)",
+            [
+                (ws, base64.b64encode(bytes.fromhex(aid)).decode(), name)
+                for aid, name in expected.items()
+            ],
+        )
+
+        def raw(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content)
+            params = body.get("params", [])
+            requests.append(params)
+            assert len(params) <= 100
+            cursor = backing.execute(body["sql"], params)
+            results = {
+                "columns": [col[0] for col in cursor.description],
+                "rows": cursor.fetchall(),
+            }
+            return httpx.Response(200, json={"success": True, "result": [{"results": results}]})
+
+        api.post(f"{base_url}/raw").mock(side_effect=raw)
+        with (
+            _agent_store_with_engine(uri, sa.create_engine(uri)) as store,
+            serving_features(set()) as active,
+        ):
+            assert isinstance(store._engine.dialect, CloudflareD1Dialect)
+            # The unbounded implementation needs caller-side batches to fit D1.
+            legacy = store.get_names(ids[:50]) | store.get_names(ids[50:])
+            assert legacy == expected
+            start = len(requests)
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            assert store.get_names(ids[::-1]) == legacy
+            chunks = requests[start:]
+            assert [len(params) for params in chunks] == [100, 7]
+            assert all(params[0] == ws for params in chunks)
+            assert [len(params[1:]) for params in chunks] == [99, 6]
+            assert [base64.b64decode(p).hex() for params in chunks for p in params[1:]] == ids
 
 
 # ── list edge cases ───────────────────────────────────────────────

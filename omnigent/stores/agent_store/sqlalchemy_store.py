@@ -32,12 +32,15 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.stores.agent_store import _UNSET, AgentStore, is_original_agent
+from omnigent.util.uuid import parse_uuid
 
 # ponytail: fixed read cap per "my agents" call. A user with more fork/switch
 # copies than this newer than an original sees that original only on a later
@@ -88,6 +91,19 @@ def _remember_recovery_cursor(workspace_id: int, owner: str | None, cursor: str 
 # One detachment batch per statement, bounded like the identity cleanup a
 # project deletion runs beside it.
 _DETACH_BATCH = 200
+
+# Largest primary-key IN list one bounded ``get_names`` statement may carry.
+# Cloudflare D1 caps a single statement at 100 binds (workspace_id + <=99 agent ids).
+_AGENT_NAMES_CHUNK_SIZE = 200
+_AGENT_NAMES_D1_CHUNK_SIZE = 99
+
+
+def _agent_names_chunk_size(dialect_name: str) -> int:
+    """Return the primary-key IN-list cap for ``get_names`` on *dialect_name*."""
+    if dialect_name == "cloudflare_d1":
+        return min(_AGENT_NAMES_CHUNK_SIZE, _AGENT_NAMES_D1_CHUNK_SIZE)
+    return _AGENT_NAMES_CHUNK_SIZE
+
 
 #: Whether ``agents.project_id`` exists, asked once per engine: the schema is
 #: at head wherever :func:`get_or_create_engine` upgrades it, so a store built
@@ -163,6 +179,11 @@ class SqlAlchemyAgentStore(AgentStore):
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.agent_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.agent_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
@@ -445,7 +466,8 @@ class SqlAlchemyAgentStore(AgentStore):
         """
         Batch-fetch agent names for a list of IDs.
 
-        Uses a single SQL ``IN`` query. IDs not found in the store
+        Uses a single SQL ``IN`` query when ``bounded_store_reads_p1`` is off, or
+        bounded primary-key chunks when enabled. IDs not found in the store
         are omitted from the result.
 
         :param agent_ids: List of agent identifiers to look up,
@@ -455,6 +477,42 @@ class SqlAlchemyAgentStore(AgentStore):
         """
         if not agent_ids:
             return {}
+        if bounded_store_reads_p1_enabled():
+            # Deduplicate DB-equivalent 16-byte UUID spellings while passing non-UUID and
+            # short-decoded strings through verbatim for legacy parity.
+            canonical_ids: set[str] = set()
+            passthrough_ids: builtins.list[str] = []
+            for aid in dict.fromkeys(agent_ids):
+                parsed = parse_uuid(aid)
+                if parsed is not None:
+                    canonical_ids.add(parsed)
+                else:
+                    passthrough_ids.append(aid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            chunk_size = _agent_names_chunk_size(self._engine.dialect.name)
+            multi_chunk = len(query_ids) > chunk_size
+            if multi_chunk:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_chunk else self._session
+            workspace_id = current_workspace_id()
+            result: dict[str, str] = {}
+            for start in range(0, len(query_ids), chunk_size):
+                chunk = query_ids[start : start + chunk_size]
+                # Selecting ``updated_at`` prevents SQLite without ANALYZE from preferring
+                # covering index ``ix_agents_name (workspace_id=?)`` over primary-key IN seeks.
+                stmt = (
+                    select(SqlAgent.id, SqlAgent.name, SqlAgent.updated_at)
+                    .with_hint(SqlAgent, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(
+                        SqlAgent.workspace_id == workspace_id,
+                        SqlAgent.id.in_(chunk),
+                    )
+                )
+                with session_maker("select_agent_names") as session:
+                    for row in session.execute(stmt).all():
+                        result[row.id] = row.name
+            return result
+
         with self._session("select_agent_names") as session:
             rows = session.execute(
                 select(SqlAgent.id, SqlAgent.name).where(
