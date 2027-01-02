@@ -35,8 +35,13 @@ import { useLoadedConversations } from "@/hooks/useSidebarData";
 // Granting permission is the opt-in; denying it is respected and never
 // re-prompted. Under the Electron desktop shell the OS notification path
 // manages permission, so that gate doesn't apply.
+//
+// A browser tab that handed its conversation to the desktop app neither
+// notifies nor asks for permission while it says so: the app notifies for the
+// same sessions, and the user isn't using this tab. Choosing "Use the browser
+// instead" makes it a real browser session again.
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useNavigate } from "@/lib/routing";
 import type { Conversation } from "@/hooks/useConversations";
 import {
@@ -44,6 +49,7 @@ import {
   requestNotificationPermission,
   showNotification,
 } from "@/lib/browserNotifications";
+import { handedOverConversationId, subscribeToDesktopAppHandoff } from "@/lib/desktopAppHandoff";
 import {
   type BadgeActivation,
   getNativeNotificationMode,
@@ -89,10 +95,13 @@ const IDLE_SETTLE_MS = 10_000;
  * Attach a one-shot listener that requests notification permission on the
  * first user gesture, then removes itself. Only prompts when the grant is
  * still `default` (never re-asks after grant or denial).
+ *
+ * :param enabled: False while the gesture shouldn't count, e.g. a click on the
+ *   desktop-app hand-off page.
  */
-function useLazyPermissionRequest(): void {
+function useLazyPermissionRequest(enabled: boolean): void {
   useEffect(() => {
-    if (getNotificationPermission() !== "default") return;
+    if (!enabled || getNotificationPermission() !== "default") return;
     const handler = () => {
       void requestNotificationPermission();
     };
@@ -103,7 +112,7 @@ function useLazyPermissionRequest(): void {
       window.removeEventListener("pointerdown", handler);
       window.removeEventListener("keydown", handler);
     };
-  }, []);
+  }, [enabled]);
 }
 
 /** True when the app window currently has focus (SSR-safe default true). */
@@ -180,7 +189,13 @@ export function useIdleNotifications(activeConversationId?: string): void {
     });
   };
 
-  useLazyPermissionRequest();
+  // The desktop app took this tab's conversation and notifies for it, so this tab stays quiet.
+  const handedOver =
+    useSyncExternalStore(subscribeToDesktopAppHandoff, handedOverConversationId) !== null;
+  const handedOverRef = useRef(handedOver);
+  handedOverRef.current = handedOver;
+
+  useLazyPermissionRequest(!handedOver);
 
   // Keep `activeConversationId` readable from the focus listener (mounted once)
   // without re-subscribing on every navigation.
@@ -295,8 +310,9 @@ export function useIdleNotifications(activeConversationId?: string): void {
           id === activeIdRef.current
         )
           return;
-        const mutedNow = () => mutedSessions.current.has(id) || isInMutedProject(latestRow());
-        if (mutedNow()) return;
+        const silencedNow = () =>
+          handedOverRef.current || mutedSessions.current.has(id) || isInMutedProject(latestRow());
+        if (silencedNow()) return;
         // Background work started during the settle window or the preview fetch:
         // wait for it too.
         const heldNow = () => {
@@ -313,7 +329,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
         notifyWithPreview(
           conversation,
           navigateRef.current,
-          () => mutedNow() || heldNow(),
+          () => silencedNow() || heldNow(),
           notifiedSessions.current,
         );
       }, IDLE_SETTLE_MS),
@@ -447,7 +463,8 @@ export function useIdleNotifications(activeConversationId?: string): void {
     prevElicitations.current = buildElicitationMap(serverRows);
 
     const windowFocused = windowFocusedRef.current;
-    const grantedOrNative = isNativeShell() || getNotificationPermission() === "granted";
+    const grantedOrNative =
+      !handedOver && (isNativeShell() || getNotificationPermission() === "granted");
     const timers = idleNotifyTimers.current;
     const presentIds = new Set(conversations.map((c) => c.id));
     // An inactive scope must not deliver a previously queued notification.
@@ -531,7 +548,7 @@ export function useIdleNotifications(activeConversationId?: string): void {
         notify(conversation, ELICITATION_BODY, navigate);
       }
     }
-  }, [data, serverRows, navigate, activeConversationId, notificationModeReady]);
+  }, [data, serverRows, navigate, activeConversationId, notificationModeReady, handedOver]);
 }
 
 /**
