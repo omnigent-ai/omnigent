@@ -86,6 +86,7 @@ from omnigent.db.account_authority import account_authority_scope, account_check
 from omnigent.db.db_models import workspace_scope
 from omnigent.debug_logging import set_current_session_id
 from omnigent.entities import Agent, Conversation, Project, ScheduledTask, ScheduledTaskRun
+from omnigent.entities.conversation import AUTOMATION_MESSAGE_ORIGIN_PREFIX
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.managed_tasks import start_failed_reason, target_provider, watcher_target
@@ -108,6 +109,7 @@ from omnigent.native.permission_modes import (
     PERMISSION_LAUNCH_ARGS,
     genie_session_permission_mode,
 )
+from omnigent.runtime import pending_inputs
 from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -693,7 +695,10 @@ def _prompt_event(prompt: str, *, trigger_check: bool = False) -> SessionEventIn
 def _task_event(task: ScheduledTask) -> SessionEventInput:
     """The message a firing sends: a loop's or task's prompt, or a timer's hidden wake."""
     if task.kind != "timer":
-        return _prompt_event(run_prompt_text(task), trigger_check=is_trigger_automation(task))
+        event = _prompt_event(run_prompt_text(task), trigger_check=is_trigger_automation(task))
+        if task.kind == "automation":
+            event.data["origin"] = f"{AUTOMATION_MESSAGE_ORIGIN_PREFIX}{task.id}"
+        return event
     if timer_origin(task.name) == "loop":
         # A /loop tick is the prompt itself, shown in the transcript and tagged so
         # the web can label it as the loop's rather than the user's.
@@ -1748,6 +1753,27 @@ async def _continue_session(
         reason, error_code = inherited
         await recorder.finish(
             "failed", conversation_id=session_id, error=reason, error_code=error_code
+        )
+        return
+
+    run = current_scheduled_run()
+    # Event batches carry distinct inputs that must still queue behind an earlier prompt.
+    event_batch = run is not None and is_event_trigger_key(run.trigger_key)
+    # A collaborator can copy the tag, so also require the scheduler's author.
+    if (
+        task.kind == "automation"
+        and not event_batch
+        and pending_inputs.has_pending_from(
+            session_id,
+            origin=f"{AUTOMATION_MESSAGE_ORIGIN_PREFIX}{task.id}",
+            created_by=task.user_id or RESERVED_USER_LOCAL,
+        )
+    ):
+        await recorder.finish(
+            "skipped",
+            conversation_id=session_id,
+            error="This automation's previous prompt is still waiting in the session queue.",
+            error_code="previous_run_active",
         )
         return
 
@@ -4405,7 +4431,7 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
             # No browser preference applies to a fire; keep the server default.
             await deps.startup_inputs.enqueue(
                 conv.id,
-                _prompt_event(run_prompt_text(task), trigger_check=is_trigger_automation(task)),
+                _task_event(task),
                 user_id=task.user_id or RESERVED_USER_LOCAL,
                 headers=Headers({BACKGROUND_SESSION_TITLES_HEADER: "on"}),
                 user_authored=False,

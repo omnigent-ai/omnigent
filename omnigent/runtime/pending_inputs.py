@@ -1293,6 +1293,27 @@ def has_pending(conversation_id: str) -> bool:
         )
 
 
+def has_pending_from(conversation_id: str, *, origin: str | None, created_by: str | None) -> bool:
+    """
+    Report whether a session holds an un-consumed message from this origin and author.
+
+    Checks entry metadata without copying message content.
+
+    :param conversation_id: Conversation/session id, e.g. ``"conv_abc123"``.
+    :param origin: Expected origin label, e.g. ``"automation:task_1"``.
+    :param created_by: Expected posting actor, e.g. ``"owner@example.com"``.
+    :returns: ``True`` iff an active entry matches both fields and the person
+        has not cancelled it by interrupting (see :func:`mark_interrupted`).
+    """
+    with _lock:
+        # Skip eviction: it reads message text; _active_entries already drops expired entries.
+        now = _now()
+        return any(
+            not entry.interrupted and entry.origin == origin and entry.created_by == created_by
+            for _pending_id, entry in _active_entries(_pending.get(conversation_id, {}), now)
+        )
+
+
 def has_recent_web_input(conversation_id: str) -> bool:
     """
     Report whether a web prompt recorded within the TTL is still awaiting its mirror.
