@@ -15296,6 +15296,9 @@ describe("Config contents", () => {
     { level: LEVEL_MANAGE, owner: false, legacy: true },
     { level: LEVEL_MANAGE, owner: false, sharesDenial: true },
     ...[401, 403, 404].map((denial) => ({ level: LEVEL_MANAGE, owner: false, denial })),
+    { level: LEVEL_MANAGE, owner: false, creatorControls: true },
+    { level: LEVEL_MANAGE, owner: false, creatorControls: true, sharedConfig: false },
+    { level: LEVEL_MANAGE, owner: false, creatorControls: false },
   ];
 
   async function checkRules(
@@ -15303,6 +15306,9 @@ describe("Config contents", () => {
     scenario: "controls" | "contents" | "dialogs" | "paging" | "mandate" | "access" | "refusal",
   ) {
     // Permission, paging and refusal transitions can fail across query observers and open dialogs.
+    const creatorControls = "creatorControls" in row ? row.creatorControls : owner;
+    const sharedConfig = !("sharedConfig" in row && row.sharedConfig === false);
+    const projectSettingsEditable = owner || (creatorControls && sharedConfig);
     const legacy = "legacy" in row;
     const manager = level === LEVEL_MANAGE && !owner && Object.keys(row).length === 0;
     const editingDraft = scenario === "mandate" || scenario === "access";
@@ -15312,6 +15318,8 @@ describe("Config contents", () => {
       sharesRefused = false,
       rolesUnavailable = false,
       sharesUnavailable = false;
+    let factoryEnabled = true;
+    let defaults = { model: "initial-model", effort: "medium" };
     let mandate =
       scenario === "refusal" ? "Updated synthetic mandate" : "Synthetic project mandate";
     const recorded = serve({
@@ -15320,6 +15328,8 @@ describe("Config contents", () => {
       betaAvailable: true,
       extraSettings: () => ({
         mandate,
+        enabled: factoryEnabled,
+        ...("creatorControls" in row ? { creator_controls: row.creatorControls } : {}),
         review_stage: "open",
         ...("invalidRules" in row
           ? { work_rules: null, work_rules_error: "invalid_work_rules" }
@@ -15339,9 +15349,49 @@ describe("Config contents", () => {
                   ],
                 },
               }),
-        ...(owner ? { board_readers: ["reader-project"] } : {}),
+        ...(creatorControls ? { board_readers: ["reader-project"] } : {}),
       }),
       override: (method, path, body, url) => {
+        if (path === `${project}/factory` && method === "PUT") {
+          factoryEnabled = (body as { enabled: boolean }).enabled;
+          return [200, { enabled: factoryEnabled, creator_controls: creatorControls }];
+        }
+        if (path === `${project}/factory/session-defaults`) {
+          if (method === "PATCH") {
+            const change = body as { model: string; effort: string };
+            defaults = { model: change.model, effort: change.effort };
+          }
+          return [
+            200,
+            {
+              ...defaults,
+              host_type: "local",
+              host_id: null,
+              host_name: "Owner's computer",
+              workspace: "/example",
+              use_worktree: true,
+              base_branch: "main",
+              agent_id: null,
+              agent_name: "Owner's agent",
+              harness: "claude-native",
+              can_edit: ["model", "effort"],
+              unavailable: {},
+            },
+          ];
+        }
+        if (!owner && path === project)
+          return creatorControls
+            ? [
+                200,
+                {
+                  id: PROJECT_ID,
+                  name: "Payments",
+                  shared: true,
+                  permission_level: level,
+                  config: sharedConfig ? { factory: { enabled: true } } : {},
+                },
+              ]
+            : [404, {}];
         if (path === `${project}/identities`) {
           if (refused) return ["denial" in row ? row.denial! : 403, { detail: "Access refused" }];
           if (rolesUnavailable) return [503, { detail: "Temporarily unavailable" }];
@@ -15407,7 +15457,7 @@ describe("Config contents", () => {
       editingDraft
         ? `/projects/Payments?tab=rules&rules_section=mandate&ticket=${TICKET_ID}`
         : undefined,
-      { sidebar: owner },
+      { sidebar: owner || (scenario === "dialogs" && creatorControls) },
     );
     await screen.findByTestId("factory-ticket-board");
     const navigation = screen.getByRole("navigation", { name: "Project views" });
@@ -15459,16 +15509,18 @@ describe("Config contents", () => {
               "Edit mandate",
               "Edit stages",
               ...(!legacy ? ["Edit"] : []),
-              ...(owner ? ["Add approval"] : []),
+              ...(creatorControls ? ["Add approval"] : []),
               "Share",
-              ...(owner ? ["Edit board readers"] : []),
+              ...(creatorControls ? ["Edit board readers"] : []),
             ]
           : level >= LEVEL_EDIT
             ? ["Edit stages"]
             : [],
       );
-      expect(within(rules).queryByRole("button", { name: "Session defaults" }) !== null).toBe(
-        owner,
+      await waitFor(() =>
+        expect(within(rules).queryByRole("button", { name: "Session defaults" }) !== null).toBe(
+          projectSettingsEditable,
+        ),
       );
       // Managers and the owner edit the helper limit; anyone else sees the value only.
       expect(
@@ -15508,7 +15560,7 @@ describe("Config contents", () => {
       expect(within(rules).queryByText(/Router:/)).toBeNull();
       select("Ownership & access");
       const readers = within(rules).queryByRole("list", { name: "Board readers" });
-      if (owner) expect(readers).toHaveTextContent("reader-project");
+      if (creatorControls) expect(readers).toHaveTextContent("reader-project");
       else expect(readers).toBeNull();
       if (level >= LEVEL_MANAGE) {
         if (legacy)
@@ -15539,7 +15591,7 @@ describe("Config contents", () => {
       expect(await within(dialog).findByRole("textbox", { name: "Stage name 1" })).toHaveValue(
         "Open",
       );
-      if (!owner)
+      if (!creatorControls)
         act(() =>
           client.setQueryData<FactorySettings>(
             factoryKeys.settings(PROJECT_ID),
@@ -15548,13 +15600,73 @@ describe("Config contents", () => {
         );
       else fireEvent.keyDown(dialog, { key: "Escape" });
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-      if (owner) {
-        select("Advanced");
-        fireEvent.click(within(rules).getByRole("button", { name: "Session defaults" }));
+      select("Advanced");
+      if (projectSettingsEditable) {
+        expect(within(rules).queryByRole("combobox", { name: "Default effort" })).toBeNull();
+        fireEvent.click(await within(rules).findByRole("button", { name: "Session defaults" }));
         const settings = await screen.findByRole("dialog", { name: "Project settings" });
         expect(within(settings).getByTestId("project-settings-host")).toBeVisible();
+        if (!owner) {
+          expect(
+            await within(settings).findByText("Only the project owner can turn Factory back on."),
+          ).toBeVisible();
+          act(() =>
+            client.setQueryData<FactorySettings>(
+              factoryKeys.optIn(PROJECT_ID),
+              (current) => current && { ...current, enabled: false },
+            ),
+          );
+          const factory = within(settings).getByRole("switch", { name: "Factory" });
+          await waitFor(() => {
+            expect(factory).not.toBeChecked();
+            expect(factory).toBeDisabled();
+          });
+          fireEvent.click(factory);
+          expect(
+            recorded.filter(
+              ({ method, path }) => method === "PUT" && path === `${project}/factory`,
+            ),
+          ).toEqual([]);
+        }
         fireEvent.keyDown(settings, { key: "Escape" });
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      } else if (creatorControls) {
+        expect(within(rules).queryByRole("button", { name: "Session defaults" })).toBeNull();
+        expect(screen.queryByRole("dialog", { name: "Project settings" })).toBeNull();
+        for (const name of ["Host", "Agent", "Base branch", "Default permission mode"])
+          expect(screen.queryByRole("combobox", { name })).toBeNull();
+        expect(screen.queryByRole("textbox", { name: "Working directory" })).toBeNull();
+        expect(screen.queryByRole("textbox", { name: "Repository URL" })).toBeNull();
+        const effort = await within(rules).findByRole("combobox", { name: "Default effort" });
+        const factory = await within(rules).findByRole("switch", { name: "Factory" });
+        expect(factory).toBeChecked();
+        fireEvent.pointerDown(effort, { button: 0, pointerType: "mouse" });
+        fireEvent.click(await screen.findByRole("option", { name: "High" }));
+        fireEvent.click(within(rules).getByRole("button", { name: "Save session defaults" }));
+        await waitFor(() =>
+          expect(recorded).toContainEqual(
+            expect.objectContaining({
+              method: "PATCH",
+              path: `${project}/factory/session-defaults`,
+              body: {
+                model: "initial-model",
+                effort: "high",
+                expected: { model: "initial-model", effort: "medium" },
+              },
+            }),
+          ),
+        );
+        expect(recorded.filter(({ method, path }) => method !== "GET" && path === project)).toEqual(
+          [],
+        );
+        fireEvent.click(factory);
+        await waitFor(() =>
+          expect(recorded).toContainEqual({
+            method: "PUT",
+            path: `${project}/factory`,
+            body: { enabled: false },
+          }),
+        );
       }
     }
     if (scenario === "paging") {
@@ -16593,10 +16705,12 @@ describe("Config contents", () => {
     checkRules(row, "contents"),
   );
 
-  it.each(rows.filter(({ level, owner }) => level === LEVEL_EDIT || owner))(
-    "opens the permitted Config dialogs: %j",
-    (row) => checkRules(row, "dialogs"),
-  );
+  it.each(
+    rows.filter(
+      (row) =>
+        row.level === LEVEL_EDIT || row.owner || ("creatorControls" in row && row.creatorControls),
+    ),
+  )("opens the permitted Config dialogs: %j", (row) => checkRules(row, "dialogs"));
 
   it("pages and retries a manager's Config roles and access", () =>
     checkRules({ level: LEVEL_MANAGE, owner: false }, "paging"));
