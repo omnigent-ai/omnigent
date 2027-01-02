@@ -65,3 +65,55 @@ export function getShareableSessionLink(
     filePath ? fileShareParams(filePath) : undefined,
   );
 }
+
+/**
+ * The app path of the page *href* opens when it is *ownLink* for the ID *segment* captures from
+ * its fragment (a host that routes by hash) or path, else null: other servers' links stay links.
+ */
+export function sameServerAppPath(
+  href: string,
+  segment: RegExp,
+  ownLink: (id: string) => string,
+  appPath: (id: string) => string,
+): string | null {
+  try {
+    const link = new URL(href, window.location.href);
+    if (link.protocol !== "http:" && link.protocol !== "https:") return null;
+    const match = segment.exec(link.hash)?.[1] ?? segment.exec(link.pathname)?.[1];
+    if (!match) return null;
+    const id = decodeURIComponent(match);
+    const own = new URL(ownLink(id), window.location.href);
+    const trim = (part: string) => part.replace(/\/+$/, "");
+    const query = (url: URL) => {
+      const params = new URLSearchParams(url.search);
+      params.sort();
+      return params.toString();
+    };
+    if (
+      link.origin !== own.origin ||
+      trim(link.pathname) !== trim(own.pathname) ||
+      trim(link.hash) !== trim(own.hash) ||
+      query(link) !== query(own)
+    ) {
+      return null;
+    }
+    return appPath(id);
+  } catch {
+    return null;
+  }
+}
+
+const SESSION_LINK_SEGMENT = /\/c\/([A-Za-z0-9_-]+)\/?(?:[?#]|$)/;
+
+/** The app path of the chat *href* opens when it is this server's session link, else null. */
+export function sameServerSessionLinkPath(
+  href: string,
+  rebasePath: (path: string) => string,
+): string | null {
+  return sameServerAppPath(
+    href,
+    SESSION_LINK_SEGMENT,
+    (sessionId) => getShareableSessionLink(sessionId, rebasePath),
+    (sessionId) => getSessionSharePath(sessionId),
+  );
+}

@@ -70,6 +70,7 @@ import {
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { isPlainPrimaryClick } from "@/lib/isPlainPrimaryClick";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { sameServerSessionLinkPath } from "@/lib/shareLink";
 import { inlineCodeUrlHref } from "@/lib/inlineCodeUrl";
 import { createOpaqueHtmlTracker } from "@/lib/markdownOpaqueTags";
 import { IN_APP_SPACE_OPEN, sameServerSpacePath } from "@/spaces/ui/spaceNavigation";
@@ -441,15 +442,20 @@ function ServerSessionLink({
   );
 }
 
-/** A space link to this server: a plain click opens the space in the app, others follow the link. */
-function ServerSpaceLink({
+/** A link to a page on this server: a plain click opens the page in the app, others follow the link. */
+function ServerPageLink({
   path,
+  state,
   conversationId,
   className,
   children,
   onClick,
   ...props
-}: React.ComponentPropsWithoutRef<"a"> & { path: string; conversationId: string | undefined }) {
+}: React.ComponentPropsWithoutRef<"a"> & {
+  path: string;
+  state?: unknown;
+  conversationId: string | undefined;
+}) {
   const navigate = useNavigate();
   return (
     <a
@@ -460,7 +466,7 @@ function ServerSpaceLink({
         onClick?.(event);
         if (isPlainPrimaryClick(event)) {
           event.preventDefault();
-          navigate(path, { state: IN_APP_SPACE_OPEN });
+          navigate(path, { state });
         } else if (props.target === "_blank" && props.href) {
           followLinkWithPopupFallback(event, props.href, conversationId);
         }
@@ -603,23 +609,24 @@ export function WorkspaceFileLink({
     const rebased = typeof destination === "string" ? withBasePath(destination) : destination;
     const pinDestination = projectFileLinkWithoutSliceKey(target ?? "", "navigation");
     const pinHref = pinDestination ? withBasePath(pinDestination) : rebased;
-    const spacePath =
-      inRouter && !download && typeof rebased === "string"
-        ? sameServerSpacePath(rebased, rebasePath)
-        : null;
-    if (spacePath) {
+    const pageHref = inRouter && !download && typeof rebased === "string" ? rebased : null;
+    const spacePath = pageHref === null ? null : sameServerSpacePath(pageHref, rebasePath);
+    const pagePath =
+      spacePath ?? (pageHref === null ? null : sameServerSessionLinkPath(pageHref, rebasePath));
+    if (pagePath) {
       return (
         <ChatLinkPin href={pinHref} conversationId={pinConversationId} label={children}>
-          <ServerSpaceLink
+          <ServerPageLink
             href={rebased}
-            path={spacePath}
+            path={pagePath}
+            state={spacePath ? IN_APP_SPACE_OPEN : undefined}
             conversationId={conversationId}
             className={className}
             title={title}
             {...props}
           >
             {children}
-          </ServerSpaceLink>
+          </ServerPageLink>
         </ChatLinkPin>
       );
     }
