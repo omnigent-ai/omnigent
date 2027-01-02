@@ -689,6 +689,126 @@ async def test_clear_hook_consumes_hook_rotated_session_without_duplicate_fork(
 
 
 @pytest.mark.asyncio
+async def test_clear_recorded_during_a_poll_still_moves_the_open_chat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``/clear`` recorded after a poll looked for one is followed by the next poll."""
+    bridge_dir = tmp_path / "bridge"
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("", encoding="utf-8")
+    session_start = {
+        "hook_event_name": "SessionStart",
+        "session_id": "claude-session",
+        "transcript_path": str(transcript),
+    }
+    record_hook_event(bridge_dir, {**session_start, "source": "startup"})
+    take_snapshot = forwarder._poll_snapshot
+    cleared = threading.Event()
+
+    def clear_then_snapshot(*args: Any) -> tuple[int | None, int]:
+        if not cleared.is_set():
+            cleared.set()
+            record_hook_event(
+                bridge_dir,
+                {**session_start, "source": "clear", "omnigent_clear_rotated_to": "conv_new"},
+            )
+        return take_snapshot(*args)
+
+    monkeypatch.setattr(forwarder, "_poll_snapshot", clear_then_snapshot)
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_old",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        request = await _get_recorded_request(server)
+        while request["body"]["type"] != "external_session_superseded":
+            request = await _get_recorded_request(server)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert request["path"] == "/v1/sessions/conv_old/events"
+    assert request["body"]["data"] == {"target_conversation_id": "conv_new"}
+
+
+@pytest.mark.parametrize("arrives_mid_poll", [False, True])
+@pytest.mark.asyncio
+async def test_a_failed_clear_is_tried_once_and_later_hook_events_go_through(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arrives_mid_poll: bool
+) -> None:
+    """A ``/clear`` that fails to move is not retried, whenever in a poll it is recorded."""
+    bridge_dir = tmp_path / "bridge"
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("", encoding="utf-8")
+    hook = {"session_id": "claude-session", "transcript_path": str(transcript)}
+    record_hook_event(bridge_dir, {**hook, "hook_event_name": "SessionStart", "source": "startup"})
+    look_for_clear = forwarder._maybe_rotate_session_on_clear
+    recorded = False
+    attempts = 0
+
+    def record_clear() -> None:
+        nonlocal recorded
+        recorded = True
+        clear = {**hook, "hook_event_name": "SessionStart", "source": "clear"}
+        record_hook_event(bridge_dir, clear)
+        record_hook_event(bridge_dir, {**hook, "hook_event_name": "StopFailure"})
+
+    async def record_then_look(**kwargs: Any) -> str | None:
+        if not recorded:
+            record_clear()
+        return await look_for_clear(**kwargs)
+
+    async def fail_to_move(**_: Any) -> str:
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("terminal transfer refused")
+
+    monkeypatch.setattr(forwarder, "_maybe_rotate_session_on_clear", record_then_look)
+    monkeypatch.setattr(forwarder, "_create_clear_replacement_session", fail_to_move)
+    if not arrives_mid_poll:
+        record_clear()
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_old",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        request = await _get_recorded_request(server)
+        while request["body"]["type"] != "external_session_status":
+            request = await _get_recorded_request(server)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert request["path"] == "/v1/sessions/conv_old/events"
+    assert request["body"]["data"]["status"] == "failed"
+    assert attempts == 1
+
+
+@pytest.mark.asyncio
 async def test_fork_hook_creates_omnigent_fork_and_consumes_hook(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
