@@ -139,6 +139,7 @@ class Feature(StrEnum):
     ROTATION_MOVES_SCHEDULED_TASKS = "rotation_moves_scheduled_tasks"
     WORKER_TASK_CHAIN_REVIEW = "worker_task_chain_review"
     DEFAULT_SYSTEM_PROMPT = "default_system_prompt"
+    SIDEBAR_STATUS_PUSH = "sidebar_status_push"
 
 
 class FeatureIntent(StrEnum):
@@ -1085,6 +1086,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         ),
         owner="server",
         review_by_release="0.34.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SIDEBAR_STATUS_PUSH,
+        description=(
+            "Push a watched session's status change to the session-updates stream by "
+            "re-reading only that session, instead of waiting for the next 4 s rescan"
+        ),
+        owner="server",
+        review_by_release="0.36.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
 )
 
