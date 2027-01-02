@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import TYPE_CHECKING
 
 import click
 import httpx
@@ -110,6 +111,7 @@ from omnigent.native.native_terminal import (
 from omnigent.native.native_terminal import (
     file_in_launch_project,
     post_initial_prompt,
+    reject_unsupported_native_os_env,
     request_with_429_retry,
 )
 from omnigent.native.native_terminal import (
@@ -121,6 +123,9 @@ from omnigent.native.native_terminal import (
 from omnigent.runtime.tool_result_replay import sanitize_replayed_image_blocks
 from omnigent.util.http_retry import jittered_retry_delay
 from omnigent.util.json_types import JsonObject as _JsonObject
+
+if TYPE_CHECKING:
+    from omnigent.inner.datamodel import OSEnvSpec
 
 _logger = logging.getLogger(__name__)
 
@@ -455,6 +460,7 @@ def run_codex_native(
     prompt: str | None = None,
     auto_open_conversation: bool = False,
     project_id: str | None = None,
+    os_env: OSEnvSpec | None = None,
 ) -> None:
     """
     Launch Codex TUI in an Omnigent terminal.
@@ -472,9 +478,12 @@ def run_codex_native(
         browser conversation URL after the session is prepared.
     :param project_id: Project to file a new session in, e.g.
         ``"proj_abc123"``. Ignored when resuming.
+    :param os_env: Explicit OS-environment request. Non-None requests are
+        rejected until native launch isolation is supported.
     :returns: None after the terminal attach session ends.
     :raises click.ClickException: If setup fails.
     """
+    reject_unsupported_native_os_env(os_env)
     codex_args = _normalize_extra_args(
         extra_args=extra_args, legacy_args=codex_args, legacy_param="codex_args"
     )
@@ -488,7 +497,7 @@ def run_codex_native(
             "_ensure_backend before run_codex_native."
         )
     with TemporaryDirectory(prefix="omnigent-codex-native-") as tmpdir:
-        spec_path = _materialize_codex_agent_spec(Path(tmpdir), model=model)
+        spec_path = _materialize_codex_agent_spec(Path(tmpdir), model=model, os_env=os_env)
         _run_with_remote_server(
             server.rstrip("/"),
             spec_path,
@@ -625,14 +634,17 @@ def _materialize_codex_agent_spec(
     tmpdir: Path,
     *,
     model: str | None,
+    os_env: OSEnvSpec | None = None,
 ) -> Path:
     """
     Write the terminal-first agent spec used by ``omnigent codex``.
 
     :param tmpdir: Temporary directory for the generated YAML file.
     :param model: Optional model id, e.g. ``"gpt-5.4-mini"``.
+    :param os_env: Explicit OS-environment request, currently unsupported.
     :returns: Path to the generated YAML spec.
     """
+    reject_unsupported_native_os_env(os_env)
     yaml_path = tmpdir / "codex-native-ui.yaml"
     executor: dict[str, str] = {"harness": "codex-native"}
     if model is not None:

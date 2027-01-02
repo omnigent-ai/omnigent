@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import os
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
+import click
 import pytest
 import yaml
 
 from omnigent.harnesses.codex_native import app_server as codex_native_app_server
 from omnigent.harnesses.codex_native import main as codex_native
+from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.spec import load
 
 # The default-stance auto-review override normalize_codex_permission_launch_args
@@ -41,22 +44,45 @@ def test_native_codex_launch_pins_model_provider(
     assert codex_native_app_server.native_codex_launch_pins_model_provider(launch) is expected
 
 
+@pytest.mark.parametrize("explicit_none", [False, True])
+@pytest.mark.parametrize("model", [None, "gpt-test"])
 def test_materialize_codex_agent_spec_uses_codex_native_harness(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, explicit_none: bool, model: str | None
 ) -> None:
     """
     The generated wrapper spec is self-contained and selects the
     isolated ``codex-native`` harness rather than the existing
     non-TUI ``codex`` harness.
+    Default OS environments preserve the exact bytes with or without a model.
     """
     # Pin the host shells so the declared terminals are deterministic
     # ($SHELL=bash → the default/first terminal is ``bash``).
     monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
     monkeypatch.setenv("SHELL", "/bin/bash")
-    spec_path = codex_native._materialize_codex_agent_spec(
-        tmp_path,
-        model="gpt-test",
+    spec_path = (
+        codex_native._materialize_codex_agent_spec(tmp_path, model=model, os_env=None)
+        if explicit_none
+        else codex_native._materialize_codex_agent_spec(tmp_path, model=model)
     )
+    expected = (
+        "name: codex-native-ui\n"
+        "prompt: Codex is running in the session terminal. Web UI messages are forwarded into\n"
+        "  the same native Codex app-server thread.\n"
+        "executor:\n  harness: codex-native\n"
+    )
+    if model is not None:
+        expected += f"  model: {model}\n"
+    expected += (
+        "spawn: true\nos_env:\n  type: caller_process\n  cwd: .\n  sandbox:\n    type: none\n"
+        "terminals:\n"
+    )
+    for shell in ("bash",) if os.name == "nt" else ("bash", "zsh", "fish"):
+        expected += (
+            f"  {shell}:\n    command: {shell}\n    allow_cwd_override: true\n"
+            "    os_env:\n      type: caller_process\n      cwd: .\n"
+            "      sandbox:\n        type: none\n"
+        )
+    assert spec_path.read_bytes() == expected.encode("utf-8")
 
     raw = yaml.safe_load(spec_path.read_text(encoding="utf-8"))
 
@@ -64,10 +90,42 @@ def test_materialize_codex_agent_spec_uses_codex_native_harness(
     # Exact executor block: the spec must NOT carry a profile key —
     # the --profile CLI flag was removed, so routing is resolved at
     # launch time (provider config / global auth / ambient detection).
-    assert raw["executor"] == {
-        "harness": "codex-native",
-        "model": "gpt-test",
-    }
+    assert raw["executor"] == (
+        {"harness": "codex-native", "model": model}
+        if model is not None
+        else {"harness": "codex-native"}
+    )
+
+
+@pytest.mark.parametrize("route", ["materialize", "local", "remote", "resume", "picker"])
+@pytest.mark.parametrize(
+    "sandbox_type", [None, "none", "linux_bwrap", "darwin_seatbelt", "windows_jobobject"]
+)
+def test_explicit_codex_os_env_is_refused_before_launch(
+    tmp_path: Path, route: str, sandbox_type: str | None
+) -> None:
+    """Explicit isolation must never silently become an unsandboxed native launch."""
+    os_env = OSEnvSpec(
+        sandbox=(
+            OSEnvSandboxSpec(type=sandbox_type, egress_rules=["GET example.com/**"])
+            if sandbox_type is not None
+            else None
+        )
+    )
+    with pytest.raises(
+        click.ClickException, match="refusing to launch without the requested isolation"
+    ):
+        if route == "materialize":
+            codex_native._materialize_codex_agent_spec(tmp_path, model=None, os_env=os_env)
+        else:
+            codex_native.run_codex_native(
+                server=None if route == "local" else "https://example.invalid",
+                session_id="existing-session" if route == "resume" else None,
+                resume_picker=route == "picker",
+                command="",
+                os_env=os_env,
+            )
+    assert not list(tmp_path.iterdir())
 
 
 def test_materialized_codex_agent_spec_loads_as_valid_omnigent_yaml(
