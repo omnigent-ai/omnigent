@@ -17,6 +17,7 @@ replaces a live identity session; this route resumes it.
 # No ``from __future__ import annotations``: FastAPI must see the route's dependency
 # annotations, which are local to the router factory, as real objects.
 import asyncio
+import functools
 import logging
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
@@ -508,6 +509,11 @@ async def _authorized_start_identity_session(
     created_identity_id: str | None = None,
     attempt: dict[str, Any],
 ) -> dict[str, Any]:
+    @functools.cache
+    def project_router() -> str | None:
+        # One identity-page read names the router for the request; the final check rereads.
+        return router_identity(factory, caller.project)
+
     def is_live_router(*, refresh_project: bool = False) -> bool:
         project = (
             factory.project(caller.project.id, refresh_gate=False)
@@ -516,7 +522,7 @@ async def _authorized_start_identity_session(
         )
         if project is None:
             return False
-        router_id = router_identity(factory, project)
+        router_id = router_identity(factory, project) if refresh_project else project_router()
         router = (
             factory.identities.get_identity(project.id, router_id)
             if router_id is not None
@@ -589,6 +595,7 @@ async def _authorized_start_identity_session(
                 router_check=(lambda: is_live_router(refresh_project=True))
                 if router_start
                 else None,
+                project_router=project_router,
             )
 
 
@@ -958,11 +965,14 @@ async def _start_identity_session(
     starter_authority: RoleSessionAuthority | None = None,
     router_start: bool = False,
     router_check: Callable[[], bool] | None = None,
+    project_router: Callable[[], str | None],
 ) -> dict[str, Any]:
     """Resume the identity's live session, or start one.
 
     ``created`` says whether a session started; when two starts race, both report
     the one that won.
+
+    :param project_router: The request's memoized read of the project's router id.
 
     :raises OmnigentError: ``FORBIDDEN`` for anyone but the owner or, for any
         identity but the Lead, the owner's verified agents or current router session;
@@ -1215,7 +1225,33 @@ async def _start_identity_session(
         settings = settings_for(snapshot, validate_own_agent=True, prepared=prepared)
         if settings.agent is not None:
             require_agent_keeps_approval(factory, settings.agent, snapshot.name)
-        return settings
+        return with_router_profile(snapshot.id, settings)
+
+    @functools.cache
+    def router_profile_id(role_id: str, provider: str | None) -> str | None:
+        """The router profile *role_id*'s new sandbox asks for, decided once per start
+        so a copy-claim round reuses it."""
+        catalog = getattr(request.app.state, "sandbox_profiles", None)
+        if catalog is None:
+            return None
+        choice = catalog.router_profile(provider)
+        if choice is None or project_router() != role_id:
+            return None
+        provider_name, profile_id = choice
+        offered = catalog.offers(profile_id, provider_name, user_id=caller.principal_id)
+        return profile_id if offered else None
+
+    def with_router_profile(role_id: str, settings: _RoleSettings) -> _RoleSettings:
+        """Ask for the provider's router profile when the router starts a sandbox the
+        owner may run it on; every other start takes the provider's default."""
+        fields = settings.start.fields
+        if fields.get("host_type") != "managed":
+            return settings
+        profile_id = router_profile_id(role_id, fields.get("sandbox_provider"))
+        if profile_id is None:
+            return settings
+        start = replace(settings.start, fields={**fields, "sandbox_profile_id": profile_id})
+        return settings._replace(start=start)
 
     def claim_role_copy(identity: ProjectIdentity, claim: _CopyClaim) -> ProjectIdentity | None:
         """Give the role its copy of *claim*'s source, or ``None`` when no copy is made.

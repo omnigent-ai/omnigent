@@ -184,6 +184,32 @@ class SandboxProfileCatalog:
             return None
         return self.resolve(entry.default_profile_id, provider=provider, user_id=user_id)
 
+    def router_profile(self, provider: str | None) -> tuple[str, str] | None:
+        """The provider and profile a Factory router's new session asks for, if configured.
+
+        ``None`` when no provider is named and Factory's provider allowlist picks one,
+        so the router's profile never steers that pick.
+        """
+        if self._deployment is None:
+            return None
+        if provider is None and self._deployment.factory_allowed_providers is not None:
+            return None
+        provider = provider or self._deployment.default.provider
+        if provider is None or provider not in self.managed_providers(provider):
+            return None
+        entry = self._deployment.for_provider(provider)
+        if entry is None or entry.router_profile_id is None:
+            return None
+        return provider, entry.router_profile_id
+
+    def offers(self, profile_id: str, provider: str, *, user_id: str | None) -> bool:
+        """Whether *provider* offers *profile_id* to *user_id* now; a refused read is no."""
+        try:
+            rows, _ = self.list_profiles(provider=provider, user_id=user_id, profile_id=profile_id)
+        except HTTPException:
+            return False
+        return bool(rows)
+
     def require_selection(self, provider: str | None, *, user_id: str | None = None) -> None:
         if self._deployment is None:
             return

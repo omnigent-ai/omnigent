@@ -101,6 +101,17 @@ Opting a provider into profiles without a default makes a selection mandatory, s
 clients that don't pick (older API clients, scheduled fresh sandboxes) are rejected
 until they do. Set a default to keep them working.
 
+### Router role profile
+
+Set `sandbox.router_profile_id` the same way to give a Factory project's router
+role (its Lead) a different profile from the default, such as one for long-running
+sandboxes. A new router session in a sandbox project asks for it while
+`list_profiles` offers it to the project's owner; otherwise it, and every other
+role, takes the default. It never picks the provider: with
+`factory_allowed_providers` set and no provider saved on the project, the router
+takes the default too. A router session keeps the profile it started on; the
+router's next fresh session asks for the router profile.
+
 ### Opting out
 
 A provider that stops managing profiles keeps its sessions working: a saved profile

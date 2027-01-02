@@ -249,6 +249,31 @@ def test_unnamed_legacy_provider_keeps_default_launches(catalog: SandboxProfileC
     catalog.require_selection(None)
 
 
+def test_router_profile_is_configured_per_provider_and_offered_per_owner(
+    catalog: SandboxProfileCatalog, profiles: _Profiles
+) -> None:
+    deployment = catalog._deployment
+    assert deployment is not None
+    assert catalog.router_profile(None) is None
+    configured = replace(deployment.default, router_profile_id="build")
+    catalog._deployment = ManagedSandboxDeployment.single(configured)
+    assert catalog.router_profile(None) == ("company", "build")
+    assert catalog.router_profile("company") == ("company", "build")
+    assert catalog.router_profile("other") is None
+    with workspace_scope(41):
+        assert catalog.offers("build", "company", user_id=_ALICE)
+        assert not catalog.offers("build", "company", user_id=_BOB)
+        profiles.list_error = RuntimeError(_SECRET)
+        assert not catalog.offers("build", "company", user_id=_ALICE)
+    # An unnamed provider where Factory picks among several never steers that pick.
+    catalog._deployment = replace(catalog._deployment, factory_allowed_providers=("company",))
+    assert catalog.router_profile(None) is None
+    assert catalog.router_profile("company") == ("company", "build")
+    unmanaged = replace(configured, manages_profiles=False)
+    catalog._deployment = ManagedSandboxDeployment.single(unmanaged)
+    assert catalog.router_profile(None) is None
+
+
 @pytest.mark.parametrize("method", ["list_profiles", "select_profile"])
 @pytest.mark.parametrize(
     ("error_type", "status"),

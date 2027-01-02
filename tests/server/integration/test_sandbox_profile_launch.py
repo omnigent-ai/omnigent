@@ -3387,3 +3387,58 @@ async def test_factory_provider_launch_policy(
             assert all(
                 any(repo in command for command in running.commands) for repo in repositories
             )
+
+
+async def test_a_factory_router_launches_its_sandbox_on_the_router_profile(env, db_uri):
+    """A real Lead start: the router's create binds the provider's router profile."""
+    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+    from omnigent.server.managed_hosts import ManagedSandboxDeployment
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+    from tests.server.helpers import create_test_agent
+
+    # No default profile, so the create launches only with the router profile it asks for.
+    deployment = ManagedSandboxDeployment.single(
+        dataclasses.replace(env.app.state.sandbox_config.default, router_profile_id="build")
+    )
+    env.app.state.sandbox_config = deployment
+    env.app.state.sandbox_profiles = SandboxProfileCatalog(
+        env.conversations, deployment, env.hosts
+    )
+    env.app.state.feature_flags = FeatureFlags(
+        frozenset({Feature.FACTORY, Feature.SANDBOX_PROFILES})
+    )
+    project_id = uuid.uuid4().hex
+    projects = SqlAlchemyProjectStore(db_uri)
+    projects.create(project_id, "Provider project", _OWNER)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=_OWNER, changes={"enabled": True}
+    )
+    role_agent = await create_test_agent(
+        env.client,
+        executor={
+            "type": "omnigent",
+            "config": {"harness": "claude-sdk", "permission_mode": "default"},
+        },
+        include_llm=False,
+    )
+    projects.update(
+        project_id, user_id=_OWNER, config={"host_type": "managed", "agent_id": role_agent["id"]}
+    )
+    # The role plane revalidates the owner's account after the create.
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(_OWNER)
+    env.app.state.permission_store = permissions
+    response = await env.client.post(
+        f"/v1/projects/{project_id}/identities/orchestrator/session", json={}
+    )
+    assert response.status_code == 200, response.text
+    session_id = response.json()["session_id"]
+    launch = env.app.state.managed_launches.get(session_id)
+    assert launch is not None
+    await asyncio.wait_for(launch.settled.wait(), timeout=10)
+    assert launch.error is None, launch.error
+    snapshot = env.catalog.get_session_snapshot(session_id)
+    assert snapshot is not None and snapshot["id"] == "build"
+    assert env.recording.allocations == [_PROVIDER_CONFIG]
