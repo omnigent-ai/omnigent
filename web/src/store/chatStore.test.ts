@@ -17779,6 +17779,7 @@ describe("chatStore — compaction spinner follows its turn", () => {
 
     sink.push(sse("response.compaction.completed", {}));
     await tick();
+    expect(spinnerIds()).toEqual([]);
     expect(useChatStore.getState().blocks.some((b) => b.type === "compaction")).toBe(true);
 
     sink.push(turnEvent("response.completed", "resp_compact"));
@@ -17861,6 +17862,7 @@ describe("chatStore — compaction spinner follows its turn", () => {
 
       sink.push(sse("response.compaction.completed", {}));
       await tick();
+      expect(spinnerIds()).toEqual([]);
       expect(useChatStore.getState().blocks.at(-1)?.type).toBe("compaction");
 
       controller.abort();
