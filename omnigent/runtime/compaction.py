@@ -856,7 +856,11 @@ async def _run_layer2(
     :returns: :class:`SummaryMetadata` on success, ``None`` on failure.
     """
 
+    last_item_id = _find_last_summarized_item_id(history, history_boundary)
     to_summarize = messages[:msg_boundary]
+    # Skip the LLM call when the prefix is empty or cannot be persisted.
+    if not to_summarize or last_item_id is None:
+        return None
     # If too large for the model, apply Layer 1 clearing to the
     # summarization input too.
     if count_tokens(to_summarize, model) > budget:
@@ -897,10 +901,6 @@ async def _run_layer2(
             )
         if fail_on_error:
             raise
-        return None
-
-    last_item_id = _find_last_summarized_item_id(history, history_boundary)
-    if last_item_id is None:
         return None
 
     return SummaryMetadata(

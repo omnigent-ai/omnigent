@@ -13,6 +13,7 @@ from omnigent.entities import (
     FunctionCallData,
     FunctionCallOutputData,
     MessageData,
+    ReasoningData,
     StoredFile,
 )
 from omnigent.llms.context_window import resolve_effective_context_window
@@ -1049,6 +1050,64 @@ async def test_layer2_failure_falls_back_to_layer3(monkeypatch: pytest.MonkeyPat
     )
     # Some messages must have been returned (Layer 3 truncated, not emptied).
     assert len(result.messages) > 0
+
+
+@pytest.mark.parametrize(
+    ("history", "messages", "recent_window"),
+    [
+        pytest.param(
+            [_user_msg("msg_u1"), _assistant_msg("msg_a1")],
+            [_user_msg_dict(), _assistant_msg_dict()],
+            5,
+            id="empty-prefix-boundary-zero",
+        ),
+        pytest.param(
+            [
+                _make_conv_item(
+                    "msg_r1",
+                    "reasoning",
+                    ReasoningData(agent="test-model", summary=[]),
+                ),
+                _assistant_msg("msg_a1"),
+            ],
+            [_assistant_msg_dict()],
+            1,
+            id="only-reasoning-before-boundary",
+        ),
+        pytest.param(
+            [
+                _user_msg("prev_user"),
+                _assistant_msg("prev_assistant"),
+                _assistant_msg("msg_a1"),
+            ],
+            [_user_msg_dict(), _assistant_msg_dict(), _assistant_msg_dict()],
+            1,
+            id="only-synthetic-before-boundary",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_layer2_skips_llm_when_nothing_persistable_to_summarize(
+    history: list[ConversationItem],
+    messages: list[dict[str, Any]],
+    recent_window: int,
+) -> None:
+    """Layer 2 does not call the LLM when the prefix is empty or unpersistable."""
+    result = await compact(
+        messages,
+        history,
+        config=CompactionConfig(trigger_threshold=0.8, recent_window=recent_window),
+        context_window=12500,
+        system_token_budget=0,
+        model="openai/gpt-4o",
+        task_id="task_empty_layer2",
+        llm_client=_RaisesIfCalled(),
+        force=True,
+        fail_on_summary_error=True,
+    )
+
+    assert result.summary_metadata is None
+    assert result.messages == messages
 
 
 @pytest.mark.asyncio
