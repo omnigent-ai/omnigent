@@ -35,3 +35,18 @@ def test_preview_skips_a_message_that_is_only_the_session_hint() -> None:
         _message("assistant", "output_text", "done"),
     ]
     assert _latest_message_preview(items) == "done"
+
+
+def test_preview_keeps_earlier_blocks_when_truncating_a_long_reply() -> None:
+    item = _message("assistant", "output_text", "\nFirst  ")
+    assert isinstance(item.data, MessageData)
+    item.data.content.append({"type": "output_text", "text": "\u2003second\tpart " * 4096})
+    assert _latest_message_preview([item], limit_chars=14) == "First second\u2026"
+
+
+def test_preview_checks_for_more_text_after_an_exact_fit() -> None:
+    text = "alpha beta" + "\u3000\n" * 4096
+    exact = _message("assistant", "output_text", text)
+    longer = _message("assistant", "output_text", text + "later")
+    assert _latest_message_preview([exact], limit_chars=10) == "alpha beta"
+    assert _latest_message_preview([longer], limit_chars=10) == "alpha bet\u2026"
