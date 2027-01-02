@@ -21,6 +21,7 @@ from omnigent.runner.transports.ws_tunnel.serve import dispatch_via_asgi
 @pytest.fixture(autouse=True)
 def _private_store(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(session_instructions, "_latest", {})
+    monkeypatch.setattr(session_instructions, "_latest_update", {})
 
 
 class _Downstream:

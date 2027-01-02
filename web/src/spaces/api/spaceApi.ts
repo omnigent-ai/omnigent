@@ -13,6 +13,9 @@ import type {
 
 const SPACES_PATH = "/v1/spaces";
 
+/** The longest name the server takes. */
+export const MAX_SPACE_NAME_LENGTH = 120;
+
 export interface SpacePermissions {
   read: boolean;
   write_data: boolean;
@@ -50,6 +53,19 @@ export interface Space {
    * publish it. Null otherwise; older servers omit it.
    */
   pending_revision_id?: string | null;
+  /**
+   * The template this space was made from, recorded by the server when it was made. Null for a
+   * space that was not; older servers omit it, and a space made before the publisher was recorded
+   * has null for those fields.
+   */
+  origin?: SpaceOrigin | null;
+}
+
+export interface SpaceOrigin {
+  template_id: string;
+  template_name: string | null;
+  /** Who published the template, by the server's own record. */
+  publisher_name: string | null;
 }
 
 export interface SpaceDraft {
@@ -327,6 +343,19 @@ function parseSpace(value: unknown): Space {
       ? { draft: null }
       : isRecord(value.draft) && typeof value.draft.description === "string"
         ? { draft: { description: value.draft.description } }
+        : {}),
+    ...(isRecord(value.origin) && typeof value.origin.template_id === "string"
+      ? {
+          origin: {
+            template_id: value.origin.template_id,
+            template_name:
+              typeof value.origin.template_name === "string" ? value.origin.template_name : null,
+            publisher_name:
+              typeof value.origin.publisher_name === "string" ? value.origin.publisher_name : null,
+          },
+        }
+      : value.origin === null
+        ? { origin: null }
         : {}),
     ...(value.pending_revision_id === null
       ? { pending_revision_id: null }
@@ -617,15 +646,31 @@ export async function getSpace(appId: string, signal?: AbortSignal): Promise<Spa
   return parseSpace(await spaceRequest(appPath(appId), { signal }));
 }
 
+export type SpaceCreateSource =
+  "new_dialog_custom" | "new_dialog_builtin_template" | "session_rail";
+
+export interface CreateSpaceOptions {
+  source?: SpaceCreateSource;
+  builtinTemplate?: string;
+}
+
 /**
  * Makes a private space. With a `description`, it is the build the viewer means to start: it
  * stays an unbuilt draft, listed as one, until a session takes it.
  */
-export async function createSpace(name: string, description?: string): Promise<Space> {
+export async function createSpace(
+  name: string,
+  description?: string,
+  options?: CreateSpaceOptions,
+): Promise<Space> {
+  const body: Record<string, unknown> = { name };
+  if (description !== undefined) body.description = description;
+  if (options?.source !== undefined) body.source = options.source;
+  if (options?.builtinTemplate !== undefined) body.builtin_template = options.builtinTemplate;
   return parseSpace(
     await spaceRequest(SPACES_PATH, {
       method: "POST",
-      body: JSON.stringify(description === undefined ? { name } : { name, description }),
+      body: JSON.stringify(body),
     }),
   );
 }
@@ -878,11 +923,38 @@ export async function getSpaceSession(appId: string, signal?: AbortSignal): Prom
   return typeof body.session_id === "string" ? body.session_id : null;
 }
 
+/**
+ * The router session of the Factory project whose Home tab shows the space (`home`, null when
+ * the project doesn't route the space's actions there), and the viewer's registered space session
+ * (`registered`). Reads only: the caller registers `home` with {@link setSpaceSession} when it
+ * isn't registered yet.
+ */
+export async function getHomeSpaceSession(
+  appId: string,
+  projectId: string,
+  signal?: AbortSignal,
+): Promise<{ home: string | null; registered: string | null }> {
+  const query = new URLSearchParams({ project_id: projectId });
+  const body = await spaceRequest(`${appPath(appId, "/session")}?${query}`, { signal });
+  if (!isRecord(body)) {
+    throw malformed("space session");
+  }
+  return {
+    home: typeof body.home_session_id === "string" ? body.home_session_id : null,
+    registered: typeof body.session_id === "string" ? body.session_id : null,
+  };
+}
+
 export async function setSpaceSession(appId: string, sessionId: string): Promise<void> {
-  await spaceRequest(appPath(appId, "/session"), {
-    method: "PUT",
-    body: JSON.stringify({ session_id: sessionId }),
-  });
+  const answered = [...actionsMovingListeners].map((listener) => listener(appId, sessionId));
+  try {
+    await spaceRequest(appPath(appId, "/session"), {
+      method: "PUT",
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+  } finally {
+    answered.forEach((done) => done?.());
+  }
 }
 
 export async function getSpaceContent(appId: string, signal?: AbortSignal): Promise<SpaceContent> {

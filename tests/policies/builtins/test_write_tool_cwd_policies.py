@@ -1,9 +1,17 @@
-"""OS-tool write policies gate codex apply_patch and ACP fs writes like the other file tools."""
+"""OS-tool policies gate codex apply_patch and ACP fs reads and writes like other file tools."""
 
+import asyncio
 import json
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
+from omnigent.inner.executor import ToolCallComplete, ToolCallStatus
+from omnigent.inner.goose_executor import GooseExecutor
+from omnigent.inner.goose_executor import _AcpRequestError as GooseRequestError
+from omnigent.inner.qwen_executor import QwenExecutor
+from omnigent.inner.qwen_executor import _AcpRequestError as QwenRequestError
 from omnigent.native.native_policy_hook import hook_payload_to_evaluation_request
 from omnigent.policies.builtins.orchestration import read_only_os, worktree_guard
 from omnigent.policies.builtins.safety import apply_patch_targets, ask_on_os_tools
@@ -58,9 +66,18 @@ def test_ask_on_os_tools_asks_for_apply_patch_and_lists_its_files() -> None:
     assert "src/app.py, ../outside.txt" in str(decision["reason"])
 
 
-def test_ask_on_os_tools_asks_for_acp_writes_only() -> None:
+def test_ask_on_os_tools_asks_for_acp_writes() -> None:
     assert _result(ask_on_os_tools(_call("write_text_file", {"path": "notes.md"}))) == "ASK"
-    assert _result(ask_on_os_tools(_call("read_text_file", {"path": "notes.md"}))) == "ALLOW"
+
+
+def test_ask_on_os_tools_asks_for_acp_reads_and_names_the_path() -> None:
+    decision = ask_on_os_tools(_call("read_text_file", {"path": "/home/user/.ssh/id_rsa"}))
+    assert _result(decision) == "ASK"
+    assert "/home/user/.ssh/id_rsa" in str(decision["reason"])
+
+
+def test_ask_on_os_tools_still_allows_an_unrelated_tool() -> None:
+    assert _result(ask_on_os_tools(_call("mcp__github__list", {"path": "notes.md"}))) == "ALLOW"
 
 
 @pytest.mark.parametrize(
@@ -73,7 +90,67 @@ def test_read_only_os_denies_apply_patch(arguments: object) -> None:
 
 def test_read_only_os_denies_acp_write() -> None:
     assert _result(read_only_os()(_call("write_text_file", {"path": "notes.md"}), {})) == "DENY"
+
+
+def test_read_only_os_still_allows_acp_reads() -> None:
     assert _result(read_only_os()(_call("read_text_file", {"path": "notes.md"}), {})) == "ALLOW"
+
+
+class _FakeOsEnvironment:
+    """The OS environment a delegated read reaches; records each path it serves."""
+
+    def __init__(self) -> None:
+        self.reads: list[str] = []
+
+    async def read(self, path: str, *, offset: int, limit: int | None) -> dict[str, object]:
+        self.reads.append(path)
+        return {"content": "file text\n", "encoding": "utf-8"}
+
+
+def _acp_executor_with_read_gate(
+    executor_cls: type[Any], verdict: str
+) -> tuple[Any, _FakeOsEnvironment]:
+    """An executor whose TOOL_CALL gate resolves the ASK from ``ask_on_os_tools`` to ``verdict``.
+
+    The server parks an ASK for the human and collapses it to ALLOW or DENY before the
+    harness sees it, so the evaluator stands in for the approval card's answer.
+    """
+
+    async def evaluate(phase: str, data: dict[str, object]) -> SimpleNamespace:
+        if phase != "PHASE_TOOL_CALL":
+            return SimpleNamespace(action="POLICY_ACTION_ALLOW")
+        assert _result(ask_on_os_tools(_call(str(data["name"]), data["arguments"]))) == "ASK"
+        return SimpleNamespace(action=verdict)
+
+    executor = executor_cls(cwd="/work/app")
+    env = _FakeOsEnvironment()
+    executor._os_environment = env
+    executor._policy_evaluator = evaluate
+    return executor, env
+
+
+@pytest.mark.parametrize("executor_cls", [GooseExecutor, QwenExecutor])
+def test_acp_read_approved_at_the_ask_is_served(executor_cls: type[Any]) -> None:
+    executor, env = _acp_executor_with_read_gate(executor_cls, "POLICY_ACTION_ALLOW")
+    assert asyncio.run(executor._handle_fs_read({"path": "notes.md"})) == {
+        "content": "file text\n"
+    }
+    assert env.reads == ["notes.md"]
+
+
+@pytest.mark.parametrize(
+    ("executor_cls", "request_error"),
+    [(GooseExecutor, GooseRequestError), (QwenExecutor, QwenRequestError)],
+)
+def test_acp_read_declined_at_the_ask_is_blocked_before_it_reads(
+    executor_cls: type[Any], request_error: type[Exception]
+) -> None:
+    executor, env = _acp_executor_with_read_gate(executor_cls, "POLICY_ACTION_DENY")
+    with pytest.raises(request_error, match="blocked by policy"):
+        asyncio.run(executor._handle_fs_read({"path": "notes.md"}))
+    assert env.reads == []
+    completions = [e for e in executor._fs_events if isinstance(e, ToolCallComplete)]
+    assert [c.status for c in completions] == [ToolCallStatus.BLOCKED]
 
 
 def test_worktree_guard_checks_every_apply_patch_target() -> None:
@@ -126,6 +203,12 @@ def test_worktree_guard_checks_tagged_move_destinations(arguments: dict[str, obj
 
 def test_worktree_guard_denies_an_apply_patch_with_no_readable_target() -> None:
     assert _result(worktree_guard()(_call("apply_patch", {"command": "rm -rf ."}), {})) == "DENY"
+
+
+def test_worktree_guard_allows_acp_reads_outside_the_worktree() -> None:
+    guard = worktree_guard()
+    assert _result(guard(_call("read_text_file", {"path": "/etc/passwd"}), {})) == "ALLOW"
+    assert _result(guard(_call("read_text_file", {"path": "../outside.txt"}), {})) == "ALLOW"
 
 
 def test_worktree_guard_confines_acp_writes() -> None:
@@ -406,3 +489,13 @@ def test_an_acp_write_is_gated_with_the_session_cwd_and_a_read_without(harness: 
     assert seen[0]["cwd"] == _CWD
     asyncio.run(executor._fs_call_policy_denies("read_text_file", {"path": "a.txt"}))
     assert "cwd" not in seen[-1]
+
+
+def test_worktree_guard_checks_every_normalized_acp_target() -> None:
+    # The executor puts every filesystem target of an ACP edit into ``paths``;
+    # one escaping target denies the whole call.
+    guard = worktree_guard()
+    call = _call("sys_os_edit", {"path": "src/a.py", "paths": ["src/a.py", "/etc/hosts"]})
+    assert _result(guard(call, {})) == "DENY"
+    in_tree = _call("sys_os_edit", {"path": "src/a.py", "paths": ["src/a.py", "src/b.py"]})
+    assert _result(guard(in_tree, {})) == "ALLOW"

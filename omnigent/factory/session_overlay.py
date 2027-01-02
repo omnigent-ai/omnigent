@@ -14,6 +14,8 @@ from collections.abc import Collection, Mapping
 from typing import Any
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.harness_aliases import canonicalize_harness
+from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.server.launch_resolver import AUTO_HARNESS_SENTINEL
 from omnigent.stores.conversation_store import (
@@ -64,6 +66,9 @@ def with_project_defaults(
     *,
     managed: bool = False,
     has_own_agent: bool = False,
+    agent_harness: str | None = None,
+    project_agent_harness: str | None = None,
+    request_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """An identity's *overrides* over its project's saved launch settings in *config*.
 
@@ -74,6 +79,35 @@ def with_project_defaults(
     """
     if managed:
         config = {key: value for key, value in config.items() if key not in _PLACEMENT_KEYS}
+    saved_harness = config.get("harness")
+    project_harness = (
+        canonicalize_harness(saved_harness) if isinstance(saved_harness, str) else None
+    )
+    if not project_harness:
+        project_harness = canonicalize_harness(project_agent_harness)
+    native = native_coding_agent_for_harness(agent_harness)
+    if (
+        has_own_agent
+        and "harness" not in overrides
+        and native is not None
+        and project_harness
+        and project_harness != AUTO_HARNESS_SENTINEL
+        and native.harness != project_harness
+    ):
+        config = {key: value for key, value in config.items() if key != "harness"}
+    effective_harness = (
+        overrides.get("harness", config.get("harness")) or agent_harness or project_harness
+    )
+    if request_fields is not None and "harness_override" in request_fields:
+        effective_harness = request_fields["harness_override"] or agent_harness
+    if (
+        project_harness
+        and project_harness != AUTO_HARNESS_SENTINEL
+        and isinstance(effective_harness, str)
+        and canonicalize_harness(effective_harness) != project_harness
+    ):
+        # Model and effort defaults belong to the project's concrete harness.
+        config = {key: value for key, value in config.items() if key not in {"model", "effort"}}
     merged = {**config, **overrides}
     # A project mode travels only with the project's own agent and concrete harness.
     if "permission_mode" not in overrides and (
@@ -175,13 +209,18 @@ def identity_session_launch_window(
 
 
 def identity_launch_label_updates(labels: Mapping[str, Any] | None) -> dict[str, str]:
-    """Only the auto-compaction label from a role launch's labels; every other label is dropped."""
+    """Only server-generated launch settings from a role's prepared labels."""
+    from omnigent.factory.role_launch import ROLE_PERMISSION_CONFIG_LABEL_KEY
+
     window = (
         auto_compact_window_label_value(labels.get(AUTO_COMPACT_WINDOW_LABEL_KEY))
         if labels
         else None
     )
-    return {} if window is None else {AUTO_COMPACT_WINDOW_LABEL_KEY: str(window)}
+    updates = {} if window is None else {AUTO_COMPACT_WINDOW_LABEL_KEY: str(window)}
+    if labels and isinstance(record := labels.get(ROLE_PERMISSION_CONFIG_LABEL_KEY), str):
+        updates[ROLE_PERMISSION_CONFIG_LABEL_KEY] = record
+    return updates
 
 
 def identity_start_key(

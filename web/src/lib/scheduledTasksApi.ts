@@ -14,6 +14,10 @@ import { authenticatedFetch } from "./identity";
 import { resolvedLocalTimezone } from "./timezones";
 import type { JournalEntry, JournalPlanStep } from "./sessionJournal";
 import { startTimedInteraction } from "./analyticsEmit";
+import {
+  omnigentEventTriggerFromWire,
+  type OmnigentEventTriggerConfig,
+} from "./omnigentEventTriggers";
 import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentTools/preferences";
 
 export const RANDOM_WORKTREE_BASE_REF = "HEAD";
@@ -79,12 +83,25 @@ export type ScheduledTaskViewerRole = "owner" | "viewer";
 export type ScheduledTaskRunStatus =
   "scheduled" | "starting" | "running" | "succeeded" | "failed" | "skipped" | "incomplete";
 
+export interface VerifiedScheduledTaskManagedBy {
+  kind: "slack_binding" | "connection_rule";
+  project_id: string;
+  connection_id: string;
+  provider: "slack" | "jira" | "linear" | "github" | "pagerduty";
+  watcher: "current" | "retiring";
+  slack_channel_id: string | null;
+  run_blocked_reason: string | null;
+}
+
+export type ScheduledTaskManagedBy = VerifiedScheduledTaskManagedBy | { kind: "unverified" };
+
 /**
  * A scheduled task, camelCased from the server's `_to_response` shape. The
  * server preserves the JSON key `owner_user_id` for the owning user even though
  * the DB column is `user_id`; it's surfaced here as `ownerUserId`.
  */
 export interface ScheduledTask {
+  readonly managedBy?: ScheduledTaskManagedBy | null;
   id: string;
   name: string;
   prompt: string;
@@ -93,6 +110,8 @@ export interface ScheduledTask {
    * Null for a trigger automation when the server decides when it polls (automations v2).
    */
   rrule: string | null;
+  /** The Omnigent events that run the task instead of its schedule; `null` for other tasks. */
+  triggerConfig?: OmnigentEventTriggerConfig | null;
   /** Owning user, or `null` in single-user / auth-disabled deployments. */
   ownerUserId: string | null;
   agentId: string;
@@ -157,6 +176,8 @@ export interface ScheduledTask {
    * completion badge without a per-row `/runs` fetch.
    */
   lastRunStatus: ScheduledTaskRunStatus | null;
+  /** The most recent run's error code, e.g. `"host_offline"`; `null` when it has none. */
+  lastRunErrorCode?: string | null;
   lastRunConversationId: string | null;
   /**
    * ISO-8601 timestamp of the next scheduled fire, computed by the SERVER's
@@ -247,7 +268,10 @@ export interface CreateScheduledTaskInput {
   workflowId?: string | null;
   /** This run's specifics for `workflowId`. */
   workflowDetails?: string;
-  rrule: string;
+  /** Required unless `triggerConfig` runs the task on events, for which the server sets one. */
+  rrule?: string;
+  /** Runs the task on Omnigent events, on a server with the `session_triggers` feature on. */
+  triggerConfig?: OmnigentEventTriggerConfig;
   agentId: string;
   timezone?: string;
   modelOverride?: string | null;
@@ -302,6 +326,8 @@ export interface UpdateScheduledTaskInput {
   name?: string;
   prompt?: string;
   rrule?: string;
+  /** Replaces the task's event trigger; a task with one takes no `rrule`. */
+  triggerConfig?: OmnigentEventTriggerConfig;
   /**
    * Rebind the task to a different agent, switching the harness its future
    * firings run. The server clears `modelOverride` / `reasoningEffort` /
@@ -347,10 +373,13 @@ export interface UpdateScheduledTaskInput {
 
 /** Wire shape of a task row (snake_case), matching `_to_response`. */
 interface ScheduledTaskWire {
+  managed_by?: ScheduledTaskManagedBy | null;
   id: string;
   name: string;
   prompt: string;
   rrule: string | null;
+  // Absent on servers that predate event triggers.
+  trigger_config?: Record<string, unknown> | null;
   owner_user_id: string | null;
   agent_id: string;
   timezone: string;
@@ -383,6 +412,8 @@ interface ScheduledTaskWire {
   state: ScheduledTaskState;
   last_run_at: number | null;
   last_run_status: ScheduledTaskRunStatus | null;
+  // Absent on servers that predate it.
+  last_run_error_code?: string | null;
   last_run_conversation_id: string | null;
   next_run_at: string | null;
   // Absent on servers that predate sharing automations.
@@ -453,13 +484,32 @@ async function readJsonOrThrow<T>(res: Response): Promise<T> {
   return (await res.json()) as T;
 }
 
+// The codes a repeating automation's run is skipped with while its host is offline.
+const HOST_OFFLINE_ERROR_CODES: ReadonlySet<string> = new Set(["host_offline", "no_online_host"]);
+
+/** Whether the task's last run was skipped because its host was offline. */
+export function lastRunSkippedForOfflineHost(
+  task: Pick<ScheduledTask, "lastRunStatus" | "lastRunErrorCode">,
+): boolean {
+  return (
+    task.lastRunStatus === "skipped" && HOST_OFFLINE_ERROR_CODES.has(task.lastRunErrorCode ?? "")
+  );
+}
+
 function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
   return {
     id: wire.id,
     name: wire.name,
     prompt: wire.prompt,
     rrule: wire.rrule,
+    triggerConfig: omnigentEventTriggerFromWire(wire.trigger_config),
     ownerUserId: wire.owner_user_id,
+    managedBy:
+      wire.managed_by != null &&
+      wire.managed_by.kind !== "slack_binding" &&
+      wire.managed_by.kind !== "connection_rule"
+        ? { kind: "unverified" }
+        : wire.managed_by,
     agentId: wire.agent_id,
     timezone: wire.timezone,
     createdAt: wire.created_at,
@@ -486,6 +536,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     state: wire.state,
     lastRunAt: wire.last_run_at,
     lastRunStatus: wire.last_run_status,
+    lastRunErrorCode: wire.last_run_error_code ?? null,
     lastRunConversationId: wire.last_run_conversation_id,
     nextRunAt: wire.next_run_at,
     viewerRole: wire.viewer_role ?? "owner",
@@ -766,9 +817,10 @@ export async function listScheduledTaskRunPullRequests(
 export async function createScheduledTask(input: CreateScheduledTaskInput): Promise<ScheduledTask> {
   const body: Record<string, unknown> = {
     name: input.name,
-    rrule: input.rrule,
     agent_id: input.agentId,
   };
+  if (input.triggerConfig !== undefined) body.trigger_config = input.triggerConfig;
+  else if (input.rrule !== undefined) body.rrule = input.rrule;
   if (input.prompt !== undefined) body.prompt = input.prompt;
   if (input.workflowId) body.workflow_id = input.workflowId;
   if (input.workflowDetails) body.workflow_details = input.workflowDetails;
@@ -837,27 +889,6 @@ export async function reportLocalTimezone(): Promise<void> {
   }
 }
 
-/** Read the stored Factory marker even if the editable template body has changed. */
-export function factoryWatcherTarget(
-  prompt: string | undefined,
-): { projectId: string; bindingId: string } | null {
-  const header = /^<!-- omnigent-trigger v1 ([^\n]*) -->\n/.exec(prompt ?? "");
-  if (!header) return null;
-  try {
-    const config = JSON.parse(header[1]);
-    const target = config?.factoryTarget;
-    return config?.source === "slack" &&
-      typeof target?.projectId === "string" &&
-      /^[0-9a-f]{32}$/.test(target.projectId) &&
-      typeof target?.bindingId === "string" &&
-      /^[0-9a-f]{32}$/.test(target.bindingId)
-      ? { projectId: target.projectId, bindingId: target.bindingId }
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Update mutable fields of a task (pause/reactivate/rename/reschedule). Only
  * the keys present in `input` are sent, matching the server's
@@ -870,7 +901,8 @@ export async function updateScheduledTask(
   const body: Record<string, unknown> = {};
   if (input.name !== undefined) body.name = input.name;
   if (input.prompt !== undefined) body.prompt = input.prompt;
-  if (input.rrule !== undefined) body.rrule = input.rrule;
+  if (input.triggerConfig !== undefined) body.trigger_config = input.triggerConfig;
+  else if (input.rrule !== undefined) body.rrule = input.rrule;
   if (input.agentId !== undefined) body.agent_id = input.agentId;
   if (input.timezone !== undefined) body.timezone = input.timezone;
   if (input.modelOverride !== undefined) body.model_override = input.modelOverride;
@@ -976,6 +1008,8 @@ interface AutomationFailureWire {
   scheduled_at: number;
   finished_at: number | null;
   error_code: string | null;
+  /** The agent's one-line reason, for a failure it reported. Absent from older servers. */
+  reason?: string | null;
 }
 
 export interface AutomationFailure {
@@ -985,6 +1019,8 @@ export interface AutomationFailure {
   scheduledAt: number;
   finishedAt: number | null;
   errorCode: string | null;
+  /** The agent's one-line reason, for a failure it reported. */
+  reason?: string | null;
 }
 
 export interface AutomationFailurePage {
@@ -1000,6 +1036,7 @@ function failureFromWire(wire: AutomationFailureWire): AutomationFailure {
     scheduledAt: wire.scheduled_at,
     finishedAt: wire.finished_at,
     errorCode: wire.error_code,
+    reason: wire.reason ?? null,
   };
 }
 

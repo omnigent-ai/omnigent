@@ -24,6 +24,11 @@ import { WorkspacePathField } from "./WorkspacePathField";
 import { CliCommandBlock } from "./CliCommandBlock";
 import { HostLabel } from "./HostLabel";
 import { SandboxRepositoryFields } from "./SandboxRepositoryFields";
+import {
+  SandboxProfilePicker,
+  useSandboxProfileCatalog,
+  type SandboxProfileSelection,
+} from "@/components/SandboxProfilePicker";
 import { buildReconnectCommand } from "./ReconnectSessionDialog";
 import { normalizeWorkspacePath, sessionsSharingDirectory } from "./NewChatDialog";
 import { useHosts } from "@/hooks/useHosts";
@@ -32,6 +37,7 @@ import { useRunnerHealthRegistration } from "@/hooks/RunnerHealthProvider";
 import { useRecentWorkspaces } from "@/hooks/useRecentWorkspaces";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { sandboxOptionLabel, sandboxProviderOptions } from "@/lib/capabilities";
+import { getOmnigentConnectHostCommand } from "@/lib/host";
 import { sandboxHostChoice, sandboxHostChoiceProvider } from "@/lib/hostPreferences";
 import { managedSandboxHostId } from "@/lib/managedSandboxHost";
 import { isLegacyAttachRefusal, LEGACY_ATTACH_MESSAGE } from "@/lib/sandboxAttach";
@@ -141,6 +147,7 @@ export function ResumeWithDirectoryDialog({
   const [attachUnsupported, setAttachUnsupported] = useState(false);
   const [sandboxRepoUrl, setSandboxRepoUrl] = useState("");
   const [sandboxRepoBranch, setSandboxRepoBranch] = useState("");
+  const [sandboxProfile, setSandboxProfile] = useState<SandboxProfileSelection | null>(null);
   const [workspace, setWorkspace] = useState("");
   const [branchName, setBranchName] = useState("");
   const [baseBranch, setBaseBranch] = useState("");
@@ -161,6 +168,25 @@ export function ResumeWithDirectoryDialog({
     if (!info.managed_sandboxes_enabled || !info.move_to_managed_sandbox) return [];
     return sandboxProviderOptions(info);
   }, [hasSource, info, sandboxProvisioning, attachUnsupported]);
+  // Older servers can't take a profile on attach, so they keep the provider's default.
+  const profilePickable = info !== "loading" && info.managed_host_sandbox_profile === true;
+  const effectiveSandboxProvider =
+    sandboxProvider ?? (info !== "loading" ? info.sandbox_provider : null);
+  // A profile saved by an earlier attach is immutable, so a retry reuses it
+  // rather than offering the provider's default. Until the session is read,
+  // nothing is offered: sending no profile lets the server reuse a saved one.
+  const { data: ownSession, isPending: ownSessionPending } = useQuery({
+    queryKey: ["session", sessionId],
+    queryFn: () => getSessionSlim(sessionId),
+    enabled: open && sandboxSelected && profilePickable,
+  });
+  const savedSandboxProfile = ownSession?.sandboxProfile ?? null;
+  const profileChoosable = sandboxSelected && profilePickable && ownSession !== undefined;
+  const { launchError: sandboxProfileError, selection: selectedSandboxProfile } =
+    useSandboxProfileCatalog(
+      profileChoosable && savedSandboxProfile === null ? effectiveSandboxProvider : null,
+      sandboxProfile,
+    );
 
   // Prefill the host selection once the hosts (and source, if any) load; with
   // no machine online, offer the first sandbox instead.
@@ -205,6 +231,7 @@ export function ResumeWithDirectoryDialog({
       setSandboxProvider(null);
       setSandboxRepoUrl("");
       setSandboxRepoBranch("");
+      setSandboxProfile(null);
       setWorkspace("");
       setBranchName("");
       setBaseBranch("");
@@ -284,7 +311,9 @@ export function ResumeWithDirectoryDialog({
   const repositoryError = repoProblem?.field === "repository" ? repoProblem.message : null;
   const branchError = repoProblem?.field === "branch" ? repoProblem.message : null;
   const canBind = sandboxSelected
-    ? repoProblem === null
+    ? repoProblem === null &&
+      sandboxProfileError === null &&
+      !(profilePickable && ownSessionPending)
     : selectedHostId !== null && workspaceValid;
 
   async function handleBindSandbox(): Promise<void> {
@@ -301,6 +330,12 @@ export function ResumeWithDirectoryDialog({
           provider: sandboxProvider,
           workspace: composeSandboxWorkspace(sandboxRepoUrl, sandboxRepoBranch) ?? null,
           ...(sandboxHostId ? { hostId: sandboxHostId } : {}),
+          ...(selectedSandboxProfile !== null && savedSandboxProfile === null
+            ? {
+                profileId: selectedSandboxProfile.id,
+                profileRevision: selectedSandboxProfile.revision,
+              }
+            : {}),
         });
       } catch (e) {
         if (isLegacyAttachRefusal(e)) {
@@ -412,10 +447,11 @@ export function ResumeWithDirectoryDialog({
                 wrapper,
                 harness,
                 // The source's host is offline here. With a host binding the
-                // owner re-registers the host (`omnigent host`); without one
-                // the runner is relaunched directly via the wrapper's resume
-                // form.
+                // owner re-registers the host (`omnigent host`, or the
+                // configured connect command); without one the runner is
+                // relaunched directly via the wrapper's resume form.
                 state: sourceHostId ? "host_offline" : "local_stranded",
+                connectHostCommand: getOmnigentConnectHostCommand(),
               })}
               testIdPrefix="resume-dir"
             />
@@ -466,6 +502,31 @@ export function ResumeWithDirectoryDialog({
 
             {sandboxSelected ? (
               <div className="flex flex-col gap-3">
+                {profileChoosable && savedSandboxProfile !== null && (
+                  <p
+                    data-testid="resume-dir-saved-sandbox-profile"
+                    className="text-sm text-muted-foreground"
+                  >
+                    Sandbox profile: {savedSandboxProfile.name}
+                  </p>
+                )}
+                {profileChoosable &&
+                  savedSandboxProfile === null &&
+                  effectiveSandboxProvider !== null && (
+                    <div className="flex flex-col gap-1">
+                      <SandboxProfilePicker
+                        id="resume-dir-sandbox-profile"
+                        provider={effectiveSandboxProvider}
+                        value={sandboxProfile}
+                        onChange={setSandboxProfile}
+                      />
+                      {sandboxProfileError !== null && (
+                        <p role="status" className="text-sm text-muted-foreground">
+                          {sandboxProfileError}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 <SandboxRepositoryFields
                   testIdPrefix="resume-dir"
                   textSize="text-sm"

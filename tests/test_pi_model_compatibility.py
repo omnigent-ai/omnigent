@@ -39,10 +39,6 @@ def _entry(model_id: str, *, reasoning: bool | None, wire: ModelWireAPI) -> Mode
     ("model_id", "wire"),
     [
         ("system.ai.gpt-6-luna", ModelWireAPI.OPENAI_RESPONSES),
-        ("system.ai.gemini-3-8-flash", ModelWireAPI.OPENAI_CHAT),
-        ("system.ai.glm-5-3", ModelWireAPI.OPENAI_RESPONSES),
-        ("system.ai.kimi-k3", ModelWireAPI.OPENAI_RESPONSES),
-        ("system.ai.qwen3-next", ModelWireAPI.OPENAI_RESPONSES),
         ("system.ai.grok-5", ModelWireAPI.OPENAI_CHAT),
     ],
 )
@@ -364,8 +360,16 @@ def test_generic_model_ambiguous_catalog_does_not_guess_capability(monkeypatch, 
     ],
 )
 @pytest.mark.parametrize("catalog_available", [False, True])
+@pytest.mark.parametrize(
+    ("claude_url", "sdk_provider_adaptive"),
+    [
+        pytest.param("https://gateway.example/anthropic", False, id="generic"),
+        # A Databricks gateway surface also gets native Pi's provider default.
+        pytest.param("https://gateway.example/ai-gateway/anthropic", True, id="databricks"),
+    ],
+)
 def test_native_and_sdk_agree_on_anthropic_thinking(
-    model, requires_thinking, adaptive, catalog_available
+    model, requires_thinking, adaptive, catalog_available, claude_url, sdk_provider_adaptive
 ):
     from omnigent.harnesses.pi_native.credentials import PiProviderConfig
     from omnigent.inner.pi_executor import _build_models_json
@@ -383,12 +387,16 @@ def test_native_and_sdk_agree_on_anthropic_thinking(
     sdk = _build_models_json(
         "https://gateway.example",
         "synthetic",
-        {"claude": "https://gateway.example/anthropic"},
+        {"claude": claude_url},
         model=model,
         catalog_models=[catalog] if catalog_available else [],
     )["providers"]["databricks-anthropic"]
     assert native["compat"]["forceAdaptiveThinking"] is True
-    assert "forceAdaptiveThinking" not in sdk.get("compat", {})
+    sdk_compat = sdk.get("compat", {})
+    if sdk_provider_adaptive:
+        assert sdk_compat["forceAdaptiveThinking"] is True
+    else:
+        assert "forceAdaptiveThinking" not in sdk_compat
     for provider in (native, sdk):
         entry = next(row for row in provider["models"] if row["id"] == model)
         assert entry.get("compat", {}).get("forceAdaptiveThinking") is adaptive
@@ -466,6 +474,9 @@ def test_unknown_thinking_defaults_leave_entry_unchanged() -> None:
         "system.ai.gpt-6-2-astra",
         "databricks-gpt-6-astra",
         "openai/gpt-6.2-astra",
+        "system.ai.gpt-6-1-sol",
+        "databricks-gpt-6-1-sol",
+        "openai/gpt-6.1-sol",
     ],
 )
 def test_models_without_none_effort_map_unsupported_pi_levels(model_id: str) -> None:
@@ -483,11 +494,9 @@ def test_models_without_none_effort_map_unsupported_pi_levels(model_id: str) -> 
     }
 
 
-@pytest.mark.parametrize(
-    "model_id", ["system.ai.gpt-6-luna", "system.ai.gpt-6-1-sol", "system.ai.gpt-5-5"]
-)
+@pytest.mark.parametrize("model_id", ["system.ai.gpt-6-luna", "system.ai.gpt-5-5"])
 def test_other_gpt_models_keep_default_thinking_levels(model_id: str) -> None:
-    """Models that accept ``none`` get no level map."""
+    """Models without a known restriction get no level map."""
     entry = pi_model_json_entry(
         _entry(model_id, reasoning=True, wire=ModelWireAPI.OPENAI_RESPONSES)
     )

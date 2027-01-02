@@ -54,7 +54,7 @@ export const CustomOperatorLogo: Story = {
           branding: {
             app_name: "Acme Agent",
             heading: "What should we build?",
-            logos: { main: logoDataUri, loading: logoDataUri, favicon: null },
+            logos: { main: logoDataUri, loading: logoDataUri, favicon: null, sidebar: null },
             powered_by: true,
           },
         }}

@@ -232,7 +232,7 @@ describe("Automations first-visit introduction", () => {
           branding: {
             app_name: "Isaac",
             heading: null,
-            logos: { main: null, loading: null, favicon: null },
+            logos: { main: null, loading: null, favicon: null, sidebar: null },
             powered_by: false,
           },
         },

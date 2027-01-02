@@ -1,5 +1,7 @@
+import { Link } from "@/lib/routing";
+import { useFactorySessionProjectSharePath } from "@/projectHome/useFactorySessionRole";
 import { createPortal } from "react-dom";
-import type { ReactNode } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import { isIndentedSibling } from "@/lib/sessionFamilies";
 import {
   ArrowLeftIcon,
@@ -22,6 +24,7 @@ import {
   PanelRightIcon,
   SearchIcon,
   ShareIcon,
+  SquareKanbanIcon,
   TerminalIcon,
   UserPlusIcon,
   XIcon,
@@ -63,6 +66,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useOmnigentAnalytics } from "@/lib/analytics";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { activeUiFeatureOverrides } from "@/lib/uiFeatureOverrides";
 import { openFeatureFlagsPicker } from "@/store/featureFlagsPicker";
 import { cn } from "@/lib/utils";
@@ -72,7 +76,11 @@ import { TerminalSplitControls } from "./TerminalSplitControls";
 import { ViewModeMenuItems, ViewModeToggle } from "./ViewModeToggle";
 import { useChatPaneViewToggleHost } from "./chatPaneToolbarHost";
 import { SidebarOpenButton } from "./SidebarOpenButton";
-import { MobileHeaderButton, MobileHeaderButtonGroup } from "./MobileHeaderButton";
+import {
+  MobileHeaderButton,
+  MobileHeaderButtonGroup,
+  MobileHeaderLink,
+} from "./MobileHeaderButton";
 import { MobileHeaderControlsSlot } from "./MobileHeaderControlsSlot";
 import { SessionMenuHeader } from "./SessionMenuHeader";
 
@@ -147,6 +155,8 @@ interface MobileSessionMenuProps {
   onOpenSideChats: () => void;
   /** The spaces shown beside the session; each opens over it. */
   spaces?: readonly { key: string; label: string; onSelect: () => void }[];
+  /** The space the phone header's button opens; null when the session shows none. */
+  openSpace?: { label: string; onOpen: () => void } | null;
   /** Open the main execution-log push panel. */
   onOpenMainExecutionLog: () => void;
 }
@@ -216,6 +226,8 @@ interface ChatHeaderProps {
   pageTitle?: ReactNode;
   /** Right-slot actions for a page with no conversation. */
   pageActions?: ReactNode;
+  /** The room the header leaves on its right for the inline workspace panel or tools column. */
+  workspacePanelOffset?: string;
   /** The bound agent (mcp_servers + policies) for the info popover. */
   boundAgent: Agent | undefined;
   /**
@@ -257,8 +269,6 @@ interface ChatHeaderProps {
   rightPanelOpen: boolean;
   /** Toggle the right workspace panel. */
   onToggleRightPanel: () => void;
-  /** The open Workspace sidebar has its own Collapse button, so the header's toggle only opens it. */
-  rightPanelCollapsesItself?: boolean;
   /** Show dependency-free disabled chrome while the server session is pending. */
   pending?: boolean;
   /** Gating + handlers for the mobile session-menu FAB. */
@@ -397,6 +407,7 @@ export function ChatHeader({
   titleLinkTo,
   pageTitle,
   pageActions,
+  workspacePanelOffset,
   boundAgent,
   wrapperLabel,
   canShare,
@@ -413,7 +424,6 @@ export function ChatHeader({
   hasRailContent,
   rightPanelOpen,
   onToggleRightPanel,
-  rightPanelCollapsesItself = false,
   pending = false,
   viewToggleHidden = false,
   mobileMenu,
@@ -424,6 +434,7 @@ export function ChatHeader({
   // A split beside the chat gives the switch to the agent pane's strip.
   const viewToggleHost = useChatPaneViewToggleHost(workspaceConversationId ?? undefined);
   const info = useServerInfo();
+  const factoryEnabled = useFactoryFeature();
   const overrides = activeUiFeatureOverrides(info);
   const overrideNames = overrides.map(({ label, value }) => `${label} ${value ? "On" : "Off"}`);
   const overrideLabel = `UI feature flags overridden: ${overrideNames.join(", ")}`;
@@ -575,7 +586,8 @@ export function ChatHeader({
         )}
       </>
     ) : null;
-  const showShare = !pending && canShare;
+  const projectSharePath = useFactorySessionProjectSharePath(actionConversation);
+  const showShare = !pending && canShare && !projectSharePath;
   // Session actions (pin/share/rename/project/archive/delete). Desktop hangs
   // them off the breadcrumb title; mobile puts the kebab in the right-hand
   // control cluster instead — the native iOS/Android shells hide the
@@ -588,7 +600,7 @@ export function ChatHeader({
         workingDirectory={workingDirectory}
         currentProject={projectName}
         projectReadOnly={projectReadOnly}
-        canShare={canShare}
+        canShare={canShare && !projectSharePath}
         canFork={canFork}
         forkDisabledReason={forkDisabledReason}
         shareDisabled={shareDisabled}
@@ -664,6 +676,11 @@ export function ChatHeader({
     );
   return (
     <header
+      style={
+        workspacePanelOffset === undefined
+          ? undefined
+          : ({ "--workspace-panel-offset": workspacePanelOffset } as CSSProperties)
+      }
       className={cn(
         // Desktop sessions fade scrolling content behind the header.
         // Mobile keeps only the individual glass button surfaces.
@@ -673,6 +690,8 @@ export function ChatHeader({
         hasPageTitle &&
           "md:h-26 md:translate-y-[var(--project-board-header-offset,0px)] md:pt-8 md:pb-0",
         "md:has-[[data-factory-project-header]]:h-16 md:has-[[data-factory-project-header]]:translate-y-0 md:has-[[data-factory-project-header]]:py-3",
+        "md:has-[[data-factory-project-header]]:gap-3",
+        "md:has-[[data-factory-project-header]]:@container/project-header",
         // Pages scroll under the header without a background, so only its controls take clicks.
         !conversationId && "pointer-events-none *:pointer-events-auto",
         settingsMode && !sidebarOpen && "settings-mobile-header",
@@ -750,7 +769,20 @@ export function ChatHeader({
         {hasPageTitle && pageTitle}
       </div>
 
-      <MobileHeaderButtonGroup className="flex items-center gap-2 max-md:empty:hidden">
+      <MobileHeaderButtonGroup className="flex items-center gap-2 max-md:empty:hidden md:group-has-[[data-factory-project-header]]/project-header:shrink-0">
+        {!pending && conversationId && !isChildSession && factoryEnabled && projectLinkTo && (
+          <MobileHeaderLink
+            to={projectLinkTo}
+            variant="outline"
+            size="sm"
+            aria-label="View board"
+            title="View board"
+            className="shrink-0 gap-1.5 whitespace-nowrap"
+          >
+            <SquareKanbanIcon aria-hidden className="size-4" />
+            {!isMobile && <span>View board</span>}
+          </MobileHeaderLink>
+        )}
         {overrides.length > 0 && (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -770,6 +802,20 @@ export function ChatHeader({
         )}
         {isMobile && !settingsMode && (
           <MobileHeaderControlsSlot sessionId={conversationId ?? null} />
+        )}
+        {/* One tap from the session to its space; the menu still lists every space. */}
+        {isMobile && mobileMenu.openSpace && (
+          <MobileHeaderButton
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={`Open space ${mobileMenu.openSpace.label}`}
+            data-testid="mobile-open-space"
+            onClick={mobileMenu.openSpace.onOpen}
+            className="shrink-0 text-muted-foreground hover:text-foreground md:hidden max-md:size-11"
+          >
+            <PanelsTopLeftIcon aria-hidden className="size-4 max-md:size-5" />
+          </MobileHeaderButton>
         )}
         {/* Other users currently viewing this session (presence).
             Self-contained — reads the chat store directly, renders
@@ -883,7 +929,7 @@ export function ChatHeader({
                     Fork
                   </SessionActionMenuItem>
                 )}
-                {canShare && (
+                {canShare && !projectSharePath && (
                   <DropdownMenuItem
                     onSelect={
                       shareDisabled
@@ -920,6 +966,14 @@ export function ChatHeader({
               </DropdownMenuContent>
             </DropdownMenu>
           )}
+        {!pending && canShare && projectSharePath && (
+          <Link
+            to={projectSharePath}
+            className="text-ui text-muted-foreground hover:text-foreground"
+          >
+            Project Share
+          </Link>
+        )}
         {showShare && shareDisabled && shareDisabledReason ? (
           <Tooltip>
             <TooltipTrigger asChild>
@@ -966,7 +1020,8 @@ export function ChatHeader({
         ) : null}
         {/* Beside the right-panel toggle: both show or hide a panel on the right. */}
         {!pending && conversationId && sessionOverviewControl}
-        {conversationId && hasRailContent && !(rightPanelOpen && rightPanelCollapsesItself) && (
+        {/* Shown open or closed, after Share and the overview control; the panel's X also closes it. */}
+        {conversationId && hasRailContent && (
           <Tooltip>
             <TooltipTrigger asChild>
               <Button

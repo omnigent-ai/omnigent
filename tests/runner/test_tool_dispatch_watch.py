@@ -493,7 +493,10 @@ async def test_watch_cleans_up_descendants_on_normal_exit_and_cancel(
         f'{sys.executable} -c "'
         f"import subprocess, sys; from pathlib import Path; "
         f"grand = subprocess.Popen([sys.executable, '-c', {grand_code!r}]); "
-        f'Path({str(grand_pid_file)!r}).write_text(str(grand.pid))"'
+        # Written aside, then moved, so the test never reads it empty.
+        f"next_file = Path({str(grand_pid_file.with_suffix('.next'))!r}); "
+        f"next_file.write_text(str(grand.pid)); "
+        f'next_file.replace({str(grand_pid_file)!r})"'
     )
 
     inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
@@ -763,6 +766,7 @@ async def test_watch_on_change_repeat_updates_baseline(
     """With ``repeat=True``, each change updates the baseline and keeps watching."""
     _FastClock(monkeypatch, real_sleep_s=0.03)
     state_file = tmp_path / "repeat.txt"
+    next_state = state_file.with_suffix(".next")
     state_file.write_text("v1\n", encoding="utf-8")
     cmd = (
         f'{sys.executable} -c "from pathlib import Path; '
@@ -797,7 +801,9 @@ async def test_watch_on_change_repeat_updates_baseline(
             assert res["status"] == "watching"
             watch_id = res["watch_id"]
 
-            state_file.write_text("v2\n", encoding="utf-8")
+            # The polling subprocess must only see complete fixture states.
+            next_state.write_text("v2\n", encoding="utf-8")
+            next_state.replace(state_file)
             await asyncio.wait_for(recorder.post_seen.wait(), timeout=3.0)
             assert json.loads(inbox.get_nowait()["output"])["untrusted_stdout"] == "v2"
 
@@ -805,7 +811,8 @@ async def test_watch_on_change_repeat_updates_baseline(
             await asyncio.sleep(0.08)  # custom-lint: disable=sleep-then-assert -- verify no dupe
             assert len(recorder.posts) == 1
 
-            state_file.write_text("v3\n", encoding="utf-8")
+            next_state.write_text("v3\n", encoding="utf-8")
+            next_state.replace(state_file)
             await asyncio.wait_for(recorder.post_seen.wait(), timeout=3.0)
             assert len(recorder.posts) == 2
             assert json.loads(inbox.get_nowait()["output"])["untrusted_stdout"] == "v3"
@@ -839,8 +846,10 @@ async def test_watch_ttl_interrupts_blocked_subprocess_and_stops_silently(
     )
     assert res_timeout.error is not None and "timed out" in res_timeout.error
     if blocked_pid_file.exists() and os.name == "posix":
-        blocked_pid = int(blocked_pid_file.read_text(encoding="utf-8").strip())
-        await poll_until_async(lambda: not process_alive(blocked_pid), timeout_s=3.0)
+        blocked_pid_text = blocked_pid_file.read_text(encoding="utf-8").strip()
+        if blocked_pid_text:
+            blocked_pid = int(blocked_pid_text)
+            await poll_until_async(lambda: not process_alive(blocked_pid), timeout_s=3.0)
 
     # 2. In-flight check crossing TTL expires and never triggers; silent TTL unregisters.
     clock = _FastClock(monkeypatch, real_sleep_s=0.02)

@@ -4,7 +4,7 @@ import { factoryKeys } from "@/lib/factoryApi";
 import { serve, mount, comment } from "@/projectHome/projectFileViewerTestUtils";
 import { encodePdfAnchor } from "./pdfCommentHelpers";
 import { useEffect, useRef, type ReactNode } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import type { FileContentResponse } from "@/hooks/useFileContent";
 
 vi.hoisted(() => {
@@ -98,6 +98,10 @@ const data: FileContentResponse = {
   bytes: 4,
 };
 const onSelect = () => {};
+
+beforeAll(async () => {
+  await import("./FileViewer");
+});
 
 afterEach(() => {
   cleanup();
@@ -222,6 +226,9 @@ it.each([
     expect(expected.anchor_content.length > 2000).toBe(oversized);
     selectPdfRange(text, rects);
     const add = screen.getByRole("button", { name: "Add comment" });
+    expect(add).toHaveClass("absolute");
+    expect(add.style.left).toBe("498px");
+    expect(add.style.top).toBe("305px");
     fireEvent.click(add);
     fireEvent.change(screen.getByLabelText("File comment"), {
       target: { value: "Review this selection" },
@@ -241,14 +248,21 @@ it.each([
         .toEqual({ body: "Review this selection", selection: false });
     }
     if (!oversized && !reopen) {
-      expect(dialog.querySelectorAll(".pdf-comment")).toHaveLength(elementBoundary ? 3 : 2);
+      await waitFor(() =>
+        expect(dialog.querySelectorAll(".pdf-comment")).toHaveLength(elementBoundary ? 3 : 2),
+      );
       state.content = new Uint8Array([37, 80, 68, 71]);
       await client.invalidateQueries({ queryKey: factoryKeys.file("project", "file") });
       await waitFor(() => expect(dialog.querySelector(".pdf-comment")).toBeNull());
       expect(screen.getByLabelText("File comment")).toHaveValue("Review this selection");
       expect(screen.getByText("Selection:").parentElement).toHaveTextContent(sourceText);
       expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
-      selectPdfRange(dialog.querySelector<HTMLElement>("[data-page-number] span")!, rects);
+      const replacementText = await waitFor(() => {
+        const element = dialog.querySelector<HTMLElement>("[data-pdf-selection]");
+        expect(element).not.toBeNull();
+        return element!;
+      });
+      selectPdfRange(replacementText, rects);
       fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
     }
     if (oversized) {

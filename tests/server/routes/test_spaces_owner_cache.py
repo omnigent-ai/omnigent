@@ -26,6 +26,7 @@ import sqlalchemy as sa
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+import omnigent.stores.space_store.local as local_module
 from omnigent.db.utils import get_or_create_engine
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -488,7 +489,9 @@ async def test_the_off_path_makes_no_ownership_call(
         return shapes
 
     # A fixed budget for the get and list pair, on and off: a query added to both shows here.
-    expected = {"account registration": 4, "deleted account check": 2}
+    # An account's registration and whether it is gone come from one read, so no separate
+    # deleted-account check.
+    expected = {"account registration": 4}
     assert inventory(off_statements) == inventory(on_statements) == expected
 
     assert readback.json()["result"]["value"] == {"title": "v2"}
@@ -2734,7 +2737,11 @@ def test_the_socket_is_closed_with_4404_while_the_feature_is_off(
         with pytest.raises(WebSocketDisconnect) as closed_once_off:
             with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
                 socket.send_json(_subscribe(space))
-                assert socket.receive_json()["type"] == "snapshot"
+                snapshot = socket.receive_json()
+                # Keepalive runs independently and can send before the snapshot is ready.
+                while snapshot["type"] == "heartbeat":
+                    snapshot = socket.receive_json()
+                assert snapshot["type"] == "snapshot"
                 client.app.state.feature_flags = off
                 while True:
                     assert socket.receive_json()["type"] == "heartbeat"
@@ -2758,6 +2765,9 @@ def test_a_subscribe_gets_a_snapshot_of_the_listed_records_then_the_pushed_write
         with client.websocket_connect(_socket_path(space), headers=_as(ALICE)) as socket:
             socket.send_json(_subscribe(space))
             snapshot = socket.receive_json()
+            # Keepalive runs independently and can send before the snapshot is ready.
+            while snapshot["type"] == "heartbeat":
+                snapshot = socket.receive_json()
             second = _create(client, space, "Next", "c2")
             pushed = socket.receive_json()
             while pushed["type"] == "heartbeat":  # heartbeats are frequent in this test
@@ -3149,6 +3159,9 @@ def test_a_snapshot_after_the_grace_does_not_wait_for_overlapping_writes_that_pu
     # acquisition grace ends and held at its commit; once the grace is over, a socket subscribes
     # and a second write is admitted and held while the first still is. Both push their commits,
     # so the snapshot arrives while both are held, and their changes follow it.
+    # One lock file per name: two records can share a striped one, and the second write would
+    # then wait for the held first.
+    monkeypatch.setattr(local_module, "_LOCK_STRIPES", 2**32)
     offset = _shifted_clock(monkeypatch)
     owner = _Ownership(True)
     real_link = os.link
@@ -4412,8 +4425,18 @@ def test_a_republish_without_read_ends_the_old_sockets(
             )
             assert committed.wait(10)  # the cancelled request's worker committed it anyway
             monkeypatch.setattr(os, "link", real_link)
-            # No retry: the sockets must go without one.
-            return client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE)).json()
+            # The link can precede cache invalidation. Wait for R2 without retrying the publish.
+            current: dict = {}
+
+            def new_revision_visible() -> bool:
+                nonlocal current
+                response = client.get(f"/v1/spaces/{space['id']}", headers=_as(ALICE))
+                assert response.status_code == 200, response.text
+                current = response.json()
+                return current["published_revision"] == body["revision_id"]
+
+            poll_until(new_revision_visible, timeout_s=10, interval_s=0.01)
+            return current
         if republish == "is-held-after-its-commit":
             assert while_held is not None
             with _publish_held_after_its_commit(client, space, body, monkeypatch) as answers:
@@ -4449,6 +4472,10 @@ def test_a_republish_without_read_ends_the_old_sockets(
     # The held case runs uncached (no attestation): a cache would answer R1's publication until
     # the store's create returns, and so hide the window this case is about.
     uncached = republish == "is-held-after-its-commit"
+    if uncached:
+        # The parked publisher holds two locks while R2 writes: one file per lock name keeps
+        # that write's record lock off theirs.
+        monkeypatch.setattr(local_module, "_LOCK_STRIPES", 2**32)
     with _one_loop_client(
         stores,
         tmp_path,

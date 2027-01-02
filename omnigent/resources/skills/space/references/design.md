@@ -70,6 +70,27 @@ element itself.
 - Disabled: `disabled` on the control. Do not hide it.
 - Motion: spinners and transitions run only when the viewer has not asked for reduced motion.
 
+## Illustrated empty state
+
+Whenever there is nothing to show yet, use an illustrated empty state. Explain what the Space is
+first, then what will appear; for a Home space, also tell the owner they can ask the Lead to change
+it. Adapt the wording to the page. This small Home example uses the kit's theme-aware colours:
+
+```html
+<section class="omni-empty" aria-labelledby="empty-title">
+  <svg width="96" height="72" viewBox="0 0 96 72" fill="none" aria-hidden="true">
+    <rect x="19" y="11" width="58" height="46" rx="5" stroke="currentColor" stroke-width="2" />
+    <path d="M29 23h38M29 32h24M29 41h30" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+    <circle cx="70" cy="53" r="10" fill="var(--omni-surface)" stroke="currentColor" stroke-width="2" />
+    <path d="M70 48v10M65 53h10" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+  </svg>
+  <h2 id="empty-title" class="omni-title" style="color: var(--omni-text)">This is your project's Home</h2>
+  <p style="max-width: 42rem; margin: 1em auto 0">Your Lead builds this page for this project
+    and keeps it up to date. Results will appear here as the project runs.
+    Ask the Lead in chat to change what it shows.</p>
+</section>
+```
+
 ## Example
 
 ```html

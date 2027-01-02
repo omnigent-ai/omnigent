@@ -47,6 +47,34 @@ def test_the_packaged_page_script_builders_are_the_desktop_apps(name: str) -> No
     assert "buildAgentActionScript" in page_script_builders_js()
 
 
+def test_host_chromes_snapshot_lists_a_pages_visible_text(tmp_path: Path) -> None:
+    """Host Chrome runs the desktop's snapshot script: a page's text is in it, cut to size."""
+    node = shutil.which("node")
+    jsdom = _REPO_ROOT / "web/electron/node_modules/jsdom"
+    if node is None or not jsdom.exists():
+        pytest.skip("needs node and the desktop's jsdom (web/electron/node_modules)")
+    page = "<main><h1>Echo</h1><p>You typed: hello</p><p>" + "x" * 300 + "</p></main>"
+    check = tmp_path / "check.cjs"
+    check.write_text(
+        f"const {{ JSDOM }} = require({json.dumps(str(jsdom))});\n"
+        f"const dom = new JSDOM({json.dumps(page)}, "
+        "{ url: 'https://example.com', runScripts: 'outside-only' });\n"
+        "for (const el of dom.window.document.querySelectorAll('*')) {\n"
+        "  el.getBoundingClientRect = () => "
+        "({ width: 10, height: 10, top: 0, bottom: 10, left: 0, right: 10 });\n"
+        "}\n"
+        f"dom.window.eval({json.dumps(page_script_builders_js())});\n"
+        "const script = dom.window.__omnigentPageScripts.browser('snapshot', {});\n"
+        "console.log(JSON.parse(dom.window.eval(script)).tree);\n",
+        encoding="utf-8",
+    )
+    tree = subprocess.run(
+        [node, str(check)], capture_output=True, text=True, timeout=30, check=True
+    ).stdout
+    assert '- text "You typed: hello"' in tree
+    assert f'- text "{"x" * 200}…"' in tree
+
+
 def test_the_packaged_design_tools_page_scripts_are_the_desktop_apps() -> None:
     name = "designToolsPage.mjs"
     packaged = files("omnigent.resources.chrome_browser").joinpath(name).read_text()

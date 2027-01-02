@@ -70,6 +70,7 @@ KINDS = ("upload", "artifact")
 OUTPUT_EVENT = "output"
 FILE_PAGE_MAX = 100
 FILE_PAGE_DEFAULT = 50
+FILE_READ_ATTEMPTS = 4
 ATTACHMENT_PAGE_DEFAULT = 20
 FILENAME_MAX_CHARS = 255
 CONTENT_TYPE_MAX_CHARS = 256
@@ -680,7 +681,7 @@ def read_file(
     factory: FactoryRuntime, caller: FactoryCaller, stored: StoredFile
 ) -> tuple[StoredFile, bytes]:
     """Refresh a missing blob up to three times through the authorized project scope."""
-    for attempt in range(4):
+    for attempt in range(FILE_READ_ATTEMPTS):
         if attempt:
             stored = stored_file(factory, caller, stored.id)
         try:
