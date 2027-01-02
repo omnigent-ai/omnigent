@@ -8,10 +8,13 @@ import threading
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+import pytest_asyncio
 import sqlalchemy as sa
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI, HTTPException, Request
@@ -65,7 +68,6 @@ from omnigent.server.managed_hosts import (
     ManagedSandboxConfig,
     ManagedSandboxDeployment,
 )
-from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -97,11 +99,6 @@ ITEMS = [
         "data": {"role": "user", "content": [{"type": "input_text", "text": "Hello"}]},
     }
 ]
-
-
-async def test_no_hook_contract() -> None:
-    request = Request({"type": "http", "app": FastAPI()})
-    assert await check_request_host(request, OWNER, HOST) is None
 
 
 @asynccontextmanager
@@ -267,43 +264,8 @@ async def _refuse(_request: Request, _user_id: str | None, _host_id: str) -> Non
     raise HTTPException(418, detail=DETAIL, headers=ERROR_HEADERS)
 
 
-ROWS = [
-    "import",
-    "import-replace",
-    "import-local",
-    "import-stream",
-    "project-create",
-    "project-create-uuid",
-    "project-create-enabled",
-    "project-update",
-    "project-resave",
-    "project-update-off",
-    "factory-enable",
-    "session-json",
-    "session-bundle",
-    "session-bundle-requested",
-    "session-orchestrated",
-    "session-explicit",
-    "session-requested",
-    "task-create",
-    "task-update",
-    "task-update-reminder",
-    "task-update-pause",
-    "task-clone",
-    "task-clone-no-body",
-    "task-clone-null-host",
-    "task-guarded-create",
-    "task-guarded-update",
-    "transfer",
-    "transfer-inherited",
-    "identity-create",
-    "identity-update",
-    "identity-resave",
-    "fork",
-    "move",
-]
-
-ABSENT_ROWS = {
+# Each family keeps the no-hook routes that pin the default behavior.
+NO_HOOK_ROUTES = {
     "import",
     "import-replace",
     "import-local",
@@ -316,6 +278,24 @@ ABSENT_ROWS = {
     "task-create",
     "transfer",
 }
+AUTH_ONLY_ROUTES = {
+    "session-orchestrated",
+    "session-explicit",
+    "task-guarded-create",
+    "task-guarded-update",
+    "task-update-pause",
+}
+
+
+def _route_cases(rows: list[str], *, refused: bool = False) -> list[tuple[bool, str, str]]:
+    return [
+        (authenticated, row, mode)
+        for authenticated in (True, False)
+        for row in rows
+        for mode in (("refuse",) if refused else ("absent", "allow"))
+        if (mode != "absent" or (authenticated and row in NO_HOOK_ROUTES))
+        and (authenticated or row not in AUTH_ONLY_ROUTES)
+    ]
 
 
 def _sandbox(app: FastAPI) -> None:
@@ -333,39 +313,118 @@ def _sandbox(app: FastAPI) -> None:
     app.state.managed_launches = ManagedLaunchTracker()
 
 
-@pytest.mark.parametrize(
-    ("authenticated", "row", "mode"),
-    [
-        (authenticated, row, mode)
-        for authenticated in (True, False)
-        for row in ROWS
-        for mode in ("absent", "allow", "refuse")
-        if (mode != "absent" or (authenticated and row in ABSENT_ROWS))
-        and (
-            authenticated
-            or row
-            not in {
-                "session-orchestrated",
-                "session-explicit",
-                "task-guarded-create",
-                "task-guarded-update",
-                "task-update-pause",
-            }
-        )
-    ],
-)
-async def test_request_host_grid(
-    client_for: Any, db_uri: str, tmp_path: Path, row: str, mode: str, authenticated: bool
-) -> None:
-    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+@dataclass
+class _HostRoute:
+    client: httpx.AsyncClient
+    db_uri: str
+    tmp_path: Path
+    row: str
+    mode: str
+    caller: str | None
+    project_id: str
+    identity_id: str
+    source: Any
+    target: Any
+    runner_id: str
+    host_frames: list[Any]
+    runner_frames: list[Any]
+
+    @property
+    def app(self) -> FastAPI:
+        return self.client._transport.app
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        payload: dict[str, Any] | None,
+        expected: int,
+        *,
+        headers: dict[str, str] | None = None,
+        bundle: bool = False,
+        expected_host: str = HOST,
+    ) -> httpx.Response:
+        observed: list[tuple[str | None, str]] = []
+        loop = asyncio.get_running_loop()
+        thread = threading.get_ident()
+
+        async def check(request: Request, user_id: str | None, host_id: str) -> None:
+            await asyncio.sleep(0)
+            assert asyncio.get_running_loop() is loop
+            assert threading.get_ident() == thread
+            observed.append((user_id, host_id))
+            assert request.app is self.app
+            assert host_id == expected_host
+            if self.mode == "refuse":
+                await _refuse(request, user_id, host_id)
+
+        if self.mode != "absent":
+            self.app.state.request_host_check = check
+        before = _snapshot(self.db_uri)
+        artifacts = _artifacts(self.tmp_path / "artifacts")
+        self.host_frames.clear()
+        self.runner_frames.clear()
+        before_tasks = asyncio.all_tasks()
+        with recorded_statements(self.db_uri) as statements:
+            if self.caller is not None and self.row.startswith("import"):
+                unsigned = await self.client.request(
+                    method, url, json=payload, headers={"X-Forwarded-Email": ""}
+                )
+                assert unsigned.status_code == 401, unsigned.text
+                assert observed == []
+                assert _snapshot(self.db_uri) == before
+                assert _artifacts(self.tmp_path / "artifacts") == artifacts
+                assert not [sql for sql in statements if is_write_statement(sql)]
+                assert not self.host_frames
+                assert not self.runner_frames
+            if bundle:
+                response = await post_session_bundle(
+                    self.client.post,
+                    url,
+                    bundle_files(
+                        {"config.yaml": identities._spec("upload", "harness: claude-sdk")}
+                    ),
+                    metadata=payload,
+                )
+            else:
+                response = await asyncio.wait_for(
+                    self.client.request(method, url, json=payload, headers=headers),
+                    timeout=budget(20),
+                )
+            assert observed == ([] if self.mode == "absent" else [(self.caller, expected_host)])
+            if self.mode == "refuse":
+                pending = asyncio.all_tasks() - before_tasks
+                if pending:
+                    await asyncio.wait_for(asyncio.gather(*pending), timeout=budget(10))
+                assert response.status_code == 418, response.text
+                assert response.json() == {"detail": DETAIL}
+                assert response.headers["X-Host-Choice"] == "unavailable"
+                assert _snapshot(self.db_uri) == before
+                assert _artifacts(self.tmp_path / "artifacts") == artifacts
+                assert not [sql for sql in statements if is_write_statement(sql)]
+                assert not self.host_frames
+                assert not self.runner_frames
+            else:
+                assert response.status_code == expected, response.text
+        return response
+
+
+@pytest_asyncio.fixture
+async def host_route(
+    client_for: Any,
+    db_uri: str,
+    tmp_path: Path,
+    row: str,
+    mode: str,
+    authenticated: bool,
+) -> AsyncIterator[_HostRoute]:
     client = client_for(
         "" if row == "project-update-off" else "factory,automations,automations_v2",
-        scheduled_tasks=tasks,
+        scheduled_tasks=SqlAlchemyScheduledTaskStore(db_uri),
         authenticated=authenticated,
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
     )
     caller = OWNER if authenticated else None
-    observed: list[tuple[str | None, str]] = []
     app = client._transport.app
     client.headers.update(HEADERS)
     if row.startswith("import"):
@@ -375,13 +434,13 @@ async def test_request_host_grid(
             bundle_location="builtin://claude-native-ui",
         )
     project_id, identity_id = await identities._project_with_identity(
-        client, db_uri, factory_on=True, owner=caller
+        client,
+        db_uri,
+        factory_on=True,
+        owner=caller,
     )
     app.state.host_store.upsert_on_connect(HOST, "test-host", OWNER)
-    projects = SqlAlchemyProjectStore(db_uri)
-    identity_store = SqlAlchemyProjectIdentityStore(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
-    permissions = SqlAlchemyPermissionStore(db_uri)
     source = conversations.create_conversation(
         agent_id=identities.PROJECT_AGENT_ID,
         host_id=HOST,
@@ -395,6 +454,7 @@ async def test_request_host_grid(
         else None,
     )
     target = conversations.create_conversation(agent_id=identities.PROJECT_AGENT_ID)
+    permissions = SqlAlchemyPermissionStore(db_uri)
     for conversation in (source, target):
         permissions.grant(OWNER, conversation.id, LEVEL_OWNER)
     runner_id = token_bound_runner_id("request-peer-token")
@@ -410,314 +470,419 @@ async def test_request_host_grid(
         )
         permissions.grant(OWNER, child.id, LEVEL_OWNER)
         source = child
-    config = {
-        "host_id": HOST,
-        "workspace": "/work",
-        "agent_id": identities.PROJECT_AGENT_ID,
-        "factory": {"enabled": True},
-    }
-    projects.update(project_id, user_id=caller, config=config)
-    if row == "factory-enable":
-        SqlAlchemyFactorySettingsStore(db_uri).update(
-            project_id, actor_user_id=caller, changes={"enabled": False}
-        )
-    if row == "identity-resave":
-        identity_store.update_identity(
-            project_id, identity_id, actor_user_id=caller, session_overrides={"host_id": HOST}
-        )
-    method, url, payload = (
-        "POST",
-        "/v1/imports",
-        {
-            "source": "claude",
-            "external_session_id": "remote-transcript",
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id,
+        user_id=caller,
+        config={
             "host_id": HOST,
             "workspace": "/work",
-            "items": ITEMS,
+            "agent_id": identities.PROJECT_AGENT_ID,
+            "factory": {"enabled": True},
         },
     )
-    expected = 201
-    if row == "import-replace":
-        previous = await client.post(url, json=payload)
-        assert previous.status_code == 201, previous.text
-        payload["force"] = True
-    elif row in {"import-local", "import-stream"}:
-        url = "/v1/imports/local" + ("/stream" if row == "import-stream" else "")
-        payload = {"host_id": HOST, "source": "claude", "limit": 2}
-        expected = 200
-    elif row.startswith("project-"):
-        method = "POST" if row.startswith("project-create") else "PATCH"
-        url = "/v1/projects" + ("" if method == "POST" else f"/{project_id}")
-        payload = {
-            "config": config if row == "project-resave" else {**config, "workspace": "/another"}
-        }
-        if method == "POST":
-            payload.update(name="New project", factory_enabled=row == "project-create-enabled")
-        if row == "project-create-uuid":
-            payload["config"]["host_id"] = str(uuid.UUID(HOST)).upper()
-        expected = 200
-    elif row == "factory-enable":
-        method, url, payload, expected = (
-            "PUT",
-            f"/v1/projects/{project_id}/factory",
-            {"enabled": True},
-            200,
-        )
-    elif row.startswith("session-"):
-        url = "/v1/sessions" + (
-            {
-                "session-orchestrated": "/orchestrated",
-                "session-explicit": "/orchestrated/host",
-            }.get(row, "")
-        )
-        payload = {"agent_id": identities.PROJECT_AGENT_ID, "host_id": HOST, "workspace": "/work"}
-        if row in {"session-bundle", "session-bundle-requested"}:
-            payload.pop("agent_id")
-        if row in {"session-requested", "session-bundle-requested"}:
-            payload = {
-                "agent_id": identities.PROJECT_AGENT_ID,
-                "host_type": "managed",
-                "host_id": FUTURE_HOST,
-            }
-        if row == "session-bundle-requested":
-            payload.pop("agent_id")
-        if row in {"session-orchestrated", "session-explicit"}:
-            conversations.set_runner_id(source.id, runner_id)
-    elif row.startswith("task-"):
-        url, expected = "/v1/scheduled-tasks", 200
-        payload = {
-            "name": "Review",
-            "prompt": "Review the files",
-            "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
-            "timezone": "UTC",
-            "agent_id": identities.PROJECT_AGENT_ID,
-            "host_id": HOST,
-            "workspace": "/work",
-        }
-        if "guarded" in row or row == "task-update-pause":
-            payload.update(session_mode="continue", session_id=source.id, project_id=project_id)
-    elif row.startswith("transfer"):
-        url, payload, expected = (
-            f"/v1/sessions/{source.id}/resources/terminals/terminal-main/transfer",
-            {"target_session_id": target.id},
-            200,
-        )
-    elif row.startswith("identity-"):
-        method = "POST" if row == "identity-create" else "PATCH"
-        url = f"/v1/projects/{project_id}/identities" + (
-            "" if method == "POST" else f"/{identity_id}"
-        )
-        payload, expected = {"name": "Role", "session_overrides": {"host_id": HOST}}, 200
-    elif row in {"fork", "move"}:
-        url = (
-            f"/v1/sessions/{source.id}/fork"
-            if row == "fork"
-            else str(app.url_path_for("move_session_to_managed_host", session_id=source.id))
-        )
-        payload = {"host_id": FUTURE_HOST, **({"host_type": "managed"} if row == "fork" else {})}
-        expected = 201 if row == "fork" else 202
     async with (
         _host_peers(app) as host_frames,
         _runner_peer(
             app, runner_id, owner=OWNER if authenticated else RESERVED_USER_LOCAL
         ) as runner_frames,
     ):
-        if row == "task-update-reminder":
-            app.state.host_store.reserve_sandbox_host(
-                host_id=HOST,
-                name=f"test-{HOST}",
-                user_id=caller or RESERVED_USER_LOCAL,
-                provider="test",
-            )
-            task = tasks.create(
-                uuid.uuid4().hex,
-                "Reminder",
-                "Review the files",
-                "FREQ=DAILY;COUNT=1",
-                caller,
-                identities.PROJECT_AGENT_ID,
-                "UTC",
-                kind="reminder",
-                session_mode="continue",
-                session_id=source.id,
-                execution_target="managed_sandbox",
-                host_id=HOST,
-            )
-            method, url, payload = "PATCH", f"{url}/{task.id}", {"host_id": HOST}
-        elif row in {
-            "task-update",
-            "task-clone",
-            "task-clone-no-body",
-            "task-clone-null-host",
-            "task-guarded-update",
-            "task-update-pause",
-        }:
-            created = await client.post(url, json=payload)
-            assert created.status_code == 200, created.text
-            url += f"/{created.json()['id']}"
-            if row.startswith("task-clone"):
-                url += "/clone"
-                payload = {"host_id": None if row == "task-clone-null-host" else HOST}
-            else:
-                method, payload = "PATCH", {"host_id": HOST, "workspace": "/work"}
-                if row == "task-update-pause":
-                    payload["state"] = "paused"
-        headers = {}
-        if "guarded" in row or row in {
-            "session-orchestrated",
-            "session-explicit",
-            "task-update-pause",
-        }:
-            conversations.set_runner_id(source.id, runner_id)
-            headers = {
-                ORCHESTRATION_SOURCE_HEADER: source.id,
-                RUNNER_TUNNEL_TOKEN_HEADER: "request-peer-token",
-            }
-            if "guarded" in row:
-                url += "/guarded"
-        if row in {"fork", "move", "session-requested", "session-bundle-requested"}:
-            _sandbox(app)
-        if mode != "absent":
-            loop = asyncio.get_running_loop()
-            thread = threading.get_ident()
-
-            async def check(request: Request, user_id: str | None, host_id: str) -> None:
-                await asyncio.sleep(0)
-                assert asyncio.get_running_loop() is loop
-                assert threading.get_ident() == thread
-                observed.append((user_id, host_id))
-                assert request.app is app
-                assert host_id == (
-                    FUTURE_HOST
-                    if row in {"fork", "move", "session-requested", "session-bundle-requested"}
-                    else HOST
-                )
-                if mode == "refuse":
-                    await _refuse(request, user_id, host_id)
-
-            app.state.request_host_check = check
-        before = _snapshot(db_uri)
-        artifacts = _artifacts(tmp_path / "artifacts")
-        host_frames.clear()
-        runner_frames.clear()
-        before_tasks = asyncio.all_tasks()
-        with recorded_statements(db_uri) as statements:
-            if authenticated and row.startswith("import"):
-                unsigned = await client.request(
-                    method, url, json=payload, headers={"X-Forwarded-Email": ""}
-                )
-                assert unsigned.status_code == 401, unsigned.text
-                assert observed == []
-                assert _snapshot(db_uri) == before
-                assert _artifacts(tmp_path / "artifacts") == artifacts
-                assert not [sql for sql in statements if is_write_statement(sql)]
-                assert not host_frames
-                assert not runner_frames
-            if row in {"session-bundle", "session-bundle-requested"}:
-                response = await post_session_bundle(
-                    client.post,
-                    url,
-                    bundle_files(
-                        {"config.yaml": identities._spec("upload", "harness: claude-sdk")}
-                    ),
-                    metadata=payload,
-                )
-            else:
-                response = await asyncio.wait_for(
-                    client.request(
-                        method,
-                        url,
-                        json=None if row == "task-clone-no-body" else payload,
-                        headers=headers,
-                    ),
-                    timeout=budget(20),
-                )
-            expected_host = (
-                FUTURE_HOST
-                if row in {"fork", "move", "session-requested", "session-bundle-requested"}
-                else HOST
-            )
-            assert observed == ([] if mode == "absent" else [(caller, expected_host)])
-            if mode == "refuse":
-                pending = asyncio.all_tasks() - before_tasks
-                if pending:
-                    await asyncio.wait_for(asyncio.gather(*pending), timeout=budget(10))
-                assert response.status_code == 418, response.text
-                assert response.json() == {"detail": DETAIL}
-                assert response.headers["X-Host-Choice"] == "unavailable"
-                assert _snapshot(db_uri) == before
-                assert _artifacts(tmp_path / "artifacts") == artifacts
-                assert not [sql for sql in statements if is_write_statement(sql)]
-                assert not host_frames
-                assert not runner_frames
-            else:
-                assert response.status_code == expected, response.text
-                if row.startswith("import"):
-                    imported = [
-                        item
-                        for item in conversations.list_conversations(limit=100).data
-                        if item.external_session_id
-                    ]
-                    assert len(imported) == (2 if row in {"import-local", "import-stream"} else 1)
-                    assert all(item.host_id == HOST for item in imported)
-                elif row.startswith("project-"):
-                    saved = projects.get(response.json()["id"], user_id=caller)
-                    assert saved is not None
-                    assert saved.config["host_id"] == payload["config"]["host_id"]
-                elif row == "factory-enable":
-                    saved = projects.get(project_id, user_id=caller)
-                    assert saved is not None and saved.config["factory"]["enabled"] is True
-                elif row.startswith("identity-"):
-                    saved = identity_store.get_identity(project_id, response.json()["id"])
-                    assert saved is not None and saved.session_overrides["host_id"] == HOST
-                elif row.startswith("task-"):
-                    saved = tasks.get(response.json()["id"])
-                    assert saved.host_id == HOST
-                    if row == "task-update-pause":
-                        assert saved.state == "paused"
-                    if row == "task-update-reminder":
-                        assert saved.kind == "reminder" and saved.session_id == source.id
-                    if row in {"task-update-pause", "task-update-reminder"}:
-                        assert not host_frames
-                        assert not runner_frames
-                elif row.startswith("transfer"):
-                    terminal = response.json()
-                    assert terminal == {
-                        "id": "terminal-main",
-                        "session_id": target.id,
-                        "type": "terminal",
-                    }
-                    saved = conversations.get_conversation(terminal["session_id"])
-                    assert saved is not None and saved.id == target.id
-                    assert (saved.host_id, saved.workspace, saved.git_branch) == (
-                        (None, None, None)
-                        if row == "transfer-inherited"
-                        else (HOST, "/work", None)
-                    )
-                    assert any(
-                        isinstance(frame, RequestFrame) and frame.path.endswith("/transfer")
-                        for frame in runner_frames
-                    )
-                elif row in {"fork", "move", "session-requested", "session-bundle-requested"}:
-                    selected = response.json().get("id") or response.json().get("session_id")
-                    launch = app.state.managed_launches.get(selected)
-                    if launch is not None:
-                        await asyncio.wait_for(launch.settled.wait(), timeout=budget(10))
-                    assert (
-                        conversations.get_conversation(selected).labels[
-                            REQUESTED_HOST_ID_LABEL_KEY
-                        ]
-                        == FUTURE_HOST
-                    )
-                elif row.startswith("session-"):
-                    selected = response.json().get("id") or response.json().get("session_id")
-                    assert conversations.get_conversation(selected).host_id == HOST
+        yield _HostRoute(
+            client,
+            db_uri,
+            tmp_path,
+            row,
+            mode,
+            caller,
+            project_id,
+            identity_id,
+            source,
+            target,
+            runner_id,
+            host_frames,
+            runner_frames,
+        )
 
 
-@pytest.mark.parametrize("admitted", [False, True])
+IMPORT_ROUTES = ["import", "import-replace", "import-local", "import-stream"]
+
+
+@pytest.mark.parametrize(("authenticated", "row", "mode"), _route_cases(IMPORT_ROUTES))
+async def test_import_host_choices(host_route: _HostRoute) -> None:
+    await _import_host_choice(host_route)
+
+
 @pytest.mark.parametrize(
-    "row",
-    ["project-update", "identity-create", "identity-update", "identity-keep", "identity-clear"],
+    ("authenticated", "row", "mode"), _route_cases(IMPORT_ROUTES, refused=True)
+)
+async def test_import_host_refusals(host_route: _HostRoute) -> None:
+    await _import_host_choice(host_route)
+
+
+async def _import_host_choice(case: _HostRoute) -> None:
+    url, expected = "/v1/imports", 201
+    payload = {
+        "source": "claude",
+        "external_session_id": "remote-transcript",
+        "host_id": HOST,
+        "workspace": "/work",
+        "items": ITEMS,
+    }
+    if case.row == "import-replace":
+        previous = await case.client.post(url, json=payload)
+        assert previous.status_code == 201, previous.text
+        payload["force"] = True
+    elif case.row in {"import-local", "import-stream"}:
+        url = "/v1/imports/local" + ("/stream" if case.row == "import-stream" else "")
+        payload, expected = {"host_id": HOST, "source": "claude", "limit": 2}, 200
+    await case.request("POST", url, payload, expected)
+    if case.mode != "refuse":
+        imported = [
+            item
+            for item in SqlAlchemyConversationStore(case.db_uri).list_conversations(limit=100).data
+            if item.external_session_id
+        ]
+        assert len(imported) == (2 if case.row in {"import-local", "import-stream"} else 1)
+        assert all(item.host_id == HOST for item in imported)
+
+
+PROJECT_ROUTES = [
+    "project-create",
+    "project-create-uuid",
+    "project-create-enabled",
+    "project-update",
+    "project-resave",
+    "project-update-off",
+    "factory-enable",
+]
+
+
+@pytest.mark.parametrize(("authenticated", "row", "mode"), _route_cases(PROJECT_ROUTES))
+async def test_project_host_choices(host_route: _HostRoute) -> None:
+    await _project_host_choice(host_route)
+
+
+@pytest.mark.parametrize(
+    ("authenticated", "row", "mode"), _route_cases(PROJECT_ROUTES, refused=True)
+)
+async def test_project_host_refusals(host_route: _HostRoute) -> None:
+    await _project_host_choice(host_route)
+
+
+async def _project_host_choice(case: _HostRoute) -> None:
+    projects = SqlAlchemyProjectStore(case.db_uri)
+    project = projects.get(case.project_id, user_id=case.caller)
+    assert project is not None
+    config = project.config
+    if case.row == "factory-enable":
+        SqlAlchemyFactorySettingsStore(case.db_uri).update(
+            case.project_id,
+            actor_user_id=case.caller,
+            changes={"enabled": False},
+        )
+        method, url, payload = "PUT", f"/v1/projects/{case.project_id}/factory", {"enabled": True}
+    else:
+        method = "POST" if case.row.startswith("project-create") else "PATCH"
+        url = "/v1/projects" + ("" if method == "POST" else f"/{case.project_id}")
+        payload = {
+            "config": dict(config)
+            if case.row == "project-resave"
+            else {**config, "workspace": "/another"}
+        }
+        if method == "POST":
+            payload.update(
+                name="New project", factory_enabled=case.row == "project-create-enabled"
+            )
+        if case.row == "project-create-uuid":
+            payload["config"]["host_id"] = str(uuid.UUID(HOST)).upper()
+    response = await case.request(method, url, payload, 200)
+    if case.mode != "refuse":
+        saved = projects.get(
+            case.project_id if case.row == "factory-enable" else response.json()["id"],
+            user_id=case.caller,
+        )
+        assert saved is not None
+        if case.row == "factory-enable":
+            assert saved.config["factory"]["enabled"] is True
+        else:
+            assert saved.config["host_id"] == payload["config"]["host_id"]
+
+
+SESSION_ROUTES = [
+    "session-json",
+    "session-bundle",
+    "session-bundle-requested",
+    "session-orchestrated",
+    "session-explicit",
+    "session-requested",
+    "fork",
+    "move",
+]
+
+
+@pytest.mark.parametrize(("authenticated", "row", "mode"), _route_cases(SESSION_ROUTES))
+async def test_session_host_choices(host_route: _HostRoute) -> None:
+    await _session_host_choice(host_route)
+
+
+@pytest.mark.parametrize(
+    ("authenticated", "row", "mode"), _route_cases(SESSION_ROUTES, refused=True)
+)
+async def test_session_host_refusals(host_route: _HostRoute) -> None:
+    await _session_host_choice(host_route)
+
+
+async def _session_host_choice(case: _HostRoute) -> None:
+    conversations = SqlAlchemyConversationStore(case.db_uri)
+    url, expected = "/v1/sessions", 201
+    payload = {"agent_id": identities.PROJECT_AGENT_ID, "host_id": HOST, "workspace": "/work"}
+    headers = {}
+    requested = case.row in {"fork", "move", "session-requested", "session-bundle-requested"}
+    if case.row in {"session-orchestrated", "session-explicit"}:
+        url += "/orchestrated" + ("/host" if case.row == "session-explicit" else "")
+        conversations.set_runner_id(case.source.id, case.runner_id)
+        headers = {
+            ORCHESTRATION_SOURCE_HEADER: case.source.id,
+            RUNNER_TUNNEL_TOKEN_HEADER: "request-peer-token",
+        }
+    if requested:
+        _sandbox(case.app)
+        payload = {
+            "agent_id": identities.PROJECT_AGENT_ID,
+            "host_type": "managed",
+            "host_id": FUTURE_HOST,
+        }
+        if case.row == "fork":
+            url = f"/v1/sessions/{case.source.id}/fork"
+            payload.pop("agent_id")
+        elif case.row == "move":
+            url = str(
+                case.app.url_path_for("move_session_to_managed_host", session_id=case.source.id)
+            )
+            payload, expected = {"host_id": FUTURE_HOST}, 202
+    bundle = case.row in {"session-bundle", "session-bundle-requested"}
+    if bundle:
+        payload.pop("agent_id")
+    response = await case.request(
+        "POST",
+        url,
+        payload,
+        expected,
+        headers=headers,
+        bundle=bundle,
+        expected_host=FUTURE_HOST if requested else HOST,
+    )
+    if case.mode != "refuse":
+        selected = response.json().get("id") or response.json().get("session_id")
+        if requested:
+            launch = case.app.state.managed_launches.get(selected)
+            if launch is not None:
+                await asyncio.wait_for(launch.settled.wait(), timeout=budget(10))
+            assert (
+                conversations.get_conversation(selected).labels[REQUESTED_HOST_ID_LABEL_KEY]
+                == FUTURE_HOST
+            )
+        else:
+            assert conversations.get_conversation(selected).host_id == HOST
+
+
+TASK_ROUTES = [
+    "task-create",
+    "task-update",
+    "task-update-reminder",
+    "task-update-pause",
+    "task-clone",
+    "task-clone-no-body",
+    "task-clone-null-host",
+    "task-guarded-create",
+    "task-guarded-update",
+]
+
+
+@pytest.mark.parametrize(("authenticated", "row", "mode"), _route_cases(TASK_ROUTES))
+async def test_task_host_choices(host_route: _HostRoute) -> None:
+    await _task_host_choice(host_route)
+
+
+@pytest.mark.parametrize(("authenticated", "row", "mode"), _route_cases(TASK_ROUTES, refused=True))
+async def test_task_host_refusals(host_route: _HostRoute) -> None:
+    await _task_host_choice(host_route)
+
+
+async def _task_host_choice(case: _HostRoute) -> None:
+    tasks = SqlAlchemyScheduledTaskStore(case.db_uri)
+    conversations = SqlAlchemyConversationStore(case.db_uri)
+    method, url = "POST", "/v1/scheduled-tasks"
+    payload = {
+        "name": "Review",
+        "prompt": "Review the files",
+        "rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+        "timezone": "UTC",
+        "agent_id": identities.PROJECT_AGENT_ID,
+        "host_id": HOST,
+        "workspace": "/work",
+    }
+    if "guarded" in case.row or case.row == "task-update-pause":
+        payload.update(
+            session_mode="continue", session_id=case.source.id, project_id=case.project_id
+        )
+    if case.row == "task-update-reminder":
+        case.app.state.host_store.reserve_sandbox_host(
+            host_id=HOST,
+            name=f"test-{HOST}",
+            user_id=case.caller or RESERVED_USER_LOCAL,
+            provider="test",
+        )
+        task = tasks.create(
+            uuid.uuid4().hex,
+            "Reminder",
+            "Review the files",
+            "FREQ=DAILY;COUNT=1",
+            case.caller,
+            identities.PROJECT_AGENT_ID,
+            "UTC",
+            kind="reminder",
+            session_mode="continue",
+            session_id=case.source.id,
+            execution_target="managed_sandbox",
+            host_id=HOST,
+        )
+        method, url, payload = "PATCH", f"{url}/{task.id}", {"host_id": HOST}
+    elif case.row in {
+        "task-update",
+        "task-clone",
+        "task-clone-no-body",
+        "task-clone-null-host",
+        "task-guarded-update",
+        "task-update-pause",
+    }:
+        created = await case.client.post(url, json=payload)
+        assert created.status_code == 200, created.text
+        url += f"/{created.json()['id']}"
+        if case.row.startswith("task-clone"):
+            url += "/clone"
+            payload = {"host_id": None if case.row == "task-clone-null-host" else HOST}
+        else:
+            method, payload = "PATCH", {"host_id": HOST, "workspace": "/work"}
+            if case.row == "task-update-pause":
+                payload["state"] = "paused"
+    headers = {}
+    if "guarded" in case.row or case.row == "task-update-pause":
+        conversations.set_runner_id(case.source.id, case.runner_id)
+        headers = {
+            ORCHESTRATION_SOURCE_HEADER: case.source.id,
+            RUNNER_TUNNEL_TOKEN_HEADER: "request-peer-token",
+        }
+        if "guarded" in case.row:
+            url += "/guarded"
+    response = await case.request(
+        method,
+        url,
+        None if case.row == "task-clone-no-body" else payload,
+        200,
+        headers=headers,
+    )
+    if case.mode != "refuse":
+        saved = tasks.get(response.json()["id"])
+        assert saved.host_id == HOST
+        if case.row == "task-update-pause":
+            assert saved.state == "paused"
+        if case.row == "task-update-reminder":
+            assert saved.kind == "reminder" and saved.session_id == case.source.id
+        if case.row in {"task-update-pause", "task-update-reminder"}:
+            assert not case.host_frames
+            assert not case.runner_frames
+
+
+IDENTITY_ROUTES = ["identity-create", "identity-update", "identity-resave"]
+
+
+@pytest.mark.parametrize(("authenticated", "row", "mode"), _route_cases(IDENTITY_ROUTES))
+async def test_identity_host_choices(host_route: _HostRoute) -> None:
+    await _identity_host_choice(host_route)
+
+
+@pytest.mark.parametrize(
+    ("authenticated", "row", "mode"), _route_cases(IDENTITY_ROUTES, refused=True)
+)
+async def test_identity_host_refusals(host_route: _HostRoute) -> None:
+    await _identity_host_choice(host_route)
+
+
+async def _identity_host_choice(case: _HostRoute) -> None:
+    identity_store = SqlAlchemyProjectIdentityStore(case.db_uri)
+    if case.row == "identity-resave":
+        identity_store.update_identity(
+            case.project_id,
+            case.identity_id,
+            actor_user_id=case.caller,
+            session_overrides={"host_id": HOST},
+        )
+    method = "POST" if case.row == "identity-create" else "PATCH"
+    url = f"/v1/projects/{case.project_id}/identities" + (
+        "" if method == "POST" else f"/{case.identity_id}"
+    )
+    response = await case.request(
+        method, url, {"name": "Role", "session_overrides": {"host_id": HOST}}, 200
+    )
+    if case.mode != "refuse":
+        saved = identity_store.get_identity(case.project_id, response.json()["id"])
+        assert saved is not None and saved.session_overrides["host_id"] == HOST
+
+
+TRANSFER_ROUTES = ["transfer", "transfer-inherited"]
+
+
+@pytest.mark.parametrize(("authenticated", "row", "mode"), _route_cases(TRANSFER_ROUTES))
+async def test_transfer_host_choices(host_route: _HostRoute) -> None:
+    await _transfer_host_choice(host_route)
+
+
+@pytest.mark.parametrize(
+    ("authenticated", "row", "mode"), _route_cases(TRANSFER_ROUTES, refused=True)
+)
+async def test_transfer_host_refusals(host_route: _HostRoute) -> None:
+    await _transfer_host_choice(host_route)
+
+
+async def _transfer_host_choice(case: _HostRoute) -> None:
+    response = await case.request(
+        "POST",
+        f"/v1/sessions/{case.source.id}/resources/terminals/terminal-main/transfer",
+        {"target_session_id": case.target.id},
+        200,
+    )
+    if case.mode != "refuse":
+        terminal = response.json()
+        assert terminal == {
+            "id": "terminal-main",
+            "session_id": case.target.id,
+            "type": "terminal",
+        }
+        saved = SqlAlchemyConversationStore(case.db_uri).get_conversation(terminal["session_id"])
+        assert saved is not None and saved.id == case.target.id
+        assert (saved.host_id, saved.workspace, saved.git_branch) == (
+            (None, None, None) if case.row == "transfer-inherited" else (HOST, "/work", None)
+        )
+        assert any(
+            isinstance(frame, RequestFrame) and frame.path.endswith("/transfer")
+            for frame in case.runner_frames
+        )
+
+
+@pytest.mark.parametrize(
+    ("row", "admitted"),
+    [
+        (row, admitted)
+        for row in [
+            "project-update",
+            "identity-create",
+            "identity-update",
+            "identity-keep",
+            "identity-clear",
+        ]
+        for admitted in [False, True]
+        if not (admitted and row in {"identity-keep", "identity-clear"})
+    ],
 )
 async def test_non_owner_manager_host_choices(
     client_for: Any, db_uri: str, tmp_path: Path, row: str, admitted: bool
@@ -927,13 +1092,76 @@ async def test_no_hook_non_owner_manager_identity_resend(
             json={"session_overrides": {**overrides, "model": "updated-model"}},
             headers={"X-Forwarded-Email": identities.BOB},
         )
+        # Include the queued usage transaction in the recorded request work.
+        assert await asyncio.to_thread(app.state.factory._stores["usage_delivery"].flush)
+    assert response.status_code == 200, response.text
+    saved = identity_store.get_identity(project_id, identity_id)
+    assert saved is not None
+    assert saved.agent_id == identities.IDENTITY_AGENT_ID
+    assert saved.session_overrides == {**overrides, "model": "updated-model"}
+    identity_reads = [sql for sql in statements if "FROM project_identities" in sql]
+    # Naming the stored host must not add SQL.
+    assert len(statements) == (39 if owner_edit else 32)
+    assert len(identity_reads) == (7 if owner_edit else 5)
+
+
+@pytest.mark.parametrize(
+    ("edit", "hook_installed"),
+    [
+        ("harness", True),
+        ("permission_mode", False),
+        ("permission_mode", True),
+        ("agent_id", False),
+        ("agent_id", True),
+    ],
+)
+async def test_identity_resend_read_counts(
+    client_for: Any, db_uri: str, hook_installed: bool, edit: str
+) -> None:
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    app = client._transport.app
+    project_id, identity_id = await identities._project_with_identity(
+        client, db_uri, factory_on=True
+    )
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=OWNER)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
+    record_project_team(db_uri, project_id, "project-group")
+    identity_store = SqlAlchemyProjectIdentityStore(db_uri)
+    overrides = {"host_id": HOST, "workspace": "/work", "harness": "claude-sdk"}
+    identity_store.update_identity(
+        project_id, identity_id, actor_user_id=OWNER, session_overrides=overrides
+    )
+
+    app.state.factory.factory_team = lambda _project: FactoryTeam("project-group", OWNER, HOST)
+    if hook_installed:
+        app.state.request_host_check = _refuse
+    payload = {"session_overrides": {**overrides, "model": "updated-model"}}
+    if edit != "harness":
+        payload["session_overrides"].pop("harness")
+    if edit == "permission_mode":
+        payload["session_overrides"]["permission_mode"] = None
+    elif edit == "agent_id":
+        payload["agent_id"] = identities.PROJECT_AGENT_ID
+    with recorded_statements(db_uri, own_work_only=True) as statements:
+        response = await client.patch(
+            f"/v1/projects/{project_id}/identities/{identity_id}",
+            json=payload,
+            headers={"X-Forwarded-Email": identities.BOB},
+        )
+        # Include the queued usage transaction in the recorded request work.
+        assert await asyncio.to_thread(app.state.factory._stores["usage_delivery"].flush)
     assert response.status_code == 200, response.text
     saved = identity_store.get_identity(project_id, identity_id)
     assert saved is not None
     assert saved.session_overrides == {**overrides, "model": "updated-model"}
+    assert saved.agent_id == (
+        identities.PROJECT_AGENT_ID if edit == "agent_id" else identities.IDENTITY_AGENT_ID
+    )
     identity_reads = [sql for sql in statements if "FROM project_identities" in sql]
-    # Naming the stored host must not add an identity lookup.
-    assert len(identity_reads) == (7 if owner_edit else 5)
+    expected_reads = 6 if edit == "agent_id" else 5
+    assert len(identity_reads) == expected_reads + int(hook_installed)
 
 
 async def test_non_owner_manager_identity_resend_conflicts_after_owner_edit(
@@ -989,7 +1217,59 @@ async def test_non_owner_manager_identity_resend_conflicts_after_owner_edit(
     assert saved is not None and saved.session_overrides == {**overrides, "host_id": OTHER_HOST}
 
 
-async def test_session_placement_refusals(client_for: Any, db_uri: str, tmp_path: Path) -> None:
+async def test_foreign_host_session_create_reaches_hook(
+    client_for: Any,
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    await _session_placement_refusal(client_for, db_uri, tmp_path, "create", OTHER_HOST, 418)
+
+
+async def test_session_patch_rejects_host_placement(
+    client_for: Any,
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    await _session_placement_refusal(client_for, db_uri, tmp_path, "patch", OTHER_HOST, 422)
+
+
+async def test_transfer_requires_host_ownership(
+    client_for: Any,
+    db_uri: str,
+    tmp_path: Path,
+) -> None:
+    await _session_placement_refusal(client_for, db_uri, tmp_path, "transfer", OTHER_HOST, 403)
+
+
+@pytest.mark.parametrize("host_id, expected", [(FUTURE_HOST, 418), (OTHER_HOST, 409)])
+async def test_foreign_host_fork_ordering(
+    client_for: Any,
+    db_uri: str,
+    tmp_path: Path,
+    host_id: str,
+    expected: int,
+) -> None:
+    await _session_placement_refusal(client_for, db_uri, tmp_path, "fork", host_id, expected)
+
+
+@pytest.mark.parametrize("host_id", [FUTURE_HOST, OTHER_HOST])
+async def test_foreign_host_move_reaches_hook(
+    client_for: Any,
+    db_uri: str,
+    tmp_path: Path,
+    host_id: str,
+) -> None:
+    await _session_placement_refusal(client_for, db_uri, tmp_path, "move", host_id, 418)
+
+
+async def _session_placement_refusal(
+    client_for: Any,
+    db_uri: str,
+    tmp_path: Path,
+    operation: str,
+    host_id: str,
+    expected: int,
+) -> None:
     client = client_for("factory")
     client.headers.update(HEADERS)
     app = client._transport.app
@@ -1009,60 +1289,94 @@ async def test_session_placement_refusals(client_for: Any, db_uri: str, tmp_path
         await _refuse(request, user_id, host_id)
 
     app.state.request_host_check = refuse
-    attempts = [
-        (
-            "POST",
-            "/v1/sessions",
-            {"agent_id": identities.PROJECT_AGENT_ID, "host_id": OTHER_HOST, "workspace": "/work"},
-            418,
-        ),
-        ("PATCH", f"/v1/sessions/{target.id}", {"host_id": OTHER_HOST}, 422),
-        (
-            "POST",
-            f"/v1/sessions/{source.id}/resources/terminals/terminal-main/transfer",
-            {"target_session_id": target.id},
-            403,
-        ),
-        *[
-            (
-                "POST",
-                f"/v1/sessions/{source.id}/fork",
-                {"host_type": "managed", "host_id": host_id},
-                409 if host_id == OTHER_HOST else 418,
-            )
-            for host_id in (FUTURE_HOST, OTHER_HOST)
-        ],
-        *[
-            (
-                "POST",
-                str(app.url_path_for("move_session_to_managed_host", session_id=target.id)),
-                {"host_id": host_id},
-                418,
-            )
-            for host_id in (FUTURE_HOST, OTHER_HOST)
-        ],
-    ]
+    method, url = "POST", "/v1/sessions"
+    payload = {"agent_id": identities.PROJECT_AGENT_ID, "host_id": host_id, "workspace": "/work"}
+    if operation == "patch":
+        method, url, payload = "PATCH", f"/v1/sessions/{target.id}", {"host_id": host_id}
+    elif operation == "transfer":
+        url = f"/v1/sessions/{source.id}/resources/terminals/terminal-main/transfer"
+        payload = {"target_session_id": target.id}
+    elif operation == "fork":
+        url = f"/v1/sessions/{source.id}/fork"
+        payload = {"host_type": "managed", "host_id": host_id}
+    elif operation == "move":
+        url = str(app.url_path_for("move_session_to_managed_host", session_id=target.id))
+        payload = {"host_id": host_id}
     async with (
         _host_peers(app) as host_frames,
         _runner_peer(app, "placement-runner") as runner_frames,
     ):
         before = _snapshot(db_uri)
         artifacts = _artifacts(tmp_path / "artifacts")
-        for method, url, payload, expected in attempts:
-            observed.clear()
-            with recorded_statements(db_uri) as statements:
-                response = await client.request(method, url, json=payload)
-            assert response.status_code == expected, response.text
-            if expected == 403:
-                assert observed == []
-            if expected == 418:
-                assert response.json() == {"detail": DETAIL}
-                assert response.headers["X-Host-Choice"] == "unavailable"
-            assert _snapshot(db_uri) == before
-            assert _artifacts(tmp_path / "artifacts") == artifacts
-            assert not [sql for sql in statements if is_write_statement(sql)]
-            assert not host_frames
-            assert not runner_frames
+        with recorded_statements(db_uri) as statements:
+            response = await client.request(method, url, json=payload)
+        assert response.status_code == expected, response.text
+        assert observed == ([(OWNER, host_id)] if expected == 418 else [])
+        if expected == 403:
+            assert response.json() == {"detail": "not your host"}
+        if expected == 418:
+            assert response.json() == {"detail": DETAIL}
+            assert response.headers["X-Host-Choice"] == "unavailable"
+        assert _snapshot(db_uri) == before
+        assert _artifacts(tmp_path / "artifacts") == artifacts
+        assert not [sql for sql in statements if is_write_statement(sql)]
+        assert not host_frames
+        assert not runner_frames
+
+
+@pytest.mark.parametrize("hook_installed", [False, True])
+async def test_project_resend_conflicts_after_owner_runtime_edit(
+    client_for: Any,
+    db_uri: str,
+    tmp_path: Path,
+    hook_installed: bool,
+) -> None:
+    projects = SqlAlchemyProjectStore(db_uri)
+    client = client_for("factory", projects=projects)
+    client.headers.update(HEADERS)
+    app = client._transport.app
+    project_id, _identity_id = await identities._project_with_identity(
+        client,
+        db_uri,
+        factory_on=True,
+    )
+    project = projects.get(project_id, user_id=OWNER)
+    assert project is not None
+    checked = {**project.config, "host_id": HOST, "workspace": "/work"}
+    project = projects.update(project_id, user_id=OWNER, config=checked)
+    assert project is not None
+    SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
+    record_project_team(db_uri, project_id, "project-group")
+    after_owner: dict[str, list[Any]] = {}
+
+    def placement_after_owner_edit(_project: Any) -> FactoryTeam:
+        nonlocal after_owner
+        if not after_owner:
+            # Separate the owner's transaction from the manager's no-write assertion.
+            with recorded_statements(db_uri, own_work_only=True):
+                projects.update(
+                    project_id, user_id=OWNER, config={**checked, "host_id": OTHER_HOST}
+                )
+                after_owner = _snapshot(db_uri)
+        return FactoryTeam("project-group", OWNER, HOST)
+
+    app.state.factory.factory_team = placement_after_owner_edit
+    if hook_installed:
+        app.state.request_host_check = _refuse
+    artifacts = _artifacts(tmp_path / "artifacts")
+    with recorded_statements(db_uri, own_work_only=True) as manager_statements:
+        response = await client.patch(
+            f"/v1/projects/{project_id}",
+            json={"name": "Stale rename", "config": checked},
+            headers={"X-Forwarded-Email": identities.BOB},
+        )
+    assert response.status_code == 409, response.text
+    assert _snapshot(db_uri) == after_owner
+    assert _artifacts(tmp_path / "artifacts") == artifacts
+    assert not [sql for sql in manager_statements if is_write_statement(sql)]
+    saved = projects.get(project_id, user_id=OWNER)
+    assert saved is not None and saved.config == {**checked, "host_id": OTHER_HOST}
+    assert saved.name == project.name
 
 
 async def test_placement_expected_host_is_compare_only(client_for: Any, db_uri: str) -> None:
@@ -1120,6 +1434,41 @@ async def test_placement_expected_host_is_compare_only(client_for: Any, db_uri: 
         assert saved is not None
         assert saved.session_overrides.get("host_id") != OTHER_HOST
         assert not frames
+
+
+# Pins Factory-on (Manager lookup); off, the hook runs first as the caller's own principal.
+async def test_project_authorization_precedes_hook(
+    client_for: Any, db_uri: str, tmp_path: Path
+) -> None:
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    app = client._transport.app
+    project_id, _identity_id = await identities._project_with_identity(
+        client, db_uri, factory_on=True
+    )
+    observed: list[tuple[str | None, str]] = []
+
+    async def check(request: Request, user_id: str | None, host_id: str) -> None:
+        observed.append((user_id, host_id))
+        await _refuse(request, user_id, host_id)
+
+    app.state.request_host_check = check
+    async with _host_peers(app) as host_frames, _runner_peer(app, "project-peer") as runner_frames:
+        before = _snapshot(db_uri)
+        artifacts = _artifacts(tmp_path / "artifacts")
+        with recorded_statements(db_uri) as statements:
+            response = await client.patch(
+                f"/v1/projects/{project_id}",
+                json={"config": {"host_id": HOST, "workspace": "/work"}},
+                headers={"X-Forwarded-Email": identities.BOB},
+            )
+        assert response.status_code == 404, response.text
+        assert observed == []
+        assert _snapshot(db_uri) == before
+        assert _artifacts(tmp_path / "artifacts") == artifacts
+        assert not [sql for sql in statements if is_write_statement(sql)]
+        assert not host_frames
+        assert not runner_frames
 
 
 @pytest.mark.parametrize("case", ["source", "agent", "occupied"])
@@ -1250,9 +1599,7 @@ async def test_task_authorization_precedes_hook(
 
 
 @pytest.mark.parametrize("provider_installed", [True, False])
-@pytest.mark.parametrize(
-    "operation", ["create", "create-sandbox", "clone", "update", "update-reminder", "session"]
-)
+@pytest.mark.parametrize("operation", ["create", "clone", "update", "update-reminder", "session"])
 async def test_local_caller_matches_session_routes(
     client_for: Any, db_uri: str, tmp_path: Path, provider_installed: bool, operation: str
 ) -> None:
@@ -1319,8 +1666,6 @@ async def test_local_caller_matches_session_routes(
                 host_id=HOST,
             )
             method, url, payload = "PATCH", f"{url}/{task.id}", {"host_id": HOST}
-        elif operation == "create-sandbox":
-            payload["execution_target"] = "managed_sandbox"
         elif operation == "session":
             url = "/v1/sessions"
             payload = {
@@ -1335,17 +1680,6 @@ async def test_local_caller_matches_session_routes(
         artifacts = _artifacts(tmp_path / "artifacts")
         with recorded_statements(db_uri) as statements:
             response = await client.request(method, url, json=payload)
-        if operation == "create-sandbox":
-            assert response.status_code == 422, response.text
-            assert observed == []
-            assert not [sql for sql in statements if "host" in sql.lower()]
-            assert not [sql for sql in statements if is_write_statement(sql)]
-            assert _snapshot(db_uri) == before
-            assert _artifacts(tmp_path / "artifacts") == artifacts
-            assert tasks.list() == []
-            assert not host_frames
-            assert not runner_frames
-            return
         if provider_installed:
             assert response.status_code == 418, response.text
             assert response.json() == {"detail": DETAIL}

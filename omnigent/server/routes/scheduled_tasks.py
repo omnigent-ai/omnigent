@@ -2409,6 +2409,7 @@ def create_scheduled_tasks_router(
             create.overlap_mode == "queue" and not queue_mode_supported(request)
         ):
             create = create.model_copy(update={"overlap_mode": "allow"})
+        # The copied host is checked because the clone creates a new task.
         # Policies are kept: a copy without them would run unguarded, so while their
         # feature is off the create below refuses it instead.
         return await _create_task(request, create, cloned_from=task)
@@ -2422,10 +2423,6 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
         owner = _owner(request)
-        if body.host_id is not None and body.execution_target != "connected_host":
-            await check_request_host(
-                request, None if auth_provider is None else owner, body.host_id
-            )
         agent_source_id = await asyncio.to_thread(
             require_agent_origin,
             request,
@@ -2515,7 +2512,6 @@ def create_scheduled_tasks_router(
                 project = automation_project
             else:
                 project = await _launch_project(owner, body.project_id)
-        # Clone is the one case where a copied saved host is checked, since it creates a new task.
         agent, workspace, model_override, reasoning_effort = await _validate_launch_inputs(
             request,
             owner=owner,

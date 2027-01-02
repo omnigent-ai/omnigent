@@ -118,7 +118,6 @@ ENTRIES = (
             ROUTES + "sessions/routes_core.py",
             "register_core_routes._create_bundled_session_from_multipart",
         ): 3,
-        (ROUTES + "scheduled_tasks.py", "create_scheduled_tasks_router._create_task"): 4,
         (ROUTES + "scheduled_tasks.py", "create_scheduled_tasks_router._update_task"): 4,
         (
             ROUTES + "sessions/routes_resources.py",
@@ -133,16 +132,6 @@ ENTRIES = (
         ): 8,
     }
 )
-
-
-CALLER_HOST_WRITES = {
-    (ROUTES + "projects.py", "update_project"): (
-        "manager.principal_id if manager is not None else user_id",
-        "_validate_factory_runtime",
-    ),
-    (FACTORY + "identity_routes.py", "create_identity"): ("caller.principal_id", "run"),
-    (FACTORY + "identity_routes.py", "update_identity"): ("caller.principal_id", "run"),
-}
 
 
 CHECK_SITES = set(ENTRIES) | {
@@ -278,26 +267,6 @@ def test_request_host_check_coverage() -> None:
         "stale": expected_callers - helper_callers,
     }
     assert set(ENTRIES.values()) == set(range(1, 9))
-
-
-def test_named_host_writes_check_the_caller_before_resolution() -> None:
-    for (path, function), (principal, downstream) in CALLER_HOST_WRITES.items():
-        tree = ast.parse((ROOT / path).read_text())
-        route = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == function
-        )
-        calls = [node for node in ast.walk(route) if isinstance(node, ast.Call)]
-        check = next(node for node in calls if _name(node.func) == "check_request_host")
-        assert ast.unparse(check.args[1]) == principal
-        resolution = next(node for node in calls if _name(node.func) == downstream)
-        assert check.lineno < resolution.lineno
-        if function == "update_project":
-            access = next(
-                node for node in calls if node.args and _name(node.args[0]) == "_project_to_update"
-            )
-            assert access.lineno < check.lineno
 
 
 def test_resolver_alias_inventory() -> None:

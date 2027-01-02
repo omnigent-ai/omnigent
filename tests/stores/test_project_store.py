@@ -1,4 +1,4 @@
-"""Tests for :class:`SqlAlchemyProjectStore`.
+"""Guard project persistence, owner scoping, and conditional runtime updates.
 
 Exercises ``create``, ``get``, ``list``, ``update`` and ``delete`` against a
 real SQLite database, covering owner scoping and per-owner name uniqueness.
@@ -1038,36 +1038,25 @@ def test_update_same_config_is_noop(store: SqlAlchemyProjectStore) -> None:
     assert updated.updated_at is None
 
 
+@pytest.mark.parametrize("owner_edit", ["factory-enable", "host-change"])
 def test_update_rejects_a_stale_config_snapshot(
-    store: SqlAlchemyProjectStore, db_uri: str
+    store: SqlAlchemyProjectStore, db_uri: str, owner_edit: str
 ) -> None:
-    """A config write cannot race a Factory enable based on its older snapshot."""
+    """A stale runtime snapshot must neither overwrite a newer config nor rename it."""
     project_id = _uid("stale-config-update")
-    snapshot = store.create(project_id, "P", "alice@example.com", {"host_type": "managed"})
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project_id, actor_user_id="alice@example.com", changes={"enabled": True}
-    )
-
-    with pytest.raises(OmnigentError) as conflict:
-        store.update(
-            project_id,
-            user_id="alice@example.com",
-            config={},
-            expected_runtime_config=snapshot.config,
-        )
-
-    assert conflict.value.code == ErrorCode.CONFLICT
-
-
-def test_project_resend_conditional_write_keeps_owner_edit(
-    store: SqlAlchemyProjectStore,
-) -> None:
-    project_id = _uid("placement-resend")
     owner = "owner@example.test"
     checked = {"host_id": _uid("original-host"), "workspace": "/work"}
     project = store.create(project_id, "P", owner, checked)
-    owners = {**checked, "host_id": _uid("another-host")}
-    store.update(project_id, user_id=owner, config=owners)
+    if owner_edit == "factory-enable":
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project_id, actor_user_id=owner, changes={"enabled": True}
+        )
+    else:
+        store.update(
+            project_id, user_id=owner, config={**checked, "host_id": _uid("another-host")}
+        )
+    owners = store.get(project_id, user_id=owner)
+    assert owners is not None
     tables = {
         table.name: table
         for base in (OmnigentBase, ConversationBase)
@@ -1084,7 +1073,7 @@ def test_project_resend_conditional_write_keeps_owner_edit(
 
     before = snapshot()
     with recorded_statements(engines=[store._engine]) as statements:
-        with pytest.raises(OmnigentError) as error:
+        with pytest.raises(OmnigentError) as conflict:
             store.update(
                 project_id,
                 user_id=owner,
@@ -1092,11 +1081,11 @@ def test_project_resend_conditional_write_keeps_owner_edit(
                 config=checked,
                 expected_runtime_config=checked,
             )
-    assert error.value.code == ErrorCode.CONFLICT
+    assert conflict.value.code == ErrorCode.CONFLICT
     assert snapshot() == before
     assert not [sql for sql in statements if is_write_statement(sql)]
     saved = store.get(project_id, user_id=owner)
-    assert saved is not None and saved.config == owners and saved.name == project.name
+    assert saved is not None and saved.config == owners.config and saved.name == project.name
 
 
 def test_update_runtime_guard_ignores_unrelated_factory_metadata(
