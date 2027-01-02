@@ -20,6 +20,7 @@ import pytest
 from omnigent.harnesses.claude_native import bridge as claude_bridge
 from omnigent.harnesses.claude_native.bridge import (
     REQUEST_SESSION_ID_ENV_VAR,
+    ClaudeInputUnread,
     ClaudePromptTimeout,
     ClaudeSignInPending,
     ClaudeTerminalDialog,
@@ -32,6 +33,7 @@ from omnigent.inner.executor import (
     ExecutorConfig,
     ExecutorError,
     ExecutorWait,
+    InjectionDeliveryAmbiguous,
     TextChunk,
     TurnComplete,
 )
@@ -535,6 +537,28 @@ async def test_enqueue_session_message_rejects_stale_session_after_clear(
         injected = await executor.enqueue_session_message("main", "old steering")
 
     assert injected is False
+
+
+@pytest.mark.asyncio
+async def test_enqueue_session_message_reports_an_unread_submit_as_ambiguous(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A steering message Claude has not read yet may still run, so it is never refused.
+
+    A refusal keeps the runner's buffered copy for the next turn, and the queued
+    Enter would then run the original as well.
+    """
+
+    def unread_inject_user_message(_bridge_dir: Path, *, content: str, **_kwargs: object) -> None:
+        del content
+        raise ClaudeInputUnread("the submitted message may still be queued there")
+
+    monkeypatch.setattr(claude_native_executor, "inject_user_message", unread_inject_user_message)
+
+    executor = ClaudeNativeExecutor(tmp_path)
+    with pytest.raises(InjectionDeliveryAmbiguous, match="may still be queued"):
+        await executor.enqueue_session_message("session-key", "steer me")
 
 
 @pytest.mark.asyncio
