@@ -1,0 +1,138 @@
+name: Standing Invariants
+
+# Runs every standing invariant suite (`scripts/run_invariants.py --suite all`)
+# on the PR merge ref and publishes the `standing-invariants` check. Its
+# conclusion is the runner's exit code: 0 passed, 1 a test failed, 2 the run was
+# not trustworthy. Not a required check. Draft PRs are skipped.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+env:
+  # No web SPA build during `uv sync`; this job never serves the bundle.
+  OMNIGENT_SKIP_WEB_UI: "true"
+  UV_INDEX_URL: https://pypi.org/simple
+  PIP_INDEX_URL: https://pypi.org/simple
+
+concurrency:
+  group: standing-invariants-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  # Security precondition gate: the suites run the PR's own install hooks and
+  # test code, so untrusted PRs are held until the scan passes
+  # (security-gate.yml). Trusted authors pass through.
+  gate:
+    uses: ./.github/workflows/security-gate.yml
+    permissions:
+      contents: read
+      pull-requests: read
+
+  standing-invariants:
+    name: standing-invariants
+    needs: gate
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version-file: ".python-version"
+
+      - name: Set up uv
+        uses: ./.github/actions/setup-uv
+        with:
+          enable-cache: true
+
+      - name: Cache virtualenv
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ hashFiles('.python-version') }}-${{ hashFiles('uv.lock') }}-${{ hashFiles('uv.toml') }}
+
+      - name: Install Python dependencies
+        run: uv sync --locked --group test
+
+      - name: Set up pnpm
+        uses: ./.github/actions/setup-pnpm
+
+      - name: Install web dependencies
+        # Pin the npm registry to the npmjs default; limit to the web package
+        # so the Electron package's large native devDependencies are not fetched.
+        env:
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+        run: pnpm install --frozen-lockfile --filter web
+
+      - name: Run standing invariant suites
+        run: |
+          mkdir -p artifacts
+          uv run --no-sync python scripts/run_invariants.py --suite all --json > artifacts/standing-invariants.json
+
+      - name: Summarize suites
+        if: always()
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import secrets
+          from pathlib import Path
+
+          try:
+              report = json.loads(Path("artifacts/standing-invariants.json").read_text(encoding="utf-8"))
+          except (OSError, ValueError) as exc:
+              lines = ["## Standing invariants", "", f"No readable report: {exc}"]
+          else:
+              lines = [
+                  "## Standing invariants",
+                  "",
+                  f"Overall: **{report['status']}** in {report['wall_s']} s",
+                  "",
+                  "| Suite | Status | Tests | Seconds |",
+                  "|---|---|---|---|",
+              ]
+              for suite in report["suites"]:
+                  counts = suite["counts"]
+                  tests = (
+                      f"{counts['passed']}/{counts['total']} passed, {counts['failed']} failed, "
+                      f"{counts['skipped']} skipped, {counts['errors']} errors"
+                      if counts
+                      else "not counted"
+                  )
+                  for outcome in ("xfailed", "xpassed", "deselected", "unrecognized"):
+                      if counts and counts[outcome]:
+                          tests += f", {counts[outcome]} {outcome}"
+                  seconds = suite["timings"]["max_s"]
+                  lines.append(f"| {suite['name']} | {suite['status']} | {tests} | {seconds} |")
+                  if suite["status"] != "passed":
+                      print(f"::error::{suite['name']} {suite['status']}: {suite['reason']}")
+                      # The tail is printed by the code under test: no workflow command in it runs.
+                      token = secrets.token_hex(16)
+                      print(f"::stop-commands::{token}")
+                      print(suite["output_tail"])
+                      print(f"::{token}::")
+          text = "\n".join(lines) + "\n"
+          print(text)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(text)
+          PYTHON
+
+      - name: Upload standing invariants report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: standing-invariants-${{ github.run_id }}
+          # A re-run attempt must replace the earlier attempt's report.
+          overwrite: true
+          path: artifacts/standing-invariants.json
+          retention-days: 14
