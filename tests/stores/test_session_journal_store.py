@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import sqlite3
 import string
 import threading
 from collections.abc import Sequence
@@ -1241,6 +1242,162 @@ def test_an_automation_runs_start_plan_is_its_first(
     )
     assert not retry.created and retry.entry == started
     assert len(journal.list_entries(SESSION, kind="plan_status").entries) == 2
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 100])
+def test_run_start_plans_batches_scoped_probes_in_input_order(
+    journal: SessionJournalStore, monkeypatch: pytest.MonkeyPatch, batch_size: int
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr(session_journal_store, "_RUN_BOUNDARY_BATCH_SIZE", batch_size)
+    sealed = _SealedJournal(journal.storage_location)
+    first = sealed.append(
+        SESSION, "plan", _plan("first"), idempotency_key="first", scheduled_task_run_id=RUN
+    ).entry
+    sealed.append(
+        SESSION, "plan", _plan("replan"), idempotency_key="replan", scheduled_task_run_id=RUN
+    )
+    other = sealed.append(
+        OTHER, "plan", _plan("other"), idempotency_key="other", scheduled_task_run_id=RUN
+    ).entry
+    next_run = sealed.append(
+        SESSION,
+        "plan",
+        _plan("next"),
+        idempotency_key="next",
+        scheduled_task_run_id=MISSING,
+    ).entry
+    runs = [
+        (MISSING, SESSION),
+        (RUN, OTHER),
+        (MISSING, OTHER),
+        (RUN, MISSING),
+        (RUN, SESSION),
+        (RUN, OTHER),
+        (RUN, SESSION),
+    ] * 15
+    engine = get_or_create_engine(sealed.storage_location)
+    sealed.calls.clear()
+    with recorded_statements(engines=[engine]) as statements:
+        assert (
+            sealed.run_start_plans(runs) == [next_run, other, None, None, first, other, first] * 15
+        )
+    reads = [sql for sql in statements if sql.lstrip().upper().startswith("SELECT")]
+    capacity = sealed._run_boundary_batch_size
+    assert len(reads) == (len(runs) + capacity - 1) // capacity
+    assert sum(sql.upper().count("LIMIT") for sql in reads) == len(runs)
+    assert sealed.calls == [("decrypt", 75)]
+
+    with workspace_scope(current_workspace_id() + 1):
+        assert sealed.run_start_plans(runs) == [None] * len(runs)
+    with recorded_statements(engines=[engine]) as statements:
+        assert sealed.run_start_plans([]) == []
+    assert statements == []
+
+
+@pytest.mark.parametrize(
+    "dialect, budget, count", [("cloudflare_d1", 100, 21), ("sqlite", 999, 201)]
+)
+def test_run_start_plan_batches_fit_parameter_budgets(
+    journal: SessionJournalStore, dialect: str, budget: int, count: int
+) -> None:
+    plan = journal.append(
+        SESSION, "plan", _plan("first"), idempotency_key="first", scheduled_task_run_id=RUN
+    ).entry
+    journal._dialect = dialect
+    parameter_counts: list[int] = []
+    previous_limits = {}
+
+    def enforce_parameter_budget(connection, _cursor, statement, parameters, *_args):
+        if statement.lstrip().upper().startswith("SELECT"):
+            parameter_counts.append(len(parameters))
+            assert len(parameters) <= budget
+            if connection.dialect.name == "sqlite":
+                raw = connection.connection.driver_connection
+                if raw not in previous_limits:
+                    previous_limits[raw] = raw.setlimit(
+                        sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, budget
+                    )
+
+    engine = get_or_create_engine(journal.storage_location)
+    sa.event.listen(engine, "before_cursor_execute", enforce_parameter_budget)
+    try:
+        assert journal.run_start_plans([(RUN, SESSION)] * count) == [plan] * count
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", enforce_parameter_budget)
+        for raw, previous in previous_limits.items():
+            raw.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, previous)
+    assert len(parameter_counts) == 3
+
+
+def test_run_start_plan_work_does_not_grow_with_run_history(journal: SessionJournalStore) -> None:
+    if journal._dialect != "sqlite":
+        pytest.skip("SQLite VM operation-count regression")
+    first = journal.append(
+        SESSION, "plan", _plan("first"), idempotency_key="first", scheduled_task_run_id=RUN
+    ).entry
+    engine = get_or_create_engine(journal.storage_location)
+    instructions: list[int] = []
+    connections = set()
+    plans: list[str] = []
+
+    def capture(connection, _cursor, statement, parameters, *_args):
+        if statement.startswith("SELECT"):
+            raw = connection.connection.driver_connection
+            connections.add(raw)
+            raw.set_progress_handler(lambda: instructions.append(1) or 0, 1)
+            plans.extend(
+                row[3]
+                for row in connection.exec_driver_sql(
+                    "EXPLAIN QUERY PLAN " + statement, parameters
+                )
+            )
+
+    def measured_read():
+        instructions.clear()
+        plans.clear()
+        sa.event.listen(engine, "before_cursor_execute", capture)
+        try:
+            result = journal.run_start_plans([(RUN, SESSION), (MISSING, SESSION)] * 10)
+            return result, len(instructions), list(plans)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", capture)
+            for connection in connections:
+                connection.set_progress_handler(None, 0)
+
+    baseline, baseline_cost, _ = measured_read()
+    with engine.begin() as connection:
+        template = dict(
+            connection.execute(
+                sa.select(SqlSessionJournalEntry.__table__).where(
+                    SqlSessionJournalEntry.id == first.id
+                )
+            )
+            .mappings()
+            .one()
+        )
+        connection.execute(
+            sa.insert(SqlSessionJournalEntry),
+            [
+                {
+                    **template,
+                    "id": f"{index:032x}",
+                    "position": first.position + index,
+                    "idempotency_key": f"history:{index}",
+                }
+                for index in range(1, 2001)
+            ],
+        )
+    deep, deep_cost, query_plans = measured_read()
+    assert deep == baseline == [first, None] * 10
+    assert baseline_cost > 0
+    assert deep_cost <= baseline_cost + 50, (baseline_cost, deep_cost)
+    index = "ix_session_journal_entries_scheduled_task_run_id"
+    assert sum(index in line for line in query_plans) == 20
+    assert not any("SCAN session_journal_entries" in line for line in query_plans)
+    assert not any("TEMP B-TREE" in line for line in query_plans)
 
 
 class _SealedJournal(SessionJournalStore):
