@@ -50,6 +50,8 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { useProjectConfigRecord } from "@/hooks/useConversations";
+import { isFilteredProjectConfig } from "@/lib/projectsApi";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -430,6 +432,14 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
     retry: false,
     staleTime: 30_000,
   });
+  const projectRecord = useProjectConfigRecord(!owner && creatorControls ? projectId : null);
+  // Keep inline controls on servers that don't return shared config to Managers yet.
+  // A failed refetch keeps the loaded record, so an open settings dialog stays open.
+  const projectSettingsEditable =
+    owner ||
+    (creatorControls &&
+      projectRecord.data !== undefined &&
+      !isFilteredProjectConfig(projectRecord.data));
   // Settings say which owners this viewer may filter by, so they only count for the
   // viewer they arrived for; a switched viewer refetches before anything is pruned.
   const [eligibilityViewerId, setEligibilityViewerId] = useState(viewerId);
@@ -790,7 +800,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
   if (
     rulesDialog !== null &&
     ((settings.data?.beta_available === false && rulesDialog !== "mandate") ||
-      (rulesDialog === "settings" && !owner) ||
+      (rulesDialog === "settings" && !projectSettingsEditable) ||
       (rulesDialog === "mandate" &&
         settings.data !== undefined &&
         !teamAccess(owner, settings.data.permission_level).canManage) ||
@@ -1378,7 +1388,9 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
                     onMandate={() => setRulesDialog("mandate")}
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
-                    onSettings={owner ? () => setRulesDialog("settings") : undefined}
+                    onSettings={
+                      projectSettingsEditable ? () => setRulesDialog("settings") : undefined
+                    }
                     onBackToChat={() => {
                       chatReturnTakesFocus.current = true;
                     }}
@@ -1569,16 +1581,18 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
           }}
         />
       )}
-      {rulesDialog === "settings" && settings.data.beta_available === true && owner && (
-        <ProjectSettingsDialog
-          open
-          projectId={projectId}
-          projectName={projectName}
-          onOpenChange={(open) => {
-            if (!open) setRulesDialog(null);
-          }}
-        />
-      )}
+      {rulesDialog === "settings" &&
+        settings.data.beta_available === true &&
+        projectSettingsEditable && (
+          <ProjectSettingsDialog
+            open
+            projectId={projectId}
+            projectName={projectName}
+            onOpenChange={(open) => {
+              if (!open) setRulesDialog(null);
+            }}
+          />
+        )}
     </FactoryProjectToolsRail>
   );
 });

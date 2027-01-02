@@ -431,7 +431,9 @@ describe("watcher tooltip dismissal", () => {
   }
 
   it("keeps a touch long-press in the dropdown from opening the row context menu", async () => {
-    renderRow(task({ viewerRole: "owner", managedBy: { kind: "unverified" } }));
+    renderRow(
+      task({ viewerRole: "owner", managedBy: { kind: "unverified", message: "Use Connections." } }),
+    );
     fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
     const edit = await screen.findByTestId("task-edit");
     const dropdown = screen.getByRole("menu");
@@ -469,6 +471,7 @@ describe("watcher tooltip dismissal", () => {
             project_id: "0123456789abcdef0123456789abcdef",
             connection_id: "connection",
             watcher: "current",
+            message: "Use Connections.",
             slack_channel_id: null,
             run_blocked_reason: "Manage this watcher from Connections.",
           },

@@ -407,13 +407,25 @@ describe("ProjectHomeTitle", () => {
   } = {}) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     if (!queryProjects) client.setQueryData(["projects"], mocks.projects);
-    client.setQueryData(["project-config", "project-1"], { icon: "💸" });
-    client.setQueryData(["project-config", null], { icon: "💸" });
+    client.setQueryData(["project-config", "project-1"], {
+      id: "project-1",
+      name: "Payments",
+      config: { icon: "💸" },
+    });
+    client.setQueryData(["project-config", null], {
+      id: "project-1",
+      name: "Payments",
+      config: { icon: "💸" },
+    });
     if (showConsumers) {
       client.setQueryData(["project-config", "project-1"], {
-        host_id: "host-1",
-        workspace: "/workspace",
-        agent_id: "agent-1",
+        id: "project-1",
+        name: "Payments",
+        config: {
+          host_id: "host-1",
+          workspace: "/workspace",
+          agent_id: "agent-1",
+        },
       });
     }
     if (sharedLevel !== undefined) {

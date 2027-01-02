@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.team import FactoryTeam, require_factory_team
+from omnigent.factory.team import FactoryTeam, project_team
 from omnigent.factory.ticket_store import EventActor
 from omnigent.planes.roles import is_lead_identity
 from omnigent.server.auth import (
@@ -92,7 +92,7 @@ def creator_controls_and_team(
         return False, TEAM_UNREAD
     if caller.is_owner or not needed:
         return caller.is_owner, TEAM_UNREAD
-    team = require_factory_team(runtime, caller.project)
+    team = project_team(runtime, caller.project)
     return caller.has_creator_controls(team), team
 
 
