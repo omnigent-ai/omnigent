@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p2_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -12164,6 +12167,32 @@ class SqlAlchemyConversationStore(ConversationStore):
             return False
         if include_archived:
             return True
+        if bounded_store_reads_p2_enabled():
+            workspace_id = current_workspace_id()
+            unique_candidates = sorted(set(candidate_ids))
+            # D1 caps binds at 100 (workspace_id + archived(False) + <=98 IDs).
+            chunk_size = 98 if self._conv_engine.dialect.name == "cloudflare_d1" else 200
+            multi_chunk = len(unique_candidates) > chunk_size
+            if multi_chunk:
+                release_shared_read_session(self._conv_engine)
+            conv_maker = self._conv_unshared_session if multi_chunk else self._conv_session
+            for start in range(0, len(unique_candidates), chunk_size):
+                chunk = unique_candidates[start : start + chunk_size]
+                with conv_maker("check_workspace_sharers_are_archived") as conv_sess:
+                    found = conv_sess.scalar(
+                        select(SqlConversation.id)
+                        .with_hint(SqlConversation, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.id.in_(chunk),
+                            SqlConversation.archived == False,  # noqa: E712
+                        )
+                        .limit(1)
+                    )
+                    if found is not None:
+                        return True
+            return False
+
         with self._conv_session("check_workspace_sharers_are_archived") as conv_sess:
             return (
                 conv_sess.scalar(
