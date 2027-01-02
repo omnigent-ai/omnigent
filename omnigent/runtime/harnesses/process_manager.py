@@ -55,6 +55,7 @@ from omnigent.native.permission_modes import (
     GENIE_PERMISSION_MODE_ENV,
     claude_sdk_permission_mode,
 )
+from omnigent.process_logging import shared_process_log_env
 from omnigent.runner.identity import EXECUTION_SOURCE_ENV_VAR, strip_runner_auth_secrets
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 from omnigent.runtime.harnesses._harness_zygote_client import (
@@ -611,6 +612,9 @@ def _build_harness_spawn_env(env: dict[str, str] | None) -> dict[str, str]:
     :returns: The harness environment with explicit desktop grants and no runner-auth secrets.
     """
     merged = strip_desktop_session_env(os.environ)
+    # The harness logs into the runner's file on purpose; the runner removed
+    # the variable from its own environment, so pass it on explicitly.
+    merged.update(shared_process_log_env())
     if env:
         merged.update(env)
     return strip_runner_auth_secrets(merged)
