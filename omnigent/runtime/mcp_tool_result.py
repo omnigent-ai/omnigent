@@ -111,10 +111,8 @@ def valid_native_image_bytes(content: bytes, media_type: str) -> bool:
     """Check raw image bytes against the native transport's type, byte and pixel limits."""
     from PIL import Image
 
-    from omnigent.runtime.content_resolver import (
-        IMAGE_MAX_DECODED_PIXELS,
-        MAX_IMAGE_UPLOAD_BYTES,
-    )
+    from omnigent.runtime.content_resolver import MAX_IMAGE_UPLOAD_BYTES
+    from omnigent.util.image_limits import IMAGE_MAX_DECODED_PIXELS
 
     if len(content) > MAX_IMAGE_UPLOAD_BYTES or not _image_bytes_match_type(content, media_type):
         return False
