@@ -1133,6 +1133,7 @@ async def test_identity_resend_read_counts(
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=OWNER)
     assert project is not None
     SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
+    record_project_team(db_uri, project_id, "project-group")
     identity_store = SqlAlchemyProjectIdentityStore(db_uri)
     overrides = {"host_id": HOST, "workspace": "/work", "harness": "claude-sdk"}
     identity_store.update_identity(
@@ -1364,6 +1365,7 @@ async def test_project_resend_conflicts_after_owner_runtime_edit(
     project = projects.update(project_id, user_id=OWNER, config=checked)
     assert project is not None
     SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
+    record_project_team(db_uri, project_id, "project-group")
     app.state.factory.factory_team = lambda _project: FactoryTeam("project-group", OWNER, HOST)
     if hook_installed:
         app.state.request_host_check = _refuse
@@ -1440,6 +1442,7 @@ async def test_placement_expected_host_is_compare_only(client_for: Any, db_uri: 
         assert not frames
 
 
+# Pins Factory-on (Manager lookup); off, the hook runs first as the caller's own principal.
 async def test_project_authorization_precedes_hook(
     client_for: Any, db_uri: str, tmp_path: Path
 ) -> None:
