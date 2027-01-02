@@ -78,6 +78,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
@@ -85,6 +86,7 @@ from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.server.scheduled.rrule import RRuleSearchError
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
@@ -140,6 +142,7 @@ from omnigent.stores.scheduled_task_store.dispatch import (
     DispatchCursor,
     TaskCursor,
 )
+from omnigent.util.uuid import uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
@@ -1421,6 +1424,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             self._engine,
             query_name_prefix="omnigent.scheduled_task_store",
         )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.scheduled_task_store",
+            reuse_shared_reads=False,
+        )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.scheduled_task_store",
@@ -1584,6 +1592,84 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         Tasks bound to *exclude_agent_ids* are left out, and only *kinds* are read
         when given, so listing automations never loads an agent's timers.
         """
+        if bounded_store_reads_p1_enabled():
+            workspace_id = current_workspace_id()
+            deleted_code = encode_scheduled_task_state("deleted")
+            allowed_kinds = (
+                {encode_scheduled_task_kind(kind) for kind in kinds} if kinds is not None else None
+            )
+            # Canonicalize exclusions with Uuid16 semantics (preserving invalid-UUID errors).
+            excluded = {uuid_to_bytes(aid).hex() for aid in exclude_agent_ids}
+            page_size = 500
+            release_shared_read_session(self._engine)
+            matched: builtins.list[ScheduledTask] = []
+            if owner_user_id is not None:
+                after_owner: tuple[int, str] | None = None
+                while True:
+                    owner_stmt = (
+                        select(SqlScheduledTask)
+                        .with_hint(
+                            SqlScheduledTask,
+                            "FORCE INDEX (ix_scheduled_tasks_user_scope)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            SqlScheduledTask.workspace_id == workspace_id,
+                            SqlScheduledTask.user_id == owner_user_id,
+                        )
+                    )
+                    if after_owner is not None:
+                        owner_stmt = owner_stmt.where(
+                            self._cursor_after(
+                                (SqlScheduledTask.created_at, SqlScheduledTask.id), after_owner
+                            )
+                        )
+                    owner_stmt = owner_stmt.order_by(
+                        asc(SqlScheduledTask.created_at), asc(SqlScheduledTask.id)
+                    ).limit(page_size)
+                    with self._unshared_session("list_tasks") as session:
+                        page = list(session.execute(owner_stmt).scalars().all())
+                    for row in page:
+                        if (
+                            row.state != deleted_code
+                            and row.agent_id not in excluded
+                            and (allowed_kinds is None or row.kind in allowed_kinds)
+                        ):
+                            matched.append(_to_entity(row))
+                    if len(page) < page_size:
+                        break
+                    after_owner = (page[-1].created_at, page[-1].id)
+                return matched
+
+            after_id: str | None = None
+            while True:
+                ws_stmt = (
+                    select(SqlScheduledTask)
+                    .with_hint(SqlScheduledTask, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(SqlScheduledTask.workspace_id == workspace_id)
+                )
+                if after_id is not None:
+                    ws_stmt = ws_stmt.where(
+                        self._cursor_after((SqlScheduledTask.id,), (after_id,))
+                    )
+                ws_stmt = ws_stmt.order_by(asc(SqlScheduledTask.id)).limit(page_size)
+                with self._unshared_session("list_tasks") as session:
+                    page = list(session.execute(ws_stmt).scalars().all())
+                for row in page:
+                    if (
+                        row.state != deleted_code
+                        and row.agent_id not in excluded
+                        and (allowed_kinds is None or row.kind in allowed_kinds)
+                    ):
+                        matched.append(_to_entity(row))
+                if len(page) < page_size:
+                    break
+                after_id = page[-1].id
+            # Pages already arrive in SQL ``id`` order (including D1 base64 text), so a
+            # stable sort on ``created_at`` preserves exact SQL ``(created_at, id)`` order.
+            matched.sort(key=lambda task: task.created_at)
+            return matched
+
         with self._session("list_tasks") as session:
             stmt = (
                 select(SqlScheduledTask)
