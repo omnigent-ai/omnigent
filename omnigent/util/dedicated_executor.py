@@ -13,9 +13,9 @@ import contextvars
 import functools
 import threading
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from typing import ParamSpec, TypeVar
 
+from omnigent.util.thread_pool import ResourceTolerantThreadPoolExecutor
 from omnigent.util.thread_pool_watchdog import watch_thread_pool
 
 _P = ParamSpec("_P")
@@ -32,13 +32,13 @@ class DedicatedExecutor:
     def __init__(self, *, max_workers: int, thread_name_prefix: str) -> None:
         self._max_workers = max_workers
         self._thread_name_prefix = thread_name_prefix
-        self._executor: ThreadPoolExecutor | None = None
+        self._executor: ResourceTolerantThreadPoolExecutor | None = None
         self._lock = threading.Lock()
 
-    def _get_executor(self) -> ThreadPoolExecutor:
+    def _get_executor(self) -> ResourceTolerantThreadPoolExecutor:
         with self._lock:
             if self._executor is None:
-                self._executor = ThreadPoolExecutor(
+                self._executor = ResourceTolerantThreadPoolExecutor(
                     max_workers=self._max_workers,
                     thread_name_prefix=self._thread_name_prefix,
                 )
