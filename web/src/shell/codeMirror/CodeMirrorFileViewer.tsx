@@ -157,7 +157,7 @@ export interface CodeMirrorFileViewerProps {
   /** Called when the editor opens find itself, such as with F3 or Mod-g. */
   onSearchOpened: () => void;
   /** Comments on the file; omitted where the file can't take comments. */
-  commentOptions?: Omit<CodeMirrorCommentOptions, "path">;
+  commentOptions?: Omit<CodeMirrorCommentOptions, "conversationId" | "path">;
   /**
    * Makes the viewer an editor. Its owner then supplies newer content through
    * `editorRef` instead of `content`, so a refresh can't overwrite edits.
@@ -175,7 +175,7 @@ export interface CodeMirrorEditing extends CodeMirrorEditingCallbacks {
   editorRef: RefObject<CodeMirrorEditorHandle | null>;
 }
 
-const NO_COMMENTS: Omit<CodeMirrorCommentOptions, "path"> = {
+const NO_COMMENTS: Omit<CodeMirrorCommentOptions, "conversationId" | "path"> = {
   comments: [],
   activeSelection: null,
   onSetActiveSelection: () => {},
@@ -209,7 +209,11 @@ export function CodeMirrorFileViewer({
   const editingRef = useRef(editing);
   editingRef.current = editing;
   const editable = editing?.editable ?? false;
-  const commentLayer = useCodeMirrorCommentLayer(editorView, { ...commentOptions, path });
+  const commentLayer = useCodeMirrorCommentLayer(editorView, {
+    ...commentOptions,
+    conversationId,
+    path,
+  });
   const [findHost, setFindHost] = useState<HTMLElement | null>(null);
   const [findStatus, setFindStatus] = useState<FindStatus>(EMPTY_FIND_STATUS);
   const [findFocusRequest, setFindFocusRequest] = useState(0);

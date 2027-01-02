@@ -1,4 +1,6 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, render, renderHook } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReviewTextEvent } from "@/components/diff-review/useReviewTextLayer";
 import type * as CommentsModule from "@/hooks/useComments";
@@ -8,6 +10,7 @@ import type * as SidebarDataModule from "@/hooks/useSidebarData";
 import { LEVEL_COMMENT, LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
 import { useChatStore } from "@/store/chatStore";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
+import { seedFileMentionHarnesses } from "@/test/agentFixtures";
 import type { ActiveSelection } from "./codeViewerHelpers";
 import {
   actionsOnlyCommentContext,
@@ -60,6 +63,11 @@ const lines: ReadonlyMap<string, readonly string[]> = new Map([
 ]);
 const otherComment = comment("other", "b.ts", 13, 17);
 
+let queryClient = new QueryClient();
+function withQueryClient({ children }: { children: ReactNode }) {
+  return <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>;
+}
+
 interface HookProps {
   activeSelection: ActiveSelection | null;
   currentLines?: ReadonlyMap<string, readonly string[]>;
@@ -84,7 +92,7 @@ function setup(overrides: Partial<ReviewCommentContext> = {}) {
         context: context(activeSelection),
         currentLines,
       }),
-    { initialProps: { activeSelection: null } as HookProps },
+    { initialProps: { activeSelection: null } as HookProps, wrapper: withQueryClient },
   );
   const send = (event: ReviewTextEvent) => act(() => hook.result.current.onTextEvent(event));
   return { ...hook, onSetActiveSelection, pendingBodyRef, send };
@@ -105,6 +113,7 @@ const selection: ReviewTextEvent = {
 };
 
 beforeEach(() => {
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   sessionComments.list = [otherComment];
   sessionComments.read = [];
   permission.level = LEVEL_EDIT;
@@ -194,6 +203,15 @@ describe("useReviewCommentLayer", () => {
       isDir: false,
       lineRange: { start: 1, end: 1 },
     });
+  });
+
+  it("offers Attach to agent where the session's harness declares file mentions", () => {
+    useChatStore.setState({ sessionHarness: "claude-sdk" });
+    seedFileMentionHarnesses(queryClient, ["claude-sdk"]);
+    const { send, result } = setup();
+    send(selection);
+    const { getByRole } = render(result.current.actions as React.ReactElement);
+    expect(getByRole("button", { name: "Attach to agent" })).toBeTruthy();
   });
 
   it("hides the actions on scroll but keeps the selection for the command palette", () => {
@@ -380,7 +398,7 @@ describe("useReviewCommentLayer with actions only", () => {
           context: commenting ? context : undefined,
           currentLines: lines,
         }),
-      { initialProps: { commenting: true } },
+      { initialProps: { commenting: true }, wrapper: withQueryClient },
     );
     act(() => result.current.onTextEvent(selection));
     expect(result.current.actions).not.toBeNull();

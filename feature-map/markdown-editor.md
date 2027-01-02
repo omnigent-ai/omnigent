@@ -97,7 +97,10 @@ and the recording protocol for comparing revisions.
   gets both **Add comment** actions, and a Viewer gets neither. In a text
   file's editor, while that box is open the editor is read-only, with a notice whose **Discard
   comment** drops the comment and unlocks it, and leaving the file with a typed comment asks
-  **Unsent comment**: **Keep writing** stays, **Discard comment** leaves without it.
+  **Unsent comment**: **Keep writing** stays, **Discard comment** leaves without it. Where the
+  session's agent takes `@` file mentions, an Editor also gets **Attach to agent** on a
+  selection in the editor or the Changes tab, which adds its lines to the message box, as in
+  the app's viewer.
 - `mobile`: use the session Files surface or a file link at a phone width.
 
 ## Driving it with the repro environment

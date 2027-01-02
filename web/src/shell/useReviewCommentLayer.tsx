@@ -225,7 +225,11 @@ export function useReviewCommentLayer({
     if (lineRange) attachLinesToAgent(sessionPath?.(pending.path) ?? pending.path, lineRange);
   }, [pending, pendingAllowed, currentLines]);
 
-  const canAttachToAgent = useCanAttachToAgent(pending?.path ?? currentPath, canEdit);
+  const canAttachToAgent = useCanAttachToAgent(
+    conversationId,
+    pending?.path ?? currentPath,
+    canEdit,
+  );
   useSelectionActionCommands({
     available: pendingAllowed,
     canAttachToAgent,

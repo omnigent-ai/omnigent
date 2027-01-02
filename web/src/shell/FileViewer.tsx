@@ -42,6 +42,7 @@ import {
   useSessionHostId,
 } from "./RevealInFileManager";
 import { copyLinkWithToast } from "./copyLinkWithToast";
+import { useCanAttachToAgent } from "./CommentSelectionActions";
 import { useOpenInActions } from "./OpenInMenu";
 import {
   dismissFilePosition,
@@ -146,7 +147,6 @@ import { useAddressableComments } from "@/hooks/useAddressableComments";
 import { CommentSenderProvider, useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { markCommentsSeen } from "@/hooks/useSeenComments";
 import { useChatStore } from "@/store/chatStore";
-import { useSessionFileMentions } from "@/hooks/useSessionFileMentions";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import { useWorkspaceChangedFiles } from "@/hooks/useWorkspaceChangedFiles";
@@ -597,16 +597,8 @@ function FileViewerBody({
   const permissionCanComment = project
     ? canCommentLevel(project.level)
     : canCommentLevel(permissionLevel ?? null);
-  // Same gate as the composer's "@"-mention menu, so "Attach to agent" only
-  // shows when the session's agent will open the attached path.
-  const sessionHarness = useChatStore((s) => s.sessionHarness);
   const sessionHostId = useSessionHostId(conversationId);
-  const attachToAgent = useSessionFileMentions(
-    conversationId,
-    sessionHarness,
-    sessionHostId,
-    !project,
-  );
+  const attachToAgent = useCanAttachToAgent(conversationId, path, permissionCanEdit);
   const [searchParams, setSearchParams] = useSearchParams();
   const rebasePath = useRebasePath();
   const isMobile = useIsMobileViewport();
