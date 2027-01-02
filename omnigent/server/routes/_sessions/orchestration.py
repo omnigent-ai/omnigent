@@ -16398,6 +16398,9 @@ def require_agent_create_keeps_approval(
     ):
         return requested_launch_args
     if skips:
+        from omnigent.server.routes._session_create_validation import require_exact_permission_mode
+
+        require_exact_permission_mode(permission_mode, harness=harness)
         raise OmnigentError(
             "An agent can't start a session in a mode that skips approval; "
             "use an approval-asking mode such as ask or default.",
@@ -17323,6 +17326,7 @@ async def _create_session_from_existing_agent(
         and own_spec is not None
         and _spec_harness(own_spec) == selected_harness
     )
+    # Repeat the null check for type narrowing through the boolean above.
     if own_spec_drives_launch and own_spec is not None:
         try:
             validated_launch_args = _derive_terminal_launch_args_from_spec(

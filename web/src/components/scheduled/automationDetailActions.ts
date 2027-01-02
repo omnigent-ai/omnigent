@@ -45,8 +45,10 @@ export function automationOwnerAction(
   blocked: string | null = null,
   run = false,
 ): CommandAvailability {
-  const watcherReason = run ? facts.watcherLock?.runBlockedReason : facts.watcherLock?.message;
-  if (watcherReason) return unavailableBecause(watcherReason);
+  const lock = facts.watcherLock;
+  const watcherReason = run ? lock?.runBlockedReason : lock?.message;
+  // A lock blocks even when its explanation is empty; only its Run may be allowed.
+  if (lock && watcherReason !== null) return unavailableBecause(watcherReason ?? lock.message);
   if (facts.readOnly) return unavailableBecause(reason);
   if (facts.busy) return unavailableBecause(AUTOMATION_SAVING);
   if (blocked) return unavailableBecause(blocked);

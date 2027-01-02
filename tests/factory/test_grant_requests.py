@@ -905,7 +905,7 @@ def test_inspection_requires_current_exact_confirmed_enforcement(
     assert boundary.store.commit_calls == writes and len(boundary.store.lookups) == reads + 1
 
 
-def test_recovery_requires_trusted_evidence_and_keeps_one_attempt_budget(boundary):
+def test_recovery_refuses_supplied_evidence_and_keeps_one_attempt_budget(boundary):
     boundary.approve()
     boundary.actor = boundary.store.current.requester
     revoked = boundary.adapter.invoke(
@@ -949,11 +949,12 @@ def test_recovery_requires_trusted_evidence_and_keeps_one_attempt_budget(boundar
         False,
     )
     boundary.recovery = TrustedRevokeEvidence(3, "revoke-op", bound, observed)
+    before = boundary.store.record, dict(boundary.store.receipts), list(boundary.store.audit)
     reads, writes = len(boundary.store.lookups), boundary.store.commit_calls
-    recovered = boundary.adapter.invoke(args)
-    assert recovered.receipt.status == "revoking" and not recovered.retry_recommended
-    assert boundary.store.record.pending_operation == "recovery-op"
-    assert len(boundary.store.lookups) == reads + 1 and boundary.store.commit_calls == writes + 1
+    with pytest.raises(GrantOperationError, match=r"^unverified_recovery$"):
+        boundary.adapter.invoke(args)
+    assert (boundary.store.record, boundary.store.receipts, boundary.store.audit) == before
+    assert len(boundary.store.lookups) == reads + 1 and boundary.store.commit_calls == writes
     assert boundary.sink_calls == 0
 
 

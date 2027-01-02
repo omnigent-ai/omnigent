@@ -3730,7 +3730,7 @@ async def _task_team(deps: FireDeps, task: ScheduledTask) -> FactoryTeam | None:
     if task.owner_team is None:
         return None
     from omnigent.factory.managed_tasks import watcher_target
-    from omnigent.factory.team import factory_team
+    from omnigent.factory.team import project_team
 
     target = watcher_target(task.prompt)
     factory = getattr(deps.app_state, "factory", None)
@@ -3738,7 +3738,7 @@ async def _task_team(deps: FireDeps, task: ScheduledTask) -> FactoryTeam | None:
     if factory is not None and target is not None:
         project = await asyncio.to_thread(factory.project, target.project_id, refresh_gate=False)
         if project is not None:
-            team = await asyncio.to_thread(factory_team, factory, project)
+            team = await asyncio.to_thread(project_team, factory, project)
     if team is None or team.owner_team != task.owner_team:
         raise _CannotLaunchScheduledFire(
             "the automation's team is not its project's verified team",
