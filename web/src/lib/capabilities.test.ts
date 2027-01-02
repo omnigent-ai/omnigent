@@ -621,6 +621,31 @@ describe("resolveServerInfo user_directory_available", () => {
   });
 });
 
+describe("resolveServerInfo sharing_settings_editable", () => {
+  // Only an explicit false rules the Sharing page out. A server that predates
+  // the field omits it, and Sharing then follows the usual admin and
+  // single-user rules.
+  it.each([
+    [true, true, true],
+    [false, false, false],
+    [undefined, undefined, true],
+    ["false", undefined, true],
+  ] as const)("reads %j as %j, so Sharing can load: %j", async (advertised, decoded, available) => {
+    const resolved = await probe({
+      sharing_mode: "on",
+      ...(advertised === undefined ? {} : { sharing_settings_editable: advertised }),
+    });
+    const { sharingSettingsAvailable } = await import("./capabilities");
+    expect(resolved.sharing_settings_editable).toBe(decoded);
+    expect(sharingSettingsAvailable(resolved)).toBe(available);
+  });
+
+  it("leaves Sharing to the usual rules while the probe loads", async () => {
+    const { sharingSettingsAvailable } = await import("./capabilities");
+    expect(sharingSettingsAvailable("loading")).toBe(true);
+  });
+});
+
 describe("resolveServerInfo scheduled_task_session_modes", () => {
   it("reads the advertised capability", async () => {
     expect((await probe({ scheduled_task_session_modes: true })).scheduled_task_session_modes).toBe(

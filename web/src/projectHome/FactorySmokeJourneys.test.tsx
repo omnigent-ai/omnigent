@@ -59,7 +59,7 @@ import {
   readProjectLaunchDefaults,
   writeProjectLaunchDefaults,
 } from "@/lib/projectLaunchPreferences";
-import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryIdentitiesOptions } from "@/lib/factoryIdentityQueries";
 import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
@@ -87,6 +87,7 @@ import {
   useProjectBoardSearchStore,
 } from "./ProjectHomeHeader";
 import { clearFactoryDraftsForTests } from "./factoryTicketDrafts";
+import { TICKET_ACTIVITY_ORDER_STORAGE_KEY } from "./ticketActivityOrder";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
@@ -102,6 +103,10 @@ const REPLIES = {
   post_as_bot: false,
   post_as_bot_available: false,
 };
+// A Slack link's health as its manager reads it.
+const HEALTHY = { state: "healthy", action: null, reason: null } as const;
+const PAUSED = { ...HEALTHY, state: "paused" } as const;
+const NEEDS_REPAIR = { state: "needs_repair", action: "repair_watcher", reason: null } as const;
 const PERSON = "reader@example.com";
 const PR = "https://github.com/example/repo/pull/7";
 const INFO = {
@@ -209,6 +214,8 @@ function serve({
     agents: [{ id: "intake-agent", name: "intake", harness: null as string | null, skills: [] }],
     ownedProjects: [{ id: PROJECT_ID, name: "Payments" }] as ProjectSummary[],
     permissionLevel: LEVEL_MANAGE,
+    creatorControls: false as boolean | undefined,
+    slackLinkError: null as string | null,
     settingsGate: null as Promise<void> | null,
     projectSaveGate: null as Promise<void> | null,
     projectReadGate: null as Promise<void> | null,
@@ -294,6 +301,8 @@ function serve({
   const settings = () => ({
     enabled: state.enabled,
     beta_available: betaAvailable,
+    creator_controls: state.creatorControls,
+    slack_connection_available: true,
     mandate: "",
     permission_level: state.permissionLevel,
     ...(headerControls
@@ -420,6 +429,22 @@ function serve({
       return json(
         page(data, rows.length > data.length ? `cursor:${data[data.length - 1].id}` : null),
       );
+    }
+    if (path.startsWith(`${PROJECT}/connections/rules/`) && /^(POST|DELETE)$/.test(method)) {
+      const [id, verb] = path.slice(`${PROJECT}/connections/rules/`.length).split("/");
+      const rule = state.ruleRows.find((row) => row.id === id);
+      if (!rule) return json({ error: { code: "not_found", message: "Rule not found" } }, 404);
+      if (method === "DELETE") {
+        state.ruleRows = state.ruleRows.filter((row) => row !== rule);
+        return json({ object: "connection_rule", id, deleted: true });
+      }
+      if (verb === "repair" && state.repairFails)
+        return json({ error: { code: "conflict", message: "Repair unavailable" } }, 409);
+      // Repair leaves a usable watcher in its desired state; Pause and Resume change that state.
+      if (verb === "repair")
+        Object.assign(rule.health, { state: "healthy", action: null, reason: null });
+      else rule.desired_state = verb === "pause" ? "paused" : "active";
+      return json(rule);
     }
     if (path.endsWith("/reply-settings") && method === "PUT") {
       if (state.refuseReplySettings)
@@ -655,6 +680,8 @@ function serve({
       if (state.refuseLinks)
         return json({ error: { message: "Linked channels unavailable" } }, 503);
       if (method === "POST") {
+        if (state.slackLinkError)
+          return json({ error: { code: "conflict", message: state.slackLinkError } }, 409);
         if (state.claimedChannel)
           return json(
             { error: { code: "conflict", message: "Channel belongs to another project" } },
@@ -670,7 +697,7 @@ function serve({
           manager_task_id: "watcher-task",
           created_manager_task_id: "watcher-task",
           desired_state: "active",
-          manager_state: "active",
+          health: HEALTHY,
           ...REPLIES,
         };
         state.links.push(link);
@@ -689,7 +716,10 @@ function serve({
               manager_task_id: "repaired-watcher",
               created_manager_task_id: "repaired-watcher",
               desired_state: link.desired_state ?? "active",
-              manager_state: link.desired_state === "paused" ? "paused" : "lead_not_started",
+              health:
+                link.desired_state === "paused"
+                  ? PAUSED
+                  : { ...HEALTHY, state: "lead_not_started", action: "delivery_recovery" },
             }
           : link,
       );
@@ -700,7 +730,9 @@ function serve({
       const id = parts.at(-2);
       const desired = parts.at(-1) === "pause" ? "paused" : "active";
       state.links = state.links.map((link) =>
-        link.id === id ? { ...link, desired_state: desired, manager_state: desired } : link,
+        link.id === id
+          ? { ...link, desired_state: desired, health: desired === "paused" ? PAUSED : HEALTHY }
+          : link,
       );
       return json(state.links.find((link) => link.id === id));
     }
@@ -1208,6 +1240,7 @@ function ConnectionsView() {
       projectName="Payments"
       initialStage={STAGES[0]}
       owner
+      creatorControls
       slackAvailable
     />
   );
@@ -1236,6 +1269,7 @@ afterEach(() => {
   clients.splice(0).forEach((client) => client.clear());
   clearFactoryDraftsForTests();
   localStorage.removeItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY);
+  localStorage.removeItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY);
   vi.unstubAllGlobals();
   vi.useRealTimers();
   expect(unhandled).toEqual([]);
@@ -1259,6 +1293,20 @@ function mountBoard() {
     CONNECTIONS_INFO,
   );
 }
+
+it("keeps Slack controls for the owner when creator_controls is false", async () => {
+  serve({ links: [slackLink("channel-link", "C0123ABCD", "project-updates")] });
+  mount(
+    watcherPage(),
+    projectConnectionPath("Payments", PROJECT_ID, "slack", "channel-link"),
+    CONNECTIONS_INFO,
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Connections · Slack" });
+  await within(dialog).findByRole("button", { name: "Disconnect #project-updates" });
+  expect(
+    within(dialog).queryByText("Connection settings are read-only for your project role."),
+  ).toBeNull();
+});
 
 // A closed menu never reads; every provider shares the same bounded summary.
 it.each([
@@ -1304,6 +1352,7 @@ it.each([
       projectName="Payments"
       initialStage={mode === "no-stages" ? undefined : STAGES[0]}
       owner={owner}
+      creatorControls={owner}
       slackAvailable={slackAvailable}
     />,
     ["factory-off", "automations-off"].includes(mode)
@@ -1529,26 +1578,61 @@ async function mountBoardConnections(taskRows: Record<string, unknown>[]) {
   return { server, view };
 }
 
-it("opens Jira setup from its page without saving", async () => {
-  const { server } = await mountBoardConnections([]);
-  fireEvent.click(
-    within(await screen.findByRole("region", { name: "Jira" })).getByRole("button", {
-      name: "Open",
-    }),
-  );
-  const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
-  expect(within(connectionPage).getByRole("link", { name: "Account settings" })).toHaveAttribute(
-    "href",
-    "/settings/mcp",
-  );
-  fireEvent.click(within(connectionPage).getByRole("button", { name: "Set up automation" }));
-  const dialog = await screen.findByRole("dialog", { name: "New automation" });
-  fireEvent.click(within(dialog).getByRole("button", { name: /Advanced settings/ }));
-  expect(await within(dialog).findByTestId("task-project-trigger")).toHaveTextContent("Payments");
-  expect(server.requests.some((request) => request.startsWith("POST"))).toBe(false);
-  fireEvent.keyDown(dialog, { key: "Escape" });
-  await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
-});
+it.each([
+  ["Manager", false, LEVEL_MANAGE, true, true, false],
+  ["Editor", false, LEVEL_EDIT, false, false, false],
+  ["Manager without creator controls", false, LEVEL_MANAGE, false, false, false],
+  ["degraded owner", true, LEVEL_MANAGE, false, true, true],
+  ["older-server owner", true, LEVEL_MANAGE, undefined, true, true],
+  ["older-server non-owner", false, LEVEL_MANAGE, undefined, false, false],
+] as const)(
+  "opens the Jira page according to creator controls for %s",
+  async (_, owner, level, creatorControls, editable, canSetUp) => {
+    const server = serve();
+    server.ownedProjects = owner ? server.ownedProjects : [];
+    server.permissionLevel = level;
+    server.creatorControls = creatorControls;
+    server.ruleRows = [connectionRule("jira", editable)];
+    await resolveIdentity();
+    mount(watcherPage(), `/projects/Payments?projectId=${PROJECT_ID}`, CONNECTIONS_INFO);
+    fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+    const jira = await screen.findByRole("region", { name: "Jira" });
+    expect(!!screen.queryByText("Connection settings are read-only for your project role.")).toBe(
+      !editable,
+    );
+    fireEvent.click(within(jira).getByRole("button", { name: "Open" }));
+    const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
+    expect(
+      !!within(connectionPage).queryByText(
+        "Connection settings are read-only for your project role.",
+      ),
+    ).toBe(!editable);
+    // Creating the automation saves to POST /v1/scheduled-tasks, which loads only owned projects.
+    if (!canSetUp) {
+      expect(
+        within(connectionPage).queryByRole("button", { name: "Set up automation" }),
+      ).toBeNull();
+      return;
+    }
+    expect(within(connectionPage).getByRole("link", { name: "Account settings" })).toHaveAttribute(
+      "href",
+      "/settings/mcp",
+    );
+    fireEvent.click(within(connectionPage).getByRole("button", { name: "Set up automation" }));
+    const dialog = await screen.findByRole("dialog", { name: "New automation" });
+    expect(within(dialog).getByLabelText("Automation title")).toHaveValue(
+      "Jira intake for Payments",
+    );
+    expect(
+      within(dialog).getByTestId<HTMLTextAreaElement>("task-trigger-instructions").value,
+    ).toContain('initial stage "Open" (stage_id "open")');
+    fireEvent.click(within(dialog).getByRole("button", { name: /Advanced settings/ }));
+    expect(await within(dialog).findByTestId("task-project-trigger")).toHaveTextContent("Payments");
+    expect(server.requests.some((request) => request.startsWith("POST"))).toBe(false);
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
+  },
+);
 
 it("hands the Connections menu off to Slack channel links and keeps settings free of them", async () => {
   const { view, server } = await mountBoardConnections([
@@ -1713,6 +1797,7 @@ it.each([
             projectName="Payments"
             initialStage={STAGES[0]}
             owner
+            creatorControls
           />
         )}
       </SidebarDataProvider>,
@@ -3082,6 +3167,274 @@ it.each([
   },
 );
 
+it("sorts activity newest first, loads earlier history below it and remembers the order", async () => {
+  const server = serve();
+  server.eventPageSize = 3;
+  const note = (position: number, text: string): TicketEvent => ({
+    ...comment(position, text),
+    session_id: "unbound-worker",
+    payload: { text, audience: "agents" },
+  });
+  server.events.push(
+    comment(1, "Second update"),
+    note(2, "First agent note"),
+    note(3, "Second agent note"),
+    comment(4, "Latest update"),
+  );
+  server.ticket.last_position = 4;
+  await resolveIdentity();
+  const user = userEvent.setup();
+  const activity = (
+    <FactoryTicketActivity
+      projectId={PROJECT_ID}
+      ticketId={TICKET_ID}
+      firstUnreadPosition={4}
+      viewerId={OWNER}
+    />
+  );
+  const positions = () =>
+    screen.getAllByTestId("factory-ticket-event").map((item) => item.dataset.ticketEventPosition);
+  const entry = (position: string) =>
+    screen
+      .getAllByTestId("factory-ticket-event")
+      .find((item) => item.dataset.ticketEventPosition === position)!;
+  const follows = (later: Element, earlier: Element) =>
+    (earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+  const first = mount(activity);
+  await screen.findByText("Latest update");
+  expect(positions()).toEqual(["2", "3", "4"]);
+  expect(screen.getByTestId("factory-ticket-unread-divider").nextElementSibling).toBe(entry("4"));
+
+  await user.click(screen.getByRole("button", { name: "Sort activity: Oldest first" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Newest first" }));
+  // The agent-note fold keeps its header above its notes, which also run newest first.
+  expect(positions()).toEqual(["4", "3", "2"]);
+  const divider = screen.getByTestId("factory-ticket-unread-divider");
+  expect(divider).toHaveAccessibleName("Unread activity above");
+  expect(divider.previousElementSibling).toBe(entry("4"));
+  const loadEarlier = screen.getByRole("button", { name: "Load earlier activity" });
+  expect(follows(loadEarlier, entry("2"))).toBe(true);
+  fireEvent.click(loadEarlier);
+  expect(await screen.findByText("Initial report")).toBeVisible();
+  expect(positions()).toEqual(["4", "3", "2", "1", "0"]);
+  expect(localStorage.getItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY)).toBe("newest");
+
+  // A reload, like another ticket, opens newest first.
+  first.unmount();
+  mount(activity);
+  await screen.findByText("Latest update");
+  expect(positions()).toEqual(["4", "3", "2"]);
+  await user.click(screen.getByRole("button", { name: "Sort activity: Newest first" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Oldest first" }));
+  expect(positions()).toEqual(["2", "3", "4"]);
+  expect(follows(entry("2"), screen.getByRole("button", { name: "Load earlier activity" }))).toBe(
+    true,
+  );
+  expect(localStorage.getItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY)).toBeNull();
+});
+
+it("opens a linked event newest first with later activity loading above it", async () => {
+  localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, "newest");
+  const server = serve();
+  server.events = Array.from({ length: 241 }, (_, position) =>
+    comment(position, `Update ${position}`),
+  );
+  server.ticket.last_position = 240;
+  mount(
+    <div data-testid="activity-scroller" style={{ overflowY: "auto", height: 200 }}>
+      <FactoryTicketActivity
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        firstUnreadPosition={null}
+      />
+    </div>,
+    "?event=100",
+  );
+  const items = () => screen.getAllByTestId("factory-ticket-event");
+  const positions = () => items().map((item) => Number(item.dataset.ticketEventPosition));
+  const follows = (later: Element, earlier: Element) =>
+    (earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+  await waitFor(() =>
+    expect(document.querySelector('[data-ticket-event-position="100"]')).toHaveAttribute(
+      "aria-current",
+      "true",
+    ),
+  );
+  const windowed = positions();
+  expect(windowed).toEqual([...windowed].sort((a, b) => b - a));
+  const later = screen.getByRole("button", { name: "Load more activity" });
+  expect(follows(items()[0], later)).toBe(true);
+  expect(
+    follows(screen.getByRole("button", { name: "Load earlier activity" }), items().at(-1)!),
+  ).toBe(true);
+  // The reader is on the third entry when later activity loads above it.
+  const restoreLayout = mockActivityLayout();
+  try {
+    const scroller = screen.getByTestId("activity-scroller");
+    scroller.scrollTop = 200;
+    fireEvent.scroll(scroller);
+    const reading = items()[2];
+    expect(reading.getBoundingClientRect().top).toBe(-30);
+    fireEvent.click(later);
+    await waitFor(() => expect(positions()[0]).toBeGreaterThan(windowed[0]));
+    expect(reading.getBoundingClientRect().top).toBe(-30);
+  } finally {
+    restoreLayout();
+  }
+  const extended = positions();
+  expect(extended).toEqual([...extended].sort((a, b) => b - a));
+  expect(extended.slice(-windowed.length)).toEqual(windowed);
+
+  // Switching the order while a later page is pending moves its loader below the list.
+  let release!: () => void;
+  server.eventGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Load more activity" }));
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Sort activity: Newest first" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Oldest first" }));
+  expect(positions()).toEqual([...extended].reverse());
+  await act(async () => {
+    release();
+  });
+  await waitFor(() => expect(positions().length).toBeGreaterThan(extended.length));
+  const oldestFirst = positions();
+  expect(oldestFirst).toEqual([...oldestFirst].sort((a, b) => a - b));
+  expect(
+    follows(
+      screen.getByRole("button", { name: /^Load more activity$|^All activity loaded$/ }),
+      items().at(-1)!,
+    ),
+  ).toBe(true);
+});
+
+/**
+ * jsdom has no layout: the list starts 50px into a 200px scroller and each entry is 60px tall,
+ * with a fold's nested entries below its own row.
+ */
+function mockActivityLayout(): () => void {
+  const box = (top: number, height: number) =>
+    ({ top, bottom: top + height, height, left: 0, right: 0, width: 0, x: 0, y: top }) as DOMRect;
+  const scrollerOf = () =>
+    document.querySelector<HTMLElement>('[data-testid="activity-scroller"]')!;
+  const listOf = () => scrollerOf().querySelector('section[aria-label="Ticket activity"] > ol')!;
+  const boxes = vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (
+    this: Element,
+  ) {
+    const scrolled = scrollerOf().scrollTop;
+    if (this === scrollerOf()) return box(0, 200);
+    if (this.getAttribute("aria-label") === "Ticket activity") return box(-scrolled, 1000);
+    let top = 50 - scrolled;
+    if (this === listOf()) return box(top, 60 * listOf().querySelectorAll("li").length);
+    for (const item of listOf().children) {
+      const nested = item.querySelectorAll("[data-ticket-event-position]");
+      if (this === item) return box(top, 60 * (nested.length + 1));
+      const index = [...nested].indexOf(this);
+      if (index >= 0) return box(top + 60 * (index + 1), 60);
+      top += 60 * (nested.length + 1);
+    }
+    return box(0, 0);
+  });
+  const heights = vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(function (
+    this: Element,
+  ) {
+    return this.getAttribute("data-testid") === "activity-scroller" ? 200 : 0;
+  });
+  return () => {
+    boxes.mockRestore();
+    heights.mockRestore();
+  };
+}
+
+it("keeps a newest-first reader's place in earlier activity when new activity arrives", async () => {
+  localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, "newest");
+  const restoreLayout = mockActivityLayout();
+  try {
+    const server = serve();
+    server.events.push(
+      ...Array.from({ length: 6 }, (_, index) => comment(index + 1, `Update ${index + 1}`)),
+    );
+    server.ticket.last_position = 6;
+    await resolveIdentity();
+    const { client } = mount(
+      <div data-testid="activity-scroller" style={{ overflowY: "auto", height: 200 }}>
+        <FactoryTicketActivity
+          projectId={PROJECT_ID}
+          ticketId={TICKET_ID}
+          firstUnreadPosition={null}
+          viewerId={OWNER}
+        />
+      </div>,
+    );
+    await screen.findByText("Update 6");
+    const row = (position: string) =>
+      document.querySelector(`[data-ticket-event-position="${position}"]`)!;
+    // The reader has scrolled down to Update 4, the third row.
+    const scroller = screen.getByTestId("activity-scroller");
+    scroller.scrollTop = 200;
+    fireEvent.scroll(scroller);
+    expect(row("4").getBoundingClientRect().top).toBe(-30);
+    server.events.push(comment(7, "Update 7"));
+    server.ticket.last_position = 7;
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) }),
+    );
+    await screen.findByText("Update 7");
+    expect(row("7")).toBe(document.querySelector('[data-testid="factory-ticket-event"]'));
+    expect(scroller.scrollTop).toBe(260);
+    expect(row("4").getBoundingClientRect().top).toBe(-30);
+  } finally {
+    restoreLayout();
+  }
+});
+
+it("keeps a newest-first reader's place inside an open edit fold when it grows", async () => {
+  localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, "newest");
+  const restoreLayout = mockActivityLayout();
+  const edit = (position: number): TicketEvent => ({
+    ...comment(position, ""),
+    kind: "updated",
+    payload: { changes: { description: `Progress ${position}` } },
+  });
+  try {
+    const server = serve();
+    server.events.push(edit(1), edit(2), edit(3));
+    server.ticket.last_position = 3;
+    await resolveIdentity();
+    const { client } = mount(
+      <div data-testid="activity-scroller" style={{ overflowY: "auto", height: 200 }}>
+        <FactoryTicketActivity
+          projectId={PROJECT_ID}
+          ticketId={TICKET_ID}
+          firstUnreadPosition={null}
+          viewerId={OWNER}
+        />
+      </div>,
+    );
+    await screen.findByText(/edited the description 3 times/);
+    fireEvent.click(screen.getByRole("button", { name: "Show description edits" }));
+    const row = (position: string) =>
+      document.querySelector(`[data-ticket-event-position="${position}"]`)!;
+    // The fold's heading is above the view and the reader is on edit 2, nested in it.
+    const scroller = screen.getByTestId("activity-scroller");
+    scroller.scrollTop = 140;
+    fireEvent.scroll(scroller);
+    expect(row("2").getBoundingClientRect().top).toBe(-30);
+    server.events.push(edit(4));
+    server.ticket.last_position = 4;
+    await act(() =>
+      client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) }),
+    );
+    await screen.findByText(/edited the description 4 times/);
+    expect(screen.getByRole("button", { name: "Hide description edits" })).toBeInTheDocument();
+    expect(scroller.scrollTop).toBe(200);
+    expect(row("2").getBoundingClientRect().top).toBe(-30);
+  } finally {
+    restoreLayout();
+  }
+});
+
 it.each(["missing", "cached", "refused"])(
   "reads activity, loads earlier history and follows an output link (%s harness)",
   async (harnessState) => {
@@ -3787,34 +4140,47 @@ it("accepts a window bounding an unavailable event without seeking", async () =>
   expect(document.querySelector('[aria-current="true"]')).toBeNull();
 });
 
-it("caps automatic legacy seeking while keeping manual paging available", async () => {
-  const server = serve();
-  server.events = Array.from({ length: 34 }, (_, position) =>
-    comment(position, `Update ${position}`),
-  );
-  server.eventPageSize = 1;
-  server.ignoreBeforePosition = true;
-  mount(
-    <FactoryTicketActivity
-      projectId={PROJECT_ID}
-      ticketId={TICKET_ID}
-      firstUnreadPosition={null}
-    />,
-    "?event=0",
-  );
-  await screen.findByText(
-    "This activity item hasn’t loaded yet. Use Load earlier activity to continue.",
-  );
-  expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(30);
-  expect(server.eventQueries).toHaveLength(31);
-  const more = screen.getByRole("button", { name: "Load earlier activity" });
-  expect(more).toBeVisible();
-  fireEvent.click(more);
-  await waitFor(() => expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(31));
-  expect(server.eventQueries).toHaveLength(32);
-});
+it.each(["oldest", "newest"])(
+  "caps automatic legacy seeking while keeping manual paging available (%s first)",
+  async (order) => {
+    localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, order);
+    const server = serve();
+    server.events = Array.from({ length: 34 }, (_, position) =>
+      comment(position, `Update ${position}`),
+    );
+    server.eventPageSize = 1;
+    server.ignoreBeforePosition = true;
+    mount(
+      <FactoryTicketActivity
+        projectId={PROJECT_ID}
+        ticketId={TICKET_ID}
+        firstUnreadPosition={null}
+      />,
+      "?event=0",
+    );
+    const notice = await screen.findByText(
+      "This activity item hasn’t loaded yet. Use Load earlier activity to continue.",
+    );
+    expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(30);
+    expect(server.eventQueries).toHaveLength(31);
+    const more = screen.getByRole("button", { name: "Load earlier activity" });
+    expect(more).toBeVisible();
+    // The notice sits on the same side of the list as the button it names.
+    const list = screen.getAllByTestId("factory-ticket-event")[0].parentElement!;
+    const below = (element: Element) =>
+      (list.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    expect([below(notice), below(more)]).toEqual(
+      order === "newest" ? [true, true] : [false, false],
+    );
+    fireEvent.click(more);
+    await waitFor(() => expect(screen.getAllByTestId("factory-ticket-event")).toHaveLength(31));
+    expect(server.eventQueries).toHaveLength(32);
+  },
+);
 
 it("loads older entries on a forward-only server without reverse paging", async () => {
+  // Without newest-first paging there is no sort, and a stored newest-first choice is ignored.
+  localStorage.setItem(TICKET_ACTIVITY_ORDER_STORAGE_KEY, "newest");
   const server = serve();
   server.events = Array.from({ length: 241 }, (_, position) =>
     comment(position, `Update ${position}`),
@@ -3850,6 +4216,7 @@ it("loads older entries on a forward-only server without reverse paging", async 
     { limit: "50", since_position: "96" },
     { limit: "50", since_position: "46", before_position: "97" },
   ]);
+  expect(screen.queryByRole("button", { name: /^Sort activity/ })).toBeNull();
 });
 
 it.each([false, true])(
@@ -4935,6 +5302,125 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   expect(server.links).toHaveLength(0);
 });
 
+// A team project’s Manager manages Slack using the server’s caller-specific capability.
+it.each([true, false])(
+  "uses the server's Slack management capability for a non-owner, canManage=%s",
+  async (canManage) => {
+    const server = serve();
+    server.ownedProjects = [];
+    server.permissionLevel = canManage ? LEVEL_MANAGE : LEVEL_EDIT;
+    server.creatorControls = canManage;
+    const { client } = mount(
+      watcherPage(),
+      `/projects/Payments?projectId=${PROJECT_ID}`,
+      CONNECTIONS_INFO,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+    const menuSlack = await screen.findByRole("region", { name: "Slack" });
+    expect(
+      Boolean(screen.queryByText("Connection settings are read-only for your project role.")),
+    ).toBe(!canManage);
+    fireEvent.click(within(menuSlack).getByRole("button", { name: "Open" }));
+    const dialog = await screen.findByRole("dialog", { name: "Connections · Slack" });
+    const slack = await within(dialog).findByRole("region", { name: "Slack connections" });
+    await within(slack).findByText("No connections configured.");
+    expect(
+      Boolean(
+        within(dialog).queryByText("Connection settings are read-only for your project role."),
+      ),
+    ).toBe(!canManage);
+    expect(Boolean(within(slack).queryByRole("button", { name: "Link channel" }))).toBe(canManage);
+    if (!canManage) return;
+    const input = within(slack).getByRole("textbox", { name: "Channel link or ID" });
+    fireEvent.change(input, { target: { value: "C0EXAMPLE" } });
+    server.slackLinkError = "Invite @omni to the channel, then link it";
+    fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
+    expect(await within(slack).findByRole("alert")).toHaveTextContent(
+      "Not saved: Invite @omni to the channel, then link it",
+    );
+    server.slackLinkError = null;
+    fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
+    expect(
+      await within(slack).findByRole("button", { name: "Disconnect C0EXAMPLE" }),
+    ).toBeVisible();
+    // The menu must pass creator controls, independently of project ownership.
+    fireEvent.click(await within(slack).findByRole("button", { name: "Pause C0EXAMPLE" }));
+    await within(slack).findByRole("button", { name: "Resume C0EXAMPLE" });
+    expect(server.requests).toContain(`POST ${LINKS}/channel-link/pause`);
+    fireEvent.click(within(slack).getByRole("button", { name: "Resume C0EXAMPLE" }));
+    await within(slack).findByRole("button", { name: "Pause C0EXAMPLE" });
+    Object.assign(server.links[0], {
+      health: NEEDS_REPAIR,
+      post_as_bot: true,
+      post_as_bot_available: false,
+    });
+    await act(() => client.invalidateQueries({ queryKey: factoryKeys.slackLinks(PROJECT_ID) }));
+    fireEvent.click(await within(slack).findByRole("button", { name: "Repair C0EXAMPLE" }));
+    await waitFor(() =>
+      expect(within(slack).queryByRole("button", { name: "Repair C0EXAMPLE" })).toBeNull(),
+    );
+    expect(server.requests).toContain(`POST ${LINKS}/channel-link/repair`);
+    fireEvent.click(within(slack).getByText("Connection details", { exact: true }));
+    const ask = within(slack).getByRole("checkbox", {
+      name: "Ask Lead to post link to Factory ticket",
+    });
+    expect(ask).toBeEnabled();
+    expect(within(slack).queryByRole("checkbox", { name: "Post as @omni" })).toBeNull();
+    fireEvent.click(ask);
+    fireEvent.click(
+      within(slack).getByRole("button", { name: "Save reply settings for C0EXAMPLE" }),
+    );
+    await waitFor(() =>
+      expect(
+        within(slack).getByRole("button", { name: "Save reply settings for C0EXAMPLE" }),
+      ).toBeDisabled(),
+    );
+    expect(ask).toBeChecked();
+    expect(server.calls).toContainEqual(
+      expect.objectContaining({
+        method: "PUT",
+        path: `${LINKS}/channel-link/reply-settings`,
+        body: { allow_lead_reply: true, ask_ticket_link: true, post_as_bot: true },
+      }),
+    );
+    fireEvent.click(within(slack).getByRole("button", { name: "Disconnect C0EXAMPLE" }));
+    await within(slack).findByRole("button", { name: "Link channel" });
+    expect(server.requests).toContain(`DELETE ${LINKS}/channel-link`);
+  },
+);
+
+// Older servers omit the capability: only the project owner keeps Slack controls.
+it.each([true, false])("falls back to owner-only Slack management, owner=%s", async (owner) => {
+  const server = serve({
+    links: [
+      {
+        ...slackLink("channel-link", "C0EXAMPLE", null),
+        // As the server sends it: only a manager gets the action.
+        health: owner ? NEEDS_REPAIR : { state: "needs_repair" },
+      },
+    ],
+  });
+  server.creatorControls = undefined;
+  if (!owner) server.ownedProjects = [];
+  mount(
+    watcherPage(),
+    projectConnectionPath("Payments", PROJECT_ID, "slack", "channel-link"),
+    CONNECTIONS_INFO,
+  );
+  const slack = await screen.findByRole("region", { name: "Slack connections" });
+  await within(slack).findByText("C0EXAMPLE");
+  for (const action of ["Pause", "Repair", "Disconnect"]) {
+    expect(Boolean(within(slack).queryByRole("button", { name: `${action} C0EXAMPLE` }))).toBe(
+      owner,
+    );
+  }
+  fireEvent.click(within(slack).getByText("Connection details", { exact: true }));
+  expect(within(slack).getByRole("checkbox", { name: "Allow Lead to reply" })).toHaveProperty(
+    "disabled",
+    !owner,
+  );
+});
+
 // Opt-in failures must stay visible without starting Slack reads, then recover on explicit retry.
 it.each([
   { enabled: false, betaAvailable: true, unavailable: false },
@@ -5011,6 +5497,7 @@ function slackLink(id: string, channelId: string, name: string | null): SlackLin
     channel_name: name,
     linked_by: "owner@example.com",
     linked_at: 1,
+    desired_state: "active",
     ...REPLIES,
   };
 }
@@ -5022,7 +5509,7 @@ it("saves Slack reply settings and shows what the server stored", async () => {
     links: [
       {
         ...slackLink("channel-link", "C0123ABCD", "project-updates"),
-        manager_state: "active",
+        health: HEALTHY,
         ask_ticket_link: true,
         post_as_bot: true,
         post_as_bot_available: true,
@@ -5101,7 +5588,7 @@ it("repairs failed provisioning without losing Pause", async () => {
     manager_task_id: "original-task",
     created_manager_task_id: "original-task",
     desired_state: "paused" as const,
-    manager_state: "needs_repair" as const,
+    health: NEEDS_REPAIR,
   };
   const server = serve({ links: [current], repairFails: true });
   mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
@@ -5129,9 +5616,7 @@ describe("Slack manager replica routing", () => {
     const recorded = serve({
       routingRefusals: 1,
       links:
-        action === "repair"
-          ? [{ ...slackLink("one", "C0FIRST", null), manager_state: "needs_repair" }]
-          : [],
+        action === "repair" ? [{ ...slackLink("one", "C0FIRST", null), health: NEEDS_REPAIR }] : [],
     }).calls;
     mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
     await openSlackConnections();
@@ -5618,6 +6103,7 @@ it.each(
         projectName="Payments"
         initialStage={STAGES[0]}
         owner={owner}
+        creatorControls={owner}
       />
     </>,
     owner
@@ -5689,7 +6175,8 @@ it.each(
   }
   // Row states, disclosure and refresh rules are shared; Jira covers them once.
   if (provider !== "jira") return;
-  expect(within(connectionPage).queryByText(/Connect a host/)).toBeNull();
+  // The server sends a rule's repair action only to a caller who may manage it.
+  expect(Boolean(within(connectionPage).queryByText(/Connect a host/))).toBe(owner);
   expect(row.getByText("Paused · Needs repair")).toBeVisible();
   expect(within(connectionPage).getByText("Active")).toBeVisible();
   expect(within(connectionPage).getByText("Paused", { exact: true })).toBeVisible();
@@ -5766,7 +6253,7 @@ it("shows a rule the summary doesn't list, and keeps its first page while retryi
   );
   const connectionPage = await screen.findByRole("dialog", { name: "Connections · Jira" });
   await within(connectionPage).findByText("Demo jira connection-1");
-  expect(within(connectionPage).queryByText(/Connect a host, then repair/)).toBeNull();
+  expect(within(connectionPage).getByText(/Connect a host, then repair/)).toBeVisible();
   expect(within(connectionPage).getByText("Paused · Needs repair")).toBeVisible();
   expect(within(connectionPage).queryByText("Demo jira connection-2")).toBeNull();
   expect(
@@ -5881,7 +6368,7 @@ it.each(["slack", "jira"] as const)(
     if (provider === "slack") {
       server.missingLinks = false;
       const link = slackLink("unknown", "C0DEMO", "unknown");
-      Object.assign(link, { manager_state: "future_state" });
+      Object.assign(link, { desired_state: "future_state", health: { state: "future_health" } });
       server.links = [link];
     } else {
       server.ruleFailureAfter = undefined;
@@ -5908,7 +6395,7 @@ it.each(["slack", "jira"] as const)(
 
 it("hides unknown rule codes and uses the shared repair sentence for Slack", async () => {
   const server = serve({
-    links: [{ ...slackLink("repair", "C0DEMO", "demo"), manager_state: "needs_repair" }],
+    links: [{ ...slackLink("repair", "C0DEMO", "demo"), health: NEEDS_REPAIR }],
   });
   const rule = connectionRule("jira");
   rule.desired_state = "future_state";
@@ -5930,8 +6417,63 @@ it("hides unknown rule codes and uses the shared repair sentence for Slack", asy
       name: "Open",
     }),
   );
-  expect(await screen.findByText("Needs repair")).toBeVisible();
+  expect(await screen.findByText("Active · Needs repair")).toBeVisible();
   expect(
     screen.getByText("Connect a host, then repair the watcher. Repair keeps it paused or active."),
   ).toBeVisible();
 });
+
+// The server's can_manage decides a rule's buttons: a team project's Manager gets them
+// without owning the project, and a reader gets none.
+it.each([true, false])(
+  "pauses, repairs and disconnects a rule with the shared buttons, canManage=%s",
+  async (canManage) => {
+    const server = serve();
+    server.permissionLevel = canManage ? LEVEL_MANAGE : LEVEL_READ;
+    server.creatorControls = canManage;
+    const rule = connectionRule("jira", canManage);
+    if (rule.can_manage) rule.health.reason = "The watcher didn't finish starting.";
+    server.ruleRows = [rule];
+    mount(
+      <FactoryConnectionsMenu
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        initialStage={STAGES[0]}
+        owner={false}
+        creatorControls={canManage}
+      />,
+      projectConnectionPath("Payments", PROJECT_ID, "jira", rule.id),
+      CONNECTIONS_INFO,
+    );
+    const dialog = await screen.findByRole("dialog", { name: "Connections · Jira" });
+    const name = rule.source_label;
+    const row = within((await within(dialog).findByText(name)).closest("li")!);
+    expect(
+      Boolean(
+        within(dialog).queryByText("Connection settings are read-only for your project role."),
+      ),
+    ).toBe(!canManage);
+    if (!canManage) {
+      expect(row.queryByRole("button", { name: /Pause|Resume|Repair|Disconnect/ })).toBeNull();
+      return;
+    }
+    expect(row.getByText(/Connect a host, then repair/)).toBeVisible();
+    fireEvent.click(row.getByText("Connection details", { exact: true }));
+    expect(row.getByText("The watcher didn't finish starting.")).toBeVisible();
+    fireEvent.click(row.getByRole("button", { name: `Resume ${name}` }));
+    await waitFor(() => expect(row.getByRole("button", { name: `Pause ${name}` })).toBeEnabled());
+    expect(row.getByText("Active · Needs repair")).toBeVisible();
+    server.repairFails = true;
+    fireEvent.click(row.getByRole("button", { name: `Repair ${name}` }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "Not saved: Repair unavailable",
+    );
+    server.repairFails = false;
+    fireEvent.click(row.getByRole("button", { name: `Repair ${name}` }));
+    await waitFor(() => expect(row.queryByRole("button", { name: `Repair ${name}` })).toBeNull());
+    expect(row.queryByText(/Connect a host/)).toBeNull();
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    fireEvent.click(row.getByRole("button", { name: `Disconnect ${name}` }));
+    expect(await within(dialog).findByText("No connections configured.")).toBeVisible();
+  },
+);
