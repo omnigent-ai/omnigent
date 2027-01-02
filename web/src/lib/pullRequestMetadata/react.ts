@@ -47,6 +47,8 @@ export function usePullRequestMetadataCatalog(): PullRequestMetadataCatalog | nu
 export interface PullRequestMetadataSessionCatalog extends PullRequestMetadataCatalog {
   /** Whether the session's host serves the catalog, so its surfaces may ask for reads. */
   asks: boolean;
+  /** Whether the host serves revalidations, which a row's rest asks for; cold fills alone don't. */
+  revalidates: boolean;
   /** Whether the catalog has loaded what this device kept, so a missing entry means none. */
   hydrated: boolean;
   /** The host the session is bound to now, or null while that isn't known or it has none. */
@@ -95,8 +97,9 @@ export function usePullRequestMetadataSession(
   const painting = options.paintWhileLoading === true && route === "loading";
   const shown = !!catalog && !!session && !disabled && (asks || painting);
   return useMemo(
-    () => (shown && catalog ? { ...catalog, asks, hydrated, hostId } : null),
-    [shown, catalog, asks, hydrated, hostId],
+    () =>
+      shown && catalog ? { ...catalog, asks, revalidates: revalidate, hydrated, hostId } : null,
+    [shown, catalog, asks, revalidate, hydrated, hostId],
   );
 }
 
