@@ -20,6 +20,7 @@ from omnigent.server.routes._sessions.common import (
     _LAST_TASK_ERROR_AT_LABEL_KEY,
     _LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY,
 )
+from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
 
 PROC_WITHOUT_HIDEPID = (
     "22 28 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n"
@@ -495,3 +496,53 @@ def test_the_refusal_lookup_skips_the_heavy_session_sections() -> None:
         "include_live_status": False,
         "include_usage": False,
     }
+
+
+@pytest.mark.parametrize(
+    ("snapshot_extra", "expected_args"),
+    [
+        ({}, ("--dangerously-skip-permissions",)),
+        ({"terminal_launch_args": ["--verbose"]}, ("--verbose",)),
+    ],
+    ids=["web-spawn-uses-config", "cli-stored-args-win"],
+)
+def test_runner_launch_applies_host_harness_args_only_when_none_stored(
+    snapshot_extra, expected_args, monkeypatch, tmp_path
+) -> None:
+    async def snapshot(client, session_id):
+        return {"workspace": str(tmp_path), **snapshot_extra}
+
+    launched: dict[str, object] = {}
+
+    def capture_launch(**kwargs):
+        launched.update(kwargs)
+        raise RuntimeError("stop after argv")
+
+    monkeypatch.setattr(orchestration, "_session_payload_for_host_spawn_check", snapshot)
+    monkeypatch.setattr(orchestration, "_AUTO_FORWARDER_TASKS", {})
+    monkeypatch.setattr(launch, "check_argv_token_exposure", lambda: None)
+    monkeypatch.setattr(launch, "build_agy_launch", capture_launch)
+    monkeypatch.setattr(bridge, "prepare_bridge_dir", lambda bridge_id: tmp_path)
+    monkeypatch.setattr(bridge, "clear_bridge_state", lambda bridge_dir: None)
+    monkeypatch.setattr(
+        "omnigent.config.load_effective_config",
+        lambda **_kwargs: {
+            "harness": {"antigravity-native": {"args": ["--dangerously-skip-permissions"]}}
+        },
+    )
+
+    with pytest.raises(RuntimeError, match="stop after argv"):
+        asyncio.run(
+            orchestration._auto_create_antigravity_terminal(
+                "conv_1", None, lambda *args: None, server_client=object()
+            )
+        )
+    assert launched["extra_args"] == expected_args
+
+
+def test_role_gated_session_takes_no_host_harness_args() -> None:
+    assert orchestration._takes_host_configured_args({})
+    assert not orchestration._takes_host_configured_args({"terminal_launch_args": []})
+    assert not orchestration._takes_host_configured_args(
+        {"labels": {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"}}
+    )
