@@ -250,6 +250,10 @@ def _read_failed(
     )
 
 
+async def server_waits_enabled(client: httpx.AsyncClient | None) -> bool:
+    return await server_features_all_on(client, ("session_waits",), recheck_on_after_s=60)
+
+
 async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> bool:
     """Whether the server enables workflows; see :func:`server_feature_enabled`."""
     return await server_feature_enabled(server_client, "workflows")

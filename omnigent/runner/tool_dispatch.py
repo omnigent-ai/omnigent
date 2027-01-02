@@ -492,7 +492,7 @@ _LIST_MODELS_TOOLS = frozenset({"sys_list_models"})
 # Priority 5g: Timer tools — saved and fired by the server as scheduled tasks.
 _TIMER_TOOLS = frozenset({"sys_timer_set", "sys_timer_cancel"})
 # Priority 5g.2: Session watcher tools — runner-local zero-LLM condition checks.
-_WATCH_TOOLS = frozenset({"sys_watch_set", "sys_watch_cancel"})
+_WATCH_TOOLS = frozenset({"sys_watch_set", "sys_watch_cancel", "sys_wait_set"})
 
 # Priority 5f.3: sys_advise_models — server-side via MCP intercept;
 # included in the tool surface only when smart routing is enabled.
@@ -711,11 +711,11 @@ async def shape_turn_browser_tools(
     )
 
 
-def filter_workflow_tool_schemas(
-    schemas: list[_JsonObject], *, enabled: bool
+def filter_session_tool_schemas(
+    schemas: list[_JsonObject], *, workflows: bool, waits: bool
 ) -> list[_JsonObject]:
-    """Hide journal and workflow tools unless the server enables workflows."""
-    return schemas if enabled else _strip_tool_schemas(schemas, _JOURNAL_TOOLS)
+    hidden = (set() if workflows else _JOURNAL_TOOLS) | (set() if waits else {"sys_wait_set"})
+    return _strip_tool_schemas(schemas, hidden) if hidden else schemas
 
 
 def _strip_tool_schemas(
@@ -10068,6 +10068,17 @@ async def execute_tool(
                     session_inbox=session_inbox,
                     session_inboxes=session_inboxes,
                     watch_approval_checked=watch_approval_checked,
+                )
+            elif tool_name == "sys_wait_set":
+                from omnigent.runner.waits import execute_wait_set
+
+                output = await execute_wait_set(
+                    args,
+                    server_client=server_client,
+                    conversation_id=conversation_id,
+                    runner_workspace=runner_workspace,
+                    agent_spec=agent_spec,
+                    caller_user_id=caller_user_id,
                 )
             else:
                 output = await execute_watch_cancel(

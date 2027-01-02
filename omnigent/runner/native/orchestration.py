@@ -3304,18 +3304,19 @@ async def _auto_create_pi_terminal(
     # failure must not block the terminal launch, so fall back to no tools.
     pi_tools: list[_JsonObject] = []
     try:
-        from omnigent.runner.journal_tools import server_workflows_enabled
+        from omnigent.runner.journal_tools import server_waits_enabled, server_workflows_enabled
         from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
         from omnigent.runner.tool_dispatch import (
             build_native_relay_tool_schemas,
-            filter_workflow_tool_schemas,
+            filter_session_tool_schemas,
         )
         from omnigent.tools.browser_agent_tools import filter_native_relay_browser_tools
 
         spec_for_tools = _unwrap_resolved_spec(_memory_skill_spec(agent_spec, memory_preference))
-        relay_tools = filter_workflow_tool_schemas(
+        relay_tools = filter_session_tool_schemas(
             build_native_relay_tool_schemas(spec_for_tools),
-            enabled=await server_workflows_enabled(server_client),
+            workflows=await server_workflows_enabled(server_client),
+            waits=await server_waits_enabled(server_client),
         )
         pi_tools = await filter_native_relay_browser_tools(
             relay_tools, session_id=session_id, server_client=server_client

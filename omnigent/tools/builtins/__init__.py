@@ -101,6 +101,7 @@ from omnigent.tools.builtins.user_inbox import (
     SysUserInboxPostTool,
     SysUserInboxWithdrawTool,
 )
+from omnigent.tools.builtins.wait import SysWaitSetTool
 from omnigent.tools.builtins.watch import (
     SysWatchCancelTool,
     SysWatchSetTool,
@@ -160,6 +161,7 @@ __all__ = [
     "SysUserInboxListTool",
     "SysUserInboxPostTool",
     "SysUserInboxWithdrawTool",
+    "SysWaitSetTool",
     "SysWatchCancelTool",
     "SysWatchSetTool",
     "UpdateCommentTool",

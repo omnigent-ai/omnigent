@@ -104,6 +104,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_timer_set",
         "sys_timer_cancel",
         "sys_watch_set",
+        "sys_wait_set",
         "sys_watch_cancel",
         # The session journal's tools are always auto-registered so every
         # agent can keep a plan, step statuses and notes, and ask about a
@@ -1522,14 +1523,16 @@ def test_timer_tools_registered_when_enabled() -> None:
     assert "sys_watch_set" in names
     assert "sys_watch_cancel" in names
     assert "sys_read_inbox" in names
+    assert should_dispatch_locally("sys_wait_set") is True
     assert should_dispatch_locally("sys_watch_set") is True
     assert should_dispatch_locally("sys_watch_cancel") is True
 
     relay_names = {s["name"] for s in build_native_relay_tool_schemas(AgentSpec(spec_version=1))}
-    assert {"sys_watch_set", "sys_watch_cancel"} <= relay_names
+    assert {"sys_wait_set", "sys_watch_set", "sys_watch_cancel"} <= relay_names
 
     disabled_timers = ToolManager(AgentSpec(spec_version=1, timers=False, async_enabled=True))
     disabled_names = {schema["function"]["name"] for schema in disabled_timers.get_tool_schemas()}
+    assert "sys_wait_set" not in disabled_names
     assert "sys_watch_set" not in disabled_names
     assert "sys_watch_cancel" not in disabled_names
 
@@ -1537,7 +1540,7 @@ def test_timer_tools_registered_when_enabled() -> None:
     no_async_names = {schema["function"]["name"] for schema in disabled_async.get_tool_schemas()}
     assert "sys_read_inbox" not in no_async_names
     assert "sys_watch_set" not in no_async_names
-    assert "sys_watch_cancel" not in no_async_names
+    assert {"sys_wait_set", "sys_watch_cancel"} <= no_async_names
 
 
 def test_unknown_builtin_logs_warning_and_skips(caplog: pytest.LogCaptureFixture) -> None:

@@ -31,6 +31,7 @@ _PLAIN_TOOL_APPROVALS = {
         "sys_journal_write_note",
         "sys_timer_set",
         "sys_timer_cancel",
+        "sys_wait_set",
         "sys_watch_cancel",
         "sys_reminder_set",
         "sys_workflow_list",

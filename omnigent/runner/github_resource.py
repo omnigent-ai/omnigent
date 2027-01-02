@@ -1052,7 +1052,10 @@ def _shape_reviewers(data: dict[str, Any]) -> list[dict[str, str]]:
             )
         ):
             continue
-        reviewers[("user", login.lower())] = {"login": login, "kind": "user", "state": state}
+        row = {"login": login, "kind": "user", "state": state}
+        if isinstance(review.get("submittedAt"), str):
+            row["submitted_at"] = review["submittedAt"]
+        reviewers[("user", login.lower())] = row
 
     requests = data.get("reviewRequests")
     for request in requests if isinstance(requests, list) else []:

@@ -59,6 +59,7 @@ _SCHEDULED_TASK_TOOLS = frozenset(
         "sys_timer_set",
         # A watcher runs a background check and wakes the session later when it triggers.
         "sys_watch_set",
+        "sys_wait_set",
         # Changes which events keep triggering the automation that continues the session.
         "sys_trigger_subscription_update",
     }

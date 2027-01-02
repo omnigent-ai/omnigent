@@ -70,6 +70,7 @@ class Feature(StrEnum):
     AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     AUTOMATION_FAILURE_BACKOFF = "automation_failure_backoff"
     SESSION_TIMERS = "session_timers"
+    SESSION_WAITS = "session_waits"
     TIMER_WAKE_FAILURE_PAUSE = "timer_wake_failure_pause"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
     TIMER_HOST_RETRIES = "timer_host_retries"
@@ -419,6 +420,12 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.26.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.SESSION_WAITS,
+        description="Let a runner check a pull request until it needs the waiting session",
+        owner="runner",
+        review_by_release="0.34.0",
     ),
     FeatureDefinition(
         feature=Feature.SESSION_TIMERS,
