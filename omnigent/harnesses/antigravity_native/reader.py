@@ -348,7 +348,7 @@ def _model_usage_from_step(step: dict[str, object]) -> dict[str, object] | None:
     input_tokens = _to_int(raw_usage.get("inputTokens"))
     output_tokens = _to_int(raw_usage.get("outputTokens"))
     cache_read = _to_int(raw_usage.get("cacheReadTokens"))
-    model_enum = raw_usage.get("model")
+    model_enum = _executed_model_enum_from_step(step)
 
     if input_tokens > 0:
         data["cumulative_input_tokens"] = input_tokens
@@ -362,6 +362,29 @@ def _model_usage_from_step(step: dict[str, object]) -> dict[str, object] | None:
     if not data:
         return None
     return data
+
+
+def _executed_model_enum_from_step(step: dict[str, object]) -> str | None:
+    """
+    Extract the model enum a PLANNER_RESPONSE DONE step actually executed on.
+
+    agy can substitute a model at runtime, so ``metadata.modelUsage.model`` is
+    execution evidence rather than the user's requested planner model. Returns
+    ``None`` when the step or field is absent/malformed.
+
+    :param step: One RPC step dict.
+    :returns: The executed model enum string, or ``None`` when absent.
+    """
+    if step.get("type") != _TYPE_PLANNER_RESPONSE or step.get("status") != _STATUS_DONE:
+        return None
+    metadata = step.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    raw_usage = metadata.get("modelUsage")
+    if not isinstance(raw_usage, dict):
+        return None
+    model = raw_usage.get("model")
+    return model if isinstance(model, str) and model else None
 
 
 def _requested_model_enum_from_step(step: dict[str, object]) -> str | None:
@@ -2096,7 +2119,7 @@ async def _process_committed_step(
             state.active_turn_input_at = None
             state.planner_seen_for_turn = False
             state.cancelled_tool_for_turn = False
-        # Telemetry: model-change detection on USER_INPUT (design §10.4).
+        # Telemetry: model-change detection on USER_INPUT and PLANNER_RESPONSE (design §10.4).
         await _maybe_emit_model_change(
             step,
             client=client,
@@ -3383,24 +3406,30 @@ async def _maybe_emit_model_change(
     state: _ReaderState,
 ) -> None:
     """
-    Emit ``external_model_change`` when a USER_INPUT step carries a new model enum.
+    Emit ``external_model_change`` when a step carries a new requested or executed model.
 
-    Tracks the per-run ``state.posted_model_enum`` baseline; emits only when the
-    turn's requested model differs from the last-emitted enum (design §10.4).
-    Effort is encoded in the model enum (no separate field), so one change event
-    covers both. The catalog is fetched once per run and cached in ``state``.
+    A USER_INPUT step reports the requested model (design §10.4). A committed
+    PLANNER_RESPONSE step can report a different executed model in
+    ``metadata.modelUsage.model`` when agy substitutes one at runtime, so that
+    execution evidence also updates the session's reported model. Tracks the
+    per-run ``state.posted_model_enum`` baseline; emits only when the step's
+    model differs from the last-emitted enum. Effort is encoded in the model
+    enum (no separate field), so one change event covers both. The catalog is
+    fetched once per run and cached in ``state``.
 
     De-dup: this function is only called inside the ``key not in state.seen``
-    branch, so a replayed USER_INPUT (already in ``seen``) never reaches here.
+    branch, so a replayed step (already in ``seen``) never reaches here.
     The enum-vs-posted_enum comparison further deduplicates same-model turns.
 
-    :param step: One RPC step dict (must be a USER_INPUT).
+    :param step: One RPC step dict.
     :param client: HTTP client for Omnigent event posts.
     :param session_id: Omnigent conversation id.
     :param state: Per-run trackers (posted_model_enum + model_catalog + port).
     :returns: None.
     """
     model_enum = _requested_model_enum_from_step(step)
+    if model_enum is None:
+        model_enum = _executed_model_enum_from_step(step)
     if model_enum is None:
         return
     if model_enum == state.posted_model_enum:
