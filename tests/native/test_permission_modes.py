@@ -5,9 +5,12 @@ from __future__ import annotations
 import pytest
 
 from omnigent.native.permission_modes import (
+    ACP_PERMISSION_MODE_LABEL_KEY,
+    ACP_PERMISSION_MODES,
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
     PERMISSION_MODE_CONCEPTS,
+    acp_permission_init_mode,
     automatic_review_launch_args,
     created_session_launch_args,
     genie_agent_created_launch_args,
@@ -273,3 +276,82 @@ def test_an_agent_created_genie_session_asks_unless_it_names_a_mode(
     args: list[str] | None, expected: list[str]
 ) -> None:
     assert genie_agent_created_launch_args(args) == expected
+
+
+_ACP_GATED = [
+    (harness, mode)
+    for harness, modes in ACP_PERMISSION_MODES.items()
+    for mode in modes
+    if mode not in APPROVAL_SKIPPING_PERMISSION_MODES
+]
+
+
+@pytest.mark.parametrize(("harness", "mode"), _ACP_GATED)
+def test_acp_modes_that_keep_approval_carry_no_launch_args(harness: str, mode: str) -> None:
+    """ACP modes ride on the session label, so they add no CLI args at create time."""
+    assert created_session_launch_args(harness, mode) is None
+
+
+def test_acp_mode_that_skips_approval_is_refused() -> None:
+    with pytest.raises(ValueError, match="skips approval"):
+        created_session_launch_args("antigravity-acp", "bypassPermissions")
+
+
+def test_a_persons_top_level_acp_session_may_skip_approval() -> None:
+    """New Chat's Skip permissions rides the label, the way a native CLI's rides its args."""
+    assert (
+        created_session_launch_args("antigravity-acp", "bypassPermissions", person_top_level=True)
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("harness", "mode"), [("claude-native", "bypassPermissions"), ("codex-native", "full-access")]
+)
+def test_a_native_mode_that_skips_approval_stays_refused_for_a_person(
+    harness: str, mode: str
+) -> None:
+    """A native CLI's person-picked bypass arrives as launch args, never as a mode name."""
+    with pytest.raises(ValueError, match="skips approval"):
+        created_session_launch_args(harness, mode, person_top_level=True)
+
+
+def test_acp_refusal_names_the_acp_choices() -> None:
+    with pytest.raises(ValueError) as error:
+        created_session_launch_args("antigravity-acp", "auto")
+    message = str(error.value)
+    assert "is not a mode of 'antigravity-acp'" in message
+    assert "'acceptEdits'" in message
+    assert "'bypassPermissions'" not in message
+
+
+@pytest.mark.parametrize(
+    ("labels", "harness_override", "expected"),
+    [
+        ({ACP_PERMISSION_MODE_LABEL_KEY: "acceptEdits"}, "antigravity-acp", "acceptEdits"),
+        ({ACP_PERMISSION_MODE_LABEL_KEY: "plan"}, None, "plan"),
+        ({ACP_PERMISSION_MODE_LABEL_KEY: "acceptEdits"}, "claude-native", None),
+        ({ACP_PERMISSION_MODE_LABEL_KEY: "yolo"}, None, None),
+        ({ACP_PERMISSION_MODE_LABEL_KEY: ""}, "antigravity-acp", None),
+        ({"omnigent.other": "acceptEdits"}, "antigravity-acp", None),
+        (None, "antigravity-acp", None),
+    ],
+    ids=[
+        "acp-override",
+        "agent-harness",
+        "non-acp-override",
+        "mode-no-acp-harness-offers",
+        "empty",
+        "other-label",
+        "no-labels",
+    ],
+)
+def test_acp_init_mode_is_the_labels_mode_for_a_harness_that_offers_it(
+    labels: dict[str, str] | None, harness_override: str | None, expected: str | None
+) -> None:
+    """The init snapshot carries the label's mode only when the session's harness offers it.
+
+    Without an override, any ACP harness's mode passes; the runner checks it against the
+    harness it spawns.
+    """
+    assert acp_permission_init_mode(labels, harness_override) == expected
