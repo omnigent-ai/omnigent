@@ -68,8 +68,9 @@ kind an approval references become proposal cards only the owner can accept.
 - `role-placement`: In Team → Edit team (or a role's No session entry) →
   Agent & model, Team shows the assigned agent (or Project default) and its
   effective harness separately, plus the permission mode when available.
-  The owner's Agent picker also edits the harness; only the owner can change
-  the permission mode. Picking an agent with a different effective harness resets
+  The Agent picker also edits the harness. The owner, or a Manager on a team
+  project, can change the permission mode. Picking an agent with a different
+  effective harness resets
   Model, Effort and Permission mode to Project default, or to a supported mode
   when that harness requires an explicit choice. Plan → Codex resets to Project
   default. Picking another agent on the same harness preserves these values. The owner
@@ -94,8 +95,8 @@ kind an approval references become proposal cards only the owner can accept.
   A changed configured permission mode applies at the next initialization when it
   belongs to the session's harness and narrows its stored mode. Use the session's
   permission picker to widen its mode. Other settings apply at the next start. Unset agents
-  inherit the server default. Project placement stays owner-only; saving never
-  starts a session or moves a running one. Older servers show an unsupported message.
+  inherit the server default. Project placement is editable by the owner, or a
+  Manager on a team project; saving never starts a session or moves a running one. Older servers show an unsupported message.
   On phones, open Team from the project tool picker, then the same Edit team or
   No session entry. See the Team entry points in [Sessions](sessions.md).
 - `access`: Own access comes from settings. Only Managers/owners request shares;
@@ -110,7 +111,8 @@ kind an approval references become proposal cards only the owner can accept.
   for manual copying. Copying a link does not grant access.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
-  owner-only here, including the sandbox **Repository** editor. Config opens Share
+  editable by the owner, or a Manager on a team project, including the sandbox
+  **Repository** editor. Config opens Share
   from Ownership & access. Agent teams shows the routing summary above the team editor.
   Config hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
