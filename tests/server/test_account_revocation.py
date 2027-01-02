@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from threading import Event
 
 import pytest
 from fastapi import Request
 from fastapi.testclient import TestClient
 
+from tests._helpers.utc_clock import freeze_utc_day
 from tests.server.helpers import build_agent_bundle
 
 # Import the helper's app factory before setup_app temporarily replaces it.
@@ -31,6 +33,31 @@ def create_session(client, *, guardrails=None):
             )
         },
     )
+
+
+def report_cost(client, session_id, amount):
+    return client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={"type": "external_session_usage", "data": {"cumulative_cost_usd": amount}},
+    )
+
+
+def evaluate_tool_call(client, session_id):
+    response = client.post(
+        f"/v1/sessions/{session_id}/events",
+        json={
+            "type": "function_call",
+            "data": {
+                "evaluate_policy": True,
+                "name": "sys_os_shell",
+                "arguments": "{}",
+                "agent": "review-agent",
+                "call_id": "budget-probe",
+            },
+        },
+    )
+    assert response.status_code == 202, response.text
+    return response.json()
 
 
 @pytest.fixture
@@ -367,34 +394,11 @@ def test_daily_budget_write_obeys_account_lifecycle(
         }
     }
 
-    def report_cost(client, session_id, amount):
-        return client.post(
-            f"/v1/sessions/{session_id}/events",
-            json={"type": "external_session_usage", "data": {"cumulative_cost_usd": amount}},
-        )
-
-    def evaluate(client, session_id):
-        response = client.post(
-            f"/v1/sessions/{session_id}/events",
-            json={
-                "type": "function_call",
-                "data": {
-                    "evaluate_policy": True,
-                    "name": "sys_os_shell",
-                    "arguments": "{}",
-                    "agent": "review-agent",
-                    "call_id": "budget-probe",
-                },
-            },
-        )
-        assert response.status_code == 202, response.text
-        return response.json()
-
     session_id = create_session(alice, guardrails=guardrails).json()["session_id"]
     assert report_cost(alice, session_id, 0.1).status_code == 202
     request_client = alice if actor == "owner" else admin
     if operation == "approval":
-        verdict = evaluate(request_client, session_id)
+        verdict = evaluate_tool_call(request_client, session_id)
         assert verdict["verdict"] == "pending", verdict
         body = {
             "type": "approval",
@@ -446,7 +450,7 @@ def test_daily_budget_write_obeys_account_lifecycle(
             "ask_approved_usd": 0.05 if operation == "approval" else 0.0,
         }
         if operation == "approval":
-            assert evaluate(alice, session_id)["verdict"] == "allow"
+            assert evaluate_tool_call(alice, session_id)["verdict"] == "allow"
         return
 
     assert conversations.get_daily_cost_state("alice", today) == {
@@ -466,7 +470,45 @@ def test_daily_budget_write_obeys_account_lifecycle(
         "cost_usd": 0.1,
         "ask_approved_usd": 0.0,
     }
-    assert evaluate(replacement, new_session)["verdict"] == "pending"
+    assert evaluate_tool_call(replacement, new_session)["verdict"] == "pending"
+
+
+def test_daily_budget_counts_only_today_beside_period_budget(setup_app, monkeypatch):
+    _, alice, stores, _ = setup_app
+    earlier, today = date(2026, 8, 24), date(2026, 8, 26)
+    guardrails = {
+        "policies": {
+            "daily_budget": {
+                "type": "function",
+                "function": {
+                    "path": "omnigent.policies.builtins.cost.user_daily_cost_budget",
+                    "arguments": {"max_cost_usd": 5.0},
+                },
+            },
+            "period_budget": {
+                "type": "function",
+                "function": {
+                    "path": "omnigent.policies.builtins.cost.user_period_cost_budget",
+                    "arguments": {"period": "month", "max_cost_usd": 100.0},
+                },
+            },
+        }
+    }
+
+    earlier_session = create_session(alice, guardrails=guardrails).json()["session_id"]
+    freeze_utc_day(monkeypatch, earlier)
+    assert report_cost(alice, earlier_session, 0.1).status_code == 202
+    freeze_utc_day(monkeypatch, today)
+    session_id = create_session(alice, guardrails=guardrails).json()["session_id"]
+    assert report_cost(alice, session_id, 10.0).status_code == 202
+    recorded = stores["conversation_store"].list_daily_cost_states("alice", earlier.isoformat())
+    assert [(day["day_utc"], round(day["cost_usd"], 2)) for day in recorded] == [
+        (earlier.isoformat(), 0.1),
+        (today.isoformat(), 10.0),
+    ]
+
+    verdict = evaluate_tool_call(alice, session_id)
+    assert verdict["verdict"] == "deny", verdict
 
 
 @pytest.mark.asyncio

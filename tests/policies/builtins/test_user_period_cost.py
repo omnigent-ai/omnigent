@@ -5,6 +5,8 @@ Covers all period types (day, week, month, quarter, year).
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 import pytest
 
 from omnigent.policies.builtins.cost import user_period_cost_budget
@@ -42,6 +44,40 @@ class TestPeriodValidation:
         """Invalid period should raise ValueError."""
         with pytest.raises(ValueError, match="period must be"):
             user_period_cost_budget(period="invalid", max_cost_usd=10.0)
+
+
+class TestDayBudget:
+    """Test a day period seeded with the earlier days of a longer period."""
+
+    @pytest.mark.parametrize(
+        ("earlier", "today", "expected"),
+        [
+            pytest.param((10.0, 0.0), None, "ALLOW", id="over-limit-earlier-day"),
+            pytest.param((0.5, 2.0), (3.0, 0.0), "ASK", id="approved-earlier-day"),
+        ],
+    )
+    def test_counts_only_today(
+        self,
+        earlier: tuple[float, float],
+        today: tuple[float, float] | None,
+        expected: str,
+    ):
+        """Earlier days' spend and approvals don't count against today's budget."""
+        policy = user_period_cost_budget(period="day", max_cost_usd=5.0, ask_thresholds_usd=[2.0])
+        today_utc = datetime.now(UTC).date()
+        days = [(today_utc - timedelta(days=2), earlier)]
+        if today is not None:
+            days.append((today_utc, today))
+        records: list[dict[str, float | str | None]] = [
+            {
+                "cost_usd": cost,
+                "ask_approved_usd": approved,
+                "user_id": "alice@example.com",
+                "day_utc": day.isoformat(),
+            }
+            for day, (cost, approved) in days
+        ]
+        assert policy(_event(period_cost=records))["result"] == expected
 
 
 class TestMonthlyBudget:

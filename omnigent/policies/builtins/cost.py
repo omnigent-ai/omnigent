@@ -558,47 +558,59 @@ def cost_budget(
     return evaluate
 
 
+def _todays_daily_record(event: PolicyEvent) -> Mapping[str, object] | None:
+    """Return the session owner's record for today (UTC) from a policy event.
+
+    A period budget beside a daily one seeds every day of the period, so
+    pick today's ``day_utc``. Records without ``day_utc`` hold only today.
+
+    :param event: Policy event dict.
+    :returns: Today's ``event["context"]["user_daily_cost"]`` record, or
+        ``None`` when the engine didn't inject one for today.
+    """
+    from omnigent.db.utils import now_epoch, utc_day
+
+    context = event.get("context") or {}
+    daily_records = context.get("user_daily_cost") or []
+    if not isinstance(daily_records, list) or not daily_records:
+        return None
+    if not any(isinstance(record, dict) and record.get("day_utc") for record in daily_records):
+        record = daily_records[0]
+        return record if isinstance(record, dict) else None
+    today = utc_day(now_epoch())
+    return next(
+        (
+            record
+            for record in daily_records
+            if isinstance(record, dict) and record.get("day_utc") == today
+        ),
+        None,
+    )
+
+
 def _user_daily_cost_usd(event: PolicyEvent) -> float:
     """Read the session owner's per-UTC-day cost (USD) from a policy event.
 
     :param event: Policy event dict.
-    :returns: ``event["context"]["user_daily_cost"][0]["cost_usd"]`` as a
-        float, or ``0.0`` when absent (engine didn't inject it — e.g. no
-        owner / not priced), so the gate never trips on missing data.
+    :returns: Today's ``cost_usd`` from ``event["context"]["user_daily_cost"]``
+        as a float, or ``0.0`` when absent (engine didn't inject it — e.g. no
+        owner / not priced / no spend today), so the gate never trips on
+        missing data.
     """
-    context = event.get("context") or {}
-    daily_records = context.get("user_daily_cost") or []
-    if not isinstance(daily_records, list) or not daily_records:
-        return 0.0
-    record = daily_records[0]
-    if not isinstance(record, dict):
-        return 0.0
-    raw = record.get("cost_usd", 0.0)
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        return 0.0
+    record = _todays_daily_record(event)
+    return _state_usd(record, "cost_usd") if record is not None else 0.0
 
 
 def _user_daily_ask_approved_usd(event: PolicyEvent) -> float:
     """Read the highest soft checkpoint the owner approved today (USD).
 
     :param event: Policy event dict.
-    :returns: ``event["context"]["user_daily_cost"][0]["ask_approved_usd"]``
-        as a float, or ``0.0`` when absent / none approved yet.
+    :returns: Today's ``ask_approved_usd`` from
+        ``event["context"]["user_daily_cost"]`` as a float, or ``0.0`` when
+        absent / none approved yet.
     """
-    context = event.get("context") or {}
-    daily_records = context.get("user_daily_cost") or []
-    if not isinstance(daily_records, list) or not daily_records:
-        return 0.0
-    record = daily_records[0]
-    if not isinstance(record, dict):
-        return 0.0
-    raw = record.get("ask_approved_usd", 0.0)
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        return 0.0
+    record = _todays_daily_record(event)
+    return _state_usd(record, "ask_approved_usd") if record is not None else 0.0
 
 
 def _user_daily_owner(event: PolicyEvent) -> str | None:
@@ -607,16 +619,12 @@ def _user_daily_owner(event: PolicyEvent) -> str | None:
     Used to name whose spend tripped the gate in the ASK / DENY message.
 
     :param event: Policy event dict.
-    :returns: ``event["context"]["user_daily_cost"][0]["user_id"]`` as a
-        non-empty string, or ``None`` when absent (single-user mode / not
+    :returns: Today's ``user_id`` from ``event["context"]["user_daily_cost"]``
+        as a non-empty string, or ``None`` when absent (single-user mode / not
         injected) — callers fall back to an un-named phrasing.
     """
-    context = event.get("context") or {}
-    daily_records = context.get("user_daily_cost") or []
-    if not isinstance(daily_records, list) or not daily_records:
-        return None
-    record = daily_records[0]
-    if not isinstance(record, dict):
+    record = _todays_daily_record(event)
+    if record is None:
         return None
     owner = record.get("user_id")
     return owner if isinstance(owner, str) and owner else None
@@ -1007,9 +1015,10 @@ def user_period_cost_budget(
     **Current limitation**: Only ONE non-day period cost policy is supported
     per agent spec. Configuring multiple period policies (e.g., weekly +
     monthly) will raise a ``ValueError`` at engine build time. Daily cost
-    policies can coexist with one period policy (they use separate context
-    keys). This limitation prevents silent correctness bugs where multiple
-    policies would read the wrong period's data.
+    policies can coexist with one period policy (they read only today's
+    record from the shared list). This limitation prevents silent
+    correctness bugs where multiple policies would read the wrong period's
+    data.
 
     :param period: Time period granularity: ``"day"``, ``"week"``,
         ``"month"``, ``"quarter"``, or ``"year"``. ``"day"`` reads from
@@ -1077,6 +1086,8 @@ def user_period_cost_budget(
         Reads ``event["context"]["user_period_cost"]`` as a list of daily
         cost dicts and sums their ``cost_usd`` fields.
         """
+        if period == "day":
+            return _user_daily_cost_usd(event)
         context = event.get("context") or {}
         daily_records = context.get(context_key) or []
         if not isinstance(daily_records, list):
@@ -1099,6 +1110,8 @@ def user_period_cost_budget(
         Period approval state is stored in daily records. Returns the maximum
         ``ask_approved_usd`` value across all records in the period.
         """
+        if period == "day":
+            return _user_daily_ask_approved_usd(event)
         from contextlib import suppress
 
         context = event.get("context") or {}

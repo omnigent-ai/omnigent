@@ -180,9 +180,9 @@ class EventContext(TypedDict, total=False):
         its descendants. Present when subagent cost enforcement is enabled.
     :param user_daily_cost: List of the session owner's daily cost records.
         Each record contains ``cost_usd``, ``ask_approved_usd``, ``day_utc``,
-        and ``user_id``. For daily budgets, this contains a single record
-        (today). For period budgets (week/month/quarter/year), this contains
-        all daily records in the period, which the policy aggregates to
+        and ``user_id``. It covers every day of the longest configured
+        period: daily budgets read only today's ``day_utc`` record, and
+        period budgets (week/month/quarter/year) aggregate all records to
         compute the period total. Present only when a cost-budget policy is
         configured; read via ``event["context"]["user_daily_cost"]``.
     :param model: The model the session is currently using —

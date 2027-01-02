@@ -18,6 +18,7 @@ engine and store tests.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -33,6 +34,7 @@ def _tool(
     model: str | None = "databricks-claude-opus-4-8",
     harness: str | None = None,
     owner: str | None = None,
+    earlier_cost: float | None = None,
 ) -> PolicyEvent:
     """
     Build a ``tool_call`` event carrying the owner's daily cost rollup.
@@ -50,6 +52,9 @@ def _tool(
         session owner the rollup belongs to, e.g. ``"alice@example.com"``.
         ``None`` omits it (single-user mode), exercising the un-named
         message fallback.
+    :param earlier_cost: ``cost_usd`` of a record two days back, dated and
+        listed first as a period budget's seed lists it, e.g. ``6.0``.
+        ``None`` keeps the single undated record.
     :returns: A ``tool_call`` event dict.
     """
     daily: dict[str, Any] = (
@@ -57,13 +62,22 @@ def _tool(
     )
     if owner is not None:
         daily["user_id"] = owner
+    records = [daily] if daily else []
+    if earlier_cost is not None:
+        today = datetime.now(UTC).date()
+        for record in records:
+            record["day_utc"] = today.isoformat()
+        earlier_day = (today - timedelta(days=2)).isoformat()
+        records.insert(
+            0, {"cost_usd": earlier_cost, "ask_approved_usd": 0.0, "day_utc": earlier_day}
+        )
     return {
         "type": "tool_call",
         "target": "sys_os_shell",
         "data": {"name": "sys_os_shell", "arguments": {}},
         "context": {
             "actor": {},
-            "user_daily_cost": [daily] if daily else [],
+            "user_daily_cost": records,
             "model": model,
             "harness": harness,
         },
@@ -187,6 +201,25 @@ def test_approved_checkpoint_from_daily_store_does_not_reprompt() -> None:
     assert result["state_updates"] == [
         {"key": USER_DAILY_ASK_APPROVED_STATE_KEY, "action": "set", "value": 4.0},
     ]
+
+
+@pytest.mark.parametrize(
+    ("earlier_cost", "today_cost", "expected"),
+    [
+        pytest.param(0.1, 10.0, "DENY", id="over-limit-today"),
+        pytest.param(6.0, None, "ALLOW", id="over-limit-earlier-day"),
+        pytest.param(3.0, 0.1, "ALLOW", id="over-checkpoint-earlier-day"),
+    ],
+)
+def test_counts_only_todays_record_beside_earlier_days(
+    earlier_cost: float, today_cost: float | None, expected: str
+) -> None:
+    """A period budget alongside seeds earlier days too; only today's spend counts."""
+    policy = user_daily_cost_budget(max_cost_usd=5.0, ask_thresholds_usd=[2.0])
+    result = policy(_tool(today_cost, earlier_cost=earlier_cost))
+    assert result["result"] == expected
+    if expected != "ALLOW":
+        assert f"${today_cost:.2f}" in result["reason"]
 
 
 def test_over_daily_budget_denies_any_model() -> None:
