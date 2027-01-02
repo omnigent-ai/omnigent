@@ -4509,7 +4509,11 @@ def resolve_native_claude_config(
                     routable_models=served,
                     model_overrides=served_canonical_overrides(served),
                     catalog_stale=stale,
-                    served_models_known=True,
+                    # Managed settings that route elsewhere make the workspace's
+                    # inventory not the one Claude Code will use.
+                    served_models_known=not claude_managed_gateway_routes(
+                        _managed_settings_paths()
+                    ),
                 )
             elif broker_config.model is not None:
                 broker_config = replace(broker_config, catalog_stale=True)
