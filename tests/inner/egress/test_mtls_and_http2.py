@@ -3320,6 +3320,7 @@ def test_terminal_bootstrap_egress_proxy_wires_mtls_http_creds_and_credential_fr
     )
 
     script = """
+import json
 import os
 from pathlib import Path
 from omnigent.inner.datamodel import (
@@ -3337,7 +3338,7 @@ key_path = Path(os.environ["TEST_KEY_PATH"])
 ca_path = Path(os.environ["TEST_CA_PATH"])
 expected_ca_root = (Path(os.environ["HOME"]) / ".cache" / "omnigent-egress").resolve()
 
-# 1. Credential-free terminal keeps require_auth=False and uses real CA discovery.
+# 1. Credential-free terminal requires auth too, with the token only in the target env.
 plain_policy = SandboxPolicy(
     backend_type="darwin_seatbelt",
     active=True,
@@ -3361,8 +3362,11 @@ plain_env = {}
 try:
     plain_term._bootstrap_egress_proxy(plain_policy, plain_env)
     assert plain_term._egress_handle is not None
-    assert plain_term._egress_handle.auth_token is None
-    assert "@" not in plain_env["HTTPS_PROXY"]
+    plain_token = plain_term._egress_handle.auth_token
+    assert plain_token is not None
+    assert all(plain_token not in value for value in plain_env.values())
+    plain_target = json.loads(plain_term._target_environment_path.read_text())
+    assert f"omnigent:{plain_token}@" in plain_target["overrides"]["HTTPS_PROXY"]
     assert (expected_ca_root / "ca.pem").is_file()
     assert plain_term._egress_handle.ca_bundle_path.is_file()
 finally:
@@ -3414,8 +3418,11 @@ env = {"OA_TERM_TEST_TOKEN": "should-be-scrubbed"}
 try:
     updated_policy = terminal._bootstrap_egress_proxy(cred_policy, env)
     assert terminal._egress_handle is not None
-    assert terminal._egress_handle.auth_token is not None
-    assert f"omnigent:{terminal._egress_handle.auth_token}@" in env["HTTPS_PROXY"]
+    token = terminal._egress_handle.auth_token
+    assert token is not None
+    assert all(token not in value for value in env.values())
+    target = json.loads(terminal._target_environment_path.read_text())
+    assert f"omnigent:{token}@" in target["overrides"]["HTTPS_PROXY"]
     assert "OA_TERM_TEST_TOKEN" not in env
     assert env["GRPC_DEFAULT_SSL_ROOTS_FILE_PATH"] == str(
         terminal._egress_handle.ca_bundle_path

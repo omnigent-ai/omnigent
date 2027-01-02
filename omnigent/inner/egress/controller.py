@@ -14,14 +14,11 @@ Three callers:
    token never lands in ``ps -E`` snapshots).
 
 2. :class:`omnigent.inner.terminal.TerminalInstance` — interactive
-   sandboxed shell run under tmux. Uses the controller with
-   ``require_auth=False`` because the launcher script in tmux has
-   no out-of-band channel for the token (tmux closes inherited FDs
-   before exec), and embedding the token in the ``HTTP_PROXY`` env
-   would leak it via ``ps -E`` on every shell child anyway. The
-   relay's other defenses (random ephemeral port, bind-fails-loud,
-   per-terminal scratch tmpdir for the socket, default-deny on
-   private destinations) still hold.
+   sandboxed shell run under tmux. Always uses ``require_auth=True``.
+   tmux closes inherited FDs before exec and the pane env leaks via
+   ``ps -E``, so the pane gets a tokenless ``HTTP_PROXY`` and the
+   token goes only into a 0600 target-environment file that the exec
+   launcher applies to the target after containment.
 
 3. :func:`omnigent.inner.claude_sdk_executor.prepare_claude_cli_path` —
    contained Claude CLI. Requires authentication and loads the proxy URL
@@ -163,9 +160,10 @@ def start_egress_proxy(
         inbound request via ``Proxy-Authorization``. The token is
         returned on the handle for the caller to deliver out of
         band (NOT via the spawn env, which leaks to ``ps -E``).
-        When ``False``, the proxy accepts any unauthenticated
-        request — used by the terminal path without credential rewrites,
-        where there's no out-of-band channel through tmux.
+        Terminal proxies always pass ``True`` and deliver the token
+        only through a 0600 target-environment file applied after
+        containment. When ``False``, the proxy accepts any
+        unauthenticated request.
     :param credential_rewrites: Optional host-scoped real-credential
         rules the proxy applies for exact-host matches — swap-on-access
         injection by default, plus synthetic-placeholder swap for entries
