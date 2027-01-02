@@ -118,6 +118,26 @@ def test_classifies_rejected_arguments(command: str, exit_status: int, output: s
     assert diagnosis.category is ErrorCategory.CONFIG
 
 
+@pytest.mark.parametrize(
+    "reported",
+    [
+        "Error: Unknown option: --permission-mode",
+        "error: unrecognized option '--permission-mode=private-value'",
+        "error: unexpected argument '--permission-mode' found",
+    ],
+)
+def test_rejected_option_detail_keeps_flag_without_launch_values(reported: str) -> None:
+    diagnosis = classify_terminal_failure(
+        command="pi",
+        exit_status=1,
+        output="Authorization: Bearer private-token\n" + reported + "\nprivate-value",
+    )
+    assert diagnosis is not None
+    assert "--permission-mode" in diagnosis.cause
+    assert "private-value" not in diagnosis.cause
+    assert "private-token" not in diagnosis.cause
+
+
 @pytest.mark.parametrize("exit_status", [0, 1, None])
 def test_classifies_background_session_refusal_even_when_wrapper_exits_zero(
     exit_status: int | None,
