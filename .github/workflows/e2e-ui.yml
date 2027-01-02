@@ -387,12 +387,12 @@ jobs:
       # native render-parity tests boot a real Claude Code / Codex CLI. The
       # rest of the e2e-ui suite (openai-agents) ignores them.
       - name: Install Claude Code CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@c22ccf2c777d16b576f23cc609403f10d02d700d
         with:
           harness: claude
 
       - name: Install Codex CLI
-        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@66486cf3e9f896909617c99abdb45e24f32853f4
+        uses: omnigent-ai/omnigent/.github/actions/setup-harness-cli@c22ccf2c777d16b576f23cc609403f10d02d700d
         with:
           harness: codex
 
