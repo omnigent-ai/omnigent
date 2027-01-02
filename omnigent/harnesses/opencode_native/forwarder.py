@@ -594,6 +594,7 @@ class OpenCodeNativeForwarder:
         self._pending_children: dict[str, _PendingChild] = {}
         # Newest history message known settled; the reconnect catch-up cursor.
         self._last_seen_message_id: str | None = None
+        self._history_marked = False
         # Set when any request or stream observes listener-ownership loss so an
         # open SSE stream and detached reply tasks terminate together.
         self._ownership_lost: asyncio.Event = asyncio.Event()
@@ -667,7 +668,8 @@ class OpenCodeNativeForwarder:
         """
         Run the SSE consume loop with reconnect/backoff and gap-fill.
 
-        The first connection pre-marks persisted history; every reconnect
+        The first connection pre-marks persisted history unless
+        :meth:`mark_existing_history` already did; every other connection
         replays history persisted after the last settled message. Either runs
         once the stream is open, so nothing emitted meanwhile is lost.
 
@@ -678,7 +680,8 @@ class OpenCodeNativeForwarder:
         backoff = 0.5
         try:
             while not self._ownership_lost.is_set():
-                prime = self._seed_once if attempt == 0 else self._catch_up_once
+                needs_seed = attempt == 0 and not self._history_marked
+                prime = self._seed_once if needs_seed else self._catch_up_once
                 stream_task = asyncio.create_task(self._consume_once(prime=prime))
                 self._stream_task = stream_task
                 try:
@@ -1967,11 +1970,28 @@ class OpenCodeNativeForwarder:
         turn.conversation_id = child_conversation
 
     async def seed_dedupe_from_history(self) -> None:
+        """Pre-mark persisted history and re-post the usage it adds up to."""
+        if not await self.mark_existing_history():
+            return
+        try:
+            await self._post_session_usage()
+        except OpenCodeListenerOwnershipError:
+            raise
+        except Exception:
+            _logger.debug(
+                "OpenCode forwarder could not re-post usage after seeding", exc_info=True
+            )
+
+    async def mark_existing_history(self) -> bool:
         """
         Pre-mark persisted history so a restart never re-posts it.
 
-        Best effort: a history failure leaves the dedupe set empty. Rebuilds
-        cumulative usage and the last mirrored model from assistant messages.
+        Call before the session can take a prompt, so a turn that ends before
+        the stream opens is replayed instead of marked. Best effort: a history
+        failure leaves the dedupe set empty. Rebuilds cumulative usage and the
+        last mirrored model from assistant messages.
+
+        :returns: ``True`` when the history was read.
         """
         try:
             messages = await self._opencode.list_messages(self._opencode_session_id)
@@ -1979,7 +1999,7 @@ class OpenCodeNativeForwarder:
             raise
         except Exception:
             _logger.debug("OpenCode forwarder could not seed dedupe from history", exc_info=True)
-            return
+            return False
         settled_prefix = True
         for message in messages:
             if not isinstance(message, Mapping):
@@ -1990,14 +2010,8 @@ class OpenCodeNativeForwarder:
                 self._last_seen_message_id = message_id
             else:
                 settled_prefix = False
-        try:
-            await self._post_session_usage()
-        except OpenCodeListenerOwnershipError:
-            raise
-        except Exception:
-            _logger.debug(
-                "OpenCode forwarder could not re-post usage after seeding", exc_info=True
-            )
+        self._history_marked = True
+        return True
 
     def _mark_history_message(self, message: Mapping[str, Any]) -> None:
         """Pre-mark one history message's dedupe keys and record its usage."""
