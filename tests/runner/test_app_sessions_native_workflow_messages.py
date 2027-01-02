@@ -3477,3 +3477,41 @@ async def test_runner_redacts_joined_sse_data(case: str) -> None:
             # The direct-turn consumer decodes only the first data line as JSON.
             first = next(line for line in response.text.split("\n") if line.startswith("data:"))
             assert json.loads(first[5:].strip()) == json.loads(expected_payload)
+
+
+async def test_runner_redacts_chunked_sse_like_whole_response() -> None:
+    from itertools import pairwise
+
+    from fastapi.responses import StreamingResponse
+
+    token = "chunked-runner-credential"
+    payload = {"text": token, "kept": "ordinary " * 1024}
+    body = ("event: output\r\nid: frame-1\r\ndata:" + json.dumps(payload) + "\r\n\r\n").encode()
+    expected = (
+        "event: output\nid: frame-1\ndata: "
+        + json.dumps({**payload, "text": "[REDACTED]"})
+        + "\n\n"
+    ).encode()
+    cuts = sorted(
+        {0, len(body), *range(0, len(body), 31)}
+        | {index + 1 for index, value in enumerate(body) if value == 13}
+    )
+    chunks = [body[start:end] for start, end in pairwise(cuts)]
+    assert any(chunk.endswith(b"\r") for chunk in chunks)
+    async with httpx.AsyncClient(base_url="http://server.test") as server:
+        app = create_runner_app(server_client=server, auth_token=token)
+
+        @app.get("/redaction-chunked-output")
+        async def output(fragmented: bool = False) -> StreamingResponse:
+            return StreamingResponse(
+                iter(chunks if fragmented else [body]), media_type="text/event-stream"
+            )
+
+        async with _runner_client(app) as client:
+            headers = {"authorization": f"Bearer {token}"}
+            whole = await client.get("/redaction-chunked-output", headers=headers)
+            fragmented = await client.get(
+                "/redaction-chunked-output", params={"fragmented": True}, headers=headers
+            )
+        assert whole.status_code == fragmented.status_code == 200
+        assert whole.content == fragmented.content == expected

@@ -25,6 +25,18 @@ _THREAD_THRESHOLD = 64 * 1024
 _Value = TypeVar("_Value")
 
 
+def _sse_frame_boundaries(
+    pending: bytearray, offset: int, limit: int
+) -> Iterator[tuple[int, int]]:
+    if pending.find(b"\r", offset, limit) < 0:
+        while (boundary := pending.find(b"\n\n", offset, limit)) >= 0:
+            offset = boundary + 2
+            yield boundary, offset
+    else:
+        for match in _SSE_FRAME_END.finditer(pending, offset, limit):
+            yield match.span()
+
+
 def _strings(value: object) -> Iterator[str]:
     if isinstance(value, str):
         yield value
@@ -177,10 +189,11 @@ class RunnerEventRedactionMiddleware:
             await self.app(scope, receive, send)
             return
         is_sse = False
-        pending = b""
+        pending = bytearray()
+        scan_offset = 0
 
         async def send_redacted(message: Message) -> None:
-            nonlocal is_sse, pending
+            nonlocal is_sse, scan_offset
             if message["type"] == "http.response.start":
                 is_sse = any(
                     name.lower() == b"content-type"
@@ -197,37 +210,42 @@ class RunnerEventRedactionMiddleware:
                         ],
                     }
             elif message["type"] == "http.response.body" and is_sse:
-                pending += message.get("body", b"")
+                pending.extend(message.get("body", b""))
                 # A trailing CR may be the first byte of a split CRLF.
                 limit = len(pending) - int(
                     message.get("more_body", False) and pending.endswith(b"\r")
                 )
                 output = []
                 start = 0
-                for boundary in _SSE_FRAME_END.finditer(pending, 0, limit):
-                    frame = pending[start : boundary.start()]
+                for end, boundary_end in _sse_frame_boundaries(pending, scan_offset, limit):
+                    frame = bytes(pending[start:end])
                     clean = await self._redact_frame(frame)
-                    separator = boundary.group() if clean is frame else b"\n\n"
+                    separator = bytes(pending[end:boundary_end]) if clean is frame else b"\n\n"
                     output.append(clean + separator)
-                    start = boundary.end()
-                pending = pending[start:]
+                    start = boundary_end
+                if start:
+                    del pending[:start]
+                # Only a boundary crossing the chunk edge needs another look.
+                scan_offset = max(0, limit - start - 3)
                 if not message.get("more_body", False) and pending:
-                    output.append(await self._redact_frame(pending))
-                    pending = b""
+                    output.append(await self._redact_frame(bytes(pending)))
+                    pending.clear()
+                    scan_offset = 0
                 message = {**message, "body": b"".join(output)}
             await send(message)
 
         await self.app(scope, receive, send_redacted)
 
     async def _redact_frame(self, frame: bytes) -> bytes:
-        lines = _SSE_LINE_END.split(frame)
+        if b"data" not in frame:
+            return frame
+        lines = frame.split(b"\n") if b"\r" not in frame else _SSE_LINE_END.split(frame)
         data_indices = []
         values = []
         for index, line in enumerate(lines):
-            name, _, value = line.partition(b":")
-            if name == b"data":
+            if line == b"data" or line.startswith(b"data:"):
                 data_indices.append(index)
-                values.append(value.removeprefix(b" "))
+                values.append(line[6:] if line[5:6] == b" " else line[5:])
         if not data_indices:
             return frame
         payload = b"\n".join(values).decode("utf-8", errors="surrogateescape")
