@@ -5,6 +5,7 @@
 // (current content) as strings — either may be null:
 //   before=null → new file, or unavailable original when baseline_state is unknown
 //   after=null  → deleted file
+//   content_state set → binary or too-large file; both sides are null
 //
 // Requested diffs can start while the changed-files list is loading. Known
 // unchanged files and unavailable workspaces keep the query disabled.
@@ -13,6 +14,7 @@ import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
+import type { NoTextDiffState } from "@/lib/noTextDiff";
 import { isTempConvId } from "@/lib/tempConversationId";
 import {
   useWorkspaceChangedFiles,
@@ -29,6 +31,8 @@ export interface FileDiffResponse {
   /** Original content, or null for new files and unavailable originals. */
   before: string | null;
   baseline_state?: "unknown";
+  /** Set when the file has no text diff to show; `before` and `after` are then null. */
+  content_state?: NoTextDiffState;
   /** Current file content, or null for deleted files. */
   after: string | null;
   /**
