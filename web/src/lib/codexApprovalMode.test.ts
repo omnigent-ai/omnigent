@@ -59,5 +59,13 @@ describe("codexApprovalMode", () => {
         }),
       ).toBeNull();
     });
+
+    it("returns null for settings Codex reports as matching no preset", () => {
+      expect(
+        codexApprovalModeFromSession({
+          labels: { [CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY]: "unknown" },
+        }),
+      ).toBeNull();
+    });
   });
 });
