@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import configparser
 import contextlib
 import os
 import re
@@ -26,6 +27,7 @@ PROVIDER_AUTH_REQUIRED = "PROVIDER_AUTH_REQUIRED"
 _MAX_TOKEN_BYTES = 8 * 1024
 _TOKEN_TIMEOUT_SECONDS = 15.0
 _PROFILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_NO_DEFAULT_INHERITANCE = "@omnigent-no-default-inheritance@"
 
 
 class ProviderAuthRequired(RuntimeError):
@@ -318,10 +320,28 @@ def _validate_auth_runtime(executable: _TrustedExecutable, policy: SandboxPolicy
         raise ValueError(invalid_runtime) from exc
 
 
-def _profile_token_argv(executable: Path, *, host: str, profile: str) -> list[str]:
+def _profile_uses_pat(profile: str, config_file: Path | None) -> bool:
+    """Whether *profile* uses a static token, as the helper's ``--use-pat`` route requires.
+
+    Reads the file the helper reads: *config_file*, else ``$HOME/.databrickscfg``.
+    """
+    parser = configparser.ConfigParser(default_section=_NO_DEFAULT_INHERITANCE, interpolation=None)
+    try:
+        parser.read(config_file or Path.home() / ".databrickscfg", encoding="utf-8")
+    except (configparser.Error, OSError, RuntimeError, UnicodeError):
+        return False
+    auth_type = parser.get(profile, "auth_type", fallback="").strip()
+    if auth_type:
+        return auth_type == "pat"
+    return bool(parser.get(profile, "token", fallback="").strip())
+
+
+def _profile_token_argv(
+    executable: Path, *, host: str, profile: str, use_pat: bool = False
+) -> list[str]:
     """Build the fixed argv for the profile token authentication command."""
     host, profile = _validated_authority(host, profile)
-    return [
+    argv = [
         str(executable),
         "auth-token",
         "--host",
@@ -330,6 +350,10 @@ def _profile_token_argv(executable: Path, *, host: str, profile: str) -> list[st
         profile,
         "--force-refresh",
     ]
+    # With an explicit --host, the helper ignores its saved PAT choice and requests OAuth.
+    if use_pat:
+        argv.append("--use-pat")
+    return argv
 
 
 def _auth_env(config_file: Path | None = None) -> dict[str, str]:
@@ -389,7 +413,12 @@ async def mint_profile_token(
         current = executable.path.stat()
         if (current.st_dev, current.st_ino) != executable.identity:
             raise PermissionError("trusted authentication executable changed before launch")
-        helper_argv = _profile_token_argv(executable.path, host=host, profile=profile)
+        helper_argv = _profile_token_argv(
+            executable.path,
+            host=host,
+            profile=profile,
+            use_pat=_profile_uses_pat(profile, _config_file),
+        )
         if executable.interpreter is not None:
             target = _validate_auth_executable_path(executable.interpreter)
             if target.identity != executable.interpreter_identity:
