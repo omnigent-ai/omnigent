@@ -81,12 +81,14 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
 )
 from omnigent.entities import Project
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.stages import STAGES_MAX
 from omnigent.factory.ticket_kinds import is_kind_id, project_kinds
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.uuid import parse_uuid as parse_id
 
@@ -924,6 +926,11 @@ class SqlAlchemyProjectTicketStore:
         self._engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.factory.ticket_store"
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.factory.ticket_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.factory.ticket_store", immediate=True
@@ -3439,6 +3446,42 @@ class SqlAlchemyProjectTicketStore:
             raise ValueError("Too many ticket cards")
         if not ids:
             return {}
+        if bounded_store_reads_p2_enabled():
+            workspace_id = current_workspace_id()
+            link = SqlProjectTicketSession
+            wrap_branches = self._dialect in {"sqlite", "cloudflare_d1"}
+            # 19 cards * 501 rows = 9,519 <= 10,001 rows/stmt and 19 * 4 = 76 <= 100 D1 binds.
+            group_size = 19
+            groups = [ids[i : i + group_size] for i in range(0, len(ids), group_size)]
+            multi_stmt = len(groups) > 1
+            if multi_stmt:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_stmt else self._session
+            totals: dict[str, int] = dict.fromkeys(ids, 0)
+            for group in groups:
+                branches = []
+                for idx, ticket_id in enumerate(group):
+                    branch = (
+                        select(link.ticket_id, link.session_id)
+                        .with_hint(link, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            link.workspace_id == workspace_id,
+                            link.project_id == project_id,
+                            link.ticket_id == ticket_id,
+                        )
+                        .order_by(link.session_id.asc())
+                        .limit(CARD_AGENTS_TOTAL_MAX + 1)
+                    )
+                    if wrap_branches and len(group) > 1:
+                        branches.append(select(branch.subquery(f"card_links_{idx}")))
+                    else:
+                        branches.append(branch)
+                stmt = branches[0] if len(branches) == 1 else union_all(*branches)
+                with session_maker("count_card_session_links") as session:
+                    for ticket_id, _session_id in session.execute(stmt).tuples().all():
+                        totals[ticket_id] += 1
+            return totals
+
         statement = _card_session_totals_statement(len(ids))
         with self._session("count_card_session_links") as session:
             return dict(session.execute(statement, _card_params(project_id, ids)).tuples().all())
