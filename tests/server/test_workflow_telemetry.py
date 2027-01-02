@@ -22,7 +22,7 @@ from tests.debug_log_helpers import capture_debug_rows
 @pytest.mark.parametrize(
     ("ancestry", "expected"),
     [
-        ("missing", "unknown"),
+        ("missing_creator", "interactive"),
         ("cycle", "unknown"),
         ("cycle_with_root", "unknown"),
         ("shared_ancestor", "interactive"),

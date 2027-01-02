@@ -1,11 +1,15 @@
 """Personal project ordering through the sidebar and persisted API."""
 
-import re
 import uuid
 
 import httpx
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Response, expect
+
+from tests.e2e_ui.sessions._sidebar_helpers import (
+    wait_for_sidebar_collapse,
+    wait_for_sidebar_peek,
+)
 
 
 def test_drag_project_order_persists_and_resets(
@@ -44,15 +48,26 @@ def test_drag_project_order_persists_and_resets(
         page.mouse.move(start["x"] + start["width"] / 2, start["y"] - 8, steps=3)
         page.mouse.move(end["x"] + end["width"] / 2, end["y"] + end["height"] / 2, steps=10)
         expect(page.get_by_test_id("project-order-insertion")).to_be_visible()
-        with page.expect_response(
-            lambda r: r.url.endswith("/v1/projects/order") and r.request.method == "PUT"
-        ) as saved:
+
+        def order_read(response: Response) -> bool:
+            return response.url.endswith("/v1/projects/order") and response.request.method == "GET"
+
+        # The save reads the order again; that answer must not pass for the reloaded page's.
+        with (
+            page.expect_response(order_read),
+            page.expect_response(
+                lambda r: r.url.endswith("/v1/projects/order") and r.request.method == "PUT"
+            ) as saved,
+        ):
             page.mouse.up()
         assert saved.value.ok
         stored = saved.value.json()["ordered_project_ids"]
         assert [id for id in stored if id in ids] == [ids[2], ids[0], ids[1]]
         expect(header).to_have_attribute("aria-expanded", "true")
-        page.reload()
+        # Projects can't be dragged until the reloaded page has read their saved order.
+        with page.expect_response(order_read) as reloaded_order:
+            page.reload()
+        reloaded_order.value.finished()
         expect(header).to_have_attribute("aria-expanded", "true")
         headers = page.locator(f'button[data-project-order-name^="{prefix}"]')
         expect(headers).to_have_count(3)
@@ -64,6 +79,11 @@ def test_drag_project_order_persists_and_resets(
         keyboard_header.focus()
         keyboard_header.press("Space")
         expect(keyboard_header).to_have_attribute("aria-pressed", "true")
+        # dnd-kit's KeyboardSensor attaches its keydown listener inside setTimeout(0)
+        # after setting aria-pressed; yield a macrotask and frame before ArrowDown.
+        page.evaluate(
+            "() => new Promise((r) => setTimeout(() => requestAnimationFrame(() => r(null)), 0))"
+        )
         keyboard_header.press("ArrowDown")
         expect(page.get_by_test_id("project-order-insertion")).to_be_visible()
         with page.expect_response(
@@ -176,10 +196,9 @@ def test_project_drag_preview_keeps_grab_offset(
             ).to_be_visible()
         if peek:
             page.get_by_role("button", name="Close sidebar", exact=True).click()
+            wait_for_sidebar_collapse(page)
             page.get_by_role("button", name="Open sidebar", exact=True).hover()
-            expect(page.locator("aside.conversations-sidebar")).to_have_class(
-                re.compile("is-peek")
-            )
+            wait_for_sidebar_peek(page)
         source = page.get_by_role("button", name=names[-1], exact=True)
         source.click(trial=True)
         box = source.bounding_box()
@@ -271,10 +290,9 @@ def test_filed_session_drag_preview_keeps_grab_offset(
         expect(source).to_be_visible()
         if peek:
             page.get_by_role("button", name="Close sidebar", exact=True).click()
+            wait_for_sidebar_collapse(page)
             page.get_by_role("button", name="Open sidebar", exact=True).hover()
-            aside = page.locator("aside.conversations-sidebar")
-            expect(aside).to_have_class(re.compile("is-peek"))
-            expect(aside).to_have_css("pointer-events", "auto")
+            wait_for_sidebar_peek(page)
         box = source.locator("xpath=ancestor::li[1]").bounding_box()
         assert box is not None
         grab_x = box["x"] + box["width"] - 80

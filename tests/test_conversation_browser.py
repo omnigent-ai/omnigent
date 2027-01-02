@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 import omnigent.conversation_browser as browser
+from tests.budgets import budget
 
 
 def test_conversation_url_quotes_session_id() -> None:
@@ -254,6 +255,7 @@ def test_conversation_url_plain_server_unchanged(tmp_path, monkeypatch) -> None:
         "omnigent.cli_auth._token_file_path",
         lambda: tmp_path / "auth_tokens.json",
     )
+    monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
 
     assert (
         conversation_url("http://127.0.0.1:6767", "conv_abc123")
@@ -317,7 +319,9 @@ def test_strip_conversation_path_inverts_conversation_url(
     assert browser.strip_conversation_path(link) == base
 
 
-def test_announce_conversation_url_echo_sink() -> None:
+def test_announce_conversation_url_echo_sink(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The announcement emits one stable, greppable line and returns the URL.
 
     A headless CI wrapper scrapes this line to surface the session link the
@@ -326,6 +330,7 @@ def test_announce_conversation_url_echo_sink() -> None:
 
     :returns: None.
     """
+    monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
     captured: list[str] = []
     url = browser.announce_conversation_url(
         base_url="http://127.0.0.1:6767",
@@ -339,6 +344,7 @@ def test_announce_conversation_url_echo_sink() -> None:
 
 
 def test_announce_conversation_url_defaults_to_stderr(
+    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """With no echo sink the line goes to stderr, never stdout.
@@ -349,6 +355,7 @@ def test_announce_conversation_url_defaults_to_stderr(
     :param capsys: Pytest capture fixture.
     :returns: None.
     """
+    monkeypatch.setattr("omnigent.host.local_server._read_local_server_pid_file", lambda: None)
     browser.announce_conversation_url(
         base_url="http://127.0.0.1:6767",
         conversation_id="x",
@@ -436,7 +443,11 @@ def test_open_conversation_url_desktop_falls_back_to_browser(
 @pytest.mark.parametrize("handler", ["current", "older", "missing", "wrong-token", "expired"])
 def test_desktop_requires_acknowledgment(monkeypatch: pytest.MonkeyPatch, handler: str) -> None:
     """Only an app accepting this invocation suppresses the browser fallback."""
-    monkeypatch.setattr(browser, "_DESKTOP_ACK_TIMEOUT", 0.3)
+    # "current" wakes immediately on ack, so give it a scaled budget instead of
+    # racing a tight 0.3s deadline under CI load.
+    monkeypatch.setattr(
+        browser, "_DESKTOP_ACK_TIMEOUT", budget(2.0) if handler == "current" else 0.3
+    )
     opened: list[str] = []
 
     def open_url(url: str) -> bool:
@@ -454,7 +465,7 @@ def test_desktop_requires_acknowledgment(monkeypatch: pytest.MonkeyPatch, handle
             token = "wrong"
         if handler == "expired":
             time.sleep(0.4)
-        connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=1)
+        connection = http.client.HTTPConnection("127.0.0.1", int(port), timeout=budget(2.0))
         try:
             connection.request("POST", f"/desktop-open/{token}")
             response = connection.getresponse()
@@ -462,7 +473,9 @@ def test_desktop_requires_acknowledgment(monkeypatch: pytest.MonkeyPatch, handle
             response.read()
             if handler == "current":
                 connection.request("POST", f"/desktop-open/{token}")
-                assert connection.getresponse().status == 410
+                replay = connection.getresponse()
+                assert replay.status == 410
+                replay.read()
         finally:
             connection.close()
         return True
@@ -474,7 +487,7 @@ def test_desktop_requires_acknowledgment(monkeypatch: pytest.MonkeyPatch, handle
             0
         ]
     )
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=budget(2.0))
     with pytest.raises(ConnectionRefusedError):
         connection.connect()
     connection.close()

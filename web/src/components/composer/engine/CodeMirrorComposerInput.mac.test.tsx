@@ -187,6 +187,79 @@ describe("CodeMirror composer keys on macOS", () => {
   });
 });
 
+describe("Option word keys in Chinese and Japanese text", () => {
+  // The browser's word boundaries split this into これ|は|テスト|です.
+  const draft = "これはテストです";
+  const left = { key: "ArrowLeft", altKey: true };
+  const right = { key: "ArrowRight", altKey: true };
+
+  it.each([
+    { keys: "⌥⌫", press: { key: "Backspace", altKey: true }, caret: 8, value: "これはテスト" },
+    { keys: "⌥⌦", press: { key: "Delete", altKey: true }, caret: 0, value: "はテストです" },
+  ])("deletes one word on $keys", ({ press: init, caret, value }) => {
+    const { target, press } = mount(draft, caret);
+
+    press(init);
+
+    expect(target().value).toBe(value);
+  });
+
+  it.each([
+    { keys: "⌥←", init: left, caret: 8, stops: [6, 3, 2, 0] },
+    { keys: "⌥→", init: right, caret: 0, stops: [2, 3, 6, 8] },
+    { keys: "⌥← from inside テスト", init: left, caret: 5, stops: [3] },
+    { keys: "⌥→ from inside テスト", init: right, caret: 4, stops: [6] },
+  ])("moves one word at a time on $keys", ({ init, caret, stops }) => {
+    const { target, press } = mount(draft, caret);
+
+    const reached = stops.map(() => {
+      press(init);
+      return target().selectionStart;
+    });
+
+    expect(reached).toEqual(stops);
+    expect(target().value).toBe(draft);
+  });
+
+  it.each([
+    { keys: "⌥⇧←", init: { ...left, shiftKey: true }, caret: 8, selected: [6, 8] },
+    { keys: "⌥⇧→", init: { ...right, shiftKey: true }, caret: 0, selected: [0, 2] },
+  ])("selects one word on $keys", ({ init, caret, selected }) => {
+    const { target, press } = mount(draft, caret);
+
+    press(init);
+
+    expect([target().selectionStart, target().selectionEnd]).toEqual(selected);
+  });
+
+  it("stops between Latin letters and the Japanese right after them", () => {
+    const { target, press } = mount("abc日本語 def", 0);
+
+    press(right);
+
+    expect(target().selectionStart).toBe(3);
+  });
+
+  it("still deletes a whole word of spaced text on ⌥⌫", () => {
+    const { target, press } = mount("hello world", 11);
+
+    press({ key: "Backspace", altKey: true });
+
+    expect(target().value).toBe("hello ");
+  });
+
+  it("moves over and deletes a Japanese mention whole", () => {
+    const mentioned = "見て @テスト資料";
+    const { target, press } = mount(mentioned, mentioned.length, ["@テスト資料"]);
+
+    press(left);
+    expect(target().selectionStart).toBe("見て ".length);
+    act(() => target().setSelectionRange(mentioned.length, mentioned.length));
+    press({ key: "Backspace", altKey: true });
+    expect(target().value).toBe("見て ");
+  });
+});
+
 describe("readline kills beside a reply card", () => {
   const value = `Intro\n${quoteLine("a", "Alpha")}\nReply`;
   const afterCard = value.length - "Reply".length;

@@ -25,8 +25,11 @@ export function createFocusedTarget<Target>() {
     useStore.setState({ target: null, element: null });
   }
 
-  /** Make `target`, named by `element`, ⌘K's target while focus stays in it. */
-  function publish(element: HTMLElement, target: Target): void {
+  /**
+   * Make `target`, named by `element`, ⌘K's target while focus stays in it. A null target keeps
+   * the element as the focused one with nothing for ⌘K, so a target it gets later shows in place.
+   */
+  function publish(element: HTMLElement, target: Target | null): void {
     if (!listening) {
       listening = true;
       document.addEventListener("focusin", onFocusIn);
@@ -44,15 +47,15 @@ export function createFocusedTarget<Target>() {
   /**
    * Makes the element that owns `target` ⌘K's target while focus is in it: spread
    * the returned handler as its `onFocus`. A target whose facts change is
-   * republished, and an unmounted element lets go.
+   * republished, also one that comes or goes while focus stays, and an unmounted
+   * element lets go.
    */
   function useFocusSource(target: Target | null): (event: FocusEvent<HTMLElement>) => void {
     const elementRef = useRef<HTMLElement | null>(null);
     useEffect(() => {
       const element = elementRef.current;
       if (!element || useStore.getState().element !== element) return;
-      if (target) useStore.setState({ target });
-      else release(element);
+      useStore.setState({ target });
     }, [target]);
     useEffect(
       () => () => {
@@ -63,7 +66,7 @@ export function createFocusedTarget<Target>() {
     return useCallback(
       (event: FocusEvent<HTMLElement>) => {
         elementRef.current = event.currentTarget;
-        if (target) publish(event.currentTarget, target);
+        publish(event.currentTarget, target);
       },
       [target],
     );

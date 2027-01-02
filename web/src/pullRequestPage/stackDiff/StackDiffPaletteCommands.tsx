@@ -1,4 +1,4 @@
-// ⌘K's commands for a stacked PR's Changes: which changes they show, and Reload and Try Again
+// ⌘K's commands for a stacked PR's Changes: which changes they show, and Reload and Try again
 // while a comparison is stale or failed. The toolbar's menu by the file count runs the same ones.
 
 import { useId, useMemo } from "react";
@@ -34,7 +34,7 @@ export function StackDiffPaletteCommands({
 
 /**
  * ⌘K's Reload stack status while a comparison is stale, whether Changes or Summary read it,
- * and its Try Again after a chosen comparison failed, whichever renderer Changes uses.
+ * and its Try again after a chosen comparison failed, whichever renderer Changes uses.
  */
 export function StackStatusPaletteCommands({
   diff,

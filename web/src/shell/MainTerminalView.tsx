@@ -583,6 +583,9 @@ export function MainTerminalView({
                           terminalId={terminal.id}
                           readOnly={readOnly}
                           active={active && focused}
+                          shown={active}
+                          // A grid's unselected cell is on screen, so a drop on it is meant for it.
+                          takesDrops
                           directAttachUrl={terminal.directAttachUrl}
                           onResume={
                             runnerOffline && onResume && !showLoading && !showResumeError

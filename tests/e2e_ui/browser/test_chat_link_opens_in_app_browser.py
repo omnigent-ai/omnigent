@@ -13,9 +13,9 @@ from playwright.sync_api import Page, expect
 from tests.e2e_ui.conftest import seed_committed_turn
 
 # Loopback, so a click that leaks to a real navigation never leaves the host.
-LINK_URL = "http://127.0.0.1:9/product-docs"
-SECOND_LINK_URL = "http://127.0.0.1:9/release-notes"
-THIRD_LINK_URL = "http://127.0.0.1:9/api-guide"
+LINK_URL = "http://127.0.0.1:8080/product-docs"
+SECOND_LINK_URL = "http://127.0.0.1:8080/release-notes"
+THIRD_LINK_URL = "http://127.0.0.1:8080/api-guide"
 
 _NOOP_SUBSCRIPTIONS = ", ".join(
     f"{name}: () => () => {{}}"
@@ -71,6 +71,12 @@ window.omnigentDesktop = {{
 def test_setting_routes_plain_clicks_in_app(page: Page, seeded_session: tuple[str, str]) -> None:
     """Opted-in links reuse titled tabs and update labels for background pages."""
     base_url, session_id = seeded_session
+    page.context.route(
+        "http://127.0.0.1:8080/**",
+        lambda route: route.fulfill(
+            content_type="text/html", body="<title>Link destination</title>"
+        ),
+    )
     seed_committed_turn(
         session_id,
         prompt="links?",

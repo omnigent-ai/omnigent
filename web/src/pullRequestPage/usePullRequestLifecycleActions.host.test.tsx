@@ -203,7 +203,7 @@ describe("state changes through the session's host, as the owner", () => {
     });
   });
 
-  it("holds a change that may have reached the host until Check Again reads it through the host", async () => {
+  it("holds a change that may have reached the host until Check again reads it through the host", async () => {
     host.write.mockRejectedValue(new PullRequestMaybeSentError(new TypeError("dropped")));
     const { result } = await renderPage(OWNER, pullRequest({ isDraft: true }));
     act(() => result.current.actions.request("ready_for_review"));

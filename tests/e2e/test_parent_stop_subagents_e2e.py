@@ -32,14 +32,21 @@ from dev.repro_env.runtime import write_model_config
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.onboarding.ambient import CLAUDE_CODE_MANAGED_SETTINGS_PATHS
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
-from omnigent.server.routes.sessions import RUNNER_DISCONNECT_GRACE_S
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bundle_files, post_session_bundle
 from tests.e2e.conftest import get_mock_requests, set_fallback_mock_llm
 
 _REPO = Path(__file__).resolve().parents[2]
 _MODELS = {"claude": "claude-sonnet-4-20250514", "codex": "gpt-4o"}
-pytestmark = pytest.mark.timeout(360)
+# Short enough that the post-disconnect observation window is seconds, long enough
+# for the relay to retry and then decide. Production keeps the 90 s liveness lease.
+_DISCONNECT_GRACE_S = 8.0
+_DISCONNECT_GRACE_ENV = "OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S"
+pytestmark = [
+    pytest.mark.timeout(360),
+    # Older servers ignore the test-only grace override and keep the 90 s lease.
+    pytest.mark.min_server_version("0.28.0"),
+]
 
 
 def _wait(check, description: str, timeout: float = 90):
@@ -247,7 +254,11 @@ def test_native_parent_teardown_preserves_child_outcome(
                 tmp_path,
                 server_cwd=_REPO,
                 base_env=base_env,
-                server_env={**env, "OMNIGENT_RUNNER_TUNNEL_TOKEN": None},
+                server_env={
+                    **env,
+                    "OMNIGENT_RUNNER_TUNNEL_TOKEN": None,
+                    _DISCONNECT_GRACE_ENV: str(_DISCONNECT_GRACE_S),
+                },
                 workspace=workspace,
                 poll_interval=0.2,
             )
@@ -409,13 +420,11 @@ def test_native_parent_teardown_preserves_child_outcome(
 
             _wait(
                 disconnect_decided,
-                "child's disconnect decision after the production reconnect grace",
-                timeout=RUNNER_DISCONNECT_GRACE_S + 20,
+                "child's disconnect decision after the reconnect grace",
+                timeout=_DISCONNECT_GRACE_S + 20,
             )
             # Keep collecting through the full offline grace, including late failures.
-            time.sleep(
-                max(0, RUNNER_DISCONNECT_GRACE_S + 5 - (time.monotonic() - disconnected_at))
-            )
+            time.sleep(max(0, _DISCONNECT_GRACE_S + 5 - (time.monotonic() - disconnected_at)))
         events = list(stream.events)
         evidence = {
             "commit": subprocess.check_output(

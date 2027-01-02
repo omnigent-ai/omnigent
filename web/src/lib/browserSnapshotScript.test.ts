@@ -239,4 +239,65 @@ describe("the page snapshot", () => {
     expect(refs.size).toBe(shown);
     expect(Math.max(...refs.keys())).toBe(shown);
   });
+
+  it("lists visible text in its place, without a ref, and not again where a name says it", () => {
+    document.body.innerHTML =
+      "<main><h1>Echo</h1><div><p>You typed: hello</p></div>" +
+      '<button>Send</button><a href="/x">More <b>details</b></a></main>';
+    expect(snapshot()).toBe(
+      [
+        '- main "EchoYou typed: hello" [ref=1]',
+        '  - heading "Echo" [ref=2]',
+        '  - text "You typed: hello"',
+        '  - button "Send" [ref=3]',
+        '  - link "More details" [ref=4]',
+      ].join("\n"),
+    );
+  });
+
+  it("leaves out whitespace, hidden text and what fields hold", () => {
+    document.body.innerHTML =
+      '<p>   </p><p hidden>secret one</p><p aria-hidden="true">secret two</p>' +
+      '<p style="display: none">secret three</p><p>shown</p>' +
+      '<div style="display: contents; visibility: hidden">secret four</div>' +
+      "<textarea>draft</textarea><select><option>Pick</option></select>";
+    const tree = snapshot();
+    expect(tree).toContain('- text "shown"');
+    expect(tree).not.toMatch(/secret|text "draft"|text "Pick"/);
+  });
+
+  it("cuts a long run, and stops listing text past the budget with a last line", () => {
+    document.body.innerHTML =
+      `<p>${"a".repeat(300)}</p>` +
+      Array.from(
+        { length: 30 },
+        (_, i) => `<p>${String(i).padStart(3, "0")}${"b".repeat(197)}</p>`,
+      ).join("");
+    const texts = snapshot()
+      .split("\n")
+      .filter((line) => line.startsWith("- text "));
+    expect(texts[0]).toBe(`- text "${"a".repeat(200)}…"`);
+    expect(texts.at(-1)).toBe('- text "…truncated"');
+    const listed = texts
+      .slice(0, -1)
+      .map((line) => JSON.parse(line.slice("- text ".length)).length);
+    expect(listed.reduce((sum, length) => sum + length, 0)).toBeLessThanOrEqual(4000);
+    expect(texts.filter((line) => line.includes("truncated"))).toHaveLength(1);
+  });
+
+  it("gives the text budget to what's on screen first, keeping the tree in page order", () => {
+    document.body.innerHTML =
+      Array.from(
+        { length: 25 },
+        (_, i) => `<p data-y="-100">${String(i).padStart(3, "0")}${"o".repeat(197)}</p>`,
+      ).join("") + "<p>Current answer</p>";
+    const texts = snapshot()
+      .split("\n")
+      .filter((line) => line.startsWith("- text "));
+    expect(texts).toContain('- text "Current answer"');
+    expect(texts.at(-1)).toBe('- text "…truncated"');
+    // Off-screen text that fits still comes first, in page order.
+    expect(texts[0]).toMatch(/^- text "000o/);
+    expect(texts.indexOf('- text "Current answer"')).toBe(texts.length - 2);
+  });
 });

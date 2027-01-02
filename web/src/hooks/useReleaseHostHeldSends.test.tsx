@@ -1,6 +1,7 @@
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { HOST_HOLD_RECHECK_MS, useReleaseHostHeldSends } from "./useReleaseHostHeldSends";
+import { HOST_HOLD_RECHECK_MS } from "@/lib/hostHeldSends";
+import { useReleaseHostHeldSends } from "./useReleaseHostHeldSends";
 import { useChatStore } from "@/store/chatStore";
 
 const health = vi.hoisted(() => ({ hostOnline: undefined as boolean | null | undefined }));

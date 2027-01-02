@@ -6,7 +6,7 @@ import asyncio
 import secrets
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, ValidationError
 
 from omnigent.host.frames import (
@@ -26,6 +26,7 @@ from omnigent.server.feature_flags import (
 )
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._host_access import HostAccessCheck
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.stores.host_store import HostStore
 
@@ -90,7 +91,7 @@ def create_mcp_servers_router(
     feature_flags: FeatureFlags,
 ) -> APIRouter:
     """Build the MCP inventory route, mounted under ``/v1``."""
-    router = APIRouter()
+    router = APIRouter(dependencies=[Depends(HostAccessCheck(auth_provider))])
 
     @router.get("/hosts/{host_id}/mcp-servers")
     async def get_mcp_servers(request: Request, host_id: str) -> McpServersResponse:

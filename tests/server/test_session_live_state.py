@@ -31,6 +31,7 @@ from omnigent.server import session_live_state
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    SCHEDULED_TASK_OUTCOME_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -71,6 +72,7 @@ class _RecordingStore:
         self.touches: list[list[str]] = []
         self.clears: list[tuple[str, int | None]] = []
         self.labels: dict[str, dict[str, str]] = {}
+        self.label_reads: list[tuple[str, ...]] = []
         self.children: dict[str, list[str]] = {}
         # Stored pending counts by session, kept current by count writes.
         self.child_pending: dict[str, int] = {}
@@ -82,6 +84,11 @@ class _RecordingStore:
 
     def get_conversation(self, conversation_id: str) -> SimpleNamespace:
         return SimpleNamespace(labels=self.labels.get(conversation_id, {}))
+
+    def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]:
+        self.label_reads.append(keys)
+        labels = self.labels.get(conversation_id, {})
+        return {key: labels[key] for key in keys if key in labels}
 
     def list_child_conversation_ids_page(
         self, parent_conversation_id: str, *, limit: int = 128
@@ -300,33 +307,60 @@ def test_forget_live_status_drops_dedupe_state(recording_store: _RecordingStore)
     assert not session_live_state.has_active_child("parent")
 
 
-def test_pending_count_hook_persists_publish_and_resolve(
-    recording_store: _RecordingStore,
-) -> None:
-    """The elicitation index drives the persisted count through its hook.
+def test_pending_count_hook_persists_publish_and_resolve(db_uri: str) -> None:
+    """Queued count transitions reach the real store in order; duplicates do not."""
+    from sqlalchemy import event
 
-    A publish bumps the count, a duplicate publish of the same id does
-    not (same count → deduped), and a resolve writes the decrement —
-    including the direct-``resolve`` path the approval dispatch uses,
-    which never flows through ``record_publish``.
-    """
+    from omnigent.db.utils import get_or_create_engine
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation_id = store.create_conversation().id
+    session_live_state.configure(store)
     pending_elicitations.set_count_persist_hook(session_live_state.persist_pending_count)
-    request = {"type": "response.elicitation_request", "elicitation_id": "elicit_1"}
-    pending_elicitations.record_publish("conv_1", request)
-    pending_elicitations.record_publish("conv_1", request)  # idempotent re-publish
-    pending_elicitations.record_publish(
-        "conv_1", {"type": "response.elicitation_request", "elicitation_id": "elicit_2"}
-    )
-    pending_elicitations.resolve("conv_1", "elicit_1")
-    pending_elicitations.resolve("conv_1", "elicit_1")  # idempotent re-resolve
-    pending_elicitations.resolve("conv_1", "elicit_2")
-    _wait_until(lambda: len(recording_store.pending_writes) >= 4)
-    assert recording_store.pending_writes == [
-        ("conv_1", 1),
-        ("conv_1", 2),
-        ("conv_1", 1),
-        ("conv_1", 0),
-    ]
+    release = threading.Event()
+    started = threading.Event()
+    counts: list[int] = []
+
+    def observe(_conn, _cursor, statement, _parameters, context, _executemany):
+        if statement.startswith(
+            "UPDATE omnigent_conversation_metadata SET pending_elicitation_count"
+        ):
+            counts.append(context.compiled_parameters[0]["pending_elicitation_count"])
+
+    def hold_writer() -> None:
+        started.set()
+        assert release.wait(10), "the test did not release the writer"
+
+    engine = get_or_create_engine(db_uri)
+    event.listen(engine, "before_cursor_execute", observe)
+    try:
+        session_live_state.submit("hold writer", hold_writer)
+        assert started.wait(10), "the writer did not reach the barrier"
+        request = {"type": "response.elicitation_request", "elicitation_id": "elicit_1"}
+        pending_elicitations.record_publish(conversation_id, request)
+        pending_elicitations.record_publish(conversation_id, request)
+        pending_elicitations.record_publish(
+            conversation_id, {"type": "response.elicitation_request", "elicitation_id": "elicit_2"}
+        )
+        pending_elicitations.resolve(conversation_id, "elicit_1")
+        pending_elicitations.resolve(conversation_id, "elicit_1")
+        pending_elicitations.resolve(conversation_id, "elicit_2")
+        release.set()
+        session_live_state.submit("test barrier", lambda: None).result(timeout=10)
+        assert counts == [1, 2, 1, 0]
+        assert (
+            store.get_session_activity([conversation_id])[
+                conversation_id
+            ].pending_elicitation_count
+            == 0
+        )
+    finally:
+        release.set()
+        session_live_state.submit("test barrier", lambda: None).result(timeout=10)
+        event.remove(engine, "before_cursor_execute", observe)
+        pending_elicitations.set_count_persist_hook(None)
+        session_live_state.configure(None)
+        pending_elicitations.reset_for_tests()
 
 
 def _publish_prompt(conversation_id: str, elicitation_id: str) -> None:
@@ -377,6 +411,14 @@ def test_reconcile_pending_count_lowers_only_from_a_complete_index(
     a child counts one, or while there are too many children to check.
     """
     pending_elicitations.reset_for_tests()
+    if live == 0 and stored == 1 and not children:
+        pending_elicitations.set_count_persist_hook(session_live_state.persist_pending_count)
+        _publish_prompt("conv_1", "answered")
+        session_live_state.submit("test barrier", lambda: None).result(timeout=10)
+        pending_elicitations.set_count_persist_hook(None)
+        pending_elicitations.resolve("conv_1", "answered")
+        pending_elicitations.set_count_persist_hook(session_live_state.persist_pending_count)
+        recording_store.pending_writes.clear()
     for index in range(live):
         _publish_prompt("conv_1", f"elicit_{index}")
     for child_id in child_live:
@@ -407,9 +449,9 @@ def test_reconcile_pending_count_keeps_a_prompt_published_during_its_child_read(
     repair = session_live_state.reconcile_pending_count("conv_1", 1)
     assert repair is not None
     repair.result(timeout=10)
-    _wait_until(lambda: len(recording_store.pending_writes) >= 2)
+    session_live_state.submit("test barrier", lambda: None).result(timeout=10)
 
-    assert recording_store.pending_writes == [("conv_1", 1), ("conv_1", 1)]
+    assert recording_store.pending_writes == [("conv_1", 1)]
     pending_elicitations.reset_for_tests()
 
 
@@ -844,6 +886,42 @@ def test_scheduled_run_completion_idle_transitions_to_succeeded(legacy_run: bool
     run_id, status, error, error_code = sched.update_calls[0]
     assert (run_id, status) == ("run_1", "succeeded")
     assert error is None and error_code is None
+
+
+@pytest.mark.parametrize(
+    ("report", "expected"),
+    [
+        (
+            "run_1 blocked No read access to the tracker",
+            ("failed", "No read access to the tracker", "agent_reported_blocked"),
+        ),
+        ("run_1 failed The build broke", ("failed", "The build broke", "agent_reported_failed")),
+        # A report from an earlier run of a continued session doesn't fail this one.
+        ("run_0 blocked Old reason", ("succeeded", None, None)),
+        (None, ("succeeded", None, None)),
+        # A reason the report route would refuse is never trusted from the label.
+        ("run_1 failed  ", ("succeeded", None, None)),
+        ("run_1 failed two\nlines", ("succeeded", None, None)),
+        ("run_1 failed " + "x" * 201, ("succeeded", None, None)),
+    ],
+)
+def test_a_run_its_agent_reported_ends_as_failed_with_the_reason(
+    report: str | None, expected: tuple[str, str | None, str | None]
+) -> None:
+    """A normal end saves the run as failed when its agent reported it blocked or failed."""
+    sched = _FakeScheduledTaskStore({"conv_1": "run_1"})
+    conversations = _RecordingStore()
+    conversations.labels["conv_1"] = {SCHEDULED_TASK_OUTCOME_LABEL_KEY: report} if report else {}
+    session_live_state.configure(conversations, sched)  # type: ignore[arg-type]
+    try:
+        session_live_state.persist_scheduled_run_completion(
+            "conv_1", "succeeded", turn_completed=True
+        )
+        _wait_until(lambda: bool(sched.update_calls))
+    finally:
+        session_live_state.configure(None)
+    assert sched.update_calls == [("run_1", *expected)]
+    assert conversations.label_reads == [(SCHEDULED_TASK_OUTCOME_LABEL_KEY,)]
 
 
 @pytest.mark.parametrize(

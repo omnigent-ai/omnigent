@@ -72,7 +72,7 @@ export function PullRequestCommentEditSurface({
             actions={
               <>
                 <Button type="button" variant="ghost" size="sm" onClick={actions.copyKept}>
-                  Copy Text
+                  Copy text
                 </Button>
                 <Button type="button" variant="ghost" size="sm" onClick={actions.discardKept}>
                   Discard
@@ -94,10 +94,10 @@ export function PullRequestCommentEditSurface({
               actions={
                 <>
                   <Button type="button" variant="ghost" size="sm" onClick={actions.keepMine}>
-                    Keep Mine
+                    Keep mine
                   </Button>
                   <Button type="button" size="sm" onClick={actions.loadLatest}>
-                    Load Latest
+                    Load latest
                   </Button>
                 </>
               }
@@ -110,7 +110,7 @@ export function PullRequestCommentEditSurface({
             onChange={editing.setText}
             onSubmit={actions.save}
             onCancel={actions.cancel}
-            submitLabel="Save Comment Edit"
+            submitLabel="Save comment edit"
             submitVerb="save"
             size="comment"
             label="Edit comment"
@@ -155,7 +155,7 @@ export function PullRequestCommentEditSurface({
                   disabled={actions.checking}
                   onClick={actions.checkAgain}
                 >
-                  {actions.checking ? "Checking…" : "Check Again"}
+                  {actions.checking ? "Checking…" : "Check again"}
                 </Button>
               )}
               {onOpenOnGitHub && (
@@ -166,7 +166,7 @@ export function PullRequestCommentEditSurface({
               {actions.hasKeptText && !entry.editing && (
                 <>
                   <Button type="button" variant="ghost" size="sm" onClick={actions.copyKept}>
-                    Copy Text
+                    Copy text
                   </Button>
                   <Button type="button" variant="ghost" size="sm" onClick={actions.discardKept}>
                     Discard
@@ -210,13 +210,13 @@ export function PullRequestCommentEditSurface({
             <DialogTitle>Discard your changes to this comment?</DialogTitle>
             <DialogDescription>
               {unconfirmed
-                ? "GitHub may already have this edit. Check Again still checks the comment."
+                ? "GitHub may already have this edit. Check again still checks the comment."
                 : "Your edit isn’t saved anywhere else."}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
             <Button variant="outline" onClick={() => editing.setDiscardAsked(false)}>
-              Keep Editing
+              Keep editing
             </Button>
             <Button variant="destructive" onClick={editing.confirmDiscard}>
               Discard

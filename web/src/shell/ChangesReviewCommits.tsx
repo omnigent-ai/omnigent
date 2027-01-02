@@ -23,6 +23,8 @@ import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 
 export const COMMITS_FILTER_LABEL = "Filter commits";
+/** The working copy's row above the commits, where the host captures it as a commit. */
+export const UNCOMMITTED_CHANGES_ROW = "Uncommitted changes";
 /** ⌘K's command that opens the Commits tab on its filter. */
 export const SHOW_A_COMMIT_LABEL = "Show a Commit…";
 
@@ -31,15 +33,20 @@ export function BranchCommitList({
   retry,
   shown,
   onChoose,
+  onChooseWorkingCopy,
 }: {
   view: BranchCommitsView;
   retry: () => void;
   /** The commit on screen, if the comparison shows one on its own. */
   shown: string | null;
   onChoose: (commit: BranchCommit) => void;
+  /** Shows the uncommitted changes; without it the working copy's row isn't offered. */
+  onChooseWorkingCopy?: () => void;
 }) {
   const section = useRef<HTMLDivElement>(null);
-  const listed = view.kind === "listed" && view.commits.length > 0;
+  const listed =
+    view.kind === "listed" &&
+    (view.commits.length > 0 || (!!view.workingCopy && !!onChooseWorkingCopy));
   // Asked for while still listing: the filter takes focus once it's there, but only if the reader
   // is still on the list, so a late answer never pulls focus from elsewhere.
   useEffect(() => {
@@ -55,7 +62,13 @@ export function BranchCommitList({
       className="flex min-h-0 flex-1 flex-col gap-1 p-2 outline-none"
       data-testid="changes-review-commits"
     >
-      <SectionBody view={view} retry={retry} shown={shown} onChoose={onChoose} />
+      <SectionBody
+        view={view}
+        retry={retry}
+        shown={shown}
+        onChoose={onChoose}
+        onChooseWorkingCopy={onChooseWorkingCopy}
+      />
     </div>
   );
 }
@@ -65,11 +78,13 @@ function SectionBody({
   retry,
   shown,
   onChoose,
+  onChooseWorkingCopy,
 }: {
   view: BranchCommitsView;
   retry: () => void;
   shown: string | null;
   onChoose: (commit: BranchCommit) => void;
+  onChooseWorkingCopy?: () => void;
 }) {
   if (view.kind === "loading") {
     return (
@@ -92,7 +107,8 @@ function SectionBody({
     );
   }
   const base = view.baseDisplay || "the default branch";
-  if (view.commits.length === 0) {
+  const workingCopy = onChooseWorkingCopy ? view.workingCopy : null;
+  if (view.commits.length === 0 && !workingCopy) {
     return (
       <p className="px-2 text-xs text-muted-foreground">
         {`This branch has no commits of its own since it left ${base}.`}
@@ -115,6 +131,28 @@ function SectionBody({
           No commits match.
         </CommandEmpty>
         <CommandGroup className="p-0">
+          {workingCopy && onChooseWorkingCopy && (
+            <CommandItem
+              value={UNCOMMITTED_CHANGES_ROW}
+              onSelect={onChooseWorkingCopy}
+              data-working-copy-snapshot=""
+              className="items-start"
+            >
+              <CheckIcon aria-hidden="true" className="invisible mt-0.5 size-3.5 shrink-0" />
+              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                <span className="truncate text-ui text-foreground">{UNCOMMITTED_CHANGES_ROW}</span>
+                <span className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+                  <span className="truncate">Not committed yet</span>
+                  <time
+                    dateTime={new Date(workingCopy.capturedAtMs).toISOString()}
+                    className="shrink-0"
+                  >
+                    {relativeTime(workingCopy.capturedAtMs)}
+                  </time>
+                </span>
+              </span>
+            </CommandItem>
+          )}
           {view.commits.map((commit) => {
             const active = commit.oid === shown;
             return (

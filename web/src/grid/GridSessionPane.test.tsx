@@ -35,10 +35,11 @@ import { useTerminalFirst } from "@/shell/TerminalFirstContext";
 import { retrySession, updateSession } from "@/lib/sessionsApi";
 import { toast } from "sonner";
 import { revealFolderInFilesPanel } from "@/shell/FilesPanel";
-import { selectPullRequestInPanel } from "@/shell/PullRequestPanel";
+import { selectPullRequestInPanel } from "@/shell/selectPullRequestInPanel";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { gridCellComposerKey, useChatStore } from "@/store/chatStore";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
+import { registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 
 const queryClient = new QueryClient();
 const LINKED_PR = "https://github.com/example/app/pull/42";
@@ -134,7 +135,7 @@ vi.mock("@/lib/identity", async (importOriginal) => {
     },
   };
 });
-vi.mock("@/shell/PullRequestPanel", () => ({ selectPullRequestInPanel: vi.fn() }));
+vi.mock("@/shell/selectPullRequestInPanel", () => ({ selectPullRequestInPanel: vi.fn() }));
 vi.mock("@/shell/FilesPanel", async (original) => ({
   ...(await original<typeof FilesPanelModule>()),
   revealFolderInFilesPanel: vi.fn(),
@@ -422,7 +423,8 @@ it("shows each cell's session controls and targets that session's permission mod
   view.rerender(twoCellGrid());
   expect(second.getByRole("button", { name: "Permission mode: Manual" })).toBeDisabled();
   view.unmount();
-  expect(document.title).toBe("Single session");
+  // The next page sets its own title; until then the tab shows the app name.
+  expect(document.title).toBe("Omnigent");
 });
 
 it("gives each cell its own host-switch access and launch progress", () => {
@@ -822,6 +824,53 @@ it("keeps cell views, input, permissions and shortcut targets independent", asyn
   expect(
     within(screen.getByRole("region", { name: "second" })).getByLabelText("Message"),
   ).toBeVisible();
+});
+
+it("moves a Claude Code cell's draft into its terminal input and back to chat", () => {
+  fixture.labels = { "omnigent.ui": "terminal", "omnigent.wrapper": "claude-code-native-ui" };
+  const rule = "─".repeat(40);
+  let rows = [rule, "❯", rule];
+  let screenWritten = () => {};
+  const pasted: string[] = [];
+  const sent: string[] = [];
+  onTestFinished(
+    registerClaudeDraftTerminal("first", {
+      readScreen: () => ({ rows, typedRows: rows }),
+      pasteCommand: (text, onResult) => {
+        pasted.push(text);
+        onResult(null);
+        return () => {};
+      },
+      sendInput: (data) => {
+        sent.push(data);
+        return true;
+      },
+      onScreenWrite: (listener) => {
+        screenWritten = listener;
+        return () => {};
+      },
+      lastActivity: () => ({ inputAt: 0, outputAt: 0 }),
+    }),
+  );
+  onTestFinished(clearSessionDrafts);
+  render(twoCellGrid());
+  const first = within(screen.getByRole("region", { name: "first (active)" }));
+  const composerKey = gridCellComposerKey("first");
+  const composerText = () => useChatStore.getState().sideChatComposers[composerKey]?.text ?? "";
+  act(() =>
+    useChatStore.getState().updateSideChatComposer(composerKey, () => ({
+      text: "Grid draft",
+      files: [],
+    })),
+  );
+  fireEvent.click(first.getByRole("button", { name: "Terminal view" }));
+  expect(pasted).toEqual(["Grid draft"]);
+  rows = [rule, "❯ Grid draft", rule];
+  act(() => screenWritten());
+  expect(composerText()).toBe("");
+  fireEvent.click(first.getByRole("button", { name: "Chat view" }));
+  expect(sent).toHaveLength(1);
+  expect(composerText()).toBe("Grid draft");
 });
 
 it.each(["chat", "terminal"])(

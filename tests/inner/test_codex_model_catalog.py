@@ -8,18 +8,23 @@ codex's own catalog plus the gateway-only arms.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
 
+import psutil  # type: ignore[import-untyped]
 import pytest
 
-from omnigent.inner import codex_executor
+from omnigent.inner import _proc, codex_executor
 from omnigent.inner.codex_executor import (
     extended_model_catalog,
+    model_catalog_with_alias,
     set_codex_model_catalog_path,
     write_codex_model_catalog,
+    write_launch_model_catalog,
     write_required_brokered_model_catalog,
 )
 from omnigent.models.codex_model_vocabulary import EXTENDED_CATALOG_MODELS
@@ -123,6 +128,197 @@ def test_an_unusable_catalog_is_left_alone(
 
 def test_an_arm_codex_already_carries_is_not_duplicated() -> None:
     assert extended_model_catalog(_catalog(slug=_GLM_SLUG)) is None
+
+
+_LISTED_SLUG = "example_catalog.default.gpt-6-1-sol"
+_ROUTE_SLUG = "system.ai.gpt-6-1-sol"
+
+
+def _listed_catalog() -> dict[str, Any]:  # type: ignore[explicit-any]
+    return _catalog(slug=_LISTED_SLUG, context_window=500000, effective_context_window_percent=95)
+
+
+def test_a_route_spelling_gets_the_entry_listed_under_its_catalog_name() -> None:
+    catalog = _listed_catalog()
+
+    aliased = model_catalog_with_alias(catalog, _ROUTE_SLUG)
+
+    assert aliased is not None
+    assert aliased["models"][:2] == catalog["models"]
+    source, alias = catalog["models"][1], aliased["models"][2]
+    assert alias["slug"] == _ROUTE_SLUG
+    assert alias["context_window"] == 500000
+    assert alias["effective_context_window_percent"] == 95
+    replaced = {"slug", "visibility", "availability_nux", "upgrade"}
+    assert {key: value for key, value in alias.items() if key not in replaced} == {
+        key: value for key, value in source.items() if key not in replaced
+    }
+    # Hidden so the picker keeps one row for the model.
+    assert alias["visibility"] == "hide"
+    assert alias["availability_nux"] is None
+    assert alias["upgrade"] is None
+
+
+@pytest.mark.parametrize(
+    ("catalog", "model"),
+    [
+        (_catalog(slug=_ROUTE_SLUG), _ROUTE_SLUG),
+        (_listed_catalog(), "gpt-6-1-sol"),
+        (_listed_catalog(), "databricks-gpt-6-1-sol"),
+        (_catalog(slug="gpt-6-1-sol"), _ROUTE_SLUG),
+        (_listed_catalog(), "system.ai.gpt-6-astra"),
+        ({"models": "not a list"}, _ROUTE_SLUG),
+    ],
+)
+def test_no_alias_when_codex_lists_the_model_or_lists_no_catalog_entry_for_it(
+    catalog: dict[str, Any],  # type: ignore[explicit-any]
+    model: str,
+) -> None:
+    assert model_catalog_with_alias(catalog, model) is None
+
+
+def test_the_launch_catalog_is_read_through_the_launch_command(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class _Completed:
+        returncode = 0
+        stderr = ""
+        stdout = json.dumps(_listed_catalog())
+
+    def _run(argv: list[str], **kwargs: object) -> _Completed:
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return _Completed()
+
+    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
+
+    path = write_launch_model_catalog(
+        tmp_path,
+        _ROUTE_SLUG,
+        command=["/bin/wrapper", "codex", "-c", 'model_provider="gateway"'],
+        env={"PATH": "/bin"},
+        cwd=tmp_path / "workspace",
+    )
+
+    assert captured["argv"] == [
+        "/bin/wrapper",
+        "codex",
+        "-c",
+        'model_provider="gateway"',
+        "debug",
+        "models",
+    ]
+    assert captured["env"] == {"PATH": "/bin", "CODEX_HOME": str(tmp_path)}
+    assert captured["cwd"] == tmp_path / "workspace"
+    assert path is not None and path.parent == tmp_path
+    slugs = [entry["slug"] for entry in json.loads(path.read_text())["models"]]
+    assert slugs == ["gpt-5.6-sol", _LISTED_SLUG, _ROUTE_SLUG]
+
+
+@pytest.mark.parametrize(
+    ("model", "returncode", "stdout", "error"),
+    [
+        ("databricks-gpt-6-1-sol", 0, json.dumps(_listed_catalog()), None),
+        (_ROUTE_SLUG, 1, json.dumps(_listed_catalog()), None),
+        (_ROUTE_SLUG, 0, "not json", None),
+        (_ROUTE_SLUG, 0, json.dumps(_catalog()), None),
+        (_ROUTE_SLUG, 0, "", codex_executor.subprocess.TimeoutExpired("/bin/codex", 10.0)),
+        (_ROUTE_SLUG, 0, "", FileNotFoundError("/bin/codex")),
+    ],
+)
+def test_no_launch_catalog_is_written_without_an_alias(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    returncode: int,
+    stdout: str,
+    error: Exception | None,
+) -> None:
+    calls: list[list[str]] = []
+
+    class _Completed:
+        stderr = ""
+
+        def __init__(self) -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+
+    def _run(argv: list[str], **kwargs: object) -> _Completed:
+        del kwargs
+        calls.append(argv)
+        if error is not None:
+            raise error
+        return _Completed()
+
+    monkeypatch.setattr(codex_executor._proc, "run_isolated", _run)
+
+    path = write_launch_model_catalog(
+        tmp_path, model, command=["/bin/codex"], env={}, cwd=tmp_path
+    )
+
+    assert path is None
+    assert list(tmp_path.iterdir()) == []
+    # Only a Unity Catalog id pays for the probe.
+    assert len(calls) == (0 if model == "databricks-gpt-6-1-sol" else 1)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
+def test_a_timed_out_launch_probe_stops_the_codex_a_wrapper_started(tmp_path: Path) -> None:
+    codex_pid_path = tmp_path / "codex.pid"
+    wrapper = tmp_path / "wrapper"
+    # A wrapper that forwards to a child process instead of exec-ing it.
+    wrapper.write_text(f"#!/bin/sh\nsleep 300 &\necho $! > '{codex_pid_path}'\nwait\n")
+    wrapper.chmod(0o755)
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    codex_pid: int | None = None
+    codex_create_time: float | None = None
+    try:
+        path = write_launch_model_catalog(
+            codex_home,
+            _ROUTE_SLUG,
+            command=[str(wrapper)],
+            env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+            cwd=tmp_path,
+            timeout=2,
+        )
+
+        assert path is None
+        assert list(codex_home.iterdir()) == []
+        codex_pid = int(codex_pid_path.read_text())
+        codex_create_time = _proc.process_create_time(codex_pid)
+        deadline = time.monotonic() + 5
+        while (codex_alive := _proc.process_alive(codex_pid)) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not codex_alive
+    finally:
+        if codex_pid is not None and codex_create_time is not None:
+            with contextlib.suppress(psutil.Error):
+                if _proc.process_create_time(codex_pid) == codex_create_time:
+                    psutil.Process(codex_pid).kill()
+
+
+def test_an_unwritable_launch_catalog_leaves_codex_on_its_own_catalog(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _Completed:
+        returncode = 0
+        stderr = ""
+        stdout = json.dumps(_listed_catalog())
+
+    monkeypatch.setattr(codex_executor._proc, "run_isolated", lambda *args, **kwargs: _Completed())
+
+    missing_home = tmp_path / "missing"
+    path = write_launch_model_catalog(
+        missing_home, _ROUTE_SLUG, command=["/bin/codex"], env={}, cwd=tmp_path
+    )
+
+    assert path is None
+    assert not missing_home.exists()
 
 
 def test_write_is_skipped_without_a_codex_binary(tmp_path: Path) -> None:
@@ -307,8 +503,8 @@ def test_a_malformed_probe_result_keeps_the_bundled_catalog(
     monkeypatch.setattr(codex_executor, "_MODEL_CATALOG_CACHE", {})
     monkeypatch.setattr(codex_executor, "_MODEL_CATALOG_FAILURES", {})
     monkeypatch.setattr(
-        codex_executor.subprocess,
-        "run",
+        codex_executor._proc,
+        "run_isolated",
         lambda *a, **k: _Completed(stdout),  # type: ignore[arg-type]
     )
 

@@ -27,6 +27,7 @@ import pytest
 
 from omnigent.inner import claude_sdk_harness
 from omnigent.inner.claude_model_access import ClaudeModelAccess
+from omnigent.planes.routes import iter_effective_routes
 from omnigent.runtime.harnesses import _HARNESS_MODULES
 
 
@@ -53,7 +54,7 @@ def test_create_app_returns_fastapi_with_required_routes() -> None:
     without a real ``claude`` CLI on PATH.
     """
     app = claude_sdk_harness.create_app()
-    paths = {route.path for route in app.routes}  # type: ignore[attr-defined]
+    paths = {route.path for route in iter_effective_routes(app.routes)}
     # Session-keyed harness API: liveness probe + single
     # discriminated-event endpoint per §The Harness API Subset.
     assert "/health" in paths

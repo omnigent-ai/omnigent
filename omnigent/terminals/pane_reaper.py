@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import os
 import time
 from collections.abc import Awaitable, Callable
@@ -52,7 +53,9 @@ _logger = logging.getLogger(__name__)
 # harness status pipeline, whose silent stall must not get a live, producing
 # terminal reaped. Two reaper scan intervals, so activity between scans re-arms
 # the idle clock.
-PANE_OUTPUT_BUSY_WINDOW_S = 120.0
+_DEFAULT_PANE_OUTPUT_BUSY_WINDOW_S = 120.0
+_BUSY_WINDOW_ENV = "OMNIGENT_TEST_NATIVE_PANE_OUTPUT_BUSY_WINDOW_S"
+_REAPER_INTERVAL_ENV = "OMNIGENT_TEST_NATIVE_PANE_REAPER_INTERVAL_S"
 
 # A background shell that outlives its turn emits nothing, so it alone spares the
 # pane for at most this long after the pane's other work, as a human wait does
@@ -90,6 +93,47 @@ NATIVE_PANE_TERMINAL_NAMES: frozenset[str] = frozenset(
 _DEFAULT_IDLE_TIMEOUT_S = 60 * 60
 _DEFAULT_REAPER_INTERVAL_S = 60.0
 _IDLE_TIMEOUT_ENV = "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S"
+
+
+def _resolve_positive_seconds_env(env_name: str, default: float) -> float:
+    """Read a positive seconds override, or keep *default* when it is unusable."""
+    raw = os.environ.get(env_name)
+    if not raw:
+        return float(default)
+    try:
+        value = float(raw)
+    except ValueError:
+        _logger.warning("%s=%r is not a number; using default %ss", env_name, raw, default)
+        return float(default)
+    if not math.isfinite(value) or value <= 0:
+        _logger.warning(
+            "%s=%r is not a positive finite number; using default %ss", env_name, raw, default
+        )
+        return float(default)
+    return value
+
+
+def resolve_pane_output_busy_window_s() -> float:
+    """Return how recently pane output or input still counts as busy.
+
+    Honors :envvar:`OMNIGENT_TEST_NATIVE_PANE_OUTPUT_BUSY_WINDOW_S` when it is
+    a positive finite number. Any other value keeps the 120 s default.
+    """
+    return _resolve_positive_seconds_env(_BUSY_WINDOW_ENV, _DEFAULT_PANE_OUTPUT_BUSY_WINDOW_S)
+
+
+def resolve_native_pane_reaper_interval_s() -> float:
+    """Return seconds between native-pane reaper scans.
+
+    Honors :envvar:`OMNIGENT_TEST_NATIVE_PANE_REAPER_INTERVAL_S` when it is a
+    positive finite number. Any other value keeps the 60 s default.
+    """
+    return _resolve_positive_seconds_env(_REAPER_INTERVAL_ENV, _DEFAULT_REAPER_INTERVAL_S)
+
+
+# Resolved once per process so existing imports keep a float. The runner reads
+# the environment at startup, which is when a test stack sets the override.
+PANE_OUTPUT_BUSY_WINDOW_S = resolve_pane_output_busy_window_s()
 
 
 class PaneRef(NamedTuple):
@@ -185,7 +229,7 @@ class NativePaneReaper:
         is_busy: Callable[[PaneRef], Awaitable[bool]],
         reap: Callable[[PaneRef], Awaitable[None]],
         idle_timeout_s: float | None = None,
-        reaper_interval_s: float = _DEFAULT_REAPER_INTERVAL_S,
+        reaper_interval_s: float | None = None,
     ) -> None:
         self._list_native_panes = list_native_panes
         self._is_busy = is_busy
@@ -196,7 +240,11 @@ class NativePaneReaper:
         self._sub_agent_idle_timeout_s = resolve_sub_agent_pane_idle_timeout_s(
             self._idle_timeout_s
         )
-        self._reaper_interval_s = reaper_interval_s
+        self._reaper_interval_s = (
+            reaper_interval_s
+            if reaper_interval_s is not None
+            else resolve_native_pane_reaper_interval_s()
+        )
         # conversation_id -> monotonic time it was last observed busy.
         self._last_busy_at: dict[str, float] = {}
         self._task: asyncio.Task[None] | None = None

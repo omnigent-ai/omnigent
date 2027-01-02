@@ -247,6 +247,27 @@ describe("revealMergeSection", () => {
     expect(scrolled).toHaveBeenCalledWith({ block: "start" });
     root.remove();
   });
+
+  it("scrolls only the section's own scroller, so the pane around it stays put", () => {
+    const root = document.createElement("div");
+    root.style.overflowY = "auto";
+    const section = document.createElement("div");
+    section.setAttribute(MERGE_SECTION_ATTRIBUTE, "");
+    section.tabIndex = -1;
+    section.style.scrollMarginTop = "16px";
+    section.scrollIntoView = vi.fn();
+    root.append(section);
+    document.body.append(root);
+    Object.defineProperty(root, "scrollTop", { value: 100, writable: true });
+    root.getBoundingClientRect = () => ({ top: 50 }) as DOMRect;
+    section.getBoundingClientRect = () => ({ top: 650 }) as DOMRect;
+    revealMergeSection(root);
+    // 600px below the scroller's top, less its 16px scroll margin, on top of 100px scrolled.
+    expect(root.scrollTop).toBe(684);
+    expect(section.scrollIntoView).not.toHaveBeenCalled();
+    expect(section).toHaveFocus();
+    root.remove();
+  });
 });
 
 describe("a checks status in the header", () => {
