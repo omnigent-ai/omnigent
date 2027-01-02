@@ -95,6 +95,7 @@ async def manager_fire_preflight(
         return None, ("Factory is disabled; this run was skipped.", "factory_disabled")
     from omnigent.factory.beta.connection_rules import connection_owner
     from omnigent.factory.beta.watcher_ownership import watcher_owned
+    from omnigent.factory.team import project_team
 
     factory, provider = app_state.factory, target_provider(target)
     project = await asyncio.to_thread(factory.project, target.project_id, refresh_gate=False)
@@ -109,7 +110,8 @@ async def manager_fire_preflight(
         or not factory.enabled_for(project.user_id)
     ):
         return None, refusal
-    project_owned = owns_scheduled_task(task, connection_owner(project))
+    team = await asyncio.to_thread(project_team, factory, project)
+    project_owned = owns_scheduled_task(task, connection_owner(project, team))
     preflight = factory.slack_manager_preflight
     if preflight is None:
         return None, (
@@ -149,7 +151,7 @@ async def manager_fire_preflight(
 
 def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any) -> None:
     """Name a replaced manager's checkpoint, or its saved record, from the preflight read."""
-    from omnigent.factory.beta.slack_manager import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
+    from omnigent.factory.beta.repair_checkpoint import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
     from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_note
     from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
     from omnigent.server.scheduled.source_session import (

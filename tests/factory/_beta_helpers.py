@@ -1,7 +1,8 @@
-"""Shared clocks and direct row inspection support the remaining beta contracts."""
+"""Shared clocks, payload-overflow text and direct row inspection support beta contracts."""
 
 from __future__ import annotations
 
+import random
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -9,14 +10,27 @@ from typing import Any
 import sqlalchemy as sa
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
-from omnigent.db.db_models import SqlScheduledTaskShare, current_workspace_id
+from omnigent.db.db_models import SqlProject, SqlScheduledTaskShare, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds
+from omnigent.factory.beta.memory import MAX_TEXT_BYTES
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+
+def stored_payload_overflow_text() -> str:
+    """Return seeded ASCII under the memory text cap that still overflows the stored payload.
+
+    Control characters grow under JSON escaping and random text barely compresses, so
+    text below the text cap still exceeds the stored-payload cap.
+    """
+    randomizer = random.Random(80)
+    text = "".join(chr(randomizer.randrange(128)) for _ in range(MAX_TEXT_BYTES - 32))
+    assert len(text.encode("utf-8")) < MAX_TEXT_BYTES
+    return text
 
 
 class FakeClock:
@@ -25,6 +39,16 @@ class FakeClock:
 
     def __call__(self) -> float:
         return self.now
+
+
+def record_project_team(db_uri: str, project: str, owner_team: str | None) -> None:
+    """Record *project*'s owning team on its row, as the deployment that verifies teams does."""
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.workspace_id == current_workspace_id(), SqlProject.id == project)
+            .values(owner_team=owner_team)
+        )
 
 
 def _docs(db_uri: str, project: str, kind: int, workspace: int = 0) -> dict[bytes, Any]:

@@ -33,7 +33,8 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests.server.test_factory_beta_slack_link import _unreadable_team
+from tests._helpers.factory_team import team_hook
+from tests.factory._beta_helpers import record_project_team
 
 OWNER, EDITOR, MANAGER = "owner@example.com", "editor@example.com", "manager@example.com"
 
@@ -93,13 +94,15 @@ def _working_as(db_uri: str, project: str, identity: str, *, active: bool = True
 
 @pytest.mark.parametrize("team", [True, False], ids=["team", "personal"])
 def test_managers_give_approved_and_a_teams_managers_owner_ok(
-    board: tuple[FactoryRuntime, str], team: bool
+    db_uri: str, board: tuple[FactoryRuntime, str], team: bool
 ) -> None:
     """Any Manager in person gives approved; owner-ok is the owner's, or on a team project a
-    Manager's, in person. Agents and sessions, even a Manager's, are never in person."""
+    Manager's, in person. Agents and sessions, even a Manager's, are never in person. The
+    project's row says whether it is a team's, whatever the hook would answer."""
     factory, project_id = board
+    factory.factory_team = lambda _project: FactoryTeam("team-a", "principal", "host")
     if team:
-        factory.factory_team = lambda _project: FactoryTeam("team-a", "principal", "host")
+        record_project_team(db_uri, project_id, "team-a")
     project, session = factory.project(project_id), uuid.uuid4().hex
     assert project is not None
     callers = {
@@ -129,7 +132,7 @@ def test_managers_give_approved_and_a_teams_managers_owner_ok(
 
 
 def test_the_team_is_read_before_the_write_and_only_for_a_managers_sign_off(
-    board: tuple[FactoryRuntime, str],
+    db_uri: str, board: tuple[FactoryRuntime, str]
 ) -> None:
     """The owner's and an Editor's comments never read the team; a team Manager's owner-ok
     reads it once, before the ticket's locked write, and an unreadable team refuses it first.
@@ -152,6 +155,7 @@ def test_the_team_is_read_before_the_write_and_only_for_a_managers_sign_off(
         return FactoryTeam("team-a", "principal", "host")
 
     factory.factory_team = team
+    record_project_team(db_uri, project_id, "team-a")
     ticket = tickets.create_ticket(factory, _caller(board, EDITOR), title="Release")["id"]
     for person in (OWNER, EDITOR):
         tickets.update_ticket(factory, _caller(board, person), ticket, comment="Looks good")
@@ -173,7 +177,7 @@ def test_the_team_is_read_before_the_write_and_only_for_a_managers_sign_off(
     )
     answered = tickets.comment_on_ticket(factory, manager, ticket, text="Accepted")
     assert (answered["ticket"]["ask"], reads) == (None, [False, False])
-    factory.factory_team = _unreadable_team
+    calls = team_hook(factory, None, error=RuntimeError("teams unavailable"))
     before = factory.tickets.get_ticket(project_id, ticket)
     with pytest.raises(OmnigentError) as refused:
         tickets.update_ticket(
@@ -182,8 +186,7 @@ def test_the_team_is_read_before_the_write_and_only_for_a_managers_sign_off(
     assert refused.value.code == ErrorCode.STORAGE_UNAVAILABLE
     assert factory.tickets.get_ticket(project_id, ticket) == before
     # A Manager's `approved` needs no team, so an unreadable one never refuses it.
-    calls: list[Any] = []
-    factory.factory_team = lambda found: calls.append(found) or _unreadable_team(found)
+    calls.clear()
     approved = {"key": "approved", "value": "c" * 40}
     tickets.update_ticket(factory, manager, ticket, add_labels=[approved])
     stored = factory.tickets.get_ticket(project_id, ticket)
@@ -192,7 +195,7 @@ def test_the_team_is_read_before_the_write_and_only_for_a_managers_sign_off(
 
 @pytest.mark.parametrize("team", [True, False], ids=["team", "personal"])
 def test_a_teams_managers_get_the_owners_approval_actions(
-    board: tuple[FactoryRuntime, str], team: bool
+    db_uri: str, board: tuple[FactoryRuntime, str], team: bool
 ) -> None:
     factory, project = board
     owner = _caller(board, OWNER)
@@ -206,8 +209,9 @@ def test_a_teams_managers_get_the_owners_approval_actions(
         changes={"work_rules": work},
         expected_config=f'"{work_rules_fingerprint(factory_settings(owner.project.config))}"',
     )
+    factory.factory_team = lambda _project: FactoryTeam("team-a", "principal", "host")
     if team:
-        factory.factory_team = lambda _project: FactoryTeam("team-a", "principal", "host")
+        record_project_team(db_uri, project, "team-a")
 
     def action(person: str) -> str | None:
         view = sign_off_actions.get_sign_offs(factory, _caller(board, person), ticket)

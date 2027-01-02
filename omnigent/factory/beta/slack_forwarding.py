@@ -49,7 +49,7 @@ from omnigent.factory.session_messaging import (
     link_context,
     rule_context,
 )
-from omnigent.factory.team import factory_team
+from omnigent.factory.team import project_team
 from omnigent.server.session_orchestration import session_message_from, session_message_text
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
@@ -249,7 +249,7 @@ def forwarding_destination(
             if router is None or not input_available:
                 raise OmnigentError(ROUTER_UNAVAILABLE, code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE)
             try:
-                team = factory_team(factory, project)
+                team = project_team(factory, project)
             except Exception:
                 # The watcher retries a refusal on later polls, but drops an unconfirmed send.
                 _logger.exception(

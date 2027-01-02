@@ -504,14 +504,35 @@ async def test_original_project_fences_are_checked_inside_conditional_ack(remote
     if fault in ("launch", "version"):
         assert await deliver(remote) is None
     else:
+        reason = {
+            "authority": "authority_lost",
+            "permission": "unauthorized",
+            "project_clock": "project_clock_bound_unavailable",
+        }.get(fault, "conditional_conflict")
         with pytest.raises(
             GrantOperationError,
-            match=r"authority_lost|conditional_conflict|unauthorized|project_clock_bound_unavailable",
+            match=f"^{reason}$",
         ) as failure:
             await deliver(remote)
         assert failure.value.may_have_applied
     assert state.store.record.pending_operation is not None
     assert "remote-ack" not in state.store.receipts
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["new-ack", "saved-ack"])
+async def test_pending_delivery_rechecks_approval_authority(remote, saved):
+    state = remote.state
+    if saved:
+        assert (await deliver(remote)).confirmation == "confirmed"
+    state.store.current = replace(state.store.current, eligible_reviewer_ids=frozenset())
+    before = state.store.record, dict(state.store.receipts), list(state.store.audit)
+    calls, commits = len(remote.calls), state.store.commit_calls
+    lookups = len(state.store.lookups)
+    with pytest.raises(GrantOperationError, match=r"^authority_lost$"):
+        await deliver(remote, operation=state.intent.operation_id)
+    assert (state.store.record, state.store.receipts, state.store.audit) == before
+    assert len(remote.calls) == calls and state.store.commit_calls == commits
+    assert len(state.store.lookups) == lookups + 1
 
 
 async def test_stale_request_and_matching_reply_cannot_replace_newer_recorded_attempt(remote):
@@ -1318,6 +1339,25 @@ async def test_portable_recovery_refuses_missing_retained_approval_metadata(remo
         await remote.operations.recover_revoke(authenticated(requester), correction)
     assert (state.store.record, len(remote.calls), state.store.commit_calls) == before
     assert state.store.record.pending_operation == withdrawal.operation_id
+
+
+async def test_portable_recovery_refuses_nonrequester_session(remote):
+    state = remote.state
+    withdrawal = _commit_withdrawal(state, "withdrawal")
+    reviewer = state.reviewer
+    correction = replace(
+        command(state.store, reviewer, "recover_revoke", "correction"),
+        expected_pending_operation=withdrawal.operation_id,
+        expected_provider_version=1,
+    )
+    before = state.store.record, dict(state.store.receipts), list(state.store.audit)
+    calls, commits = len(remote.calls), state.store.commit_calls
+    lookups = len(state.store.lookups)
+    with pytest.raises(GrantOperationError, match=r"^cannot_revoke$"):
+        await remote.operations.recover_revoke(authenticated(reviewer), correction)
+    assert (state.store.record, state.store.receipts, state.store.audit) == before
+    assert len(remote.calls) == calls and state.store.commit_calls == commits
+    assert len(state.store.lookups) == lookups + 1
 
 
 @pytest.mark.parametrize("clock_bounds", [(0, 0)], indirect=True)
