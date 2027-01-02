@@ -473,7 +473,7 @@ it("sets Kind and grouping aside during search and restores them afterwards", as
   fireEvent.change(screen.getByRole("textbox", { name: "Test search" }), {
     target: { value: "work" },
   });
-  await screen.findAllByTestId("factory-ticket-search-result");
+  await screen.findByTestId("factory-ticket-search-board");
   expect(screen.queryByRole("button", { name: /^Group/ })).toBeNull();
   expect(screen.queryByRole("region", { name: "No kind lane" })).toBeNull();
   await openFilters();

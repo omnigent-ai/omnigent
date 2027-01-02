@@ -4887,6 +4887,46 @@ describe("Factory board cursor and draft handling", () => {
       `/v1/projects/${PROJECT_ID}/tickets/search?q=login+redirect&after=search-next`,
     );
   });
+
+  it("lays search matches out in their stage lanes and flips to the list without searching again", async () => {
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_READ,
+      override: (_method, path) =>
+        path.endsWith("/tickets/search")
+          ? [
+              200,
+              {
+                data: [
+                  { ...ticket(), match: { field: "title", snippet: "" } },
+                  {
+                    ...ticket({ id: NEW_TICKET_ID, stage_id: "done", title: "Login copy" }),
+                    match: { field: "title", snippet: "" },
+                  },
+                ],
+                next_cursor: null,
+              },
+            ]
+          : undefined,
+    });
+    renderHome(true);
+    await screen.findByTestId("factory-ticket-board");
+    act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+    const lanes = await screen.findByTestId("factory-ticket-search-board");
+    const lane = (name: string) => within(within(lanes).getByRole("region", { name }));
+    expect(lane("Open").getByTestId("factory-ticket-card")).toHaveAccessibleName(
+      "Fix the login redirect",
+    );
+    expect(lane("Done").getByTestId("factory-ticket-card")).toHaveAccessibleName("Login copy");
+    expect(screen.queryByTestId("factory-ticket-search-result")).toBeNull();
+
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "List" }));
+    expect(await screen.findAllByTestId("factory-ticket-search-result")).toHaveLength(2);
+    expect(screen.queryByTestId("factory-ticket-search-board")).toBeNull();
+    fireEvent.mouseDown(screen.getByRole("tab", { name: "Board" }));
+    expect(await screen.findByTestId("factory-ticket-search-board")).toBeInTheDocument();
+    expect(recorded.filter(({ path }) => path.includes("/tickets/search"))).toHaveLength(1);
+  });
 });
 
 /** A role as the identities page lists it; a test overrides only what it reads. */
@@ -16776,9 +16816,9 @@ it("keeps eight raw search characters outside board rendering until the existing
   await act(async () => {
     await vi.advanceTimersByTimeAsync(1);
   });
-  expect(screen.getByTestId("factory-ticket-search-result")).toHaveTextContent(
-    "Workflow search match",
-  );
+  expect(
+    within(screen.getByTestId("factory-ticket-search-board")).getByTestId("factory-ticket-card"),
+  ).toHaveAccessibleName("Workflow search match");
   client.clear();
 });
 
@@ -16987,9 +17027,9 @@ it("guards filtered search outcomes and lane refresh timing", async () => {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(1);
   });
-  expect(screen.getByTestId("factory-ticket-search-result")).toHaveTextContent(
-    "Filtered workflow match",
-  );
+  expect(
+    within(screen.getByTestId("factory-ticket-search-board")).getByTestId("factory-ticket-card"),
+  ).toHaveAccessibleName("Filtered workflow match");
   fireEvent.change(search, { target: { value: "" } });
   await act(async () => {
     await vi.advanceTimersByTimeAsync(0);

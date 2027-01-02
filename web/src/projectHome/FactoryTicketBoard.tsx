@@ -40,6 +40,7 @@ import {
   ChevronsRightLeftIcon,
   CircleAlertIcon,
   HouseIcon,
+  ListIcon,
   PanelsTopLeftIcon,
   ScrollTextIcon,
 } from "lucide-react";
@@ -48,7 +49,13 @@ import { type AutoLoadBudget, useLoadMoreWhenVisible } from "@/components/Infini
 import { Button } from "@/components/ui/button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Spinner } from "@/components/ui/spinner";
-import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
+import {
+  Tabs,
+  TabsList,
+  TabsTrigger,
+  tabsListVariants,
+  tabsTriggerClassName,
+} from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useProjectConfigRecord } from "@/hooks/useConversations";
 import { isFilteredProjectConfig } from "@/lib/projectsApi";
@@ -85,6 +92,7 @@ import {
   updateTicket,
   writeErrorMessage,
   type TicketActions,
+  type TicketSearchResult,
   type FactoryStage,
   type FactoryWorkRules,
   type StageCount,
@@ -2061,6 +2069,9 @@ export function FactoryTicketBoard({
   // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
   const ends = endStages(stages);
   const phone = useIsMobileViewport();
+  // Phones show one lane at a time, so their search results stay a list.
+  const [searchLayout, setSearchLayout] = useState<"board" | "list">("board");
+  const searchInLanes = searchTerm !== "" && !phone && searchLayout === "board";
   const [dragged, setDragged] = useState<Ticket | null>(null);
   const activeTicket = useRef<Ticket | null>(null);
   const pendingDrag = useRef(false);
@@ -2184,7 +2195,7 @@ export function FactoryTicketBoard({
               ownerCandidatesAvailable={ownerCandidatesAvailable}
             />
           )}
-          {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
+          {/* Search results page by relevance, not by group, so grouping applies once search clears. */}
           {searchTerm === "" && groupings.length > 0 && (
             <TicketGroupMenu
               groupings={groupings}
@@ -2192,6 +2203,23 @@ export function FactoryTicketBoard({
               onChange={setChosenGroup}
               restrictions={restrictions}
             />
+          )}
+          {searchTerm !== "" && !phone && (
+            <Tabs
+              value={searchLayout}
+              onValueChange={(value) => setSearchLayout(value as "board" | "list")}
+            >
+              <TabsList aria-label="Search results layout" className="h-8">
+                <TabsTrigger value="board" className="gap-1.5 px-3">
+                  <PanelsTopLeftIcon className="size-3.5" aria-hidden="true" />
+                  Board
+                </TabsTrigger>
+                <TabsTrigger value="list" className="gap-1.5 px-3">
+                  <ListIcon className="size-3.5" aria-hidden="true" />
+                  List
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
           )}
         </div>
       )}
@@ -2245,6 +2273,40 @@ export function FactoryTicketBoard({
       </div>
     </div>
   );
+  /** The loaded matches in their stage lanes; drag stays off, since a move could drop a card. */
+  function renderSearchLanes(results: TicketSearchResult[], more: boolean) {
+    return (
+      <div
+        role="region"
+        aria-label={`${projectName} ticket board`}
+        data-testid="factory-ticket-search-board"
+        className="-mx-4 flex min-h-0 flex-1 justify-center-safe gap-4 overflow-x-auto overflow-y-hidden px-4"
+      >
+        {stages.map((stage) => {
+          const matches = results.filter((ticket) => ticket.stage_id === stage.id);
+          // Search-aware totals come from the summary; older servers count what's loaded.
+          const count = counts.get(stage.id);
+          const countLabel = actionFiltersSupported
+            ? count && formatTicketCount(count)
+            : `${matches.length}${more ? "+" : ""}`;
+          return (
+            <LaneShell key={stage.id} stage={stage} countLabel={countLabel}>
+              <TicketCards
+                tickets={matches}
+                desktopPresentation
+                // Read markers page by stage only, so search shows none.
+                unread={groupedUnread}
+                cancelled={stageOutcome(stages, stage) === "cancelled"}
+                kinds={kinds}
+                selectedTicketId={selectedTicketId}
+                emptyLabel="No matches"
+              />
+            </LaneShell>
+          );
+        })}
+      </div>
+    );
+  }
   function renderBoard() {
     if (searchTerm === "" && group !== null) {
       return (
@@ -2285,6 +2347,7 @@ export function FactoryTicketBoard({
             stages={stages}
             selectedTicketId={selectedTicketId}
             overlayClearance={overlayClearance}
+            renderLanes={searchInLanes ? renderSearchLanes : undefined}
           />
         </div>
       );
