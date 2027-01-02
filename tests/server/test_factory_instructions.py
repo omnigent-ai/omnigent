@@ -48,6 +48,7 @@ from omnigent.runner.session_init_protocol import (
     parse_runner_session_init_envelope,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.project_instructions_notice import with_update_channel_note
 from omnigent.server import session_instructions
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
@@ -212,6 +213,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     monkeypatch.setattr(runner_instructions, "_latest", {})
     monkeypatch.setattr(runner_instructions, "_latest_update", {})
     monkeypatch.setattr(runner_instructions, "_latest_sdk", {})
+    monkeypatch.setattr(runner_instructions, "_notice_servers", set())
     owner_id = "pilot@example.com" if server == "allowlisted-owner" else None
     conversation = _reviewer_session(db_uri, owner_id=owner_id)
     ordinary = conversation
@@ -327,9 +329,15 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
     runner_instructions.remember_session_instructions(
         conversation.id, parsed.session_instructions, parsed.session_update_instructions
     )
+    runner_instructions.remember_notice_server(
+        conversation.id, parsed.accepts_project_instruction_notice
+    )
     launch = await _launch_text(conversation.id)
     provider_less = await _launch_text("conv_never_initialized")
-    assert launch == (f"{provider_less}\n\n{expected}" if enabled else provider_less)
+    noted = with_update_channel_note(
+        expected, str(runner_instructions.session_instructions_nonce(conversation.id))
+    )
+    assert launch == (f"{provider_less}\n\n{noted}" if enabled else provider_less)
     runner_instructions.remember_sdk_session_instructions(
         conversation.id, "Earlier text.", session_instructions="Earlier text."
     )

@@ -195,6 +195,9 @@ jobs:
               tests/e2e/test_opencode_native_wire_contract_e2e.py
               tests/e2e/test_opencode_native_startup_cancel_leak_e2e.py
               tests/e2e/test_chat_import_e2e.py::test_cli_imports_opencode_store_end_to_end
+          - harness: pi
+            tests: >-
+              tests/e2e/test_pi_native_live_project_instructions_e2e.py
 
     steps:
       - name: Checkout
@@ -227,6 +230,18 @@ jobs:
       - name: Install OpenCode CLI
         if: matrix.harness == 'opencode'
         uses: ./.github/actions/setup-opencode-e2e
+
+      - name: Set up Node.js for the Pi CLI
+        if: matrix.harness == 'pi'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+
+      - name: Install Pi CLI
+        if: matrix.harness == 'pi'
+        uses: ./.github/actions/setup-harness-cli
+        with:
+          harness: pi
 
       - name: Run harness e2e tests
         env:
