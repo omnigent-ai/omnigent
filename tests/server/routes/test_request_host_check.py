@@ -1121,7 +1121,7 @@ async def test_no_hook_non_owner_manager_identity_resend(
 
 @pytest.mark.parametrize("hook_installed", [False, True])
 @pytest.mark.parametrize("edit", ["harness", "permission_mode", "agent_id"])
-async def test_identity_resend_reuses_loaded_snapshot(
+async def test_identity_resend_read_counts(
     client_for: Any, db_uri: str, hook_installed: bool, edit: str
 ) -> None:
     client = client_for("factory")
@@ -1164,7 +1164,7 @@ async def test_identity_resend_reuses_loaded_snapshot(
     )
     identity_reads = [sql for sql in statements if "FROM project_identities" in sql]
     expected_reads = 6 if edit == "agent_id" else 5
-    assert len(identity_reads) == expected_reads
+    assert len(identity_reads) == expected_reads + int(hook_installed)
 
 
 async def test_non_owner_manager_identity_resend_conflicts_after_owner_edit(
@@ -1438,6 +1438,40 @@ async def test_placement_expected_host_is_compare_only(client_for: Any, db_uri: 
         assert saved is not None
         assert saved.session_overrides.get("host_id") != OTHER_HOST
         assert not frames
+
+
+async def test_project_authorization_precedes_hook(
+    client_for: Any, db_uri: str, tmp_path: Path
+) -> None:
+    client = client_for("factory")
+    client.headers.update(HEADERS)
+    app = client._transport.app
+    project_id, _identity_id = await identities._project_with_identity(
+        client, db_uri, factory_on=True
+    )
+    observed: list[tuple[str | None, str]] = []
+
+    async def check(request: Request, user_id: str | None, host_id: str) -> None:
+        observed.append((user_id, host_id))
+        await _refuse(request, user_id, host_id)
+
+    app.state.request_host_check = check
+    async with _host_peers(app) as host_frames, _runner_peer(app, "project-peer") as runner_frames:
+        before = _snapshot(db_uri)
+        artifacts = _artifacts(tmp_path / "artifacts")
+        with recorded_statements(db_uri) as statements:
+            response = await client.patch(
+                f"/v1/projects/{project_id}",
+                json={"config": {"host_id": HOST, "workspace": "/work"}},
+                headers={"X-Forwarded-Email": identities.BOB},
+            )
+        assert response.status_code == 404, response.text
+        assert observed == []
+        assert _snapshot(db_uri) == before
+        assert _artifacts(tmp_path / "artifacts") == artifacts
+        assert not [sql for sql in statements if is_write_statement(sql)]
+        assert not host_frames
+        assert not runner_frames
 
 
 @pytest.mark.parametrize("case", ["source", "agent", "occupied"])

@@ -942,7 +942,6 @@ def update_identity(
     instructions: str | None = None,
     session_overrides: Mapping[str, Any] | None = None,
     validated_overrides: Mapping[str, Any] | None = None,
-    current_identity: ProjectIdentity | None = None,
     launch_request: Request | None = None,
     agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
@@ -964,13 +963,13 @@ def update_identity(
         )
     _require_level(caller, LEVEL_MANAGE, "Editing an identity")
     factory.require_coordination(caller.source_session_id, "Editing identities")
-    current = current_identity
+    current: ProjectIdentity | None = None
     if (
         agent_id is UNCHANGED_AGENT
         and session_overrides is not None
         and "agent_id" in session_overrides
     ):
-        current = current or factory.identities.get_identity(caller.project.id, identity_id)
+        current = factory.identities.get_identity(caller.project.id, identity_id)
         if current is None:
             raise _identity_not_found()
         nested = session_overrides["agent_id"]
