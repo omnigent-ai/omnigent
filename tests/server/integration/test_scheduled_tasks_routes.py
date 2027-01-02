@@ -14,7 +14,7 @@ import json
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -1775,10 +1775,9 @@ async def test_a_skip_mode_from_a_deleted_project_is_refused_without_reading_it_
     project_reads: list[str] = []
 
     def record(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
-        # SQLite binds the id as bytes, as a memoryview.
-        named = any(
-            isinstance(p, (bytes, memoryview)) and bytes(p) == project_key for p in parameters
-        )
+        # Ids bind as raw bytes (a memoryview on SQLite). psycopg passes named parameters.
+        values = parameters.values() if isinstance(parameters, Mapping) else parameters
+        named = any(isinstance(p, (bytes, memoryview)) and bytes(p) == project_key for p in values)
         if re.search(r"\bFROM projects\b", statement) and named:
             project_reads.append(statement)
 
