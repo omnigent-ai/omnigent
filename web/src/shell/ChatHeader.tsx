@@ -1,7 +1,7 @@
 import { Link } from "@/lib/routing";
 import { useFactorySessionProjectSharePath } from "@/projectHome/useFactorySessionRole";
 import { createPortal } from "react-dom";
-import type { CSSProperties, ReactNode } from "react";
+import type { CSSProperties, ReactNode, RefObject } from "react";
 import { isIndentedSibling } from "@/lib/sessionFamilies";
 import {
   ArrowLeftIcon,
@@ -228,6 +228,8 @@ interface ChatHeaderProps {
   pageActions?: ReactNode;
   /** The room the header leaves on its right for the inline workspace panel or tools column. */
   workspacePanelOffset?: string;
+  /** A workspace panel drag moves `--workspace-panel-offset` on this element directly. */
+  workspacePanelOffsetRef?: RefObject<HTMLElement | null>;
   /** The bound agent (mcp_servers + policies) for the info popover. */
   boundAgent: Agent | undefined;
   /**
@@ -408,6 +410,7 @@ export function ChatHeader({
   pageTitle,
   pageActions,
   workspacePanelOffset,
+  workspacePanelOffsetRef,
   boundAgent,
   wrapperLabel,
   canShare,
@@ -676,6 +679,7 @@ export function ChatHeader({
     );
   return (
     <header
+      ref={workspacePanelOffsetRef}
       style={
         workspacePanelOffset === undefined
           ? undefined
