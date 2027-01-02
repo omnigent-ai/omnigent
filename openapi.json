@@ -4949,6 +4949,7 @@
               "kiro",
               "opencode",
               "pi",
+              "omp",
               "qwen"
             ],
             "title": "Source",
@@ -5421,6 +5422,7 @@
                   "kiro",
                   "opencode",
                   "pi",
+                  "omp",
                   "qwen"
                 ],
                 "type": "string"
