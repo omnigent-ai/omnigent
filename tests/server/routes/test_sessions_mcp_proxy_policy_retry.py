@@ -25,6 +25,8 @@ from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.server.routes import sessions as sessions_mod
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes.sessions import (
+    _apply_pending_policy_ask_writes,
+    _declined_mcp_elicitations,
     _handle_mcp_tools_call,
     _pending_policy_ask_writes,
     _PendingPolicyAskWrites,
@@ -550,6 +552,59 @@ async def test_legitimate_retry_with_pending_entry_proceeds(
         )
     finally:
         _pending_policy_ask_writes.pop(eid, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declining_session", "retry_action", "expected"),
+    [
+        (_SESSION_ID, "decline", "Tool call denied by user"),
+        # A retry claiming approval after the user declined is still denied.
+        (_SESSION_ID, "accept", "Tool call denied by user"),
+        # A decline in another session does not change this session's answer.
+        ("c1c1a955272645eca39ed2d1064af4c9", "decline", "Elicitation not found"),
+    ],
+)
+async def test_retry_after_declined_question_reads_as_denied(
+    monkeypatch: pytest.MonkeyPatch,
+    declining_session: str,
+    retry_action: str,
+    expected: str,
+) -> None:
+    """The decline drops the pending entry; the agent's retry says denied, never runs."""
+    monkeypatch.setattr(
+        sessions_mod,
+        "_load_agent_spec_for_session",
+        lambda conv, agent_store: "fake_spec",
+    )
+    eid = "elicit_declined"
+    arguments = {"command": "id -un"}
+    _pending_policy_ask_writes[eid] = _bound_pending_entry(arguments)
+    try:
+        await _apply_pending_policy_ask_writes(
+            session_id=declining_session,
+            conv=_make_conversation(),
+            conversation_store=_StubConversationStore(_make_conversation()),  # type: ignore[arg-type]
+            agent_store=_StubAgentStore(),  # type: ignore[arg-type]
+            data={"elicitation_id": eid, "action": "decline"},
+        )
+        assert eid not in _pending_policy_ask_writes
+
+        params = _forged_retry_params(elicitation_id=eid)
+        params["inputResponses"] = {eid: {"action": retry_action}}
+        response = await _handle_mcp_tools_call(
+            rpc_id=1,
+            session_id=_SESSION_ID,
+            params=params,
+            conversation_store=_StubConversationStore(_make_conversation()),  # type: ignore[arg-type]
+            agent_store=_StubAgentStore(),  # type: ignore[arg-type]
+            runner_router=None,
+        )
+
+        assert _parse_rpc_error(response)["message"].startswith(expected)
+    finally:
+        _pending_policy_ask_writes.pop(eid, None)
+        _declined_mcp_elicitations.pop(eid, None)
 
 
 @pytest.mark.asyncio
