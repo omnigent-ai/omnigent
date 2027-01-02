@@ -46,6 +46,25 @@ beforeEach(() => vi.mocked(authenticatedFetch).mockReset());
 afterEach(() => vi.useRealTimers());
 
 describe("SessionReadLimiter", () => {
+  it("paces reads after a server failure", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000);
+    const limiter = new SessionReadLimiter();
+    await expect(
+      limiter.run(new AbortController().signal, async () => {
+        throw new Error("unavailable");
+      }),
+    ).rejects.toThrow("unavailable");
+
+    const operation = vi.fn(async () => "recovered");
+    const queued = limiter.run(new AbortController().signal, operation);
+    await Promise.resolve();
+    expect(operation).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(100);
+    await expect(queued).resolves.toBe("recovered");
+    expect(operation).toHaveBeenCalledTimes(1);
+  });
+
   it("serializes reads and drops queued work after cancellation", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(1_000);
