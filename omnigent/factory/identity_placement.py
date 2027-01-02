@@ -451,6 +451,13 @@ class PlacementChoices:
             and not usable_by_identities(agent, self.project, personal=personal)
         ):
             raise HTTPException(status_code=422, detail=PROJECT_OR_SERVER_AGENT)
+        role_agents = _RoleAgents(self.factory, self.project, self.request)
+        has_own_agent = (
+            changes["agent_id"] is not None
+            if agent_changed
+            else self.identity.agent_id is not None
+            and not agent_is_role_copy(self.project, self.identity)
+        )
         if agent is not None:
             try:
                 require_agent_keeps_approval(self.factory, agent, self.identity.name)
@@ -462,14 +469,7 @@ class PlacementChoices:
                         "Ask the owner to change it."
                     ),
                 ) from exc
-            role_agents = _RoleAgents(self.factory, self.project, self.request)
             agent_harness = resolve_launch_harness(agent, None, role_agents.spec(agent))
-            has_own_agent = (
-                changes["agent_id"] is not None
-                if agent_changed
-                else self.identity.agent_id is not None
-                and not agent_is_role_copy(self.project, self.identity)
-            )
             effective = self.effective(
                 overrides,
                 agent_harness=agent_harness,
@@ -496,21 +496,32 @@ class PlacementChoices:
                 )
             except OmnigentError as exc:
                 raise HTTPException(status_code=422, detail=exc.message) from exc
-            if agent_changed and (mode := overrides.get("permission_mode")) is not None:
+        preserve_mode = not self.caller.is_owner and (
+            agent_changed
+            or overrides.get("harness") != self.identity.session_overrides.get("harness")
+        )
+        mode = overrides.get("permission_mode")
+        if preserve_mode and mode is None:
+            mode = self.project.config.get("permission_mode")
+        if (agent_changed or preserve_mode) and mode is not None:
+            harness = None
+            if agent is not None:
                 harness, _ = role_agents.launch(
                     agent.id, overrides, self.identity.name, has_own_agent=has_own_agent
                 )
-                if harness is not None:
-                    try:
-                        role_create_permission_args(harness, mode)
-                    except OmnigentError as exc:
-                        raise HTTPException(
-                            status_code=422,
-                            detail=(
-                                "This role's permission mode isn't available for the new "
-                                "agent; the owner must choose a mode first."
-                            ),
-                        ) from exc
+            if harness is not None or preserve_mode:
+                try:
+                    role_create_permission_args(harness, mode)
+                except OmnigentError as exc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "This role's permission mode isn't available for the new "
+                            "agent; the owner must choose a mode first."
+                        ),
+                    ) from exc
+            if preserve_mode:
+                changes["permission_mode"] = mode
         return changes
 
 

@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+from omnigent.factory.session_overlay import with_project_defaults
 from omnigent.host.frames import HostLaunchRunnerFrame, decode_host_frame
 from omnigent.inference_config import inference_config_scope
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER
@@ -24,6 +25,95 @@ from tests.server.routes.test_factory_routes import ALICE, AS_ALICE, AS_BOB, BOB
 
 pytestmark = pytest.mark.asyncio
 client_for = sessions.client_for
+
+
+@pytest.mark.parametrize("replacement_harness", ["codex-native", "claude-native"])
+async def test_placement_preserves_owner_permission_mode(
+    client_for: Any, db_uri: str, tmp_path: Path, replacement_harness: str
+) -> None:
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await sessions._project_with_identity(
+        client, db_uri, factory_on=True
+    )
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    agents = SqlAlchemyAgentStore(db_uri)
+    project_agent_id, replacement_agent_id, host_id = (uuid.uuid4().hex for _ in range(3))
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    for agent_id, harness in (
+        (project_agent_id, "codex-native"),
+        (replacement_agent_id, replacement_harness),
+    ):
+        location = f"{agent_id}/bundle"
+        artifacts.put(
+            location,
+            bundle_files(
+                {"config.yaml": sessions._spec(f"agent-{agent_id}", f"harness: {harness}")}
+            ),
+        )
+        agents.create(agent_id, f"Agent {agent_id}", location)
+    app.state.host_store.upsert_on_connect(host_id, "Computer", ALICE)
+    projects = SqlAlchemyProjectStore(db_uri)
+    config = {
+        "host_id": host_id,
+        "workspace": "/project",
+        "agent_id": project_agent_id,
+        "harness": "codex-native",
+        "permission_mode": "read-only",
+    }
+    projects.update(project_id, user_id=ALICE, config=config)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, agent_id=None, session_overrides={}
+    )
+    url = f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement"
+    choice = {"from": "server", "agent_id": replacement_agent_id}
+    expected = (await client.get(url, headers=AS_ALICE)).json()["expected"]
+    owner_change = await client.put(
+        url, headers=AS_ALICE, json={"agent": choice, "expected": expected}
+    )
+    assert owner_change.status_code == 200, owner_change.text
+    stored = identities.get_identity(project_id, identity_id)
+    assert stored is not None and "permission_mode" not in stored.session_overrides
+    assert "permission_mode" not in with_project_defaults(
+        stored.session_overrides, config, has_own_agent=True, agent_harness=replacement_harness
+    )
+
+    identities.update_identity(
+        project_id, identity_id, actor_user_id=ALICE, agent_id=None, session_overrides={}
+    )
+    expected = (await client.get(url, headers=AS_BOB)).json()["expected"]
+    unchanged = await client.put(
+        url, headers=AS_BOB, json={"agent": {"from": "project"}, "expected": expected}
+    )
+    assert unchanged.status_code == 200, unchanged.text
+    before = identities.get_identity(project_id, identity_id)
+    assert before is not None and before.agent_id is None and before.session_overrides == {}
+    assert (
+        with_project_defaults(before.session_overrides, config)["permission_mode"] == "read-only"
+    )
+
+    changed = await client.put(
+        url, headers=AS_BOB, json={"agent": choice, "expected": unchanged.json()}
+    )
+    if replacement_harness == "claude-native":
+        assert changed.status_code == 422, changed.text
+        assert "the owner must choose a mode first" in changed.json()["detail"]
+        assert identities.get_identity(project_id, identity_id) == before
+    else:
+        assert changed.status_code == 200, changed.text
+        stored = identities.get_identity(project_id, identity_id)
+        assert stored is not None and stored.agent_id == replacement_agent_id
+        assert stored.session_overrides["permission_mode"] == "read-only"
+        assert (
+            with_project_defaults(
+                stored.session_overrides,
+                config,
+                has_own_agent=True,
+                agent_harness=replacement_harness,
+            )["permission_mode"]
+            == "read-only"
+        )
 
 
 # Guard the owner-authority boundary and unrelated overrides across the resource grid.
