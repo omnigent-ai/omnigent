@@ -461,6 +461,46 @@ async def test_serve_tunnel_recycle_502_status_spreads_reconnect_delay(
 
 
 @pytest.mark.asyncio
+async def test_serve_tunnel_sustained_502_falls_back_to_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated 502 upgrade rejections stop the prompt cadence; an upgrade restores it."""
+    call_count = 0
+    sleeps: list[float] = []
+
+    async def _serve_once(app: Any, **kwargs: Any) -> None:
+        nonlocal call_count
+        call_count += 1
+        if call_count <= 4:
+            raise InvalidStatus(Response(502, "Bad Gateway", [], b""))  # type: ignore[arg-type]
+        if call_count == 5:
+            kwargs["on_connected"]()
+            raise _Recycled(1012)
+        raise asyncio.CancelledError
+
+    async def _sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    def _uniform(a: float, b: float) -> float:
+        return 1.25 if a == serve_module._RECYCLE_RECONNECT_MIN_S else 0.0
+
+    monkeypatch.setattr(serve_module, "TUNNEL_RECYCLE_PROMPT_MAX_STREAK", 2)
+    monkeypatch.setattr(serve_module, "_serve_tunnel_once", _serve_once)
+    monkeypatch.setattr(serve_module.asyncio, "sleep", _sleep)
+    monkeypatch.setattr(serve_module.random, "uniform", _uniform)
+
+    with pytest.raises(asyncio.CancelledError):
+        await serve_tunnel(
+            _noop_app,
+            server_url="http://localhost:8000",
+            runner_id="r1",
+            runner_version="0.1.0",
+        )
+
+    assert sleeps == [1.25, 1.25, 0.5, 1.0, 1.25]
+
+
+@pytest.mark.asyncio
 async def test_serve_tunnel_4003_close_code_still_escalates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
