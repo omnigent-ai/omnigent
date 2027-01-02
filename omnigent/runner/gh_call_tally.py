@@ -14,6 +14,8 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from contextvars import Context, ContextVar
+from typing import Any
 
 _logger = logging.getLogger(__name__)
 
@@ -38,6 +40,10 @@ _PLUMBING = frozenset(
         "_shared_accounts",
         "_list_accounts",
         "record",
+        # Run reads on worker threads; the reads' own callers are named past them.
+        "_side_by_side",
+        "_commit_pulls_lookup",
+        "_repo_view_probe",
     }
 )
 # ``gh`` commands whose second word names what they do, e.g. ``pr view``.
@@ -108,10 +114,13 @@ def _host(words: list[str]) -> str | None:
     return None
 
 
-def _caller() -> str:
-    """The nearest few functions above the ``gh`` plumbing, innermost first."""
+# The callers of the thread that handed a read to a worker thread (see
+# :func:`carry_callers`), so the worker's calls are named as if run in that thread.
+_outer_callers: ContextVar[tuple[str, ...]] = ContextVar("gh_tally_outer_callers", default=())
+
+
+def _caller_names(frame: Any) -> tuple[str, ...]:
     names: list[str] = []
-    frame = sys._getframe(2)
     while frame is not None and len(names) < _CALLER_DEPTH:
         name = frame.f_code.co_name
         if name not in _PLUMBING and frame.f_globals.get("__name__", "").startswith(
@@ -119,7 +128,24 @@ def _caller() -> str:
         ):
             names.append(name)
         frame = frame.f_back
-    return "<".join(names) or "unknown"
+    return (*names, *_outer_callers.get())[:_CALLER_DEPTH]
+
+
+def _caller() -> str:
+    """The nearest few functions above the ``gh`` plumbing, innermost first."""
+    return "<".join(_caller_names(sys._getframe(2))) or "unknown"
+
+
+def carry_callers(context: Context) -> None:
+    """Name the calls run in ``context`` on another thread after this thread's callers.
+
+    Call it from the function that hands the work over; with the tally off it only
+    reads the environment.
+    """
+    if os.environ.get(TALLY_ENV) != "1":
+        return
+    names = _caller_names(sys._getframe(1))
+    context.run(_outer_callers.set, names)
 
 
 class GhCallTally:
