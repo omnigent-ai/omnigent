@@ -1049,6 +1049,49 @@ def clear_pending_replay(bridge_dir: Path) -> None:
 
 # ── The replay ─────────────────────────────────────────────────────────────
 
+#: Replay and recovery tasks still owed a delivery, by session, with the
+#: bridge dir holding each one's pending record.
+_pending_replay_tasks: dict[str, dict[asyncio.Task[None], Path]] = {}
+
+
+def _track_replay(
+    session_id: str, task: asyncio.Task[None], bridge_dir: Path
+) -> asyncio.Task[None]:
+    """Remember *task* until it finishes, so a stop can discard it."""
+    _pending_replay_tasks.setdefault(session_id, {})[task] = bridge_dir
+
+    def _forget(done: asyncio.Task[None]) -> None:
+        tracked = _pending_replay_tasks.get(session_id)
+        if tracked is None:
+            return
+        tracked.pop(done, None)
+        if not tracked:
+            _pending_replay_tasks.pop(session_id, None)
+
+    task.add_done_callback(_forget)
+    return task
+
+
+def discard_pending_replay(session_id: str) -> bool:
+    """Drop the routed prompt *session_id* still owes a replay.
+
+    An interrupt or stop while Smart Routing holds the first prompt means
+    the person no longer wants it, so neither the replay nor a later
+    launch's recovery may deliver it.
+
+    :param session_id: Session/conversation identifier.
+    :returns: ``True`` when a pending replay was discarded.
+    """
+    tracked = _pending_replay_tasks.pop(session_id, {})
+    for task, bridge_dir in tracked.items():
+        task.cancel()
+        pending = read_pending_replay(bridge_dir)
+        if pending is not None and pending.session_id == session_id:
+            clear_pending_replay(bridge_dir)
+    if tracked:
+        _logger.info("route-turn: discarded the held prompt for session=%s", session_id)
+    return bool(tracked)
+
 
 def schedule_replay(
     session_id: str,
@@ -1113,7 +1156,7 @@ def schedule_replay(
         taking the blocked turn id. ``None`` picks one by *harness*.
     :returns: The scheduled task (tests await it; callers ignore it).
     """
-    return asyncio.get_running_loop().create_task(
+    task = asyncio.get_running_loop().create_task(
         _replay(
             session_id,
             prompt=prompt,
@@ -1126,6 +1169,7 @@ def schedule_replay(
         ),
         name=f"turn-routing-replay-{session_id}",
     )
+    return _track_replay(session_id, task, bridge_dir)
 
 
 async def _replay(
@@ -1261,7 +1305,7 @@ def schedule_pending_replay_recovery(
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return None
-    return loop.create_task(
+    task = loop.create_task(
         _recover_pending_replay(
             session_id,
             pending=pending,
@@ -1271,6 +1315,7 @@ def schedule_pending_replay_recovery(
         ),
         name=f"turn-routing-replay-recovery-{session_id}",
     )
+    return _track_replay(session_id, task, bridge_dir)
 
 
 async def _recover_pending_replay(

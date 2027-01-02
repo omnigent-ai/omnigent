@@ -19,6 +19,7 @@ from omnigent.runner.turn_routing import (
     MARKER_FILE,
     TurnRouteDecision,
     TurnRouteRequest,
+    discard_pending_replay,
     ensure_session_turn_router,
     make_server_relay_resolver,
     read_pending_replay,
@@ -964,6 +965,48 @@ async def test_recovery_ignores_another_session_sharing_the_bridge_dir(
         is None
     )
     assert read_pending_replay(tmp_path) is not None
+
+
+async def test_discarding_a_held_prompt_cancels_its_recovery_and_drops_the_record(
+    tmp_path: Path,
+) -> None:
+    """A stop while the recovered prompt waits for the harness must not send it later."""
+    _mark(tmp_path)
+    write_pending_replay(tmp_path, session_id="conv_1", prompt="hello", blocked_turn_id="t1")
+    client = _FakeServerClient(items=[])
+    task = schedule_pending_replay_recovery(
+        "conv_1", bridge_dir=tmp_path, server_client=client, ready=lambda: False
+    )
+    assert task is not None
+    assert discard_pending_replay("conv_other") is False
+    assert discard_pending_replay("conv_1") is True
+    await asyncio.wait([task], timeout=5)
+    assert task.cancelled()
+    assert client.posts == []
+    assert read_pending_replay(tmp_path) is None
+    assert discard_pending_replay("conv_1") is False
+
+
+async def test_discarding_a_held_prompt_keeps_a_record_another_session_owns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fork sharing the bridge dir keeps the prompt its own hook blocked."""
+    _fast_replay(monkeypatch)
+    task = schedule_replay(
+        "conv_1",
+        prompt="hello",
+        bridge_dir=tmp_path,
+        blocked_turn_id="t1",
+        server_client=_FakeServerClient(),
+        idle=lambda _turn: True,
+    )
+    write_pending_replay(tmp_path, session_id="conv_other", prompt="theirs", blocked_turn_id="t2")
+    assert discard_pending_replay("conv_1") is True
+    await asyncio.wait([task], timeout=5)
+    assert task.cancelled()
+    pending = read_pending_replay(tmp_path)
+    assert pending is not None and pending.session_id == "conv_other"
 
 
 # ── claude-native: settle probe + the runner-side actuator ──────────────
