@@ -97,6 +97,7 @@ def record_restore_observation(*, pane: str, surface: str | None) -> None:
         "the prompt-history search": "history_search",
         "a draft taller than the terminal": "scrolled_draft",
         "the detailed transcript view": "detailed_transcript",
+        "a background agent's view": "subagent_view",
     }.get(surface, "other")
     fields.setdefault("restore_first_surface", label)
     fields["restore_last_surface"] = label
