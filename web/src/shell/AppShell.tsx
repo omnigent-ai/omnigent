@@ -745,7 +745,11 @@ function AppShellImpl() {
       : undefined;
   const [searchParams, setSearchParams] = useSearchParams();
   const agentsPanelRequested = searchParams.get("panel") === "agents";
-  const [sidebarOpen, setSidebarOpen] = useCanvasSidebar(canvasMode, initialSidebarOpen);
+  const sidebarRequested = searchParams.get("sidebar");
+  const [sidebarOpen, setSidebarOpen] = useCanvasSidebar(
+    canvasMode,
+    () => sidebarRequested !== "closed" && initialSidebarOpen(),
+  );
   // Extension pages own their top chrome. The shell header only carries the
   // collapsed-sidebar toggle there, so skip it while the sidebar is open and
   // let the page use the full height (ExtensionViewHost drops its inset).
@@ -781,10 +785,10 @@ function AppShellImpl() {
     // Leaving /settings: restore, then clear the stash so the next visit
     // captures fresh state.
     if (sidebarOpenBeforeSettingsRef.current !== null) {
-      setSidebarOpen(sidebarOpenBeforeSettingsRef.current);
+      setSidebarOpen(sidebarRequested !== "closed" && sidebarOpenBeforeSettingsRef.current);
       sidebarOpenBeforeSettingsRef.current = null;
     }
-  }, [inSettings, location.pathname, rebasePath, setSidebarOpen]);
+  }, [inSettings, location.pathname, rebasePath, sidebarRequested, setSidebarOpen]);
 
   // ⌘K's "Search settings…" opens the sidebar so its field can be seen. From outside Settings the
   // sidebar's state is recorded first, so Back restores a collapsed sidebar, as after any other trip.
@@ -926,6 +930,15 @@ function AppShellImpl() {
   // Sidebar open-state captured when entering full screen, so exiting can
   // restore whatever the user had (collapsed stays collapsed; open reopens).
   const sidebarOpenBeforeMaximizeRef = useRef(false);
+  // Keep closed in the URL for reloads; apply it again only on an incoming
+  // link, not on unrelated query changes or manual toggles in this session.
+  useLayoutEffect(() => {
+    if (sidebarRequested !== "closed" || inSettings) return;
+    sidebarOpenBeforeNarrowRef.current = false;
+    sidebarOpenBeforeMaximizeRef.current = false;
+    setSidebarOpen(false);
+    setSidebarPeek(false);
+  }, [sidebarRequested, location.pathname, inSettings, setSidebarOpen]);
   // Set while a full screen left the sidebar as it was, so leaving it does too.
   const maximizeKeptSidebarRef = useRef(false);
   // Scope of the mobile Files drawer: false = full folder tree, true =
