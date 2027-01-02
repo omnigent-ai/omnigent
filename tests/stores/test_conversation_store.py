@@ -15648,3 +15648,289 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("order", ["asc", "desc"])
+def test_list_items_filtered_window_parity(
+    conversation_store: SqlAlchemyConversationStore, order: str
+) -> None:
+    """Nonmatching cursors still bound the page and hidden types cannot supply its sentinel."""
+    from omnigent.entities import ConversationItem, PagedList
+
+    store = conversation_store
+    cid = store.create_conversation().id
+
+    def check(eligible: list[ConversationItem], limit: int, **bounds: Any) -> None:
+        ordered = eligible if order == "asc" else eligible[::-1]
+        data = ordered[:limit]
+        expected = PagedList(
+            data=data,
+            first_id=data[0].id if data else None,
+            last_id=data[-1].id if data else None,
+            has_more=len(ordered) > limit,
+        )
+        with serving_features(set()) as active:
+            off = store.list_items(cid, limit=limit, order=order, **bounds)
+            active.add(Feature.BOUNDED_STORE_READS)
+            on = store.list_items(cid, limit=limit, order=order, **bounds)
+        assert off == on == expected, (limit, bounds)
+
+    check([], 100)
+    # A run longer than a SQL chunk separates each edge message from the middle 99.
+    items = store.append(
+        cid,
+        [
+            _message("outside left"),
+            _reasoning(),
+            _message("first"),
+            *(_reasoning() for _ in range(205)),
+            *(_message(str(i)) for i in range(99)),
+            *(_reasoning() for _ in range(205)),
+            _message("last"),
+            _reasoning(),
+            _message("outside right"),
+        ],
+    )
+    messages = [item for item in items[2:-2] if item.type == "message"]
+    assert len(messages) == 101
+    left, right = items[1].id, items[-2].id
+    after, before = (left, right) if order == "asc" else (right, left)
+    for limit in (1, 100, len(messages)):
+        check(messages, limit, type="message", after=after, before=before)
+    check(
+        messages[:-1],
+        100,
+        type="message",
+        after=after,
+        before=before,
+        before_position=len(items) - 3,
+    )
+    check([], 1, before_position=0)
+    check([], 1, after=before, before=after)
+    check(items[2:] if order == "asc" else items[:-2], 100, after=after)
+    check(items[:-2] if order == "asc" else items[2:], len(items) - 2, before=before)
+    check([], 1, after=items[-1 if order == "asc" else 0].id)
+    check(items, len(items))
+
+
+def test_list_items_stale_cursor_and_workspace_parity(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A missing cursor must be distinguishable from an exhausted or inaccessible transcript."""
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.entities import ConversationItem, PagedList
+
+    store = conversation_store
+    ws = current_workspace_id()
+    cid = store.create_conversation().id
+    items = _make_5_items(store, cid)
+    sibling = store.create_conversation()
+    foreign = _make_5_items(store, sibling.id)[2].id
+
+    def check_workspace(expected: list[ConversationItem], item_type: str | None = None) -> None:
+        with serving_features(set()) as active:
+            off = store.list_items(cid, type=item_type)
+            active.add(Feature.BOUNDED_STORE_READS)
+            assert off == store.list_items(cid, type=item_type)
+        assert off.data == expected
+        if not expected:
+            assert off == PagedList()
+
+    def assert_stale(cursor: str) -> None:
+        for order in ("asc", "desc"):
+            for key in ("after", "before"):
+                with serving_features(set()) as active:
+                    with pytest.raises(StaleCursorError) as off:
+                        store.list_items(cid, order=order, **{key: cursor})
+                    active.add(Feature.BOUNDED_STORE_READS)
+                    with pytest.raises(StaleCursorError) as on:
+                        store.list_items(cid, order=order, **{key: cursor})
+                assert off.value.cursor_id == on.value.cursor_id == cursor
+                assert off.value.code == on.value.code
+                assert str(off.value) == str(on.value)
+
+    assert_stale(uuid.uuid4().hex)
+    assert_stale(foreign)
+    with workspace_scope(ws + 1):
+        check_workspace([])
+
+        # Reuse the conversation id so only the workspace predicate separates the rows.
+        store.create_conversation(conversation_id=cid)
+        other = store.append(cid, [_message("other workspace")])
+        assert_stale(items[2].id)
+        check_workspace(other, "message")
+
+    assert_stale(other[0].id)
+    check_workspace(items)
+
+    # A cursor issued on a previous page can disappear while its neighbors remain.
+    cursor = items[2]
+    with Session(store._conv_engine) as session, session.begin():
+        row = session.get(SqlConversationItem, (ws, cid, cursor.id, cursor.created_at))
+        assert row is not None
+        session.delete(row)
+    assert_stale(cursor.id)
+    check_workspace(items[:2] + items[3:])
+
+
+@pytest.mark.parametrize(
+    ("item_type", "index"),
+    [
+        (None, "ix_conversation_items_conversation_id_position"),
+        ("message", "ix_conversation_items_conv_type_position"),
+    ],
+)
+def test_list_items_sql_budget_mysql_hints_and_sqlite_plans(
+    split_db_conversation_store: SqlAlchemyConversationStore, item_type: str | None, index: str
+) -> None:
+    """Count the entire operation on both pools and check the store's actual statements."""
+    store = split_db_conversation_store
+    engine = store._conv_engine
+    cid = store.create_conversation().id
+    items = _append_n_messages(store, cid, 210)
+    mysql_sql: list[str] = []
+
+    def compile_mysql(_conn: Any, statement: Any, *_args: Any) -> None:
+        if statement.is_select:
+            mysql_sql.append(str(statement.compile(dialect=mysql.dialect())))
+
+    event.listen(engine, "before_execute", compile_mysql)
+    try:
+        for bounds, limit, chunks in [
+            ({}, 100, 1),
+            ({"after": items[-1].id}, 1, 1),
+            ({"before": items[0].id}, 100, 1),
+            ({"after": items[-1].id, "before": items[0].id}, 201, 2),
+        ]:
+            cursors = len(bounds)
+            pages = []
+            for bounded in (False, True):
+                mysql_sql.clear()
+                with (
+                    serving_features({Feature.BOUNDED_STORE_READS} if bounded else set()),
+                    recorded_statements(engines=[store._engine, engine]) as statements,
+                    _capture_sql_with_params(engine) as executed,
+                ):
+                    pages.append(
+                        store.list_items(cid, order="desc", type=item_type, limit=limit, **bounds)
+                    )
+                queries = [sql for sql in statements if not sql.startswith("PRAGMA")]
+                reads = [(sql, params) for sql, params in executed if sql.startswith("SELECT")]
+                assert len(queries) == len(reads) == len(mysql_sql) == cursors + chunks
+                assert all("FORCE INDEX" not in sql for sql in statements)
+                for i, (sql, params) in enumerate(reads):
+                    is_cursor = i < cursors
+                    expected_index = "PRIMARY" if is_cursor else index
+                    if bounded:
+                        assert f"FORCE INDEX ({expected_index})" in mysql_sql[i], mysql_sql[i]
+                    else:
+                        assert "FORCE INDEX" not in mysql_sql[i], mysql_sql[i]
+                    if is_cursor:
+                        assert _extract_sql_limits(sql, params) == ([2] if bounded else [])
+                    plan = _explain_driver(store, sql, params)
+                    assert "TEMP B-TREE" not in plan and "SEARCH conversation_items" in plan, plan
+                    if not is_cursor:
+                        assert index in plan, plan
+            assert pages[0] == pages[1]
+            assert len(pages[0].data) == limit and pages[0].has_more
+    finally:
+        event.remove(engine, "before_execute", compile_mysql)
+
+
+def test_list_items_d1_raw_request_parity(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise UUID and visibility decoding across refills through the D1 HTTP dialect."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.utils import make_named_managed_session_maker
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    store = conversation_store
+    cid = uuid.uuid4().hex
+    ids = [uuid.uuid4().hex for _ in range(220)]
+    # Exactly 201 visible rows between the lower cursor and the exclusive cutoff.
+    cutoff = 217
+    pending = {1, *range(98, 111), cutoff - 1}
+    reasoning = {30, 160}
+    requests: list[str] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params", [])
+        assert len(params) <= 100, (sql, len(params))
+        requests.append(sql)
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+        contextlib.ExitStack() as cleanup,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = create_engine("cloudflare_d1://acct:token@db")
+        cleanup.callback(engine.dispose)
+        assert isinstance(engine.dialect, CloudflareD1Dialect)
+        store._conv_engine = engine
+        store._conv_session = make_named_managed_session_maker(
+            engine, query_name_prefix="omnigent.conversation_store"
+        )
+        table = SqlConversationItem.__table__
+        table.create(engine)
+        rows = []
+        for pos, item_id in enumerate(ids):
+            item = _reasoning() if pos in reasoning else _message(str(pos))
+            rows.append(
+                {
+                    "conversation_id": cid,
+                    "id": item_id,
+                    "position": pos,
+                    "created_at": 1_700_000_000 + pos,
+                    "response_id": PENDING_INPUT_RESPONSE_ID
+                    if pos in pending
+                    else item.response_id,
+                    "status": encode_item_status("in_progress" if pos in pending else "completed"),
+                    "type": encode_item_type(item.type),
+                    "data": item.data.model_dump_json(exclude_none=True),
+                    "search_text": "",
+                }
+            )
+        with engine.begin() as conn:
+            conn.execute(table.insert(), rows)
+
+        for order, item_type, limit in [("asc", "message", 100), ("desc", None, 201)]:
+            ordered = ids if order == "asc" else ids[::-1]
+            excluded = pending | (reasoning if item_type else set())
+            visible = [ids[i] for i in range(1, cutoff) if i not in excluded]
+            if order == "desc":
+                visible.reverse()
+            pages = []
+            for bounded in (False, True):
+                requests.clear()
+                with serving_features({Feature.BOUNDED_STORE_READS} if bounded else set()):
+                    page = store.list_items(
+                        cid,
+                        order=order,
+                        type=item_type,
+                        limit=limit,
+                        after=ordered[0],
+                        before=ordered[-1],
+                        before_position=cutoff,
+                    )
+                pages.append(page)
+                chunks = [sql for sql in requests if "ORDER BY" in sql]
+                assert chunks and all(("is_visible" in sql) == bounded for sql in chunks)
+                if bounded:
+                    assert len(chunks) >= 2
+            assert pages[0] == pages[1]
+            assert [item.id for item in page.data] == visible[:limit]
+            assert page.has_more is (len(visible) > limit)
+            assert (page.first_id, page.last_id) == (visible[0], visible[limit - 1])
