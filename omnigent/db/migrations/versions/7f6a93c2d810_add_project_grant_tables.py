@@ -5,22 +5,24 @@ Revises: 9c27d4e8b6a1
 
 Deploy this schema before any grant writer. No application uses these tables yet;
 future project-plane writers must atomically update the current record and append
-an event whose sequence equals the new revision. Grant kind and status are integer
-codes. Original opaque IDs, request IDs, approval/intent and acknowledgement state
-stay in the current payload; command, receipt and audit stay in the event payload.
+an event whose sequence equals the new revision.
 Payloads include their version and all framing within the 16,383-byte storage cap.
 Future stores must retain and check original IDs after SHA-256 digest lookups.
+Existing tables and the unique index are validated before reuse so an interrupted
+or unstamped upgrade can resume without accepting conflicting definitions.
 
 Stop all grant writers before downgrading. Downgrade refuses populated tables;
 roll back the application while retaining schema and data once grants exist.
 Physical removal then needs a separately reviewed retention/cleanup migration.
 An older binary may reject this revision, so application rollback needs a build
-that recognizes the retained schema. No schema deployment is part of this change.
+that recognizes the retained schema.
 """
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
+from typing import Any
 
 import sqlalchemy as sa
 from alembic import op
@@ -35,6 +37,147 @@ depends_on: str | Sequence[str] | None = None
 
 _DIGEST = sa.LargeBinary(32).with_variant(BINARY(32), "mysql")
 _PAYLOAD = sa.LargeBinary().with_variant(VARBINARY(16_383), "mysql")
+_SEQUENCE_INDEX = "uq_project_grant_events_sequence"
+_SEQUENCE_COLUMNS = ["workspace_id", "project_id", "grant_id_digest", "sequence"]
+
+
+def _publish_schema_changes() -> None:
+    bind = op.get_bind()
+    if bind.dialect.name == "cockroachdb":
+        bind.commit()
+        bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+
+
+def _check_sql(expression: str) -> str:
+    # Reflection adds quoting, parentheses and integer casts on different engines.
+    expression = re.sub(r":::+(?:int[248]|integer|bigint)", "", expression, flags=re.I)
+    return re.sub(r'[\s()`"]', "", expression).lower().replace("octet_length", "length")
+
+
+def _create_table(name: str, *elements: sa.Column[Any] | sa.Constraint) -> None:
+    bind = op.get_bind()
+    if op.get_context().as_sql or not sa.inspect(bind).has_table(name):
+        op.create_table(name, *elements)
+        _publish_schema_changes()
+        return
+    expected = sa.Table(name, sa.MetaData(), *elements)
+    inspector = sa.inspect(bind)
+    columns = inspector.get_columns(name)
+    if [column["name"] for column in columns] != list(expected.columns.keys()):
+        raise RuntimeError(f"{name} has conflicting columns")
+    native_types = {}
+    if bind.dialect.name == "cockroachdb":
+        # CRDB reflection collapses INT2 and INT8 to Integer; verify their stored widths.
+        native_types = dict(
+            bind.execute(
+                sa.text(
+                    "SELECT column_name, data_type FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = :table"
+                ),
+                {"table": name},
+            ).tuples()
+        )
+    for column in columns:
+        target = expected.c[column["name"]]
+        actual_type = column["type"].compile(dialect=bind.dialect).upper()
+        expected_type = target.type.compile(dialect=bind.dialect).upper()
+        if bind.dialect.name == "cockroachdb":
+            actual_type = native_types[column["name"]].lower().replace("bytes", "bytea")
+            expected_type = (
+                "smallint"
+                if isinstance(target.type, sa.SmallInteger)
+                else "bigint"
+                if isinstance(target.type, sa.BigInteger)
+                else "bytea"
+            )
+        if (
+            actual_type != expected_type
+            or column["nullable"] != target.nullable
+            or column["default"] is not None
+            or column.get("computed") is not None
+            or column.get("identity") is not None
+        ):
+            raise RuntimeError(f"{name}.{column['name']} has a conflicting definition")
+    if inspector.get_pk_constraint(name)["constrained_columns"] != [
+        column.name for column in expected.primary_key.columns
+    ]:
+        raise RuntimeError(f"{name} has a conflicting primary key")
+    checks = {
+        check["name"]: _check_sql(check["sqltext"])
+        for check in inspector.get_check_constraints(name)
+    }
+    expected_checks = {
+        check.name: _check_sql(str(check.sqltext))
+        for check in expected.constraints
+        if isinstance(check, sa.CheckConstraint)
+    }
+    if (
+        checks != expected_checks
+        or inspector.get_foreign_keys(name)
+        or inspector.get_unique_constraints(name)
+    ):
+        raise RuntimeError(f"{name} has conflicting constraints")
+
+
+def _default_index_option(name: str, value: Any) -> bool:
+    if value is None or value is False:
+        return True
+    if isinstance(value, (dict, list, tuple)) and not value:
+        return True
+    if op.get_bind().dialect.name == "cockroachdb":
+        if name == "postgresql_using" and value == "prefix":
+            return True
+        if name == "postgresql_ops" and value == dict.fromkeys(_SEQUENCE_COLUMNS):
+            return True
+    return name.endswith("_using") and value == "btree"
+
+
+def _create_sequence_index() -> None:
+    bind = op.get_bind()
+    index = (
+        None
+        if op.get_context().as_sql
+        else next(
+            (
+                index
+                for index in sa.inspect(bind).get_indexes("project_grant_events")
+                if index["name"] == _SEQUENCE_INDEX
+            ),
+            None,
+        )
+    )
+    if index is None:
+        op.create_index(_SEQUENCE_INDEX, "project_grant_events", _SEQUENCE_COLUMNS, unique=True)
+        _publish_schema_changes()
+        return
+    sorting = index.get("column_sorting") or {}
+    default_sorting = (
+        dict.fromkeys(_SEQUENCE_COLUMNS, ("nulls_first",))
+        if bind.dialect.name == "cockroachdb"
+        else {}
+    )
+    if (
+        index["column_names"] != _SEQUENCE_COLUMNS
+        or not index["unique"]
+        or index.get("include_columns")
+        or sorting not in ({}, default_sorting)
+        or any(
+            not _default_index_option(name, value)
+            for name, value in (index.get("dialect_options") or {}).items()
+        )
+    ):
+        raise RuntimeError(f"{_SEQUENCE_INDEX} has a conflicting definition")
+    if bind.dialect.name == "postgresql":
+        validity = bind.execute(
+            sa.text(
+                "SELECT i.indisvalid, i.indisready FROM pg_index i "
+                "JOIN pg_class c ON c.oid = i.indexrelid "
+                "WHERE i.indrelid = to_regclass(:table) AND c.relname = :index"
+            ),
+            {"table": "project_grant_events", "index": _SEQUENCE_INDEX},
+        ).one_or_none()
+        if validity != (True, True):
+            raise RuntimeError(f"{_SEQUENCE_INDEX} is not valid and ready")
 
 
 def _sqlite_checks(table: str, integers: tuple[str, ...]) -> list[sa.CheckConstraint]:
@@ -61,7 +204,8 @@ def _sqlite_checks(table: str, integers: tuple[str, ...]) -> list[sa.CheckConstr
 
 
 def upgrade() -> None:
-    op.create_table(
+    _publish_schema_changes()
+    _create_table(
         "project_grants",
         sa.Column("workspace_id", sa.BigInteger(), nullable=False),
         sa.Column("project_id", Uuid16(), nullable=False),
@@ -85,7 +229,7 @@ def upgrade() -> None:
             "project_grants", ("workspace_id", "grant_kind", "revision", "status", "generation")
         ),
     )
-    op.create_table(
+    _create_table(
         "project_grant_events",
         sa.Column("workspace_id", sa.BigInteger(), nullable=False),
         sa.Column("project_id", Uuid16(), nullable=False),
@@ -104,12 +248,7 @@ def upgrade() -> None:
         ),
         *_sqlite_checks("project_grant_events", ("workspace_id", "sequence")),
     )
-    op.create_index(
-        "uq_project_grant_events_sequence",
-        "project_grant_events",
-        ["workspace_id", "project_id", "grant_id_digest", "sequence"],
-        unique=True,
-    )
+    _create_sequence_index()
 
 
 def downgrade() -> None:

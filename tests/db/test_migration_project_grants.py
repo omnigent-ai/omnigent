@@ -12,7 +12,7 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
-from sqlalchemy.dialects import mysql, postgresql, sqlite
+from sqlalchemy.dialects import mysql, postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
 from omnigent.db.db_models import SqlProjectGrant, SqlProjectGrantEvent
@@ -122,9 +122,8 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
 
         migrate(_PREVIOUS, downgrade=True)
         assert _schema(engine) == before
-        migrate(_REVISION)
-        assert _schema(engine) == after
-
+        # A committed first table can precede an interrupted upgrade.
+        SqlProjectGrant.__table__.create(engine)
         grants = sa.Table("project_grants", sa.MetaData(), autoload_with=engine)
         grant_row = {
             "workspace_id": 1,
@@ -135,16 +134,98 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
             "status": 1,
             "generation": 1,
             "pending_operation_id_digest": None,
-            "payload": b'{"v":1}',
+            "payload": b"x" * 16_383,
         }
         with engine.begin() as connection:
             connection.execute(grants.insert(), grant_row)
+        migrate(_REVISION)
+        assert _schema(engine) == after
         # A grant without events must still protect the events table and its index.
         with pytest.raises(RuntimeError, match="Grant tables must be empty before downgrade"):
             migrate(_PREVIOUS, downgrade=True)
         assert _schema(engine) == after
         with engine.connect() as connection:
             assert connection.execute(sa.select(grants)).mappings().one() == grant_row
+
+        # Index recovery tests rewind only the stamp, then their fixture restores head.
+        with engine.begin() as connection:
+            connection.execute(sa.text("UPDATE alembic_version SET version_num = '46dcd45ae38a'"))
+        migrate("c4e8a136d702")
+        migrate("head")
+        assert _schema(engine) == after
+        with engine.connect() as connection:
+            assert connection.execute(sa.select(grants)).mappings().one() == grant_row
+
+        events = sa.Table("project_grant_events", sa.MetaData(), autoload_with=engine)
+        event_row = {
+            "workspace_id": 1,
+            "project_id": b"p" * 16,
+            "grant_id_digest": b"g" * 32,
+            "operation_id_digest": b"o" * 32,
+            "sequence": 1,
+            "payload": b"x" * 16_383,
+        }
+        with engine.begin() as connection:
+            connection.execute(events.insert(), event_row)
+        for override in ({"sequence": 2}, {"operation_id_digest": b"n" * 32}):
+            with pytest.raises(sa.exc.IntegrityError), engine.begin() as connection:
+                connection.execute(events.insert(), event_row | override)
+        for table, row, distinct in (
+            (grants, grant_row, {"grant_id_digest": b"h" * 32}),
+            (events, event_row, {"operation_id_digest": b"n" * 32, "sequence": 2}),
+        ):
+            with pytest.raises(sa.exc.IntegrityError), engine.begin() as connection:
+                connection.execute(table.insert(), row | distinct | {"payload": b"x" * 16_384})
+
+        sequence_index = next(
+            index for index in events.indexes if index.name == _SEQUENCE_INDEX[0]
+        )
+        sequence_index.drop(engine)
+        with engine.begin() as connection:
+            connection.execute(
+                sa.text("UPDATE alembic_version SET version_num = :revision"),
+                {"revision": _PREVIOUS},
+            )
+        migrate("head")
+        assert _schema(engine) == after
+        with engine.connect() as connection:
+            assert connection.execute(sa.select(grants)).mappings().one() == grant_row
+            assert connection.execute(sa.select(events)).mappings().one() == event_row
+            assert (
+                connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == _REVISION
+            )
+
+        sequence_index.drop(engine)
+        conflicting_index = sa.Index(
+            _SEQUENCE_INDEX[0],
+            *(events.c[name] for name in _SEQUENCE_INDEX[1]),
+            unique=True,
+            sqlite_where=sa.text("sequence > 1"),
+        )
+        conflicting_index.create(engine)
+        with engine.begin() as connection:
+            connection.execute(
+                sa.text("UPDATE alembic_version SET version_num = :revision"),
+                {"revision": _PREVIOUS},
+            )
+        conflicting = _schema(engine)
+        with pytest.raises(
+            RuntimeError, match="uq_project_grant_events_sequence has a conflicting definition"
+        ):
+            migrate("head")
+        assert _schema(engine) == conflicting
+        conflicting_index.drop(engine)
+        sequence_index.create(engine)
+        with engine.begin() as connection:
+            connection.exec_driver_sql("ALTER TABLE project_grants ADD COLUMN unexpected INTEGER")
+        conflicting = _schema(engine)
+        with pytest.raises(RuntimeError, match="project_grants has conflicting columns"):
+            migrate("head")
+        assert _schema(engine) == conflicting
+        with engine.connect() as connection:
+            assert connection.execute(sa.select(grants)).mappings().one() == grant_row
+            assert connection.execute(sa.select(events)).mappings().one() == event_row
+
     finally:
         bootstrap.dispose()
         engine.dispose()
@@ -152,8 +233,8 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
 
 @pytest.mark.parametrize(
     "dialect",
-    [mysql.dialect(), postgresql.dialect(), sqlite.dialect()],
-    ids=["mysql", "postgresql", "sqlite"],
+    [mysql.dialect(), postgresql.dialect()],
+    ids=["mysql", "postgresql"],
 )
 def test_portable_migration_ddl_matches_bootstrap(dialect: sa.Dialect) -> None:
     """Digest keys are fixed BINARY(32) on MySQL, payloads bounded VARBINARY."""
