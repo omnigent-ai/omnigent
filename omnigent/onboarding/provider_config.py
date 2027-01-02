@@ -322,11 +322,12 @@ class FamilyConfig:
         back to catalog. See :class:`ModelPricingConfig`.
     :param context_window: Optional context window size in tokens for the
         default model (e.g. ``1048576`` for a 1M-context gateway model).
-        When set, pi-native sessions advertise this limit in ``models.json``
-        so Pi does not fall back to its own 128k default.
+        When set, Pi sessions (pi-native and headless) advertise this limit
+        in ``models.json`` so Pi does not fall back to its own 128k default.
     :param max_output_tokens: Optional maximum output token count for the
-        default model (e.g. ``65536``). When set, pi-native sessions
-        advertise this limit in ``models.json`` instead of Pi's 16k default.
+        default model (e.g. ``65536``). When set, Pi sessions (pi-native and
+        headless) advertise this limit in ``models.json`` instead of Pi's 16k
+        default.
     """
 
     base_url: str

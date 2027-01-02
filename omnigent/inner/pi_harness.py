@@ -35,6 +35,9 @@ Env vars read at startup:
   ``{"claude": "https://example.databricks.com/ai-gateway/anthropic"}``.
 - ``HARNESS_PI_GATEWAY_OPENAI_WIRE_API``: ``"responses"`` or ``"chat"``
   for a configured generic OpenAI-compatible provider.
+- ``HARNESS_PI_GATEWAY_MODEL_LIMITS``: JSON object of a generic provider's
+  configured token limits keyed like the base URLs, e.g.
+  ``{"openai": {"context_window": 262144, "max_output_tokens": 65536}}``.
 - ``HARNESS_PI_CWD``: working directory the executor launches
   the Pi CLI in. ``None`` falls back to ``OMNIGENT_RUNNER_WORKSPACE`` if set,
   then to the subprocess's inherited cwd.
@@ -85,7 +88,7 @@ from omnigent.harness_startup_config import resolve_harness_path
 from omnigent.inner.datamodel import OSEnvSpec
 from omnigent.inner.executor import Executor
 from omnigent.inner.os_env_serialization import resolve_harness_os_env
-from omnigent.inner.pi_executor import PiExecutor
+from omnigent.inner.pi_executor import PiExecutor, PiFamilyLimits
 from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
 
 _logger = logging.getLogger(__name__)
@@ -112,6 +115,7 @@ _ENV_AGENT_NAME = "HARNESS_PI_AGENT_NAME"
 _ENV_GATEWAY_BASE_URL = "HARNESS_PI_GATEWAY_BASE_URL"
 _ENV_GATEWAY_BASE_URLS = "HARNESS_PI_GATEWAY_BASE_URLS"
 _ENV_GATEWAY_OPENAI_WIRE_API = "HARNESS_PI_GATEWAY_OPENAI_WIRE_API"
+_ENV_GATEWAY_MODEL_LIMITS = "HARNESS_PI_GATEWAY_MODEL_LIMITS"
 _ENV_GATEWAY_AUTH_COMMAND = "HARNESS_PI_GATEWAY_AUTH_COMMAND"
 _ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS = "HARNESS_PI_GATEWAY_AUTH_REFRESH_INTERVAL_MS"
 
@@ -160,6 +164,39 @@ def _resolve_gateway_base_urls() -> dict[str, str] | None:
     return {str(key): str(item) for key, item in value.items() if isinstance(item, str)}
 
 
+def _resolve_gateway_model_limits() -> dict[str, PiFamilyLimits]:
+    """
+    Decode the generic provider's per-family token limits.
+
+    :returns: Positive integer limits keyed by Pi provider family; empty when
+        unset or invalid.
+    """
+    raw = os.environ.get(_ENV_GATEWAY_MODEL_LIMITS, "").strip()
+    if not raw:
+        return {}
+    try:
+        value = json.loads(raw)
+    except json.JSONDecodeError:
+        _logger.warning("Ignoring invalid %s JSON", _ENV_GATEWAY_MODEL_LIMITS)
+        return {}
+    if not isinstance(value, dict):
+        _logger.warning("Ignoring non-object %s value", _ENV_GATEWAY_MODEL_LIMITS)
+        return {}
+    limits: dict[str, PiFamilyLimits] = {}
+    for family, configured in value.items():
+        if not isinstance(configured, dict):
+            continue
+        family_limits: PiFamilyLimits = {}
+        for key in ("context_window", "max_output_tokens"):
+            limit = configured.get(key)
+            # bool is an int subclass; reject it alongside non-positive values.
+            if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+                family_limits[key] = limit
+        if family_limits:
+            limits[str(family)] = family_limits
+    return limits
+
+
 def _resolve_os_env() -> OSEnvSpec:
     """Decode the supplied policy without downgrading malformed configuration."""
     return resolve_harness_os_env(_ENV_OS_ENV)
@@ -197,6 +234,7 @@ def _build_pi_executor() -> Executor:
         base_url_override=os.environ.get(_ENV_GATEWAY_BASE_URL) or None,
         base_urls_override=_resolve_gateway_base_urls(),
         openai_wire_api=os.environ.get(_ENV_GATEWAY_OPENAI_WIRE_API) or None,
+        family_limits=_resolve_gateway_model_limits(),
         gateway_auth_command=os.environ.get(_ENV_GATEWAY_AUTH_COMMAND) or None,
         gateway_auth_refresh_interval_ms=os.environ.get(_ENV_GATEWAY_AUTH_REFRESH_INTERVAL_MS)
         or None,
