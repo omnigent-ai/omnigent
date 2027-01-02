@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -10294,6 +10297,64 @@ class SqlAlchemyConversationStore(ConversationStore):
             return self._profile_host_binding(meta, snapshot)
 
     def get_profile_labels(self, conversation_ids: list[str]) -> dict[str, dict[str, str]]:
+        if bounded_store_reads_p1_enabled():
+            if not conversation_ids:
+                return {}
+            workspace_id = current_workspace_id()
+            seen_bytes: set[bytes] = set()
+            canonical_ids: list[str] = []
+            passthrough_ids: list[str] = []
+            for cid in dict.fromkeys(conversation_ids):
+                try:
+                    decoded = uuid_to_bytes(cid)
+                except ValueError:
+                    passthrough_ids.append(cid)
+                    continue
+                if decoded in seen_bytes:
+                    continue
+                seen_bytes.add(decoded)
+                if len(decoded) == 16:
+                    canonical_ids.append(decoded.hex())
+                else:
+                    passthrough_ids.append(cid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            keys = list(PROFILE_LABEL_KEYS)
+            # Each conversation_id probes len(PROFILE_LABEL_KEYS) primary keys (7 today ->
+            # <=28 IDs = <=196 PK probes, and 1 + 7 + 28 = 36 <= 100 binds on D1).
+            max_pk_ids = max(1, 200 // max(1, len(keys)))
+            if self._conv_engine.dialect.name == "cloudflare_d1":
+                chunk_size = min(max_pk_ids, max(1, 100 - 1 - len(keys)))
+            else:
+                chunk_size = max_pk_ids
+            multi_chunk = len(query_ids) > chunk_size
+            if multi_chunk:
+                release_shared_read_session(self._conv_engine)
+            session_maker = self._conv_unshared_session if multi_chunk else self._conv_session
+            result: dict[str, dict[str, str]] = {}
+            for start in range(0, len(query_ids), chunk_size):
+                chunk = query_ids[start : start + chunk_size]
+                with session_maker("read_host_session_profiles") as labels:
+                    rows = labels.execute(
+                        select(
+                            SqlConversationLabel.conversation_id,
+                            SqlConversationLabel.key,
+                            SqlConversationLabel.value,
+                        )
+                        .with_hint(
+                            SqlConversationLabel,
+                            "FORCE INDEX (PRIMARY)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            SqlConversationLabel.workspace_id == workspace_id,
+                            SqlConversationLabel.conversation_id.in_(chunk),
+                            SqlConversationLabel.key.in_(keys),
+                        )
+                    ).all()
+                for cid, key, value in rows:
+                    result.setdefault(cid, {})[key] = value
+            return result
+
         with self._conv_session("read_host_session_profiles") as labels:
             return _fetch_labels_bulk(labels, conversation_ids, keys=PROFILE_LABEL_KEYS)
 
