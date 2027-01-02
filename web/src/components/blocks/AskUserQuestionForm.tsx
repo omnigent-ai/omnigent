@@ -45,6 +45,12 @@ interface AskUserQuestionFormProps {
   questions: ClaudeQuestion[];
   onSubmit: (answers: AskUserQuestionAnswers) => void;
   onReject: () => void;
+  /**
+   * Requires a deliberate answer, as a workflow question does: the card opens with no
+   * option selected, so Submit and Enter wait for a choice. Without it, a card opens with
+   * its first option preselected, which a click on Submit still sends.
+   */
+  deliberateAnswer?: boolean;
 }
 
 /**
@@ -92,7 +98,10 @@ const NATIVE_CLICK_SELECTOR = "button, a[href], [role='button'], [role='link']";
 // A live dictation take, which commits on Enter.
 const DICTATION_ACTIVE = "[data-dictating]";
 /** Answers on a freshly opened card, before the user touches it. */
-function initialAnswers(questions: ClaudeQuestion[]): Omit<AskUserQuestionDraft, "currentIndex"> {
+function initialAnswers(
+  questions: ClaudeQuestion[],
+  preselect: boolean,
+): Omit<AskUserQuestionDraft, "currentIndex"> {
   const answers: Omit<AskUserQuestionDraft, "currentIndex"> = {
     selections: {},
     customSelected: {},
@@ -101,7 +110,8 @@ function initialAnswers(questions: ClaudeQuestion[]): Omit<AskUserQuestionDraft,
   };
   for (const q of questions) {
     const key = questionKey(q);
-    answers.selections[key] = q.multiSelect ? [] : (q.options[0]?.label ?? "");
+    if (q.multiSelect) answers.selections[key] = [];
+    else answers.selections[key] = preselect ? (q.options[0]?.label ?? "") : "";
     answers.customSelected[key] = q.textInput !== undefined;
     answers.customInputs[key] = q.textInput?.default ?? "";
   }
@@ -132,6 +142,7 @@ export function AskUserQuestionForm({
   questions,
   onSubmit,
   onReject,
+  deliberateAnswer = false,
 }: AskUserQuestionFormProps) {
   // Form state belongs to the first questions; ApprovalCard remounts the form for new ones.
   // The same question can show twice at once (in the chat and in a space's answer popover), so
@@ -140,7 +151,7 @@ export function AskUserQuestionForm({
   const [draftQuestions] = useState(questions);
   const [signature] = useState(() => askUserQuestionSignature(questions));
   const [draft] = useState(() => getAskUserQuestionDraft(elicitationId, signature));
-  const [initial] = useState(() => initialAnswers(questions));
+  const [initial] = useState(() => initialAnswers(questions, !deliberateAnswer));
   const rootRef = useRef<HTMLDivElement>(null);
   const questionRef = useRef<HTMLFieldSetElement>(null);
   const customInputRef = useRef<ComposerTextTarget | null>(null);

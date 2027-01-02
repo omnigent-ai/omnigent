@@ -90,7 +90,7 @@ afterEach(() => {
 /** Renders the form; `beside` is rendered after it, outside the form's root. */
 function renderForm(
   questions: ClaudeQuestion[],
-  options: { beside?: ReactNode; codeMirror?: boolean } = {},
+  options: { beside?: ReactNode; codeMirror?: boolean; deliberateAnswer?: boolean } = {},
 ) {
   const onSubmit = vi.fn();
   const onReject = vi.fn();
@@ -100,6 +100,7 @@ function renderForm(
       questions={questions}
       onSubmit={onSubmit}
       onReject={onReject}
+      deliberateAnswer={options.deliberateAnswer}
     />
   );
   render(
@@ -1349,5 +1350,40 @@ describe("AskUserQuestionForm — prompt editor", () => {
     expect(onSubmit).toHaveBeenCalledExactlyOnceWith({
       framework: `Use [Session: "Fix CI" id=s_ci subagent=no]\n\n${SESSION_MENTION_HINT}`,
     });
+  });
+});
+
+describe("AskUserQuestionForm deliberate answers (workflow questions)", () => {
+  it("still preselects the first option without deliberateAnswer", () => {
+    renderForm([framework]);
+    expect(screen.getByLabelText("React")).toBeChecked();
+    expect(screen.getByRole("button", { name: "Submit" })).toBeEnabled();
+  });
+
+  it("opens with no option selected and Submit disabled", () => {
+    renderForm([framework], { deliberateAnswer: true });
+    expect(screen.getByLabelText("React")).not.toBeChecked();
+    expect(screen.getByLabelText("Vue")).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Submit" })).toBeDisabled();
+  });
+
+  it("never submits on an Enter from the composer or the page", () => {
+    const { onSubmit } = renderForm([framework], {
+      deliberateAnswer: true,
+      beside: composerCard(),
+    });
+    const composer = screen.getByLabelText("Message the agent");
+    composer.focus();
+    fireEvent.keyDown(composer, { key: "Enter" });
+    pressOnPage({ key: "Enter" });
+    pressInForm({ key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("submits the option the user clicked", () => {
+    const { onSubmit } = renderForm([framework], { deliberateAnswer: true });
+    fireEvent.click(screen.getByLabelText("Vue"));
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ framework: "Vue" });
   });
 });

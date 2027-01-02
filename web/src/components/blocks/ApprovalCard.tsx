@@ -1262,6 +1262,7 @@ export function ApprovalCard({
               questions={askPayload.questions}
               onSubmit={submitAnswers}
               onReject={() => submitBinary("decline")}
+              deliberateAnswer={phase === WORKFLOW_QUESTION_PHASE}
             />
           )
         ) : isCodexCommandApproval ? (
