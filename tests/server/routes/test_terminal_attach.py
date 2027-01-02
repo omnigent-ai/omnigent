@@ -16,7 +16,9 @@ the PTY in-process.
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import os
 import time
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
@@ -31,7 +33,8 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 from omnigent.entities import Conversation, SessionPermission
 from omnigent.inner.terminal import TerminalInstance
 from omnigent.runner.routing import RunnerRouter
-from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+from omnigent.runner.transports.ws_tunnel.frames import HelloFrame, WSFrame
+from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry, WSChannelState
 from omnigent.runtime import (
     _globals,
     set_runner_client,
@@ -39,7 +42,9 @@ from omnigent.runtime import (
     set_runner_ws_factory,
 )
 from omnigent.server._runner_ws_tunnel import (
+    TERMINAL_VIEWER_MAX_BACKLOG_BYTES,
     RunnerUnavailableWSError,
+    _TunneledWSConn,
     make_tunnel_ws_factory,
 )
 from omnigent.server.auth import (
@@ -54,6 +59,8 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.terminals import TerminalRegistry
 from omnigent.terminals.ws_common import WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_WRONG_REPLICA
+from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
+from tests._helpers.polling import poll_until_async
 from tests._helpers.websocket import receive_json_before
 from tests.budgets import budget
 from tests.debug_log_helpers import capture_debug_rows
@@ -1011,15 +1018,20 @@ async def test_attach_terminal_local_fallback_await_launch_waits_for_registratio
 
 
 @contextlib.contextmanager
-def _served_on_loopback(app: FastAPI) -> Iterator[int]:
-    """Serve *app* through real uvicorn on a free loopback port; yield the port."""
+def _served_on_loopback(app: FastAPI, **config: Any) -> Iterator[int]:
+    """Serve *app* through real uvicorn on a free loopback port; yield the port.
+
+    :param config: Extra ``uvicorn.Config`` settings, e.g. ``uvicorn_tunnel_kwargs()``.
+    """
     import threading
     import time
 
     import uvicorn
 
     server = uvicorn.Server(
-        uvicorn.Config(app, host="127.0.0.1", port=0, log_level="warning", lifespan="off")
+        uvicorn.Config(
+            app, host="127.0.0.1", port=0, log_level="warning", lifespan="off", **config
+        )
     )
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
@@ -1083,3 +1095,145 @@ def test_a_runner_send_failure_closes_the_live_attach(app: FastAPI) -> None:
             receive_json_before(ws, time.monotonic() + budget(5.0))
 
     assert closed.value.code == 1011
+
+
+class _SilentRunnerWS:
+    """The runner side of a registered tunnel session, with nothing to say."""
+
+    async def send_text(self, data: str) -> None:
+        pass
+
+    async def receive_text(self) -> str:
+        return await asyncio.Future()
+
+
+class _TunnelRunner:
+    """A runner whose terminal attach runs on a real bounded tunnel channel.
+
+    Calling the instance opens the same :class:`_TunneledWSConn` the server opens for a
+    terminal attach, bounded to the server's per-viewer limit. :meth:`pour` routes the
+    runner's pane output into that channel as the tunnel reader does.
+    """
+
+    def __init__(self) -> None:
+        self.registry = TunnelRegistry()
+        self.session = self.registry.register(
+            "r1",
+            _SilentRunnerWS(),
+            HelloFrame(runner_version="0.1.0", frame_protocol_version=1, harnesses=[], envs=[]),
+        )
+        self._conns: list[_TunneledWSConn] = []
+
+    def __call__(self, runner_path: str) -> _TunneledWSConn:
+        conn = _TunneledWSConn(
+            registry=self.registry,
+            session=self.session,
+            runner_path=runner_path,
+            max_buffered_bytes=TERMINAL_VIEWER_MAX_BACKLOG_BYTES,
+        )
+        self._conns.append(conn)
+        return conn
+
+    async def wait_for_attach(self) -> None:
+        """Return once the viewer's channel is open on the runner."""
+        deadline = time.monotonic() + budget(10.0)
+        while not self._conns or self._conns[-1]._state is None:
+            assert time.monotonic() < deadline, "the terminal attach never reached the runner"
+            await asyncio.sleep(0.01)
+
+    @property
+    def channel(self) -> WSChannelState:
+        state = self._conns[-1]._state
+        assert state is not None
+        return state
+
+    def pour(self, total_bytes: int, frame_bytes: int = 64 * 1024) -> None:
+        """Route *total_bytes* of incompressible pane output into the open channel.
+
+        Incompressible, so the viewer's socket can't absorb it the way it absorbs
+        repetitive output: the backlog builds on the server.
+        """
+        conn = self._conns[-1]
+        frame = WSFrame(
+            ch_id=conn._ch_id,
+            data=base64.b64encode(os.urandom(frame_bytes)).decode(),
+            encoding="base64",
+        )
+        for _ in range(total_bytes // frame_bytes):
+            self.registry.route_ws_inbound("r1", frame, session=self.session)
+
+
+_FALL_BEHIND_BYTES = 48 * 1024 * 1024  # Past the bound plus what the kernel buffers hold.
+_TERMINAL_URL_PATH = "/v1/sessions/conv_ws/resources/terminals/terminal_bash_s1/attach"
+
+
+async def test_a_frozen_viewer_that_fell_behind_is_reset_not_closed_behind_its_backlog(
+    app: FastAPI,
+) -> None:
+    """The relay resets a frozen viewer at once, discarding output already buffered for it.
+
+    A close frame would queue behind everything the kernel and the deflate stream
+    still hold for the viewer, so a viewer coming back would replay all of it first.
+    """
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import ConnectionClosed
+
+    runner = _TunnelRunner()
+    set_runner_ws_factory(runner)
+
+    with _served_on_loopback(app, **uvicorn_tunnel_kwargs()) as port:
+        url = f"ws://127.0.0.1:{port}{_TERMINAL_URL_PATH}"
+        async with connect(url, max_size=None, max_queue=1) as ws:
+            await runner.wait_for_attach()
+            # The relay is sending: one frame reaches the viewer before it freezes.
+            runner.pour(64 * 1024)
+            await asyncio.wait_for(ws.recv(), timeout=budget(10.0))
+            # Then the viewer takes nothing while the pane floods, as a frozen tab does.
+            runner.pour(_FALL_BEHIND_BYTES)
+            await poll_until_async(runner.channel.overflowed.is_set, timeout_s=budget(10.0))
+            # Resume without typing anything: only reading, as a woken laptop's tab does.
+            resumed = time.monotonic()
+            with pytest.raises(ConnectionClosed) as closed:
+                while True:
+                    await asyncio.wait_for(ws.recv(), timeout=budget(10.0))
+            ended_after = time.monotonic() - resumed
+
+    # A reset: no close frame, so the client reports 1006 and re-dials at once.
+    assert closed.value.rcvd is None, f"got a close frame {closed.value.rcvd} behind the backlog"
+    # And a TCP reset, not a FIN after the server's kernel flushed what it still held: the
+    # viewer gets only what had already reached its own socket, not the server's backlog.
+    assert isinstance(closed.value.__cause__, ConnectionResetError), (
+        f"the connection ended with {closed.value.__cause__!r}, not a reset"
+    )
+    assert ended_after < budget(2.0), (
+        f"the reset reached the viewer only after {ended_after:.1f} s"
+    )
+
+
+async def test_without_the_reset_hook_a_viewer_that_fell_behind_gets_a_1013_close(
+    app: FastAPI,
+) -> None:
+    """A server without the reset hook ends the attach with 1013, which clients re-dial on."""
+    from websockets.asyncio.client import connect
+    from websockets.exceptions import ConnectionClosed
+
+    runner = _TunnelRunner()
+    set_runner_ws_factory(runner)
+
+    # Uvicorn's default protocol: no reset hook is offered.
+    with _served_on_loopback(app) as port:
+        url = f"ws://127.0.0.1:{port}{_TERMINAL_URL_PATH}"
+        async with connect(url, max_size=None, max_queue=1) as ws:
+            await runner.wait_for_attach()
+            # The relay is sending: one frame reaches the viewer before it freezes.
+            runner.pour(64 * 1024)
+            await asyncio.wait_for(ws.recv(), timeout=budget(10.0))
+            runner.pour(_FALL_BEHIND_BYTES)
+            await poll_until_async(runner.channel.overflowed.is_set, timeout_s=budget(10.0))
+            # The viewer reads on: the buffered output drains, then the 1013 close arrives.
+            with pytest.raises(ConnectionClosed) as closed:
+                while True:
+                    await asyncio.wait_for(ws.recv(), timeout=budget(10.0))
+
+    assert closed.value.rcvd is not None
+    assert closed.value.rcvd.code == 1013
