@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p2_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -5486,6 +5489,46 @@ class SqlAlchemyConversationStore(ConversationStore):
         >= since_day_utc. Used by period cost policies to aggregate
         daily records at read time.
         """
+        if bounded_store_reads_p2_enabled():
+            workspace_id = current_workspace_id()
+            page_size = 500
+            release_shared_read_session(self._engine)
+            states: list[DailyCostState] = []
+            after_day: str | None = None
+            while True:
+                stmt = (
+                    select(SqlUserDailyCost)
+                    .with_hint(SqlUserDailyCost, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    .where(
+                        SqlUserDailyCost.workspace_id == workspace_id,
+                        SqlUserDailyCost.user_id == user_id,
+                    )
+                )
+                if after_day is None:
+                    stmt = stmt.where(SqlUserDailyCost.day_utc >= since_day_utc)
+                else:
+                    stmt = stmt.where(
+                        keyset_after(
+                            self._engine.dialect.name, (SqlUserDailyCost.day_utc,), (after_day,)
+                        )
+                    )
+                stmt = stmt.order_by(SqlUserDailyCost.day_utc.asc()).limit(page_size)
+                with self._unshared_session("list_daily_cost_states") as session:
+                    page = list(session.execute(stmt).scalars().all())
+                for row in page:
+                    states.append(
+                        {
+                            "cost_usd": float(row.cost_usd),
+                            "ask_approved_usd": float(row.ask_approved_usd or 0.0),
+                            "day_utc": row.day_utc,
+                            "user_id": row.user_id,
+                        }
+                    )
+                if len(page) < page_size:
+                    break
+                after_day = page[-1].day_utc
+            return states
+
         with self._session("list_daily_cost_states") as session:
             rows = session.execute(
                 select(SqlUserDailyCost)
