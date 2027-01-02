@@ -89,6 +89,7 @@ from omnigent.server.project_session_cleanup import (
 from omnigent.server.routes._agent_origin import require_agent_origin, resolve_agent_origin
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import resolve_host_owner
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._session_create_validation import (
     validate_existing_host_workspace,
     validate_session_agent,
@@ -1328,6 +1329,7 @@ def create_scheduled_tasks_router(
         reasoning_effort: str | None,
         execution_target: str = "connected_host",
         project: Project | None,
+        body_host_id: str | None,
         joins_session_sandbox: bool = False,
     ) -> tuple[Agent, str | None, str | None, str | None]:
         """Validate inputs that scheduled tasks persist into future sessions.
@@ -1421,6 +1423,10 @@ def create_scheduled_tasks_router(
                         "select a new sandbox for each run",
                         code=ErrorCode.INVALID_INPUT,
                     )
+        if body_host_id is not None:
+            await check_request_host(
+                request, None if auth_provider is None else owner, body_host_id
+            )
         if workspace is None:
             # The fire resolves an omitted workspace to the authorized host's HOME.
             return agent, None, validated_model, validated_effort
@@ -1519,9 +1525,23 @@ def create_scheduled_tasks_router(
                 scope = request.app.state.agent_session_scope
                 origin = scope.automation_origin(request)
                 if origin is not None and origin.source is not None:
-                    resolved, _ = scope.filed_project(origin.source.id, loaded=origin.source)
+                    resolved, project_id = scope.filed_project(
+                        origin.source.id, loaded=origin.source
+                    )
                     if not resolved:
                         raise OmnigentError(APPROVAL_SKIP_ERROR, code=ErrorCode.INVALID_INPUT)
+                    if project_id is not None:
+                        ordinary = request.scope.get("agent_scope_ordinary_projects", {}).get(
+                            project_id
+                        )
+                        if ordinary is None:
+                            # A filing whose project row is gone can't prove it's ordinary.
+                            filed = factory.project(project_id, refresh_gate=False)
+                            ordinary = filed is not None and not factory_config_enabled(
+                                filed.config
+                            )
+                        if not ordinary:
+                            raise OmnigentError(APPROVAL_SKIP_ERROR, code=ErrorCode.INVALID_INPUT)
             return None
         if not factory.enabled_for(project.user_id):
             return None
@@ -2398,6 +2418,10 @@ def create_scheduled_tasks_router(
     ) -> dict[str, Any]:
         """Create a task from *body*; a clone may copy *cloned_from*'s source copy and pause."""
         owner = _owner(request)
+        if body.host_id is not None and body.execution_target != "connected_host":
+            await check_request_host(
+                request, None if auth_provider is None else owner, body.host_id
+            )
         agent_source_id = await asyncio.to_thread(
             require_agent_origin,
             request,
@@ -2487,6 +2511,7 @@ def create_scheduled_tasks_router(
                 project = automation_project
             else:
                 project = await _launch_project(owner, body.project_id)
+        # Clone is the one case where a copied saved host is checked, since it creates a new task.
         agent, workspace, model_override, reasoning_effort = await _validate_launch_inputs(
             request,
             owner=owner,
@@ -2497,6 +2522,7 @@ def create_scheduled_tasks_router(
             reasoning_effort=body.reasoning_effort,
             execution_target=execution_target,
             project=project,
+            body_host_id=body.host_id if body.execution_target == "connected_host" else None,
             joins_session_sandbox=joined_sandbox is not None,
         )
         if body.source_session_id is None and body.session_id is None:
@@ -3754,6 +3780,17 @@ def create_scheduled_tasks_router(
             or "permission_mode" in fields
             or (mode is not None and fixed_session_changed)
         )
+        check_in_launch_inputs = (
+            validate_harness
+            and validate_placement
+            and target_execution == "connected_host"
+            and not keeps_session_sandbox
+            and fields.get("host_id", existing.host_id) is not None
+        )
+        if body.host_id is not None and not check_in_launch_inputs:
+            await check_request_host(
+                request, None if auth_provider is None else owner, body.host_id
+            )
         project = None
         if "project_id" in fields or validate_placement:
             project = await _launch_project(
@@ -3781,6 +3818,7 @@ def create_scheduled_tasks_router(
                     reasoning_effort=fields.get("reasoning_effort", existing.reasoning_effort),
                     execution_target=target_execution,
                     project=project,
+                    body_host_id=body.host_id if check_in_launch_inputs else None,
                     joins_session_sandbox=keeps_session_sandbox,
                 )
                 if switching_to_managed and not keeps_session_sandbox:

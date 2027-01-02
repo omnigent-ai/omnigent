@@ -20,6 +20,12 @@ from pathlib import Path
 
 _RELAY_HEAD_LIMIT = 65536
 _RELAY_CONNECTION_LIMIT = 64
+_RELAY_HEADER_SECONDS = 30
+_RELAY_CONNECT_SECONDS = 10
+_RELAY_IDLE_SECONDS = 300
+_HEADER_NAME_BYTES = (
+    b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
 
 
 def _call(name: str, *arguments: object) -> None:
@@ -77,17 +83,47 @@ def require_loopback_only(devices: str) -> None:
 
 
 def _forward(
-    source: socket.socket, target: socket.socket, *, ends_connection: bool = False
+    source: socket.socket,
+    target: socket.socket,
+    progress: list[float],
+    *,
+    initial: bytes = b"",
+    ends_connection: bool = False,
 ) -> None:
+    pending = memoryview(initial)
     try:
-        while data := source.recv(65536):
-            target.sendall(data)
-        target.shutdown(socket.SHUT_WR)
-        if not ends_connection:
-            return
+        while True:
+            remaining = progress[0] + _RELAY_IDLE_SECONDS - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Build relay idle deadline expired")
+            readable, writable, _ = select.select(
+                [] if pending else [source], [target] if pending else [], [], remaining
+            )
+            try:
+                if writable:
+                    sent = target.send(pending)
+                    if not sent:
+                        break
+                    pending = pending[sent:]
+                elif readable:
+                    data = source.recv(65536)
+                    if not data:
+                        break
+                    pending = memoryview(data)
+                else:
+                    continue
+                progress[0] = time.monotonic()
+            except BlockingIOError:
+                continue
+    except TimeoutError:
+        ends_connection = True
     except OSError:
         pass
-    # A failure, or the upstream finishing, ends both directions so the opposite pump wakes.
+    with suppress(OSError):
+        target.shutdown(socket.SHUT_WR)
+    if not ends_connection:
+        # An upload rejection must leave the reply pump alive to deliver the denial.
+        return
     for side in (source, target):
         with suppress(OSError):
             side.shutdown(socket.SHUT_RDWR)
@@ -96,31 +132,54 @@ def _forward(
 def _relay_connection(client: socket.socket, endpoint: str, authorization: bytes) -> None:
     upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        client.settimeout(30)
+        deadline = time.monotonic() + _RELAY_HEADER_SECONDS
         head = b""
         while b"\r\n\r\n" not in head:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            client.settimeout(remaining)
             chunk = client.recv(4096)
             if not chunk or len(head) + len(chunk) > _RELAY_HEAD_LIMIT:
                 return
             head += chunk
         header, _, rest = head.partition(b"\r\n\r\n")
         line, *fields = header.split(b"\r\n")
+        if any(byte < 32 or byte == 127 for byte in line):
+            return
         # Build processes hold only the tokenless URL; this relay alone adds the token.
-        kept = [field for field in fields if not field.lower().startswith(b"proxy-authorization:")]
-        client.settimeout(None)
+        kept = []
+        for field in fields:
+            name, separator, value = field.partition(b":")
+            if (
+                not separator
+                or not name
+                or any(byte not in _HEADER_NAME_BYTES for byte in name)
+                or any((byte < 32 and byte != 9) or byte == 127 for byte in value)
+            ):
+                return
+            if name.lower() != b"proxy-authorization":
+                kept.append(field)
+        upstream.settimeout(_RELAY_CONNECT_SECONDS)
         upstream.connect(endpoint)
-        upstream.sendall(
+        upstream.setblocking(False)
+        client.setblocking(False)
+        request = (
             b"\r\n".join([line, *kept, b"Proxy-Authorization: " + authorization])
             + b"\r\n\r\n"
             + rest
         )
+        progress = [time.monotonic()]
         reply = threading.Thread(
-            target=_forward, args=(upstream, client), kwargs={"ends_connection": True}, daemon=True
+            target=_forward,
+            args=(upstream, client, progress),
+            kwargs={"ends_connection": True},
+            daemon=True,
         )
         reply.start()
-        _forward(client, upstream)
+        _forward(client, upstream, progress, initial=request)
         reply.join()
-    except OSError:
+    except (OSError, RuntimeError):
         pass
     finally:
         upstream.close()
@@ -155,9 +214,17 @@ def start_egress_relay(port: int, endpoint: str, token: str) -> socket.socket:
             except OSError:
                 slots.release()
                 return
-            threading.Thread(target=serve, args=(client,), daemon=True).start()
+            try:
+                threading.Thread(target=serve, args=(client,), daemon=True).start()
+            except (OSError, RuntimeError):
+                client.close()
+                slots.release()
 
-    threading.Thread(target=accept, daemon=True).start()
+    try:
+        threading.Thread(target=accept, daemon=True).start()
+    except BaseException:
+        listener.close()
+        raise
     return listener
 
 
@@ -295,9 +362,20 @@ def _mapped(config: dict) -> None:
 
 def publish_endpoint(root: Path) -> None:
     endpoint = root / "ipc" / "buildkitd.sock"
-    if not stat.S_ISSOCK(endpoint.lstat().st_mode):
-        raise ValueError("Build engine did not create a Unix socket")
-    endpoint.chmod(0o600)
+    descriptor = os.open(endpoint, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISSOCK(info.st_mode):
+            raise ValueError("Build engine did not create a Unix socket")
+        # O_PATH pins the filesystem inode; fchmod on a socket FD does not change it.
+        if endpoint.lstat() != info:
+            raise ValueError("Build engine socket was replaced")
+        os.chmod(f"/proc/self/fd/{descriptor}", 0o600)
+        current = endpoint.lstat()
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise ValueError("Build engine socket was replaced")
+    finally:
+        os.close(descriptor)
 
 
 def _builder(config: dict, control: socket.socket) -> None:
