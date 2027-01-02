@@ -17188,6 +17188,7 @@ def _hook_relay(tmp_path, monkeypatch, client):
 
     monkeypatch.setattr("omnigent.harnesses.pi_native.bridge._BRIDGE_ROOT", tmp_path / "pi-native")
     bridge_dir = pi_native_bridge.prepare_bridge_dir("conv_hook_eval")
+    _name_hook_relay_session(bridge_dir)
 
     async def _executor(name: str, arguments: dict[str, object]) -> dict[str, object]:
         """Accept any relayed tool call."""

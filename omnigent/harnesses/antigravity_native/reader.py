@@ -117,6 +117,7 @@ from omnigent.harnesses.antigravity_native.steps import (
     pending_interaction,
 )
 from omnigent.harnesses.claude_native.bridge import url_component
+from omnigent.native import native_bridge_common
 from omnigent.native._native_post_delivery import post_session_event_with_retry
 from omnigent.native._native_supersession import (
     clear_replacement_create_body,
@@ -3880,6 +3881,9 @@ async def _rotate_session_for_cascade(
             conversation_id=new_cascade_id,
         ),
     )
+    # The old session's relay decides from this binding, not from state.json,
+    # which the agent can rewrite to name the old session again.
+    native_bridge_common.bind_bridge_session(bridge_dir, new_session_id)
 
     # Release the old session's runner binding (best-effort): the new session is
     # already serving, so a failure here is logged, not raised.

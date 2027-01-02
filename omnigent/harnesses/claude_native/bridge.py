@@ -306,6 +306,11 @@ _JSONL_RESUME_CHECK_BYTES = 256
 _RECENT_LOCAL_COMMAND_WINDOW_S = 10.0
 _FORKED_FROM_LINE_LIMIT = 200
 _TOOL_RELAY_FILE = "tool_relay.json"
+# The relay whose advertisement each bridge dir holds, by advertised URL. A
+# session's old relay shares the dir with its replacement, and the agent can
+# rewrite tool_relay.json, so ownership is decided here.
+_RELAY_ADVERTISERS: dict[str, str] = {}
+_RELAY_ADVERTISERS_LOCK = threading.Lock()
 # Pi's ask mode posts the tools its hook skips here. Only a relay whose calls can take
 # the server's ask-only path serves it; any other relay, an older one included, 404s.
 _PI_ASK_TOOL_PATH = "/tool/pi-ask"
@@ -998,6 +1003,27 @@ def _under_claude_native_root(bridge_dir: Path) -> bool:
     )
 
 
+def _bridge_always_names_session(bridge_dir: Path) -> bool:
+    """
+    Whether a bridge dir's own record always names the session it serves.
+
+    Claude-native ``bridge.json`` and antigravity-native ``state.json`` always
+    do, so an unreadable record there refuses; other roots can be token-only.
+
+    :param bridge_dir: Bridge directory path.
+    :returns: ``True`` under the Claude-native or antigravity-native root.
+    """
+    # Deferred: the antigravity bridge pulls in httpx, and the hook entrypoint
+    # imports this module on every tool call.
+    from omnigent.harnesses.antigravity_native.bridge import (
+        bridge_root as _antigravity_bridge_root,
+    )
+
+    return _under_claude_native_root(bridge_dir) or _absolute_syntactic_path(
+        bridge_dir
+    ).is_relative_to(_absolute_syntactic_path(_antigravity_bridge_root()))
+
+
 def _trusted_parent_for_bridge_dir(target: Path) -> Path:
     """
     Return the trusted parent for an allowed bridge directory.
@@ -1678,6 +1704,7 @@ class ClaudeNativeToolRelay:
         tool_executor: ToolExecutor,
         closed: threading.Event,
         managed_memory_tools: frozenset[str],
+        session_id: str | None = None,
     ) -> None:
         """
         Initialize the relay handle.
@@ -1688,9 +1715,11 @@ class ClaudeNativeToolRelay:
         :param advertised_url: Base URL advertised in ``tool_relay.json``.
         :param relay_info: Current relay advertisement, including its stable token.
         :param tool_executor: Callback for the current tool surface.
+        :param session_id: Session this relay serves, or ``None``.
         :returns: None.
         """
         self._bridge_dir = bridge_dir
+        self._session_id = session_id
         self._httpd = httpd
         self._advertised_url = advertised_url
         self._relay_info = relay_info
@@ -1719,7 +1748,13 @@ class ClaudeNativeToolRelay:
             "tools": _normalize_relay_tool_specs(tools, managed_memory_tools),
             "updated_at": time.time(),
         }
-        _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
+        with _RELAY_ADVERTISERS_LOCK:
+            # A newer relay sharing this dir owns the advertisement; rewriting it
+            # would point the active session at a relay that refuses it.
+            if _RELAY_ADVERTISERS.get(_relay_advertiser_key(self._bridge_dir)) == (
+                self._advertised_url
+            ):
+                _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
         self._relay_info = relay_info
         self._managed_memory_tools = managed_memory_tools
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
@@ -1741,15 +1776,33 @@ class ClaudeNativeToolRelay:
         :returns: None.
         """
         relay_file = self._bridge_dir / _TOOL_RELAY_FILE
-        # A newer relay that overwrote the file advertises a different url
-        # (this relay's socket is still bound, so its port is unique), so the
-        # file is left for that relay to own.
-        if _read_json_file(relay_file).get("url") == self._advertised_url:
-            with contextlib.suppress(FileNotFoundError):
-                relay_file.unlink()
+        with _RELAY_ADVERTISERS_LOCK:
+            key = _relay_advertiser_key(self._bridge_dir)
+            if _RELAY_ADVERTISERS.get(key) == self._advertised_url:
+                del _RELAY_ADVERTISERS[key]
+                # Only the advertising relay releases, so closing a relay that
+                # a same-session restart replaced keeps the new one's binding.
+                if self._session_id is not None:
+                    native_bridge_common.release_bridge_session(self._bridge_dir, self._session_id)
+            # A newer relay that overwrote the file advertises a different url
+            # (this relay's socket is still bound, so its port is unique), so the
+            # file is left for that relay to own.
+            if _read_json_file(relay_file).get("url") == self._advertised_url:
+                with contextlib.suppress(FileNotFoundError):
+                    relay_file.unlink()
         self._closed.set()
         self._httpd.shutdown()
         self._httpd.server_close()
+
+
+def _relay_advertiser_key(bridge_dir: Path) -> str:
+    """
+    Return the :data:`_RELAY_ADVERTISERS` key for a bridge directory.
+
+    :param bridge_dir: Bridge directory path.
+    :returns: Its absolute path, normalized without following symlinks.
+    """
+    return os.fspath(_absolute_syntactic_path(bridge_dir))
 
 
 def _relay_info_tool_names(relay_info: _JsonObject) -> frozenset[str]:
@@ -2538,6 +2591,29 @@ def read_active_session_id(bridge_dir: Path) -> str | None:
         return active
     legacy = config.get("conversation_id")
     return legacy if isinstance(legacy, str) and legacy else None
+
+
+def read_relay_active_session_id(bridge_dir: Path) -> str | None:
+    """
+    Read the session a shared bridge serves, for the tool relay's own guard.
+
+    Antigravity-native bridges keep their active session in ``state.json`` and
+    their ``bridge.json`` holds only the control token, so
+    :func:`read_active_session_id` names no session for them. Without this
+    fallback a relay started for a session that ``/clear`` has left keeps
+    running that session's tool calls.
+
+    :param bridge_dir: Bridge directory path.
+    :returns: Active Omnigent session id, or ``None`` when neither bridge
+        config names one.
+    """
+    active = read_active_session_id(bridge_dir)
+    if active is not None:
+        return active
+    from omnigent.harnesses.antigravity_native.bridge import read_bridge_state
+
+    state = read_bridge_state(bridge_dir)
+    return state.session_id if state is not None else None
 
 
 def read_launch_model(bridge_dir: Path) -> str | None:
@@ -12069,6 +12145,7 @@ def start_tool_relay(
         bridge_dir=bridge_dir,
         file_change_observer=file_change_observer,
         ask_only_calls=ask_only_calls,
+        bound_session=lambda: native_bridge_common.bound_bridge_session(bridge_dir),
     )
     httpd, advertised_url = _start_bridge_http_server(handler_cls)
     relay_info: _JsonObject = {
@@ -12080,13 +12157,17 @@ def start_tool_relay(
     }
     if session_id is not None:
         relay_info["session_id"] = session_id
-    _write_json_file(bridge_dir / _TOOL_RELAY_FILE, relay_info)
-    # token_urlsafe's alphabet is [A-Za-z0-9_-], safe inside single quotes.
-    # Hooks source this file whenever they run, so it is replaced whole.
-    _write_private_file(
-        bridge_dir / _TOOL_RELAY_ENV_FILE,
-        f"OMNIGENT_RELAY_URL='{advertised_url}'\nOMNIGENT_RELAY_TOKEN='{token}'\n",
-    )
+    with _RELAY_ADVERTISERS_LOCK:
+        _write_json_file(bridge_dir / _TOOL_RELAY_FILE, relay_info)
+        # token_urlsafe's alphabet is [A-Za-z0-9_-], safe inside single quotes.
+        # Hooks source this file whenever they run, so it is replaced whole.
+        _write_private_file(
+            bridge_dir / _TOOL_RELAY_ENV_FILE,
+            f"OMNIGENT_RELAY_URL='{advertised_url}'\nOMNIGENT_RELAY_TOKEN='{token}'\n",
+        )
+        _RELAY_ADVERTISERS[_relay_advertiser_key(bridge_dir)] = advertised_url
+        if session_id is not None:
+            native_bridge_common.bind_bridge_session(bridge_dir, session_id)
     relay = ClaudeNativeToolRelay(
         bridge_dir=bridge_dir,
         httpd=httpd,
@@ -12095,6 +12176,7 @@ def start_tool_relay(
         tool_executor=tool_executor,
         closed=closed,
         managed_memory_tools=managed_memory_tools,
+        session_id=session_id,
     )
     thread = threading.Thread(
         target=httpd.serve_forever,
@@ -12408,6 +12490,7 @@ def _tool_relay_handler_factory(
     bridge_dir: Path | None = None,
     file_change_observer: Callable[[_JsonObject], Awaitable[None]] | None = None,
     ask_only_calls: bool = False,
+    bound_session: Callable[[], str | None] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     """
     Create an HTTP handler class for active-turn tool calls.
@@ -12425,8 +12508,17 @@ def _tool_relay_handler_factory(
         registry.
     :param ask_only_calls: Whether to serve ``/tool/pi-ask``, whose calls take the
         server's ask-only path through the runner's MCP proxy.
+    :param bound_session: Returns the session this process last bound to
+        *bridge_dir*; a relay of any other session, or of a bridge with no
+        binding, refuses. ``None`` decides from the bridge files alone.
     :returns: A concrete :class:`BaseHTTPRequestHandler` subclass.
     """
+
+    def _relay_session_unbound() -> bool:
+        """Whether this process has bound the bridge to another session, or to none."""
+        if bound_session is None or session_id is None:
+            return False
+        return bound_session() != session_id
 
     class _ToolRelayHandler(BaseHTTPRequestHandler):
         """HTTP handler for active Omnigent tool relay calls."""
@@ -12446,27 +12538,36 @@ def _tool_relay_handler_factory(
             """
             Whether this relay must not act for the bridge's current session.
 
-            A relay without a session id has nothing to compare. An unreadable active
-            session also refuses under the Claude-native root, whose bridge configs
-            always name one; other roots' bridge configs can be token-only, so their
-            relays serve as before.
+            A relay without a session id has nothing to compare. The session
+            this process bound to the bridge decides first, since the agent can
+            rewrite the bridge files; the files can still refuse, for a rotation
+            another process committed. An unreadable active session also refuses
+            under the Claude-native and antigravity-native roots, whose records
+            always name one; other roots' bridge configs can be token-only, and
+            their relays serve as before.
 
-            :returns: ``True`` when the bridge serves another session, or when it
-                cannot be read under the Claude-native root.
+            :returns: ``True`` when the bridge serves another session, or when
+                it cannot be read under a root whose records name one.
             """
             if session_id is None or bridge_dir is None:
                 return False
-            active_session_id = read_active_session_id(bridge_dir)
-            if active_session_id == session_id:
+            unbound = _relay_session_unbound()
+            active_session_id = read_relay_active_session_id(bridge_dir)
+            if not unbound and active_session_id == session_id:
                 return False
-            if active_session_id is None and not _under_claude_native_root(bridge_dir):
+            if (
+                not unbound
+                and active_session_id is None
+                and not _bridge_always_names_session(bridge_dir)
+            ):
                 return False
             _logger.info(
                 "Claude relay refused %s for a session the bridge left or cannot name: "
-                "relay_session=%s active_session=%s",
+                "relay_session=%s active_session=%s bound_session=%s",
                 self.path,
                 session_id,
                 active_session_id,
+                bound_session() if bound_session is not None else None,
                 extra={"session_id": session_id},
             )
             return True
@@ -12659,9 +12760,9 @@ def _tool_relay_handler_factory(
             )
 
             active_session_id = (
-                read_active_session_id(bridge_dir) if bridge_dir is not None else None
+                read_relay_active_session_id(bridge_dir) if bridge_dir is not None else None
             )
-            if active_session_id not in (None, session_id):
+            if _relay_session_unbound() or active_session_id not in (None, session_id):
                 _logger.info(
                     "Claude relay refused evaluate-policy for a previous session: "
                     "relay_session=%s active_session=%s",
@@ -12728,9 +12829,11 @@ def _tool_relay_handler_factory(
             )
             # This relay evaluates its own session; a bridge that has switched
             # sessions must not get a window from that answer.
-            relay_session_active = bridge_dir is not None and read_active_session_id(
-                bridge_dir
-            ) in (None, session_id)
+            relay_session_active = (
+                bridge_dir is not None
+                and not _relay_session_unbound()
+                and read_relay_active_session_id(bridge_dir) in (None, session_id)
+            )
             requested_at = time.time()
             verdict: object = None
             last_error: str | None = None
@@ -12843,6 +12946,11 @@ def _tool_relay_handler_factory(
             self._respond_hook_output(hook_output)
 
         def _handle_policy_evaluate(self, payload: _JsonObject) -> None:
+            # A verdict for a session the bridge has left would open a window
+            # for that session's policies, so refuse it as evaluate-policy does.
+            if self._bridge_left_relay_session():
+                self.send_error(HTTPStatus.CONFLICT)
+                return
             # A hook that gave up re-POSTs at once; drop its abandoned upstream.
             self._proxy_parked_request(payload, "/policies/evaluate", watch_disconnect=True)
 
@@ -13619,7 +13727,7 @@ def _await_relay_serving_bridge_session(
         # replaced between two reads cannot pair one relay's URL with another's session.
         relay = _read_json_file(bridge_dir / _TOOL_RELAY_FILE)
         relay_session_id = _relay_advertised_session_id(relay)
-        active_session_id = read_active_session_id(bridge_dir)
+        active_session_id = read_relay_active_session_id(bridge_dir)
         if relay_session_id is None or active_session_id == relay_session_id:
             return relay
         # Outside the Claude-native root a bridge.json names no session (token-only),

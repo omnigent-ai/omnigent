@@ -1238,8 +1238,9 @@ async def test_relay_policy_evaluate_proxies_to_server_client(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
 
-    bridge_dir = _prep("relay-policy-test", workspace=tmp_path)
     session_id = "conv_relay_test"
+    # The relay serves only the conversation its bridge names, so prepare it for this one.
+    bridge_dir = _prep(session_id, bridge_id="relay-policy-test", workspace=tmp_path)
 
     captured: dict[str, object] = {}
 
@@ -1356,7 +1357,8 @@ async def test_relay_policy_evaluate_surfaces_upstream_error_in_502_body(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
 
-    bridge_dir = _prep("relay-policy-error-test", workspace=tmp_path)
+    # The relay serves only the conversation its bridge names, so prepare it for this one.
+    bridge_dir = _prep("conv_err_test", bridge_id="relay-policy-error-test", workspace=tmp_path)
 
     class _RaisingServerClient:
         """Fake server_client whose policy POST fails like a lapsed token."""
@@ -1414,7 +1416,8 @@ async def test_relay_policy_evaluate_truncates_long_upstream_error(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
 
-    bridge_dir = _prep("relay-policy-trunc-test", workspace=tmp_path)
+    # The relay serves only the conversation its bridge names, so prepare it for this one.
+    bridge_dir = _prep("conv_trunc_test", bridge_id="relay-policy-trunc-test", workspace=tmp_path)
 
     class _LongRaisingServerClient:
         """Fake server_client whose policy POST fails with a very long reason."""
