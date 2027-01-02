@@ -80,6 +80,15 @@ _CLEAN_CLOSE_CODES = frozenset({1000, 1001})
 _MANAGED_RUNNER_TOKEN_TTL_S = 1800
 
 
+def runner_online_for_user(registry: TunnelRegistry, runner_id: str, user_id: str | None) -> bool:
+    """Whether this replica has a runner tunnel visible to the caller."""
+    session = registry.get(runner_id)
+    if session is None:
+        return False
+    owner = registry.visible_owner(session, user_id)
+    return user_id is None or owner is None or owner == user_id
+
+
 class _TunnelConnectionAttrs(TunnelDiagnosticAttrs):
     """Debug-log attributes joining a tunnel row to one runner connection.
 
@@ -348,12 +357,7 @@ def create_runner_tunnel_router(
         :returns: A JSON object with ``runner_id`` and ``online``.
         """
         user_id = _get_user_id_from_request(request)
-        session = registry.get(runner_id)
-        online = session is not None
-        # Hide runners owned by other users, or registered in another workspace.
-        owner = registry.visible_owner(session, user_id) if session is not None else None
-        if session is not None and user_id is not None and owner is not None and owner != user_id:
-            online = False
+        online = runner_online_for_user(registry, runner_id, user_id)
         add_audit_attrs(runner_id=runner_id, runner_online=online)
         result: dict[str, str | bool] = {"runner_id": runner_id, "online": online}
         if not online and runner_exit_reports is not None:

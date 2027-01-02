@@ -890,6 +890,11 @@ async def test_sys_session_list_created_by_this_session_finds_workers_in_one_cal
     }
     listing_limits = [params["limit"] for path, params in requests if path == "/v1/sessions"]
     assert listing_limits[:3] == ["1000", "1000", "1000"]
+    assert all(
+        "include_runner_online" not in params
+        for path, params in requests
+        if path == "/v1/sessions" and params["limit"] == "1000"
+    )
     # A cursor minted without the filter can't continue a filtered listing.
     assert mismatched == {"error": "sys_session_list: cursor uses different filter arguments"}
 
@@ -1152,13 +1157,17 @@ async def test_sys_session_list_lists_own_sessions_unless_a_wider_scope_is_asked
 
 
 @pytest.mark.asyncio
-async def test_sys_session_list_checks_runner_status_only_for_returned_rows() -> None:
+@pytest.mark.parametrize("inline_online", [False, True], ids=["old-server", "inline"])
+@pytest.mark.parametrize("limit", [None, 100], ids=["default", "100-rows"])
+async def test_sys_session_list_checks_runner_status_only_for_returned_rows(
+    inline_online: bool, limit: int | None
+) -> None:
     """
     Runner status is resolved for the rows the tool returns, with bounded concurrency.
 
     The server holds 1,000 sessions, each on its own runner, and the default
-    call returns 50. Resolving before paging used to fire one status call per
-    fetched row, which bursts the caller's per-user rate limit.
+    call returns 50 or 100. Inline status avoids those round trips; older servers
+    still resolve only the returned runners with bounded concurrency.
     """
     rows = [
         {
@@ -1173,18 +1182,26 @@ async def test_sys_session_list_checks_runner_status_only_for_returned_rows() ->
         for index in range(1_000)
     ]
     status_calls: list[str] = []
+    requests: list[httpx.Request] = []
     in_flight = 0
     max_in_flight = 0
 
     async def handler(request: httpx.Request) -> httpx.Response:
         nonlocal in_flight, max_in_flight
+        requests.append(request)
         path = request.url.path
         if path == "/v1/sessions/conv_caller/child_sessions":
             return httpx.Response(200, json={"data": []})
         if path == "/v1/sessions/conv_caller":
             return httpx.Response(200, json={"id": "conv_caller", "parent_session_id": None})
         if path == "/v1/sessions":
-            return _server_page(request, rows)
+            response = _server_page(request, rows)
+            if inline_online and request.url.params.get("include_runner_online") == "true":
+                body = response.json()
+                for row in body["data"]:
+                    row["runner_online"] = True
+                return httpx.Response(200, json=body)
+            return response
         if path.startswith("/v1/runners/") and path.endswith("/status"):
             runner_id = path.split("/")[3]
             status_calls.append(runner_id)
@@ -1200,7 +1217,7 @@ async def test_sys_session_list_checks_runner_status_only_for_returned_rows() ->
     ) as client:
         raw = await execute_tool(
             tool_name="sys_session_list",
-            arguments="{}",
+            arguments=json.dumps({"limit": limit} if limit is not None else {}),
             server_client=client,
             conversation_id="conv_caller",
         )
@@ -1208,11 +1225,137 @@ async def test_sys_session_list_checks_runner_status_only_for_returned_rows() ->
     result = json.loads(raw)
     returned_runners = [row["runner_id"] for row in result["sessions"]]
     assert result["page"]["has_more"] == {"sessions": True}
-    assert len(returned_runners) == tool_dispatch._SESSION_LIST_DEFAULT_LIMIT
-    assert sorted(status_calls) == sorted(returned_runners)
+    assert len(returned_runners) == (limit or tool_dispatch._SESSION_LIST_DEFAULT_LIMIT)
+    assert sorted(status_calls) == ([] if inline_online else sorted(returned_runners))
+    assert len(requests) == 3 + len(status_calls)
     assert max_in_flight <= tool_dispatch._RUNNER_STATUS_CONCURRENCY
     assert all(row["runner_online"] is True for row in result["sessions"])
     assert len(raw) <= 100_000
+
+
+@pytest.mark.asyncio
+async def test_session_list_inline_status_keeps_fallback_and_unbound_handling() -> None:
+    hints: dict[str, object] = {
+        "online": True,
+        "offline": False,
+        "null": None,
+        "string": "false",
+        "number": 0,
+        "object": {},
+        "array": [],
+    }
+    rows = (
+        [{"id": "missing", "runner_id": "runner_missing"}]
+        + [
+            {"id": name, "runner_id": f"runner_{name}", "runner_online": value}
+            for name, value in hints.items()
+        ]
+        + [
+            {"id": "unbound", "runner_id": None, "runner_online": True},
+            {"id": "duplicate", "runner_id": "runner_online", "runner_online": None},
+        ]
+    )
+    status_calls: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/sessions":
+            return httpx.Response(200, json={"data": rows})
+        if path == "/v1/sessions/conv_caller/child_sessions":
+            return httpx.Response(200, json={"data": []})
+        if path == "/v1/sessions/conv_caller":
+            return httpx.Response(404)
+        runner_id = path.split("/")[3]
+        status_calls.append(runner_id)
+        return httpx.Response(200, json={"online": None if runner_id == "runner_null" else False})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        result = await _call_session(client, {})
+
+    assert sorted(status_calls) == sorted(
+        [
+            "runner_missing",
+            "runner_null",
+            "runner_string",
+            "runner_number",
+            "runner_object",
+            "runner_array",
+        ]
+    )
+    assert {row["session_id"]: row["runner_online"] for row in result["sessions"]} == {
+        "online": True,
+        "offline": False,
+        "null": None,
+        "string": False,
+        "number": False,
+        "object": False,
+        "array": False,
+        "missing": False,
+        "unbound": None,
+        "duplicate": True,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ([False], [False]),
+        ([True], [True]),
+        ([None], [False]),
+        ([True, False, None], [True, False, False]),
+        ([False, True, None], [False, True, True]),
+    ],
+)
+async def test_session_list_online_output_size(
+    values: list[bool | None], expected: list[bool], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [
+        {"session_id": f"conv_{index}", "runner_id": "runner_shared", "runner_online": value}
+        for index, value in enumerate(values)
+    ]
+    sections = {"sessions": rows}
+    exact_size = len(json.dumps(sections))
+    monkeypatch.setattr(tool_dispatch, "_DISCOVERY_LIST_OUTPUT_MAX_CHARS", exact_size)
+    result = tool_dispatch._bounded_discovery_result(
+        sections,
+        limit=None,
+        cursor_state={"sessions": ("start", None)},
+        continued=False,
+        source_pages={"sessions": tool_dispatch._DiscoveryPage(rows, False)},
+        tool_name="sys_session_list",
+        filters={},
+    )
+    if None in values:
+        assert "error" in json.loads(result)
+    else:
+        assert result == json.dumps(sections)
+
+    monkeypatch.setattr(tool_dispatch, "_DISCOVERY_LIST_OUTPUT_MAX_CHARS", exact_size + 1)
+    result = tool_dispatch._bounded_discovery_result(
+        sections,
+        limit=None,
+        cursor_state={"sessions": ("start", None)},
+        continued=False,
+        source_pages={"sessions": tool_dispatch._DiscoveryPage(rows, False)},
+        tool_name="sys_session_list",
+        filters={},
+    )
+    requests: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"online": False})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server"
+    ) as client:
+        filled = await tool_dispatch._fill_returned_runner_online(result, client)
+    assert len(filled) <= exact_size + 1
+    assert len(requests) == (1 if values == [None] else 0)
+    assert [row["runner_online"] for row in json.loads(filled)["sessions"]] == expected
 
 
 @pytest.mark.asyncio

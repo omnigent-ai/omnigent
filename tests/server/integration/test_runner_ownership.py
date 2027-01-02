@@ -26,6 +26,7 @@ from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SO
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_agent, register_test_runner
 
 pytestmark = pytest.mark.asyncio
@@ -166,6 +167,91 @@ async def test_runner_status_hides_other_users_runner(
     )
     # Alice sees her own runner as online.
     assert alice_resp.json()["online"] is True, "Alice should see her own runner as online."
+
+
+@pytest.mark.parametrize("workspace_enforced", [False, True])
+async def test_session_list_inline_runner_status_matches_status_visibility(
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    workspace_enforced: bool,
+) -> None:
+    """Inline status preserves session access and local runner visibility without SQL."""
+    monkeypatch.setenv("OMNIGENT_RUNNER_WORKSPACE_SCOPE", "1" if workspace_enforced else "0")
+    # Scope tunnel visibility independently of the fixture's database tenant.
+    monkeypatch.setattr(
+        "omnigent.runner.transports.ws_tunnel.registry.caller_workspace_id", lambda: 8
+    )
+    agent = await create_test_agent(auth_client, user=ALICE)
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(BOB)
+    expected = {
+        ALICE_RUNNER: True,
+        BOB_RUNNER: False,
+        "runner_unknown": False,
+        "runner_ownerless": True,
+        "runner_other_workspace": not workspace_enforced,
+    }
+    for runner_id, owner in (
+        (ALICE_RUNNER, ALICE),
+        (BOB_RUNNER, BOB),
+        ("runner_ownerless", None),
+        ("runner_other_workspace", ALICE),
+        ("runner_hidden", BOB),
+    ):
+        register_test_runner(auth_app, runner_id, owner=owner)
+    registry = auth_app.state.tunnel_registry
+    other_workspace = registry.get("runner_other_workspace")
+    assert other_workspace is not None
+    other_workspace.workspace_id = 7
+    for runner_id in [*expected, "runner_hidden"]:
+        conversation = store.create_conversation(agent_id=agent["id"], runner_id=runner_id)
+        permissions.grant(
+            BOB if runner_id == "runner_hidden" else ALICE, conversation.id, LEVEL_OWNER
+        )
+
+    headers = {"X-Forwarded-Email": ALICE}
+    for runner_id, online in expected.items():
+        response = await auth_client.get(f"/v1/runners/{runner_id}/status", headers=headers)
+        assert response.json()["online"] is online
+
+    def forbid_liveness(*args: object, **kwargs: object) -> None:
+        raise AssertionError("session listing must not fetch liveness or scan runners")
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_session_connectivity", forbid_liveness)
+    monkeypatch.setattr(registry, "online_runner_ids", forbid_liveness)
+    get = registry.get
+    looked_up: list[str] = []
+
+    def record_get(runner_id: str) -> Any:
+        looked_up.append(runner_id)
+        return get(runner_id)
+
+    monkeypatch.setattr(registry, "get", record_get)
+    with recorded_statements(db_uri, own_work_only=True) as default_sql:
+        default = await auth_client.get("/v1/sessions", headers=headers)
+    assert default.status_code == 200
+    assert not looked_up
+    assert all("runner_online" not in row for row in default.json()["data"])
+    with recorded_statements(db_uri, own_work_only=True) as inline_sql:
+        inline = await auth_client.get(
+            "/v1/sessions",
+            params={"include_runner_online": "true"},
+            headers=headers,
+        )
+    assert inline.status_code == 200
+    rows = inline.json()["data"]
+    assert {
+        row["runner_id"]: row["runner_online"] for row in rows if row.get("runner_id")
+    } == expected
+    assert all("runner_online" not in row for row in rows if not row.get("runner_id"))
+    assert sorted(looked_up) == sorted(expected)
+    assert default_sql == inline_sql
+    for row in rows:
+        row.pop("runner_online", None)
+    assert inline.json() | {"data": rows} == default.json()
 
 
 # ── Tests: Runner binding requires ownership ─────────

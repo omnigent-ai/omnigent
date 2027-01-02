@@ -847,9 +847,8 @@ _AGENT_CONFIG_SUBDIR = ".omnigent/agent-configs"
 
 # Broad internal page size for discovery fan-out reads.
 _AGENT_LIST_PAGE_LIMIT = 1000
-# ``false`` is the widest JSON value ``runner_online`` can take, so sizing pages
-# with it keeps the output budget valid after real values are filled in.
-_RUNNER_ONLINE_SIZING_PLACEHOLDER = False
+# Inline local status is useful for returned pages, not broad discovery scans.
+_SESSION_LIST_RUNNER_ONLINE_LIMIT = 100
 # Max concurrent ``GET /v1/runners/{id}/status`` lookups per ``sys_session_list``.
 _RUNNER_STATUS_CONCURRENCY = 8
 # ``sys_session_list`` ownership scopes, forwarded as ``GET /v1/sessions``'s
@@ -1054,6 +1053,18 @@ def _bounded_discovery_result(
             }
         )
     paged = page_sections or tuple(sections)
+
+    def _fits(result: str, row_limit: int | None = None) -> bool:
+        # A pending status can grow from JSON null to false after paging.
+        rows = sections.get("sessions", []) if tool_name == "sys_session_list" else []
+        if row_limit is not None and "sessions" in paged:
+            rows = rows[:row_limit]
+        pending = sum(
+            row.get("runner_online") is None and bool(_optional_string(row.get("runner_id")))
+            for row in rows
+        )
+        return len(result) + pending <= _DISCOVERY_LIST_OUTPUT_MAX_CHARS
+
     complete = json.dumps(sections)
     if (
         limit is None
@@ -1061,7 +1072,7 @@ def _bounded_discovery_result(
         and not any(page.failed for page in source_pages.values())
         and not any(page.has_more for page in source_pages.values())
         and (default_limit is None or all(len(sections[name]) <= default_limit for name in paged))
-        and len(complete) <= _DISCOVERY_LIST_OUTPUT_MAX_CHARS
+        and _fits(complete)
     ):
         return complete
 
@@ -1114,7 +1125,7 @@ def _bounded_discovery_result(
     # not monotonic in the row limit. Check the bounded public range directly.
     for candidate_limit in range(requested_limit, 0, -1):
         candidate = _candidate(candidate_limit)
-        if candidate is not None and len(candidate) <= _DISCOVERY_LIST_OUTPUT_MAX_CHARS:
+        if candidate is not None and _fits(candidate, candidate_limit):
             return candidate
 
     empty_page = _candidate(0)
@@ -1127,7 +1138,7 @@ def _bounded_discovery_result(
                 )
             }
         )
-    if len(empty_page) > _DISCOVERY_LIST_OUTPUT_MAX_CHARS:
+    if not _fits(empty_page, 0):
         kind = "fixed_section"
         oversized_sections = [
             name for name, rows in sections.items() if name not in paged and rows
@@ -8891,9 +8902,8 @@ async def _fill_returned_runner_online(result: str, server_client: httpx.AsyncCl
     The global view can fetch more sessions than the output budget keeps
     (an older server's archive fallback fetches :data:`_AGENT_LIST_PAGE_LIMIT`),
     so resolving before paging fired one status call per runner across the
-    whole fetch. Rows are sized with the :data:`_RUNNER_ONLINE_SIZING_PLACEHOLDER`,
-    the widest value, so the chosen page stays within the budget once real
-    values replace it.
+    whole fetch. Inline booleans are reused; unknown values reserve room for a
+    fallback result of ``false`` when the page is sized.
 
     :param result: Serialized ``sys_session_list`` result from
         :func:`_bounded_discovery_result`.
@@ -8907,7 +8917,11 @@ async def _fill_returned_runner_online(result: str, server_client: httpx.AsyncCl
         return result
     online = await _resolve_runner_online_map(rows, server_client)
     for row in rows:
-        row["runner_online"] = online.get(_optional_string(row.get("runner_id")) or "")
+        runner_id = _optional_string(row.get("runner_id"))
+        if not runner_id:
+            row["runner_online"] = None
+        elif not isinstance(row.get("runner_online"), bool):
+            row["runner_online"] = online.get(runner_id)
     return json.dumps(payload)
 
 
@@ -9128,10 +9142,8 @@ async def _resolve_runner_online_map(
     """
     Resolve live connectivity for the unique runners bound across rows.
 
-    Checks each distinct ``runner_id`` once (sessions frequently share a
-    runner) so the status round-trips scale with the number of runners,
-    not the number of sessions. Best-effort per runner via
-    :func:`_runner_online_or_none`.
+    Reuses inline booleans and checks each remaining distinct ``runner_id`` once.
+    Best-effort per runner via :func:`_runner_online_or_none`.
 
     :param rows: Session rows from ``GET /v1/sessions``.
     :param server_client: HTTP client pointed at the Omnigent server.
@@ -9140,11 +9152,17 @@ async def _resolve_runner_online_map(
     """
     unique_ids: list[str] = []
     seen: set[str] = set()
+    online: dict[str, bool | None] = {}
     for r in rows:
         rid = r.get("runner_id")
-        if isinstance(rid, str) and rid and rid not in seen:
-            seen.add(rid)
-            unique_ids.append(rid)
+        if isinstance(rid, str) and rid:
+            value = r.get("runner_online")
+            if isinstance(value, bool):
+                online[rid] = value
+            if rid not in seen:
+                seen.add(rid)
+                unique_ids.append(rid)
+    unique_ids = [rid for rid in unique_ids if rid not in online]
     # Spread the lookups so one tool call can't burst the server (and the
     # caller's per-user rate limit) with a status call per runner at once.
     concurrency = asyncio.Semaphore(_RUNNER_STATUS_CONCURRENCY)
@@ -9156,7 +9174,8 @@ async def _resolve_runner_online_map(
     results = await asyncio.gather(*(_bounded_lookup(rid) for rid in unique_ids))
     # strict=True: results is gathered in unique_ids order, so lengths
     # match by construction — assert it rather than silently truncating.
-    return dict(zip(unique_ids, results, strict=True))
+    online.update(zip(unique_ids, results, strict=True))
+    return online
 
 
 def _session_row_signals(row: _JsonObject) -> _JsonObject:
@@ -9197,9 +9216,9 @@ async def _collect_global_sessions(
 
     Projects each listed session to ``{session_id, agent_name, title,
     status, turn_state, runner_id, runner_online, parent_session_id}``.
-    ``runner_online`` holds :data:`_RUNNER_ONLINE_SIZING_PLACEHOLDER` until
-    :func:`_fill_returned_runner_online` resolves it for the rows that
-    survive paging. An optional ``agent_name``
+    Small pages request inline ``runner_online``; missing or malformed values
+    stay unknown until :func:`_fill_returned_runner_online` resolves the rows
+    that survive paging. An optional ``agent_name``
     filters the list server-side. Permission-bounded by the server (the
     runner's request carries the owning user's identity). Best-effort:
     returns ``[]`` on a fetch failure.
@@ -9237,6 +9256,8 @@ async def _collect_global_sessions(
         "order": "desc",
         "visibility": server_visibility,
     }
+    if limit <= _SESSION_LIST_RUNNER_ONLINE_LIMIT:
+        params["include_runner_online"] = "true"
     if project is not None:
         params["project"] = project
     if isinstance(agent_name, str) and agent_name:
@@ -9273,7 +9294,12 @@ async def _collect_global_sessions(
                 "status": r.get("status"),
                 **_session_row_signals(r),
                 "runner_id": r.get("runner_id"),
-                "runner_online": _RUNNER_ONLINE_SIZING_PLACEHOLDER,
+                "runner_online": (
+                    r["runner_online"]
+                    if params.get("include_runner_online") == "true"
+                    and isinstance(r.get("runner_online"), bool)
+                    else None
+                ),
                 "parent_session_id": r.get("parent_session_id"),
                 "family": r.get("family"),
                 "created_by_session_id": (_string_mapping(r.get("labels")) or {}).get(
