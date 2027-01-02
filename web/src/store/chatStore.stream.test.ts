@@ -1027,28 +1027,39 @@ describe("chatStore — native reply ordering", () => {
     },
   );
 
-  it("releases the reply a denied send had claimed", async () => {
-    const { sink, finish } = await afterFirstTurn();
-    let denyPost: (() => void) | undefined;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).endsWith("/v1/sessions/conv_native_turns/events")) {
-        return new Promise<Response>((resolve) => {
-          denyPost = () => resolve(mockResponse({ queued: false, denied: true }));
+  it.each([{ deniedBy: "send reply" }, { deniedBy: "policy event" }])(
+    "releases the reply a denied send had claimed (denied by: $deniedBy)",
+    async ({ deniedBy }) => {
+      const { sink, finish } = await afterFirstTurn();
+      let denyPost: (() => void) | undefined;
+      if (deniedBy === "send reply") {
+        fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+          if (String(input).endsWith("/v1/sessions/conv_native_turns/events")) {
+            return new Promise<Response>((resolve) => {
+              denyPost = () => resolve(mockResponse({ queued: false, denied: true }));
+            });
+          }
+          return defaultFetchHandler(input, init);
         });
       }
-      return defaultFetchHandler(input, init);
-    });
-    const sending = useChatStore.getState().send("turn 2", "agent_xyz");
-    sink.push(preview("m2", "ast-2"));
-    await vi.waitFor(() => expect(denyPost).toBeDefined());
-    expect(replyClaims()).toHaveLength(1);
+      const sending = useChatStore.getState().send("turn 2", "agent_xyz");
+      sink.push(preview("m2", "ast-2"));
+      await vi.waitFor(() => expect(replyClaims()).toHaveLength(1));
 
-    denyPost!();
-    await sending;
-    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-    expect(replyClaims()).toEqual([]);
-    await finish();
-  });
+      if (deniedBy === "send reply") {
+        await vi.waitFor(() => expect(denyPost).toBeDefined());
+        denyPost!();
+        await sending;
+      } else {
+        await sending;
+        sink.push(sse("response.policy_denied", { reason: "blocked", phase: "input" }));
+        await vi.waitFor(() => expect(useChatStore.getState().pendingUserMessages).toEqual([]));
+      }
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      expect(replyClaims()).toEqual([]);
+      await finish();
+    },
+  );
 
   it("keeps a message sent mid-turn below the rest of the running reply", async () => {
     const { sink, finish } = await afterFirstTurn();

@@ -6900,7 +6900,7 @@ async function refreshFailedInputs(id: string): Promise<void> {
     // rest, e.g. a "failed" launch stage a replica without the launch doesn't know.
     return {
       ...startup,
-      pendingUserMessages: withoutFailedInputs(s.pendingUserMessages, startup.failedInputs),
+      ...withPendingSends(s, withoutFailedInputs(s.pendingUserMessages, startup.failedInputs)),
     };
   });
 }
@@ -11292,9 +11292,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // server won't emit session.input.consumed for denied inputs, so
       // it would otherwise linger in the transcript). The "Working…"
       // indicator is driven by session.status, not this.
-      applyToConversation({
-        pendingUserMessages: [],
-      });
+      applyToConversation((s) => withPendingSends(s, []));
       return;
     case "ui_open_file":
       emitUiOpenFile(event, sourceConversationId);
