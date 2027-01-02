@@ -2276,6 +2276,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         # own engine so a mixed-dialect split-DB (e.g. Postgres AP + SQLite
         # Omnigent) gets the correct lock strategy for each table group.
         self._supports_for_update = self._conv_engine.dialect.name != "sqlite"
+        # Concurrent CockroachDB appends abort when the lock comes from
+        # ``SELECT … FOR UPDATE``: it can be gone by the first write.
+        # An ``UPDATE … RETURNING`` has the same problem; a separate read doesn't.
+        self._locks_by_update = self._conv_engine.dialect.name in ("sqlite", "cockroachdb")
         self._supports_no_key_update = self._conv_engine.dialect.name == "postgresql"
         self._meta_supports_for_update = self._engine.dialect.name != "sqlite"
         # SQLite rowid is monotonically increasing absent deletions; it serves
@@ -2315,8 +2319,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         Acquire a row-level lock on the conversation to serialize
         position writes.
 
-        On PostgreSQL, issues ``SELECT ... FOR UPDATE`` on the
-        conversation row.
+        On PostgreSQL and MySQL, issues ``SELECT ... FOR UPDATE`` on
+        the conversation row.
+
+        On CockroachDB, issues a no-op ``UPDATE`` instead, whose lock
+        holds up under concurrent writers.
 
         On SQLite, issues a no-op ``UPDATE`` on the conversation
         row to escalate the transaction to ``RESERVED``. SQLite
@@ -2344,7 +2351,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_id: The conversation to lock,
             e.g. ``"conv_abc123"``.
         """
-        if self._supports_for_update:
+        if not self._locks_by_update:
             stmt = (
                 select(SqlConversation.id)
                 .where(
@@ -2382,9 +2389,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         Lock the conversation like :meth:`_lock_conversation` and load its row
         and the requested labels in the same read.
 
-        Where ``FOR UPDATE`` is supported this is one statement; the label
-        scalar subqueries are not locked. On SQLite the no-op ``UPDATE`` lock
-        runs first, then one plain ``SELECT``.
+        On PostgreSQL and MySQL this is one ``FOR UPDATE`` statement; the label
+        scalar subqueries are not locked. On SQLite and CockroachDB the no-op
+        ``UPDATE`` lock runs first, then one plain ``SELECT``.
 
         Under ``READ COMMITTED`` the labels come from the statement's snapshot,
         so a label committed while ``FOR UPDATE`` waited is not seen; callers
@@ -2414,7 +2421,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             .execution_options(populate_existing=True)
         )
-        if self._supports_for_update:
+        if not self._locks_by_update:
             stmt = stmt.with_for_update(key_share=allow_key_share)
         else:
             self._lock_conversation(session, conversation_id)
