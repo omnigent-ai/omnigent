@@ -4182,7 +4182,7 @@ async def test_persist_error_labels_marks_run_interruptions(
     assert captured.get(RUN_INTERRUPTED_AT_LABEL_KEY) == expected
 
 
-# ── _runner_reject_detail ────────────────────────────────────────────────────
+# ── _runner_reject_reason ────────────────────────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -4191,38 +4191,38 @@ async def test_persist_error_labels_marks_run_interruptions(
         (
             503,
             {"error": "harness_spawn_failed", "detail": "harness spawn failed (see log)"},
-            "harness_spawn_failed: harness spawn failed (see log)",
+            ("harness_spawn_failed", "harness_spawn_failed: harness spawn failed (see log)"),
         ),
         (
             400,
             {"error": {"code": "invalid_input", "message": "unsupported harness configuration"}},
-            "invalid_input: unsupported harness configuration",
+            ("invalid_input", "invalid_input: unsupported harness configuration"),
         ),
         (
             400,
             {"error": {"code": "invalid_input", "message": "  "}, "detail": "policy rejected"},
-            "invalid_input: policy rejected",
+            ("invalid_input", "invalid_input: policy rejected"),
         ),
     ],
     ids=["flat-spawn-failure", "nested-policy-failure", "blank-nested-message-keeps-detail"],
 )
-def test_runner_reject_detail_combines_error_code_and_detail(
-    status: int, payload: dict[str, object], expected: str
+def test_runner_reject_reason_combines_error_code_and_detail(
+    status: int, payload: dict[str, object], expected: tuple[str, str]
 ) -> None:
     """Flat and nested runner rejections retain a readable code and detail."""
     import httpx
 
-    from omnigent.server.routes.sessions import _runner_reject_detail
+    from omnigent.server.routes.sessions import _runner_reject_reason
 
     resp = httpx.Response(
         status,
         request=httpx.Request("POST", "http://runner/v1/sessions/conv_x/events"),
         json=payload,
     )
-    assert _runner_reject_detail(resp) == expected
+    assert _runner_reject_reason(resp) == expected
 
 
-def test_runner_reject_detail_falls_back_through_code_body_and_status() -> None:
+def test_runner_reject_reason_falls_back_through_code_body_and_status() -> None:
     """Each degraded body shape still yields a non-empty reason.
 
     The reason becomes the user-visible ``last_task_error``, so an
@@ -4231,32 +4231,32 @@ def test_runner_reject_detail_falls_back_through_code_body_and_status() -> None:
     """
     import httpx
 
-    from omnigent.server.routes.sessions import _runner_reject_detail
+    from omnigent.server.routes.sessions import _runner_reject_reason
 
     req = httpx.Request("POST", "http://runner/v1/sessions/conv_x/events")
 
     code_only = httpx.Response(501, request=req, json={"error": "not_implemented"})
-    assert _runner_reject_detail(code_only) == "not_implemented"
+    assert _runner_reject_reason(code_only) == ("not_implemented", "not_implemented")
 
     non_json = httpx.Response(400, request=req, text="bad request body")
-    assert _runner_reject_detail(non_json) == "bad request body"
+    assert _runner_reject_reason(non_json) == (None, "bad request body")
 
     empty = httpx.Response(503, request=req)
-    assert _runner_reject_detail(empty) == "runner returned status 503"
+    assert _runner_reject_reason(empty) == (None, "runner returned status 503")
 
 
-def test_runner_reject_detail_tolerates_status_only_response_fake() -> None:
+def test_runner_reject_reason_tolerates_status_only_response_fake() -> None:
     """A fake exposing only ``status_code`` degrades to the status line.
 
     Runner-client stubs across the server tests return lightweight fakes
     without ``json()``; the helper must not raise on them.
     """
-    from omnigent.server.routes.sessions import _runner_reject_detail
+    from omnigent.server.routes.sessions import _runner_reject_reason
 
     class _Fake:
         status_code = 503
 
-    assert _runner_reject_detail(_Fake()) == "runner returned status 503"  # type: ignore[arg-type]
+    assert _runner_reject_reason(_Fake()) == (None, "runner returned status 503")  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio

@@ -3632,6 +3632,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     };
 
     let sandboxStatusAtPost: SandboxStatus | null | undefined;
+    let blocksAtPost: readonly AnyBlock[] | null = null;
     inFlightSends.set(stableId, false);
     try {
       await waitForPrior();
@@ -3784,6 +3785,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       posting = true;
       const postResult = await withStillSendingMark(sessionId, tempId, () => {
         sandboxStatusAtPost = conversationRegistry.peek(sessionId)?.getState().sandboxStatus;
+        blocksAtPost = setterForState(sessionId)?.blocks ?? null;
         const post = postEvent(
           sessionId,
           {
@@ -4231,10 +4233,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // or a parked upload already says what happened, so it adds none.
       const sentText = failGet().isNativeTerminalSession ? messageContentText(content) : "";
       const failureCard: ErrorBlock | null =
-        deliveredDespiteFailure || parked !== null
+        deliveredDespiteFailure ||
+        parked !== null ||
+        (failure.recorded !== undefined &&
+          statusShowedRefusal(failTarget, blocksAtPost, failure.recorded))
           ? null
           : {
               ...makeClientErrorBlock(message, code),
+              ...structuredErrorFields(failure.recorded ?? null),
               // Throttling leaves the session healthy: a notice, so its row shows no error.
               ...(throttled ? { level: "info" as const, title: message } : {}),
               ...(serverRefused
@@ -4252,7 +4258,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           // a standalone error block so the user sees WHY nothing happened
           // instead of being left on a silent, empty composer. Skipped when the
           // caller owns the error UX (it surfaces the failure elsewhere).
-          failSet((s) => ({ blocks: [...s.blocks, failureCard] }));
+          appendSendFailureCard(failSet, failureCard, failure.recorded !== undefined);
         }
         // A message a rate limit put back in the queue changed nothing on the server. It waits
         // only behind a turn this session's stream reported, not a "running" replayed at open.
@@ -4278,7 +4284,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // would fail a live response, and settling status would end a turn that
         // is still running. Skipped when the caller owns the error UX.
         if (!callerHandlesError && failureCard !== null) {
-          failSet((s) => ({ blocks: [...s.blocks, failureCard] }));
+          appendSendFailureCard(failSet, failureCard, failure.recorded !== undefined);
         }
       }
     } finally {
@@ -4348,6 +4354,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
 
     // The session this command actually posts to, once resolved.
     let postedSessionId: string | null = null;
+    let blocksAtPost: readonly AnyBlock[] | null = null;
 
     try {
       await waitForPrior();
@@ -4357,8 +4364,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // Same wire shape the REPL sends (repl/_repl.py). The server resolves
       // the skill, persists a visible receipt + hidden `<skill>` meta
       // message, and forwards the meta to the runner.
-      const postResult = await withStillSendingMark(sessionId, tempId, () =>
-        postEvent(sessionId, {
+      const postResult = await withStillSendingMark(sessionId, tempId, () => {
+        blocksAtPost = setterForState(sessionId)?.blocks ?? null;
+        return postEvent(sessionId, {
           type: "slash_command",
           data: {
             kind: "skill",
@@ -4368,8 +4376,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
               ? { stable_id: randomUUID().replace(/-/g, "") }
               : {}),
           },
-        }),
-      );
+        });
+      });
       if (postResult.denied) {
         opts?.onDenied?.();
         // Denied commands publish no receipt, so nothing will pop the
@@ -4435,8 +4443,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       } else {
         // Same as `send`: surface the failure without settling a turn that may
         // still be live, so a failed command can't vanish silently.
-        const { code } = describeSendFailure(err);
-        failSet((s) => ({ blocks: [...s.blocks, makeClientErrorBlock(message, code)] }));
+        const failure = describeSendFailure(err);
+        if (failure.recorded === undefined) {
+          failSet((s) => ({ blocks: [...s.blocks, makeClientErrorBlock(message, failure.code)] }));
+        } else if (!statusShowedRefusal(failTarget, blocksAtPost, failure.recorded)) {
+          appendSendFailureCard(
+            failSet,
+            {
+              ...makeClientErrorBlock(failure.message, failure.code),
+              ...structuredErrorFields(failure.recorded),
+            },
+            true,
+          );
+        }
       }
     } finally {
       releaseSend();
@@ -12380,6 +12399,44 @@ function failUnavailableStream(
       ],
     };
   });
+}
+
+/**
+ * Whether the session's failed status already showed this refusal while its POST
+ * was out: the server publishes the failure before it answers the POST.
+ */
+function statusShowedRefusal(
+  conversationId: string | null,
+  blocksAtPost: readonly AnyBlock[] | null,
+  refusal: { code: string; message: string },
+): boolean {
+  const blocks = conversationId === null ? undefined : setterForState(conversationId)?.blocks;
+  return (
+    blocks?.some(
+      (block) =>
+        block.type === "error" &&
+        block.fromSessionStatus === true &&
+        block.code === refusal.code &&
+        block.message === refusal.message &&
+        blocksAtPost !== null &&
+        !blocksAtPost.includes(block),
+    ) ?? false
+  );
+}
+
+/**
+ * Append a send's failure card. A refusal the session also recorded is filed under the
+ * turn its failed status names, so that status edge folds into the card.
+ */
+function appendSendFailureCard(set: Setter, card: ErrorBlock, recorded: boolean): void {
+  set((s) => ({
+    blocks: [
+      ...s.blocks,
+      recorded
+        ? { ...card, ctx: { ...card.ctx, responseId: s.activeResponse?.responseId ?? "" } }
+        : card,
+    ],
+  }));
 }
 
 /**

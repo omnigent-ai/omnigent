@@ -15535,9 +15535,30 @@ async def test_message_forward_failure_surfaces_runner_unavailable(
         )
 
 
+@pytest.mark.parametrize(
+    ("runner_code", "runner_detail", "expected_guidance"),
+    [
+        ("harness_spawn_failed", "harness spawn failed (see runner log)", {}),
+        (
+            "runner_credentials_unavailable",
+            "Host credential service could not supply workspace credentials.",
+            {
+                "title": "The host couldn't get workspace credentials, so this turn didn't start.",
+                "remediation": (
+                    "Check the host's workspace sign-in, then send the message again. "
+                    "If it keeps failing, restart the host."
+                ),
+            },
+        ),
+    ],
+    ids=["harness_spawn_failed", "credentials_unavailable"],
+)
 async def test_message_forward_rejection_surfaces_failed_with_reason(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    runner_code: str,
+    runner_detail: str,
+    expected_guidance: dict[str, str],
 ) -> None:
     """
     A runner that *rejects* the forward fails the session with the reason.
@@ -15547,18 +15568,13 @@ async def test_message_forward_rejection_surfaces_failed_with_reason(
     used to read as a started turn: ``input.consumed`` was published and the
     session settled ``idle``, masking a real failure as a finished turn. The
     live runner took nothing, so it must surface as ``failed`` carrying the
-    runner's detail, durably enough to survive a reload.
+    runner's detail, durably enough to survive a reload. The POST answer
+    carries the same recorded failure, so a client shows one card for it.
     """
 
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path.endswith("/events"):
-            return httpx.Response(
-                503,
-                json={
-                    "error": "harness_spawn_failed",
-                    "detail": "harness spawn failed (see runner log)",
-                },
-            )
+            return httpx.Response(503, json={"error": runner_code, "detail": runner_detail})
         return httpx.Response(202, json={})
 
     async with httpx.AsyncClient(
@@ -15578,6 +15594,8 @@ async def test_message_forward_rejection_surfaces_failed_with_reason(
             },
         )
         assert resp.status_code == 503, resp.text
+        answered = resp.json()["error"]
+        assert answered["code"] == "runner_unavailable", answered
 
         # The rejection is durable: the session reads failed on reload and
         # last_task_error carries the runner's own reason, not a bare "failed".
@@ -15586,7 +15604,14 @@ async def test_message_forward_rejection_surfaces_failed_with_reason(
         last_error = snap.get("last_task_error")
         assert last_error is not None, f"expected a persisted last_task_error, got {snap}"
         assert last_error["code"] == "runner_rejected_event", last_error
-        assert "harness_spawn_failed" in last_error["message"], last_error
+        assert last_error["message"] == f"{runner_code}: {runner_detail}", last_error
+        assert last_error.get("title") == expected_guidance.get("title"), last_error
+        assert last_error.get("remediation") == expected_guidance.get("remediation"), last_error
+        assert answered["session_error"] == {
+            "code": "runner_rejected_event",
+            "message": last_error["message"],
+            **expected_guidance,
+        }, answered
 
 
 async def test_create_child_session_duplicate_title_returns_409(

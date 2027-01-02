@@ -330,24 +330,33 @@ describe("BlockRenderer dispatch", () => {
     await waitFor(() => expect(onRetryError).toHaveBeenCalledWith(item));
   });
 
-  it("falls back to a code→sentence description for an unclassified failure", () => {
-    const items: RenderItem[] = [
-      {
-        kind: "error",
-        itemId: null,
-        source: "",
-        code: "runner_error",
-        message: "",
-      },
-    ];
+  it.each([
+    ["runner_error", "Something went wrong setting up the turn on the host."],
+    [
+      "runner_rejected_event",
+      "The session's runner refused the message, so this turn didn't start.",
+    ],
+  ])(
+    "falls back to a code→sentence description for an unclassified %s failure",
+    (code, headline) => {
+      const items: RenderItem[] = [
+        {
+          kind: "error",
+          itemId: null,
+          source: "",
+          code,
+          message: "",
+        },
+      ];
 
-    render(<BlockRenderer items={items} sessionStatus="idle" />);
+      render(<BlockRenderer items={items} sessionStatus="idle" />);
 
-    // Even with an empty message, the known code reads as an English headline
-    // instead of the raw enum.
-    expect(screen.getByText("Something went wrong setting up the turn on the host.")).toBeDefined();
-    expect(screen.queryByText(/runner_error/)).toBeNull();
-  });
+      // Even with an empty message, the known code reads as an English headline
+      // instead of the raw enum.
+      expect(screen.getByText(headline)).toBeDefined();
+      expect(screen.queryByText(new RegExp(code))).toBeNull();
+    },
+  );
 
   it("treats a trailing reasoning item as streaming when sessionStatus is running", () => {
     const items: RenderItem[] = [

@@ -85,6 +85,7 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
   runner_disconnected: "The connection to the host dropped unexpectedly.",
   session_recovery_failed: "Automatic resume failed. Please send a new message to continue.",
   runner_unavailable: "The session's runner isn't connected to the server.",
+  runner_rejected_event: "The session's runner refused the message, so this turn didn't start.",
   connection_error:
     "The connection to the agent dropped mid-turn; retrying usually continues the turn.",
   context_length_exceeded: "The conversation grew past the model's context window.",

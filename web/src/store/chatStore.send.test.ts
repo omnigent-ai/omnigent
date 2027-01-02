@@ -2093,6 +2093,138 @@ describe("chatStore — delivered-but-unacked send", () => {
     expect(errorCards()[0]).not.toHaveProperty("unansweredSend");
   });
 
+  // A runner's refusal as the server records it on the session and returns it with the 503.
+  const runnerRefusal = {
+    code: "runner_rejected_event",
+    message:
+      "runner_credentials_unavailable: Host credential service could not supply credentials.",
+    title: "The host couldn't get workspace credentials, so this turn didn't start.",
+    remediation: "Check the host's workspace sign-in, then send the message again.",
+  };
+
+  function refuseSends(statusBeforeAnswer: boolean): () => void {
+    const publishRefusal = () =>
+      handleSessionEvent({
+        type: "session_status",
+        conversationId: "conv_existing",
+        status: "failed",
+        error: runnerRefusal,
+      });
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/v1/sessions/conv_existing/events") && init?.method === "POST") {
+        if (statusBeforeAnswer) publishRefusal();
+        return mockResponse(
+          {
+            error: {
+              code: "runner_unavailable",
+              message: `Runner rejected the message: ${runnerRefusal.message}`,
+              session_error: runnerRefusal,
+            },
+          },
+          { ok: false, status: 503 },
+        );
+      }
+      return defaultFetchHandler(input, init);
+    });
+    return publishRefusal;
+  }
+
+  it.each([
+    ["before", "idle", true, false],
+    ["after", "idle", false, false],
+    ["before", "streaming", true, true],
+    ["after", "streaming", false, true],
+  ])(
+    "shows a runner's refusal once when its failed status arrives %s the POST answer (%s)",
+    async (_order, _turn, statusBeforeAnswer, midTurn) => {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        abortController: new AbortController(),
+        ...(midTurn
+          ? {
+              status: "streaming" as const,
+              activeResponse: { responseId: "resp_in_flight", state: "streaming", error: null },
+            }
+          : {}),
+      });
+      const publishRefusal = refuseSends(statusBeforeAnswer);
+
+      await useChatStore.getState().send("summarize the deploy status", "agent_xyz");
+      if (!statusBeforeAnswer) publishRefusal();
+
+      expect(errorCards()).toEqual([expect.objectContaining(runnerRefusal)]);
+      expect(useChatStore.getState().failedSendDraft).toMatchObject({
+        text: "summarize the deploy status",
+        serverRefused: true,
+      });
+    },
+  );
+
+  it.each([
+    ["arrived", true],
+    ["was missed", false],
+  ])(
+    "shows a later turn's failure after a refused send whose status %s",
+    async (_status, statusDelivered) => {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        abortController: new AbortController(),
+      });
+      const publishRefusal = refuseSends(false);
+      await useChatStore.getState().send("summarize the deploy status", "agent_xyz");
+      if (statusDelivered) publishRefusal();
+
+      useChatStore.setState({
+        status: "streaming",
+        activeResponse: { responseId: "resp_later", state: "streaming", error: null },
+      });
+      publishRefusal();
+
+      expect(errorCards()).toEqual([
+        expect.objectContaining(runnerRefusal),
+        expect.objectContaining({ ...runnerRefusal, fromSessionStatus: true }),
+      ]);
+    },
+  );
+
+  it.each([
+    ["before", true],
+    ["after", false],
+  ])(
+    "shows a refused slash command once mid-turn when its status arrives %s the POST answer",
+    async (_order, statusBeforeAnswer) => {
+      useChatStore.setState({
+        conversationId: "conv_existing",
+        abortController: new AbortController(),
+        status: "streaming",
+        activeResponse: { responseId: "resp_in_flight", state: "streaming", error: null },
+      });
+      const publishRefusal = refuseSends(statusBeforeAnswer);
+
+      await useChatStore.getState().sendSlashCommand("grill-me", "review this", "agent_xyz");
+      if (!statusBeforeAnswer) publishRefusal();
+
+      expect(errorCards()).toEqual([expect.objectContaining(runnerRefusal)]);
+    },
+  );
+
+  it("shows a card for each refused send with the same reason", async () => {
+    useChatStore.setState({
+      conversationId: "conv_existing",
+      abortController: new AbortController(),
+    });
+    refuseSends(true);
+
+    await useChatStore.getState().send("summarize the deploy status", "agent_xyz");
+    useChatStore.setState({ failedSendDraft: null });
+    await useChatStore.getState().send("summarize the deploy status", "agent_xyz");
+
+    expect(errorCards()).toEqual([
+      expect.objectContaining(runnerRefusal),
+      expect.objectContaining(runnerRefusal),
+    ]);
+  });
+
   it("still hands back a server-refused draft whose persisted item is in the transcript", async () => {
     const stableId = "e".repeat(32);
     useChatStore.setState({
