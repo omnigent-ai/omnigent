@@ -82,10 +82,7 @@ export function pointsBackward(text: string): boolean {
   return BACKWARD_REFERENCE.test(text);
 }
 
-/**
- * Work runs that a later visible, finished message points back to: the nearest
- * run before it, past cards and task markers but not past other messages.
- */
+/** The work run just before each finished message that points back, past cards and task markers. */
 export function backReferencedWork(segments: TurnSegment[]): Set<TurnSegment> {
   const referenced = new Set<TurnSegment>();
   segments.forEach((segment, index) => {

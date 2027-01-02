@@ -504,10 +504,7 @@ function RunToolRow({ item, defaultOpen }: { item: RenderItem; defaultOpen: bool
   return null;
 }
 
-/**
- * One disclosure per tool run; rows mount when the reader opens the heading.
- * `openTool` starts the run open with that call's card open.
- */
+/** One disclosure per tool run, mounted on first open; `openTool` starts it with that card open. */
 export function ToolGroupSummary({
   tools,
   live = false,
