@@ -11,7 +11,7 @@ from pathlib import Path
 
 import httpx
 
-from .runtime import serve
+from .runtime import serve, stop
 from .transport import Relay
 
 
@@ -62,7 +62,13 @@ def main() -> int:
     start.add_argument("--lease-seconds", type=int, default=21600)
     run = commands.add_parser("exec")
     run.add_argument("command", nargs=argparse.REMAINDER)
-    commands.add_parser("stop")
+    halt = commands.add_parser("stop")
+    halt.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="Seconds to wait for the supervisor's own shutdown before reclaiming its services",
+    )
     commands.add_parser("status")
     check = commands.add_parser("doctor")
     check.add_argument("--plan", type=Path, required=True)
@@ -80,8 +86,7 @@ def main() -> int:
     if args.action == "serve":
         return serve(output, args.lease_seconds)
     if args.action == "stop":
-        (output / "stop").touch()
-        return 0
+        return stop(output, args.timeout)
     if args.action == "status":
         print((output / "environment.json").read_text())
         return 0

@@ -2,6 +2,8 @@
 
 import json
 import socket
+import subprocess
+import sys
 import threading
 from pathlib import Path
 from unittest.mock import Mock
@@ -396,3 +398,140 @@ def test_command_environment_exports_prepared_claude_config_dir(tmp_path, monkey
         assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path / "claude-config")
         assert env["OMNIGENT_REPRO_RUNNER_ID"] == "r1"
         assert env["OMNIGENT_REPRO_SERVER_URL"] == "http://127.0.0.1:4321"
+
+
+def _sleeper() -> subprocess.Popen:
+    """A service stand-in: its own process group, outliving its parent."""
+    return subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(120)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def _write_processes(output: Path, supervisor: dict, services: list[dict]) -> None:
+    (output / "processes.json").write_text(
+        json.dumps({"supervisor": supervisor, "services": services})
+    )
+
+
+def _identity_of(name: str, process: subprocess.Popen) -> dict:
+    from omnigent.inner._proc import process_create_time
+
+    return {"name": name, "pid": process.pid, "started_at": process_create_time(process.pid)}
+
+
+def test_stop_reclaims_services_a_dead_supervisor_left_behind(tmp_path):
+    """A supervisor killed before its teardown never reads the sentinel itself."""
+    from dev.repro_env.runtime import stop
+
+    # Given: an exited supervisor and the service group it never got to stop.
+    dead = subprocess.Popen([sys.executable, "-c", ""])
+    dead.wait()
+    service = _sleeper()
+    try:
+        _write_processes(
+            tmp_path,
+            {"name": "supervisor", "pid": dead.pid, "started_at": 1.0},
+            [_identity_of("server", service)],
+        )
+        (tmp_path / "environment.json").write_text('{"status": "ready"}')
+
+        # When
+        code = stop(tmp_path, timeout=5)
+
+        # Then: the orphan is gone and the environment no longer claims to be ready.
+        assert code == 0
+        assert service.poll() is not None
+        assert json.loads((tmp_path / "environment.json").read_text())["status"] == "stopped"
+    finally:
+        service.kill()
+        service.wait()
+
+
+def test_stop_leaves_a_recycled_pid_alone(tmp_path):
+    """A pid the environment no longer owns must not be signalled."""
+    from dev.repro_env.runtime import stop
+
+    # Given: a recorded birth stamp that does not match the process now holding the pid.
+    stranger = _sleeper()
+    try:
+        _write_processes(
+            tmp_path,
+            {"name": "supervisor", "pid": 0, "started_at": 1.0},
+            [{"name": "server", "pid": stranger.pid, "started_at": 1.0}],
+        )
+
+        # When
+        code = stop(tmp_path, timeout=1)
+
+        # Then: untouched, and not counted as a survivor of this environment.
+        assert code == 0
+        assert stranger.poll() is None
+    finally:
+        stranger.kill()
+        stranger.wait()
+
+
+def test_stop_waits_for_a_living_supervisor_to_finish(tmp_path):
+    """The supervisor stops its own groups, so stop must not return before it exits."""
+    import time
+
+    from dev.repro_env.runtime import stop
+
+    # Given: a supervisor that exits only once it sees the sentinel.
+    supervisor = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import pathlib,sys,time\n"
+            "sentinel = pathlib.Path(sys.argv[1])\n"
+            "while not sentinel.exists():\n"
+            "    time.sleep(0.05)\n"
+            "time.sleep(0.4)\n",
+            str(tmp_path / "stop"),
+        ],
+        start_new_session=True,
+    )
+    try:
+        _write_processes(tmp_path, _identity_of("supervisor", supervisor), [])
+
+        # When
+        started = time.monotonic()
+        code = stop(tmp_path, timeout=10)
+        waited = time.monotonic() - started
+
+        # Then
+        assert code == 0
+        assert supervisor.poll() is not None
+        assert waited >= 0.4
+    finally:
+        supervisor.kill()
+        supervisor.wait()
+
+
+def test_stop_reports_a_service_it_cannot_confirm_gone(tmp_path, monkeypatch):
+    """An unkillable service is an actionable failure, not a silent success."""
+    from dev.repro_env import runtime
+
+    # Given: signals that never reach the service.
+    service = _sleeper()
+    monkeypatch.setattr(runtime.os, "killpg", lambda *_args: None)
+    monkeypatch.setattr(runtime, "_RECLAIM_GRACE_S", 0.2)
+    try:
+        _write_processes(
+            tmp_path,
+            {"name": "supervisor", "pid": 0, "started_at": 1.0},
+            [_identity_of("server", service)],
+        )
+
+        # When
+        code = runtime.stop(tmp_path, timeout=1)
+
+        # Then
+        assert code == 1
+        assert service.poll() is None
+    finally:
+        service.kill()
+        service.wait()

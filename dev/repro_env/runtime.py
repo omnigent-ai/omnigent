@@ -21,6 +21,8 @@ from pathlib import Path
 
 import httpx
 
+from omnigent.inner._proc import process_alive, process_create_time
+
 from .transport import Relay
 
 
@@ -33,6 +35,56 @@ def write_json(path: Path, value: dict) -> None:
 
 
 _logger = logging.getLogger(__name__)
+
+# The supervisor is the only process that knows its service process groups, and
+# a SIGKILLed supervisor takes that list to the grave. Recording each group as
+# it spawns lets ``stop`` reclaim them on a dead supervisor's behalf.
+PROCESSES_FILENAME = "processes.json"
+# A recycled pid wears a different birth stamp, so a mismatch means the pid now
+# belongs to a stranger that must not be signalled.
+_BIRTH_TOLERANCE_S = 0.001
+_STOP_POLL_S = 0.1
+# Grace between TERM and KILL when reclaiming, matching the supervisor's own
+# teardown budget for a service that ignores TERM.
+_RECLAIM_GRACE_S = 10.0
+
+
+def _identity(name: str, pid: int) -> dict:
+    return {"name": name, "pid": pid, "started_at": process_create_time(pid)}
+
+
+def _record_supervisor(output: Path) -> None:
+    write_json(
+        output / PROCESSES_FILENAME,
+        {"supervisor": _identity("supervisor", os.getpid()), "services": []},
+    )
+
+
+def _record_service(output: Path, name: str, pid: int) -> None:
+    path = output / PROCESSES_FILENAME
+    record = json.loads(path.read_text())
+    record["services"].append(_identity(name, pid))
+    write_json(path, record)
+
+
+def _is_stranger(identity: dict) -> bool:
+    """Whether the recorded pid is alive but is no longer the recorded process."""
+    pid = identity.get("pid")
+    if not isinstance(pid, int) or pid <= 0 or not process_alive(pid):
+        return False
+    started_at = identity.get("started_at")
+    current = process_create_time(pid)
+    if started_at is None or current is None:
+        # Unverifiable: treat as a stranger rather than signal the wrong process.
+        return True
+    return abs(current - started_at) > _BIRTH_TOLERANCE_S
+
+
+def _still_running(identity: dict) -> bool:
+    pid = identity.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    return process_alive(pid) and not _is_stranger(identity)
 
 
 def isolated_env(environ: dict[str, str], output: Path) -> dict[str, str]:
@@ -133,6 +185,7 @@ def supervise(output: Path) -> None:
 
     state = json.loads((output / "environment.json").read_text())
     root = Path(state["workspace"])
+    _record_supervisor(output)
     children = []
     logs = []
     relays = []
@@ -161,6 +214,9 @@ def supervise(output: Path) -> None:
             start_new_session=True,
         )
         children.append(process)
+        # ``start_new_session`` makes the child its own group leader, so its pid
+        # is the group id ``stop`` signals.
+        _record_service(output, name, process.pid)
         return process
 
     def ready(client, url, predicate, timeout=90):
@@ -322,6 +378,88 @@ def supervise(output: Path) -> None:
         write_json(output / "environment.json", state)
         signal.signal(signal.SIGTERM, old_term)
         signal.signal(signal.SIGINT, old_int)
+
+
+def _mark_stopped(output: Path) -> None:
+    """Record the environment as stopped so ``status`` stops reporting ``ready``."""
+    path = output / "environment.json"
+    try:
+        state = json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return
+    if state.get("status") not in ("stopped", "failed"):
+        state["status"] = "stopped"
+        write_json(path, state)
+
+
+def _signal_group(identity: dict, sig: int) -> None:
+    """Signal a recorded service's process group, descendants included.
+
+    A group id stays reserved while the group still has members, so signalling
+    it is safe even once the leader itself has exited.
+    """
+    if _is_stranger(identity):
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(identity["pid"], sig)
+
+
+def _wait_until_gone(identities: list[dict], deadline: float) -> list[dict]:
+    while True:
+        running = [identity for identity in identities if _still_running(identity)]
+        if not running or time.monotonic() >= deadline:
+            return running
+        time.sleep(_STOP_POLL_S)
+
+
+def _reclaim(services: list[dict]) -> list[dict]:
+    """Stop service groups a dead or unresponsive supervisor left behind."""
+    for identity in services:
+        _signal_group(identity, signal.SIGTERM)
+    survivors = _wait_until_gone(services, time.monotonic() + _RECLAIM_GRACE_S)
+    for identity in survivors:
+        _signal_group(identity, signal.SIGKILL)
+    return _wait_until_gone(survivors, time.monotonic() + _RECLAIM_GRACE_S)
+
+
+def stop(output: Path, timeout: float = 30.0) -> int:
+    """Stop a reproduction environment and confirm its processes are gone.
+
+    A living supervisor stops its own groups once it sees the sentinel, so this
+    waits for it. A supervisor that died without running its teardown never
+    reads the sentinel at all, which is why its service groups are reclaimed
+    here instead of being left to hold ports and write to the output directory.
+    """
+    (output / "stop").touch()
+    try:
+        record = json.loads((output / PROCESSES_FILENAME).read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        # Nothing was ever supervised here, or the environment predates the
+        # identity record; the sentinel is all this can honestly do.
+        return 0
+    supervisor = record.get("supervisor") or {}
+    services = [
+        identity for identity in record.get("services", []) if isinstance(identity.get("pid"), int)
+    ]
+    if _still_running(supervisor):
+        _wait_until_gone([supervisor], time.monotonic() + timeout)
+    if _still_running(supervisor):
+        # Unresponsive: its signal handler stops the groups it owns.
+        _signal_group(supervisor, signal.SIGTERM)
+        _wait_until_gone([supervisor], time.monotonic() + _RECLAIM_GRACE_S)
+    survivors = [identity for identity in services if _still_running(identity)]
+    if survivors:
+        survivors = _reclaim(survivors)
+    if not _still_running(supervisor):
+        _mark_stopped(output)
+    if survivors:
+        names = ", ".join(f"{identity['name']} (pid {identity['pid']})" for identity in survivors)
+        print(
+            f"Reproduction environment did not stop: {names} still running; inspect {output}",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 def serve(output: Path, lease_seconds: int) -> int:
