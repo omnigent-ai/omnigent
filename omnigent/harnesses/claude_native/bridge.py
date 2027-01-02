@@ -606,6 +606,8 @@ _SCROLLED_DRAFT_SURFACE = "a draft taller than the terminal"
 # ("Esc to cancel", "Esc/Enter/Space to close"), possibly wrapped between words.
 # Escape cannot clear a screen with neither this nor a composer, e.g. a launch wrapper's output.
 _ESCAPE_DISMISS_HINT = re.compile(r"\b(?:\w+/)*Esc(?:/\w+)*\s+to\s+\w", re.IGNORECASE)
+# Headline of Claude Code's question whether to add a directory to the session.
+_ADDED_DIRECTORY_HEADLINE = "Adding a new directory"
 # Headlines of startup dialogs whose "Esc to cancel" quits Claude Code rather
 # than closing the dialog (2.1.299: the settings error exits 1, the folder-trust
 # question exits 0; 2.1.326: the --add-dir trust question exits 1). Only the
@@ -616,7 +618,7 @@ _ESCAPE_QUITS_DIALOG_HEADLINES = (
     "Do you trust the files in this folder",
     "Trust this folder?",
     "Trust this repository?",
-    "Adding a new directory",
+    _ADDED_DIRECTORY_HEADLINE,
 )
 # Titles of the confirmation dialog Claude Code pops when a switch invalidates
 # the prompt cache — one component, titled for what is being switched. It only
@@ -824,10 +826,48 @@ class ClaudeTerminalDialog(RuntimeError):
     """
 
     code = "claude_terminal_dialog_open"
+    # Card headline and next step, when the refusal knows better than its code's default.
+    title: str | None = None
+    remediation: str | None = None
 
     def __init__(self, message: str, *, awaits_answer: bool = False) -> None:
         super().__init__(message)
         self.awaits_answer = awaits_answer
+
+
+class ClaudeAddDirectoryPrompt(ClaudeTerminalDialog):
+    """
+    Claude Code asks whether to add a directory to the session, and only the person may answer.
+
+    Omnigent never answers or dismisses it: either choice decides what Claude Code may
+    read and run, and in some versions Escape or "No, exit" quits Claude Code. Nothing
+    was typed, so the message is held until the dialog closes.
+
+    :param message: Human-readable refusal, ending with the pane tail.
+    :param directory: The directory the prompt names, e.g. ``"/tmp"``, or ``None``
+        when the pane does not show it.
+    :param options: The prompt's choices as drawn, e.g.
+        ``("No, start without it", "Yes, add it")``; empty when none were read.
+    """
+
+    def __init__(self, message: str, *, directory: str | None, options: tuple[str, ...]) -> None:
+        super().__init__(message, awaits_answer=True)
+        self.directory = directory
+        self.options = options
+        subject = directory or "a directory"
+        choices = " or ".join(f'"{option}"' for option in options) or "an option"
+        self.title = f"Claude Code is asking whether to add {subject}"
+        self.remediation = (
+            f"Open Claude Code's terminal and choose {choices}, then resend your message."
+        )
+        # Some versions offer "No, exit", which quits Claude Code instead of continuing.
+        exit_choice = next((option for option in options if "exit" in option.lower()), None)
+        unless_exit = f', unless "{exit_choice}" quits Claude Code' if exit_choice else ""
+        self.waiting_message = (
+            f"Claude Code is asking in its terminal whether to add {subject} to this "
+            f"session. Omnigent won't answer for you: open the terminal and choose "
+            f"{choices}. Your message will be sent once you answer{unless_exit}."
+        )
 
 
 class ClaudeInputBoxOccupied(ClaudeTerminalDialog):
@@ -11364,6 +11404,18 @@ def terminal_failure_tail(message: str) -> str:
     return f"{prefix}{tail}" if prefix else ""
 
 
+def _terminal_dialog_region(pane: str) -> list[str]:
+    """
+    Return the non-blank rows below the last box rule, or the pane tail when none is drawn.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: The rows a dialog occupies, headline first.
+    """
+    lines = [line for line in pane.splitlines() if line.strip()]
+    last_rule = max((i for i, line in enumerate(lines) if _is_box_rule(line)), default=None)
+    return lines[last_rule + 1 :] if last_rule is not None else lines[-_DIALOG_SCAN_TAIL_LINES:]
+
+
 def _terminal_dialog_headline(pane: str) -> str | None:
     """
     Name the dialog holding Claude Code's terminal, or ``None``.
@@ -11387,9 +11439,7 @@ def _terminal_dialog_headline(pane: str) -> str | None:
         _composer_row(pane) is not None and not _dialog_controls_below_composer(pane)
     ):
         return None
-    lines = [line for line in pane.splitlines() if line.strip()]
-    last_rule = max((i for i, line in enumerate(lines) if _is_box_rule(line)), default=None)
-    region = lines[last_rule + 1 :] if last_rule is not None else lines[-_DIALOG_SCAN_TAIL_LINES:]
+    region = _terminal_dialog_region(pane)
     footer = next((line for line in reversed(region) if _DIALOG_FOOTER_RE.search(line)), None)
     if footer is None:
         return None
@@ -11399,6 +11449,74 @@ def _terminal_dialog_headline(pane: str) -> str | None:
     if not has_selector and "press enter" not in footer.lower():
         return None
     return " ".join(region[0].strip().strip("│").split())[:120]
+
+
+def _dialog_choices(region: list[str]) -> tuple[str, ...]:
+    """
+    Read every choice of a dialog's ``❯`` list, whichever one is selected.
+
+    Choices are the rows next to the selected one whose text starts in its text
+    column; the paragraph and footer start further left.
+
+    :param region: Dialog rows from :func:`_terminal_dialog_region`.
+    :returns: The choices as drawn without numbering, e.g.
+        ``("No, start without it", "Yes, add it")``; empty when nothing is selected.
+    """
+    selected = next(
+        (i for i, row in enumerate(region) if row.lstrip("│ ").startswith(_CLAUDE_PROMPT_GLYPH)),
+        None,
+    )
+    if selected is None:
+        return ()
+    row = region[selected]
+    after_glyph = row.index(_CLAUDE_PROMPT_GLYPH) + len(_CLAUDE_PROMPT_GLYPH)
+    column = len(row) - len(row[after_glyph:].lstrip())
+
+    def is_choice(line: str) -> bool:
+        return (
+            not line[:column].strip("│ ")
+            and bool(line[column : column + 1].strip())
+            and not _DIALOG_FOOTER_RE.search(line)
+        )
+
+    first = selected
+    while first > 0 and is_choice(region[first - 1]):
+        first -= 1
+    last = selected
+    while last + 1 < len(region) and is_choice(region[last + 1]):
+        last += 1
+    return tuple(
+        re.sub(r"^\d+\.\s*", "", line[column:].strip().rstrip("│").strip())
+        for line in region[first : last + 1]
+    )
+
+
+def _added_directory_refusal(pane: str) -> ClaudeAddDirectoryPrompt | None:
+    """
+    Describe Claude Code's add-directory question on *pane*, or return ``None``.
+
+    The question is a dialog :func:`_terminal_dialog_headline` names: its headline,
+    the directory on the same or the next row, a paragraph, then the choices.
+
+    :param pane: Captured pane text from :func:`_capture_pane`.
+    :returns: The refusal naming the directory and choices, or ``None`` when no
+        add-directory question holds the terminal.
+    """
+    headline = _terminal_dialog_headline(pane)
+    if headline is None or not headline.startswith(_ADDED_DIRECTORY_HEADLINE):
+        return None
+    region = _terminal_dialog_region(pane)
+    rows = [" ".join(row.strip().strip("│").split()) for row in region[:2]]
+    directory = rows[0][len(_ADDED_DIRECTORY_HEADLINE) :].strip(" :")
+    if not directory and len(rows) > 1:
+        directory = rows[1]
+    return ClaudeAddDirectoryPrompt(
+        f"Claude Code is waiting for an answer in its terminal ({headline}), so the "
+        "message was not delivered. Open the terminal, choose whether to add the "
+        "directory, then resend your message." + _format_terminal_failure_tail(pane),
+        directory=directory[:200] or None,
+        options=_dialog_choices(region),
+    )
 
 
 def _wait_for_claude_prompt_ready(
@@ -11547,6 +11665,10 @@ def _wait_for_claude_prompt_ready(
                         "Open the terminal, dismiss it, then retry.",
                         surface=surface,
                     )
+                # The reclaim hands back a dialog Escape would quit as an overlay.
+                added_directory = _added_directory_refusal(_capture_pane(socket_path, tmux_target))
+                if added_directory is not None:
+                    raise added_directory
                 raise ClaudeTerminalDialog(
                     f"Claude Code's input box is occupied by {surface}, so nothing was sent. "
                     "Open the terminal, dismiss it, then retry."
@@ -11559,7 +11681,7 @@ def _wait_for_claude_prompt_ready(
         # repaint artifact. Fail now rather than stalling to the cap.
         headline = None if billing_notice else _terminal_dialog_headline(pane)
         if headline is not None and headline == dialog_headline:
-            raise ClaudeTerminalDialog(
+            raise _added_directory_refusal(pane) or ClaudeTerminalDialog(
                 f"Claude Code is waiting for an answer in its terminal ({headline}), "
                 "so the message was not delivered. Open the terminal, answer the "
                 "prompt, then resend your message." + _format_terminal_failure_tail(pane),

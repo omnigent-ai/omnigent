@@ -287,6 +287,125 @@ def test_set_session_state_lands_in_omnigent_db(
     assert fetched.session_state == {"counter": 1}
 
 
+@pytest.mark.parametrize("paged", [False, True], ids=["full-tree", "page"])
+@pytest.mark.parametrize(
+    ("dialect", "bounded", "member_count"),
+    [
+        ("cloudflare_d1", True, 99),
+        ("cloudflare_d1", True, 100),
+        ("cloudflare_d1", True, 501),
+        ("cloudflare_d1", False, 501),
+        ("sqlite", True, 501),
+    ],
+    ids=[
+        "d1-at-limit",
+        "d1-over-limit",
+        "d1-large",
+        "d1-flag-off-unchanged-statements-and-counts",
+        "sqlite-flag-on-unchanged-statements-and-counts",
+    ],
+)
+def test_spawn_tree_usage_respects_d1_bind_limit(
+    store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    paged: bool,
+    dialect: str,
+    bounded: bool,
+    member_count: int,
+) -> None:
+    """D1 bind-limit batches preserve split-database rows.
+
+    Flag-off and SQLite flag-on controls make the same statements as flag off,
+    with unchanged counts.
+    """
+    from sqlalchemy import delete, event, select
+
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    root = store.create_conversation(conversation_id="0" * 32)
+    child = store.create_conversation(
+        conversation_id=f"{1:032x}", kind="sub_agent", parent_conversation_id=root.id
+    )
+    store.set_session_usage(root.id, {"total_cost_usd": 0.5})
+    store.set_session_usage(child.id, {"total_cost_usd": 0.25})
+    for engine, table in (
+        (store._conv_engine, SqlConversation.__table__),
+        (store._engine, SqlConversationMetadata.__table__),
+    ):
+        with engine.begin() as connection:
+            template = (
+                connection.execute(select(table).where(table.c.id == child.id)).mappings().one()
+            )
+            connection.execute(
+                table.insert(),
+                [dict(template, id=f"{index:032x}") for index in range(2, member_count)],
+            )
+    missing_id = f"{member_count - 1:032x}"
+    with store._engine.begin() as connection:
+        connection.execute(
+            delete(SqlConversationMetadata).where(SqlConversationMetadata.id == missing_id)
+        )
+
+    statements: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
+        statements.append((statement, parameters))
+
+    read = store.list_spawn_tree_usage_page if paged else store.list_spawn_tree_usage
+    engines = [store._conv_engine, store._engine]
+    for engine in engines:
+        monkeypatch.setattr(engine.dialect, "name", dialect)
+        event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with serving_features(set()) as active:
+            expected = read(root.id, limit=member_count)
+            flag_off_statements = list(statements)
+            statements.clear()
+            if bounded:
+                active.add(Feature.BOUNDED_STORE_READS)
+            actual = read(root.id, limit=member_count)
+    finally:
+        for engine in engines:
+            event.remove(engine, "before_cursor_execute", capture)
+
+    assert actual == expected
+    assert actual is not None and not actual.has_more
+    assert (actual.first_id, actual.last_id) == (root.id, missing_id)
+    assert {row.id: (row.parent_conversation_id, row.session_usage) for row in actual.data} == {
+        root.id: (None, {"total_cost_usd": 0.5}),
+        **{
+            f"{index:032x}": (
+                root.id,
+                {} if index == member_count - 1 else {"total_cost_usd": 0.25},
+            )
+            for index in range(1, member_count)
+        },
+    }
+    assert sum(row.session_usage.get("total_cost_usd", 0) for row in actual.data) == (
+        0.5 + (member_count - 2) * 0.25
+    )
+    flag_off_usage_count = (member_count + 499) // 500 if paged else 1
+    assert len([sql for sql, _ in flag_off_statements if not sql.startswith("PRAGMA")]) == (
+        1 + flag_off_usage_count
+    )
+    usage_statements = [
+        (sql, params) for sql, params in statements if "FROM omnigent_conversation_metadata" in sql
+    ]
+    if bounded and dialect == "cloudflare_d1":
+        assert statements and all(len(params) <= 100 for _, params in statements), [
+            (sql, len(params)) for sql, params in statements if len(params) > 100
+        ]
+        assert len(usage_statements) == (member_count + 98) // 99
+        assert len([sql for sql, _ in statements if not sql.startswith("PRAGMA")]) == (
+            1 + len(usage_statements)
+        )
+    else:
+        assert len(usage_statements) == flag_off_usage_count
+        assert statements == flag_off_statements
+
+
 def test_increment_session_usage(store: SqlAlchemyConversationStore) -> None:
     conv = store.create_conversation(title="usage")
     result = store.increment_session_usage(conv.id, {"input_tokens": 100, "total_cost_usd": 0.01})
