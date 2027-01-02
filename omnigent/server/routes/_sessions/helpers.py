@@ -2425,6 +2425,10 @@ def _pending_descendant_session_ids(
     conv_store: ConversationStore,
     conv: Conversation,
     candidate_ids: list[str],
+    *,
+    max_levels: int | None = None,
+    label_keys: tuple[str, ...] | None = (),
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> list[str]:
     """
     Return the candidates that are visible sub-agent descendants of ``conv``.
@@ -2440,6 +2444,12 @@ def _pending_descendant_session_ids(
     :param conv: Session whose descendants are wanted.
     :param candidate_ids: Sessions to test, e.g. those with a pending
         prompt. Returned in this order.
+    :param max_levels: Most batch reads to make, or ``None`` for no limit. A
+        candidate whose path to ``conv`` is deeper is treated as not below it.
+    :param label_keys: Labels to read with each row. Only columns decide the
+        path, so the default reads none; ``None`` reads every label.
+    :param ancestry: Rows this request already read with *label_keys*, reused
+        and extended with the rows read here.
     :returns: The ``candidate_ids`` below ``conv``.
     """
 
@@ -2450,11 +2460,19 @@ def _pending_descendant_session_ids(
             and node.root_conversation_id == conv.root_conversation_id
         )
 
-    known: dict[str, Conversation | None] = {}
+    known: dict[str, Conversation | None] = ancestry if ancestry is not None else {}
+    unread = [session_id for session_id in dict.fromkeys(candidate_ids) if session_id not in known]
     frontier = list(dict.fromkeys(candidate_ids))
-    while frontier:
-        fetched = conv_store.get_conversations(frontier)
-        known.update({session_id: fetched.get(session_id) for session_id in frontier})
+    levels = 0
+    while frontier and (max_levels is None or levels < max_levels):
+        levels += 1
+        if unread:
+            fetched = (
+                conv_store.get_conversations(unread)
+                if label_keys is None
+                else conv_store.get_conversations(unread, label_keys=label_keys)
+            )
+            known.update({session_id: fetched.get(session_id) for session_id in unread})
         next_ids: list[str] = []
         for session_id in frontier:
             node = known[session_id]
@@ -2463,7 +2481,8 @@ def _pending_descendant_session_ids(
             parent_id = node.parent_conversation_id
             if parent_id is not None and parent_id != conv.id and parent_id not in known:
                 next_ids.append(parent_id)
-        frontier = list(dict.fromkeys(next_ids))
+        # Parents already read are skipped above, so the next level reads them all.
+        frontier = unread = list(dict.fromkeys(next_ids))
 
     descendant_by_id: dict[str, bool] = {}
 

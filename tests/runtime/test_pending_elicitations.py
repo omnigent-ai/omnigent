@@ -1041,3 +1041,89 @@ def test_republication_preserves_only_the_same_bounded_opening(changed) -> None:
     assert (current != generation) is changed
     with pending_elicitations.claim_answer("conv_replayed", "elicit_replayed", current) as claimed:
         assert claimed is changed
+
+
+def test_a_failing_prompt_change_hook_never_breaks_publication() -> None:
+    def broken(*_args: object) -> None:
+        raise RuntimeError("consumer bug")
+
+    previous = pending_elicitations.set_prompt_change_hook(broken)
+    try:
+        pending_elicitations.record_publish("conv_solo", _elicit_event("elicit_solo"))
+        assert pending_elicitations.count_for("conv_solo") == 1
+        pending_elicitations.resolve("conv_solo", "elicit_solo")
+        assert pending_elicitations.count_for("conv_solo") == 0
+    finally:
+        pending_elicitations.set_prompt_change_hook(previous)
+
+
+def test_tree_and_owned_pages_track_publication_and_resolution() -> None:
+    mirrored = _elicit_event("elicit_child")
+    mirrored["params"] = {**mirrored.get("params", {}), "target_session_id": "conv_child"}
+    pending_elicitations.record_publish("conv_child", _elicit_event("elicit_child"))
+    pending_elicitations.record_publish("conv_child", _elicit_event("elicit_child_2"))
+    pending_elicitations.record_publish("conv_root", mirrored)
+    pending_elicitations.record_root("conv_child", "conv_root")
+    pending_elicitations.record_root("conv_root", "conv_root")
+    # A session without prompts is never listed under its root.
+    pending_elicitations.record_root("conv_idle", "conv_root")
+
+    first, more = pending_elicitations.owned_prompt_page("conv_child", after=None, limit=1)
+    rest, rest_more = pending_elicitations.owned_prompt_page(
+        "conv_child", after="elicit_child", limit=5
+    )
+    mirrors_only, _ = pending_elicitations.owned_prompt_page("conv_root", after=None, limit=5)
+    assert ([e["elicitation_id"] for e in first], more) == (["elicit_child"], True)
+    assert ([e["elicitation_id"] for e in rest], rest_more) == (["elicit_child_2"], False)
+    assert mirrors_only == []
+    assert pending_elicitations.tree_session_page(
+        "conv_root", start=None, inclusive=False, limit=5
+    ) == (["conv_child", "conv_root"], False)
+    assert pending_elicitations.tree_session_page(
+        "conv_root", start="conv_child", inclusive=False, limit=5
+    ) == (["conv_root"], False)
+
+    pending_elicitations.resolve("conv_child", "elicit_child")
+    pending_elicitations.resolve("conv_child", "elicit_child_2")
+
+    assert pending_elicitations.owned_prompt_page("conv_child", after=None, limit=5) == ([], False)
+    assert pending_elicitations.tree_session_page(
+        "conv_root", start=None, inclusive=True, limit=5
+    ) == (["conv_root"], False)
+
+
+def test_the_sorted_id_index_pages_in_order_through_adds_and_discards() -> None:
+    import random
+
+    ids = pending_elicitations._SortedIds()
+    expected: set[str] = set()
+    rng = random.Random(7)
+    for _ in range(6000):
+        value = f"id_{rng.randrange(3000):05d}"
+        if rng.random() < 0.6:
+            ids.add(value)
+            expected.add(value)
+        else:
+            ids.discard(value)
+            expected.discard(value)
+        assert len(ids) == len(expected)
+    ordered = sorted(expected)
+    assert ids.page(None, inclusive=True, limit=len(ordered) + 1) == (ordered, False)
+
+    walked: list[str] = []
+    start: str | None = None
+    while True:
+        page, more = ids.page(start, inclusive=False, limit=97)
+        walked.extend(page)
+        if not more:
+            break
+        start = page[-1]
+    assert walked == ordered
+    middle = ordered[len(ordered) // 2]
+    assert ids.page(middle, inclusive=True, limit=2)[0][0] == middle
+    assert ids.page(middle, inclusive=False, limit=2)[0][0] > middle
+    assert ids.page("zzz", inclusive=True, limit=5) == ([], False)
+
+    for value in ordered:
+        ids.discard(value)
+    assert not ids

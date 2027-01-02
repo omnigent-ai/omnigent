@@ -80,6 +80,7 @@ def routing_host_id(
     *,
     max_ancestor_reads: int = 16,
     label_keys: tuple[str, ...] | None = None,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> str | None:
     """
     Return the host whose replica serves *conv*'s runner tunnel.
@@ -92,11 +93,16 @@ def routing_host_id(
     :param conv: Conversation whose runner is being routed.
     :param conversation_store: Store used to read the ancestor rows.
     :param max_ancestor_reads: Read budget, including the root fallback.
+    :param ancestry: Already loaded rows with at least :data:`ROUTING_LABEL_KEYS`.
     :returns: The routing host id, or ``None`` when no host is bound anywhere
         in the chain or the read budget is exhausted.
     """
     owner = routing_host_session(
-        conv, conversation_store, max_ancestor_reads=max_ancestor_reads, label_keys=label_keys
+        conv,
+        conversation_store,
+        max_ancestor_reads=max_ancestor_reads,
+        label_keys=label_keys,
+        ancestry=ancestry,
     )
     return owner.host_id if owner is not None else None
 

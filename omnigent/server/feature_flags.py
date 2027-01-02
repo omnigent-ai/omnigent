@@ -133,6 +133,7 @@ class Feature(StrEnum):
     IMPORT_SKIP_KNOWN = "import_skip_known"
     KMS_ENVELOPE_WRITES = "kms_envelope_writes"
     BOUNDED_STORE_READS = "bounded_store_reads"
+    PENDING_PROMPT_TREE_FEED = "pending_prompt_tree_feed"
     COMMENT_SHARING = "comment_sharing"
     TERMINAL_REWIND_CONTINUATION = "terminal_rewind_continuation"
     MANAGED_RESUME_SINGLE_FLIGHT = "managed_resume_single_flight"
@@ -1010,6 +1011,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Use bounded, index-ordered SQL statements for conversation-store reads so each "
             "statement scans O(limit) rows"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.PENDING_PROMPT_TREE_FEED,
+        description=(
+            "List and bulk-answer the pending prompts of a session's sub-agent descendants, "
+            "reading at most 500 candidate sessions' ancestry per request"
         ),
         owner="server",
         review_by_release="0.34.0",
