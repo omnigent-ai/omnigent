@@ -43,6 +43,50 @@ from tests.server.routes.test_projects_crud import multi_user_client as multi_us
 _LIST = "/v1/sessions?kind=any&limit=100"
 
 
+def test_filed_projects_chunks_label_keys_and_reuses_ancestry(db_uri: str) -> None:
+    """A large candidate page stays within compound-key limits and shares cached parents."""
+    import re
+
+    from sqlalchemy import event
+
+    from omnigent.db.utils import get_or_create_engine
+
+    store = SqlAlchemyConversationStore(db_uri)
+    project = "a" * 32
+    parent = store.create_conversation(project_id=project)
+    session_ids = {
+        store.create_conversation(parent_conversation_id=parent.id).id for _ in range(200)
+    }
+    scope = AgentSessionScope(store, permission_store=None, auth_provider=None)
+    cache = {parent.id: parent}
+    labels = []
+
+    def capture(_conn, _cursor, statement, parameters, *_args):
+        if "FROM conversation_labels" in statement:
+            labels.append(statement)
+            in_counts = [
+                part.count("?") or len(part.split(","))
+                for part in re.findall(r"IN \(([^)]+)\)", statement)
+            ]
+            assert len(in_counts) == 2, statement
+            assert in_counts[0] * in_counts[1] <= 500, statement
+            assert len(parameters) <= 500
+
+    engine = get_or_create_engine(db_uri)
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with recorded_statements(db_uri) as statements:
+            result = scope.filed_projects(session_ids, cache=cache)
+        assert result == dict.fromkeys(session_ids, (True, project))
+        assert len(labels) == 2
+        assert len([sql for sql in statements if "FROM conversations" in sql]) == 2
+        with recorded_statements(db_uri) as repeated:
+            assert scope.filed_projects(session_ids, cache=cache) == result
+        assert repeated == []
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+
 def _set_factory(app: FastAPI, enabled: bool) -> None:
     app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "factory" if enabled else ""}
@@ -979,17 +1023,23 @@ def test_every_route_naming_a_session_carries_the_scope(multi_user_app: FastAPI)
     assert unscoped == []
 
 
+@pytest.mark.parametrize("caller_on", [True, False], ids=["caller_on", "caller_off"])
 async def test_a_persons_requests_never_reach_the_scope(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    caller_on: bool,
 ) -> None:
     """Calls without runner headers skip the scope inline, so the list and session reads
     don't add a trip to a worker thread, even with Factory on."""
     _set_factory(multi_user_app, True)
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
+    if not caller_on:
+        multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+            enabled_features=multi_user_app.state.feature_flags.enabled_features
+        )
 
     def unreachable(*_args: object, **_kwargs: object) -> Any:
         raise AssertionError("the agent scope ran for a person's request")
@@ -998,8 +1048,10 @@ async def test_a_persons_requests_never_reach_the_scope(
     monkeypatch.setattr(AgentSessionScope, "source", unreachable)
     with recorded_statements(db_uri, own_work_only=True) as statements:
         assert alice["other_session"] in _listed(await client.get(_LIST, headers=_as_user(ALICE)))
-    assert len(statements) == 10, statements
-    assert not any(
+    # With her own flag on, the project ACL adds an owner read for each of the page's two
+    # boundary roots and one project read. Off, the list runs main's statements.
+    assert len(statements) == (13 if caller_on else 10), statements
+    assert (2 if caller_on else 0) == sum(
         "FROM (SELECT session_permissions.user_id AS user_id" in statement
         for statement in statements
     ), statements
@@ -1447,7 +1499,8 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     with recorded_statements(db_uri, own_work_only=True) as statements:
         page = await client.get("/v1/sessions", params=params, headers=headers)
     assert _listed(page) == {first}
-    assert len(statements) == 23, statements
+    # Alice's flag is on and Bob holds grants on her filed rows: one project ACL read.
+    assert len(statements) == 24, statements
     with recorded_statements(db_uri, own_work_only=True) as statements:
         denied = await client.get(
             "/v1/sessions", params={**params, "after": first}, headers=headers
@@ -1462,7 +1515,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     with recorded_statements(db_uri, own_work_only=True) as statements:
         continuation = await client.get("/v1/sessions", params=following, headers=headers)
     assert _listed(continuation) == {last}
-    assert len(statements) == 35, statements
+    assert len(statements) == 36, statements
     for changed, caller in (
         (following, _as_user(BOB)),
         ({**following, "order": "desc" if order == "asc" else "asc"}, headers),
@@ -1470,10 +1523,17 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     ):
         invalid = await client.get("/v1/sessions", params=changed, headers=caller)
         assert invalid.status_code == 400 and hidden not in invalid.text
-        if caller == headers:
-            assert invalid.json()["error"]["details"] == {"private_cursor": True}
-        else:
-            assert "details" not in invalid.json()["error"]
+        # Bob's own flag is on, so his list resolves private cursors too.
+        assert invalid.json()["error"]["details"] == {"private_cursor": True}
+    flags = multi_user_app.state.feature_flags
+    multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+        enabled_features=flags.enabled_features
+    )
+    invalid = await client.get("/v1/sessions", params=following, headers=_as_user(BOB))
+    multi_user_app.state.feature_flags = flags
+    # Off, his list keeps main's plain stale cursor.
+    assert invalid.status_code == 400 and hidden not in invalid.text
+    assert "details" not in invalid.json()["error"]
 
     # Side chats disappear before agent scope, so their boundary rows must be checked too.
     store = SqlAlchemyConversationStore(db_uri)
@@ -1494,7 +1554,7 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
         and "SELECT session_permissions.workspace_id" in statement
     ]
     assert grant_reads == []
-    assert len(statements) == 32, statements
+    assert len(statements) == 33, statements
     store.delete_label(hidden, "omnigent.side_chat")
     with get_or_create_engine(db_uri).begin() as connection:
         connection.execute(
@@ -1524,7 +1584,8 @@ async def test_agent_scope_private_cursor_traversal_and_live_owner_gate(
     )
     assert _listed(children) == {child}
     assert page.json()["data"][0]["permission_level"] == LEVEL_OWNER
-    assert children.json()["data"][0]["permission_level"] == LEVEL_READ
+    # With Alice's flag on, the child follows the project ACL of its root, which she owns.
+    assert children.json()["data"][0]["permission_level"] == LEVEL_OWNER
 
     root_key = uuid_to_bytes(first)
     grant_reads: list[str] = []
@@ -2100,3 +2161,105 @@ async def test_a_resumed_sessions_runner_reports_for_an_earlier_subagent(
         assert sent.status_code == 202, (event["type"], sent.text)
     items = await client.get(f"/v1/sessions/{child}/items", headers=_as_user(ALICE))
     assert "Sub-agent result." in items.text
+
+
+async def test_agent_costs_pages_a_2001_session_tree_within_d1_bind_limit(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D1 bind-limit batches preserve all costs across three tree pages."""
+    from sqlalchemy import event, insert
+
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from omnigent.db.enum_codecs import encode_conversation_kind
+
+    store = SqlAlchemyConversationStore(db_uri)
+    if store._conv_engine.dialect.name != "sqlite":
+        pytest.skip("D1 dialect simulation requires SQLite")
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    project_id = await _project_id(client, "Costs")
+    parent_id = _session(db_uri, agent_id, project_id=project_id)
+    headers = {
+        **_as_user(ALICE),
+        **_bind_runner(db_uri, parent_id),
+        ORCHESTRATION_SOURCE_HEADER: parent_id,
+    }
+    store.set_session_usage(parent_id, {"total_cost_usd": 1.0})
+    child_ids = [f"{index + 1:032x}" for index in range(2000)]
+    with store._conv_engine.begin() as connection:
+        connection.execute(
+            insert(SqlConversation),
+            [
+                {
+                    "workspace_id": 0,
+                    "id": child_id,
+                    "root_conversation_id": parent_id,
+                    "parent_conversation_id": parent_id,
+                    "created_at": 1000 + index,
+                    "updated_at": 1000 + index,
+                    "title": f"worker:{index}",
+                    "next_position": 0,
+                    "archived": False,
+                }
+                for index, child_id in enumerate(child_ids)
+            ],
+        )
+    with store._engine.begin() as connection:
+        connection.execute(
+            insert(SqlConversationMetadata),
+            [
+                {
+                    "workspace_id": 0,
+                    "id": child_id,
+                    "kind": encode_conversation_kind("sub_agent"),
+                    "session_usage": json.dumps({"total_cost_usd": 1.0}),
+                }
+                for child_id in child_ids
+            ],
+        )
+    multi_user_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,bounded_store_reads"}
+    )
+    engines = list(dict.fromkeys([store._conv_engine, store._engine]))
+    pages: list[dict[str, Any]] = []
+    statements: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
+        statements.append((statement, parameters))
+
+    for engine in engines:
+        event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with monkeypatch.context() as d1:
+            for engine in engines:
+                d1.setattr(engine.dialect, "name", "cloudflare_d1")
+            while not pages or pages[-1]["has_more"]:
+                response = await client.get(
+                    f"/v1/sessions/{parent_id}/agent_costs",
+                    headers=headers,
+                    params={
+                        "limit": 1000,
+                        **({"after": pages[-1]["last_id"]} if pages else {}),
+                    },
+                )
+                assert response.status_code == 200, response.text
+                pages.append(response.json())
+                assert len(pages) <= 3
+    finally:
+        for engine in engines:
+            event.remove(engine, "before_cursor_execute", capture)
+    rows = [row for page in pages for row in page["data"]]
+    assert [len(page["data"]) for page in pages] == [1000, 1000, 1]
+    assert len(rows) == 2001
+    assert {row["id"]: row["cost_usd"] for row in rows} == {
+        parent_id: 2001.0,
+        **dict.fromkeys(child_ids, 1.0),
+    }
+    assert statements and all(len(parameters) <= 100 for _, parameters in statements), [
+        (statement, len(parameters))
+        for statement, parameters in statements
+        if len(parameters) > 100
+    ]

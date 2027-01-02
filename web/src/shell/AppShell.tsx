@@ -210,7 +210,7 @@ import type {
   ShowPullRequestsOptions,
 } from "./FileViewerContext";
 import { revealFolderInFilesPanel } from "./FilesPanel";
-import { selectPullRequestInPanel } from "./PullRequestPanel";
+import { selectPullRequestInPanel } from "./selectPullRequestInPanel";
 import type { ChangedSort } from "./FlatFileList";
 import { SubagentPanelOpenerContext } from "./subagentPanelOpener";
 import { isMobileViewport, Sidebar } from "./Sidebar";
@@ -529,6 +529,7 @@ function useHeaderConversation(conversationId: string | undefined, conversations
       workspace: activeSession.workspace ?? null,
       agent_id: activeSession.agentId,
       agent_name: activeSession.agentName,
+      project_id: activeSession.projectId ?? null,
       family: activeSession.family,
       git_branch: activeSession.gitBranch ?? null,
       // `useArchivePrompt` applies `isSessionWorking` to these.
@@ -2786,6 +2787,20 @@ function AppShellImpl() {
         : [],
     [conversationId, sessionSpaces],
   );
+  // The phone header's one tap back to a space: the one the session last showed, else the first.
+  // The saved key is re-read on click; the label refreshes when a space opens or its drawer closes.
+  const headerSpace = useMemo(() => {
+    // A space request (open or close) changes which key the session last showed.
+    void spaceRailRequest;
+    if (!mobileViewport || !conversationId || mobileSpaceItems.length === 0) return null;
+    const pick = (savedKey: string | null | undefined) =>
+      mobileSpaceItems.find((item) => item.key === savedKey) ?? mobileSpaceItems[0];
+    const space = pick(readSessionWorkspaceState(conversationId).selectedSpaceKey);
+    return {
+      label: space.label,
+      onOpen: () => pick(readSessionWorkspaceState(conversationId).selectedSpaceKey).onSelect(),
+    };
+  }, [mobileViewport, conversationId, mobileSpaceItems, spaceRailRequest]);
   // A click on the task preview or a task's marker, or the agent's first plan, asks for its
   // Tasks tab; clear the one-shot request, then show it. Opening a session keeps its own tab.
   const tasksTabToOpen = useSessionTasksActions((state) => state.tasksTabToOpen);
@@ -3968,6 +3983,7 @@ function AppShellImpl() {
                         ? () => showTabsTabOf("chat")
                         : openSideChatsPanel,
                       spaces: mobileSpaceItems,
+                      openSpace: headerSpace,
                       onOpenMainExecutionLog: openMainExecutionLog,
                     }}
                   />

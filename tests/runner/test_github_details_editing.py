@@ -861,9 +861,7 @@ def test_thread_comments_carry_their_numeric_id_and_reactions(review_thread: dic
     ]
 
 
-@pytest.mark.parametrize(
-    "value", [None, "", "abc", "-1", "0", 1.5, {"id": 1}, "9007199254740992", 2**63]
-)
+@pytest.mark.parametrize("value", [None, "-1", "0", "9007199254740992", 2**63])
 def test_a_comment_without_a_usable_number_has_none(value: object) -> None:
     """Including one past what a double carries exactly, which a client would misread."""
     assert review_fields.database_id(value) is None

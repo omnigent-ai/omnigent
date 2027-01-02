@@ -7,6 +7,7 @@ import {
   renderHook,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useEffect } from "react";
@@ -75,6 +76,7 @@ vi.mock("./useFactoryProject", async (importOriginal) => {
         ? actual.useFactoryProject(projectName)
         : {
             owner: mocks.owner,
+            creatorControls: mocks.owner,
             projectId: mocks.factoryProjectId,
             canEdit: false,
             permissionLevel: null,
@@ -142,6 +144,7 @@ function serveProject({
   betaAvailable = false,
   boardTickets = false,
   factoryProject = true,
+  creatorControls,
   sessions = [],
 }: {
   renameError?: boolean;
@@ -150,6 +153,7 @@ function serveProject({
   betaAvailable?: boolean;
   boardTickets?: boolean;
   factoryProject?: boolean;
+  creatorControls?: boolean;
   sessions?: Conversation[];
 } = {}) {
   const state = {
@@ -263,11 +267,22 @@ function serveProject({
         });
       if (url.pathname === "/v1/projects/project-1/read-state")
         return Response.json({ data: [], next_cursor: null });
+      if (url.pathname === "/v1/projects/project-1/factory/connections")
+        return Response.json({
+          object: "project.connections",
+          configured_count: 0,
+          configured_count_more: false,
+          source_scan_complete: true,
+          sources: [],
+          slack_count: 0,
+          slack_count_more: false,
+        });
       if (url.pathname === "/v1/projects/project-1/factory")
         return factoryProject
           ? Response.json({
               permission_level: level,
               beta_available: betaAvailable,
+              creator_controls: creatorControls,
               enabled: true,
               mandate: "",
               stages: {
@@ -317,6 +332,13 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
 });
+
+// Each project view's search; the Board is the project's plain URL.
+const PROJECT_VIEW_SEARCHES = [
+  ["Board", ""],
+  ["Home", "tab=home"],
+  ["Config", "tab=rules"],
+] as const;
 
 describe("ProjectHomeTitle", () => {
   function TitleSubject({
@@ -385,13 +407,25 @@ describe("ProjectHomeTitle", () => {
   } = {}) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     if (!queryProjects) client.setQueryData(["projects"], mocks.projects);
-    client.setQueryData(["project-config", "project-1"], { icon: "💸" });
-    client.setQueryData(["project-config", null], { icon: "💸" });
+    client.setQueryData(["project-config", "project-1"], {
+      id: "project-1",
+      name: "Payments",
+      config: { icon: "💸" },
+    });
+    client.setQueryData(["project-config", null], {
+      id: "project-1",
+      name: "Payments",
+      config: { icon: "💸" },
+    });
     if (showConsumers) {
       client.setQueryData(["project-config", "project-1"], {
-        host_id: "host-1",
-        workspace: "/workspace",
-        agent_id: "agent-1",
+        id: "project-1",
+        name: "Payments",
+        config: {
+          host_id: "host-1",
+          workspace: "/workspace",
+          agent_id: "agent-1",
+        },
       });
     }
     if (sharedLevel !== undefined) {
@@ -1313,50 +1347,65 @@ describe("ProjectHomeTitle", () => {
     }));
   }
 
-  it("keeps only the unboxed Lead and overflow controls on phones and opens their existing actions", async () => {
-    setHeaderViewport(390);
-    serveProject({ leadSession: "session-lead", betaAvailable: true });
-    mocks.factoryFeature = true;
-    mocks.realFactoryProject = true;
-    renderTitle({ factoryAvailable: true, showActions: true });
-    const lead = await screen.findByRole("button", { name: "Open Coordinator chat" });
-    const overflow = screen.getByRole("button", { name: "Project actions for Payments" });
-    expect(screen.getAllByRole("button")).toEqual([lead, overflow]);
-    expect(lead).toHaveAttribute("data-variant", "ghost");
-    expect(lead).toHaveClass("border-none", "shadow-none");
-    expect(overflow).toHaveAttribute("data-variant", "ghost");
-    fireEvent.click(lead);
-    await waitFor(() =>
-      expect(screen.getByTestId("location")).toHaveTextContent("session=session-lead"),
-    );
-    expect(lead).toHaveAttribute("aria-label", "Close Coordinator chat");
+  it.each(PROJECT_VIEW_SEARCHES)(
+    "keeps only the unboxed Lead and overflow controls on phones and opens their existing actions (%s)",
+    async (_view, viewSearch) => {
+      setHeaderViewport(390);
+      serveProject({ leadSession: "session-lead", betaAvailable: true });
+      mocks.factoryFeature = true;
+      mocks.realFactoryProject = true;
+      renderTitle({
+        factoryAvailable: true,
+        showActions: true,
+        initialEntry: `/projects/Payments${viewSearch && `?${viewSearch}`}`,
+      });
+      const lead = await screen.findByRole("button", { name: "Open Coordinator chat" });
+      const overflow = screen.getByRole("button", { name: "Project actions for Payments" });
+      expect(screen.getAllByRole("button")).toEqual([lead, overflow]);
+      expect(lead).toHaveAttribute("data-variant", "ghost");
+      expect(lead).toHaveClass("border-none", "shadow-none");
+      expect(overflow).toHaveAttribute("data-variant", "ghost");
+      fireEvent.click(lead);
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(
+          `?${viewSearch && `${viewSearch}&`}session=session-lead`,
+        ),
+      );
+      expect(lead).toHaveAttribute("aria-label", "Close Coordinator chat");
 
-    fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
-    expect(await screen.findByRole("menuitem", { name: "Connections" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Project settings" })).toBeInTheDocument();
-    act(() => useProjectComposerStore.setState({ open: true }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "New ticket" }));
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    const ticketLocation = screen.getByTestId("location").textContent!;
-    expect(new URL(ticketLocation, "https://example.test").search).toBe("?ticket=new");
-    expect(useProjectComposerStore.getState().open).toBe(false);
-    act(() => focusNewTicketTrigger());
-    expect(overflow).toHaveFocus();
+      fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
+      expect(await screen.findByRole("menuitem", { name: "Connections" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Project settings" })).toBeInTheDocument();
+      act(() => useProjectComposerStore.setState({ open: true }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "New ticket" }));
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      const ticketLocation = screen.getByTestId("location").textContent!;
+      expect(new URL(ticketLocation, "https://example.test").search).toBe(
+        `?${viewSearch && `${viewSearch}&`}ticket=new`,
+      );
+      expect(useProjectComposerStore.getState().open).toBe(false);
+      act(() => focusNewTicketTrigger());
+      expect(overflow).toHaveFocus();
 
-    fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Project settings" }));
-    expect(mocks.actions.openSettings).toHaveBeenCalledOnce();
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Project settings" }));
+      expect(mocks.actions.openSettings).toHaveBeenCalledOnce();
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
 
-    fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Connections" }));
-    expect(await screen.findByRole("dialog", { name: "Connections" })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Manage channel links" })).toBeInTheDocument();
-    expect(screen.queryByRole("menu")).toBeNull();
-    fireEvent.keyDown(screen.getByRole("dialog", { name: "Connections" }), { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(overflow).toHaveFocus();
-  });
+      fireEvent.pointerDown(overflow, { button: 0, ctrlKey: false });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Connections" }));
+      expect(await screen.findByRole("dialog", { name: "Connections" })).toBeInTheDocument();
+      expect(
+        await within(await screen.findByRole("region", { name: "Slack" })).findByRole("button", {
+          name: "Open",
+        }),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole("menu")).toBeNull();
+      fireEvent.keyDown(screen.getByRole("dialog", { name: "Connections" }), { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(overflow).toHaveFocus();
+    },
+  );
 
   it("omits unavailable Connections from the owner's phone menu", async () => {
     setHeaderViewport(390);
@@ -1452,49 +1501,60 @@ describe("ProjectHomeTitle", () => {
     },
   );
 
-  it("prioritizes the desktop Lead action only while the settled roster has a session", async () => {
-    const state = serveProject({ leadSession: "session-lead" });
-    mocks.factoryFeature = true;
-    mocks.realFactoryProject = true;
-    const client = renderTitle({ factoryAvailable: true, showActions: true });
-    const newTicket = await screen.findByRole("button", { name: "New ticket" });
-    const chat = await screen.findByRole("button", { name: "Chat with Coordinator" });
-    expect(
-      screen.getAllByRole("button", { name: /^(Chat with Coordinator|New ticket)$/ }),
-    ).toHaveLength(2);
-    expect(chat).toHaveAttribute("data-variant", "default");
-    expect(newTicket).toHaveAttribute("data-variant", "outline");
-    // Below xl both are icon-only, so their names come from aria-label.
-    expect(chat).toHaveAttribute("aria-label", "Chat with Coordinator");
-    expect(newTicket).toHaveAttribute("aria-label", "New ticket");
-    fireEvent.click(chat);
-    await waitFor(() =>
-      expect(screen.getByTestId("location")).toHaveTextContent("session=session-lead"),
-    );
-    render(
-      <section data-project-session-panel="">
-        <textarea aria-label="Unanswered question" />
-        <div data-composer-input-area="">
-          <textarea data-composer-input="" aria-label="Disabled composer" disabled />
-          <textarea data-composer-input="" aria-label="Lead message" />
-        </div>
-      </section>,
-    );
-    fireEvent.click(chat);
-    expect(screen.getByTestId("location")).toHaveTextContent("session=session-lead");
-    expect(screen.getByRole("textbox", { name: "Lead message" })).toHaveFocus();
-    state.leadSession = null;
-    await act(async () => {
-      await client.invalidateQueries({ queryKey: factoryKeys.identities("project-1") });
-    });
-    await waitFor(() =>
-      expect(screen.getByRole("button", { name: "New ticket" })).toHaveAttribute(
-        "data-variant",
-        "default",
-      ),
-    );
-    expect(screen.queryByRole("button", { name: /^Chat with / })).toBeNull();
-  });
+  it.each(PROJECT_VIEW_SEARCHES)(
+    "prioritizes the desktop Lead action only while the settled roster has a session (%s)",
+    async (_view, viewSearch) => {
+      const state = serveProject({ leadSession: "session-lead", betaAvailable: true });
+      mocks.factoryFeature = true;
+      mocks.realFactoryProject = true;
+      const client = renderTitle({
+        factoryAvailable: true,
+        showActions: true,
+        initialEntry: `/projects/Payments${viewSearch && `?${viewSearch}`}`,
+      });
+      const newTicket = await screen.findByRole("button", { name: "New ticket" });
+      const chat = await screen.findByRole("button", { name: "Chat with Coordinator" });
+      expect(
+        screen.getAllByRole("button", { name: /^(Chat with Coordinator|New ticket)$/ }),
+      ).toHaveLength(2);
+      expect(chat).toHaveAttribute("data-variant", "default");
+      expect(newTicket).toHaveAttribute("data-variant", "outline");
+      // Below xl both are icon-only, so their names come from aria-label.
+      expect(chat).toHaveAttribute("aria-label", "Chat with Coordinator");
+      expect(newTicket).toHaveAttribute("aria-label", "New ticket");
+      fireEvent.click(chat);
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(
+          `?${viewSearch && `${viewSearch}&`}session=session-lead`,
+        ),
+      );
+      render(
+        <section data-project-session-panel="">
+          <textarea aria-label="Unanswered question" />
+          <div data-composer-input-area="">
+            <textarea data-composer-input="" aria-label="Disabled composer" disabled />
+            <textarea data-composer-input="" aria-label="Lead message" />
+          </div>
+        </section>,
+      );
+      fireEvent.click(chat);
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        `?${viewSearch && `${viewSearch}&`}session=session-lead`,
+      );
+      expect(screen.getByRole("textbox", { name: "Lead message" })).toHaveFocus();
+      state.leadSession = null;
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: factoryKeys.identities("project-1") });
+      });
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "New ticket" })).toHaveAttribute(
+          "data-variant",
+          "default",
+        ),
+      );
+      expect(screen.queryByRole("button", { name: /^Chat with / })).toBeNull();
+    },
+  );
 
   it.each([false, true])("opens owner settings and actions (Factory: %s)", (factoryFeature) => {
     mocks.factoryFeature = factoryFeature;
@@ -1555,6 +1615,52 @@ describe("ProjectHomeTitle", () => {
       button: 0,
     });
     expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(menu);
+  });
+
+  it.each([true, false])(
+    "uses a creator-not-owner's capability for the header review stage (%s)",
+    async (creatorControls) => {
+      mocks.factoryFeature = true;
+      mocks.realFactoryProject = true;
+      mocks.projects = [];
+      serveProject({ level: 3, creatorControls, betaAvailable: true, boardTickets: true });
+      renderTitle({
+        factoryAvailable: true,
+        initialEntry: "/projects/Payments?projectId=project-1",
+      });
+      const menu = await screen.findByRole("button", { name: "Project actions for Payments" });
+      expect(screen.queryByRole("button", { name: "Project settings" })).toBeNull();
+      fireEvent.pointerDown(menu, { button: 0 });
+      for (const name of ["Rename project", "Delete project", "Mute project", "Home space"])
+        expect(screen.queryByRole("menuitem", { name })).toBeNull();
+      expect(mocks.menuArgs[1]).toBeNull();
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Edit stages" }));
+      const dialog = await screen.findByRole("dialog", { name: "Edit stages" });
+      await within(dialog).findByRole("textbox", { name: "Stage name 1" });
+      expect(within(dialog).queryByRole("combobox", { name: "Review stage" }) !== null).toBe(
+        creatorControls,
+      );
+    },
+  );
+
+  it("opens the project's Share from a session's Project Share link while beta storage is closed", async () => {
+    mocks.factoryFeature = true;
+    mocks.realFactoryProject = true;
+    // The board's own dialogs wait for beta storage; the header's Share doesn't.
+    serveProject({ leadSession: "session-lead", betaAvailable: false });
+    renderTitle({
+      factoryAvailable: true,
+      showActions: true,
+      showBoard: true,
+      initialEntry: "/projects/Payments?projectId=project-1&share=open",
+    });
+
+    expect(await screen.findByRole("dialog", { name: "Share Payments" })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.getByTestId("location")).toHaveTextContent(
+        /^\/projects\/Payments\?projectId=project-1$/,
+      ),
+    );
   });
 
   it.each(["pending", "error"])("keeps owner actions hidden while membership is %s", (state) => {

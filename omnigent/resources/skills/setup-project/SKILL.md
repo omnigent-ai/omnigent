@@ -83,16 +83,25 @@ Ask one question per turn, in this order, then end your turn and wait:
 1. **Goal:** what the project should achieve, and for whom.
 2. **Scope:** what's in, and what agents should leave alone. The suggested
    answer is the scope you'd pick, so don't also list it above the block.
-3. **Review:** how work is checked before it lands. For example: who reviews,
+3. **Moving work:** whether work is moving here from another queue or factory,
+   where it lives, and whether it will keep running. With a yes, ask next which
+   items come over and which side is the source of truth.
+4. **Review:** how work is checked before it lands. For example: who reviews,
    what tests to run, and what needs a person's sign-off.
+5. **Workflow:** the stages that fit the goal, so the board shows where each
+   ticket really is. Above the block, list them in order, each with what it
+   means, who moves tickets in and out, and what must be true to leave it, plus
+   the default path from the first stage to Done. Propose the current stages
+   when they fit. The suggested answer is the ordered names, such as
+   `Open → Working → Review → Done`. For example:
+   - code changes with review: Open → Building → Review → Done;
+   - research: Open → Investigating → Writing up → Owner review → Done;
+   - ops: Open → Triaged → Mitigating → Monitoring → Done.
 
 With a brief, take its answers and skip the questions it answers, but still
 ask anything it says to ask the owner for.
 
-Add one optional **Workflow** question only when the project's purpose suggests
-the default stages don't fit, with your proposed ordered stage names, each with
-one line of instructions. Otherwise keep the stages. Ask anything else only if
-the mandate can't be written without it.
+Ask anything else only if the mandate can't be written without it.
 
 End each question's message with this block, and nothing after it. The chat
 shows it as a card with the question and your suggested answer, the one you'd
@@ -124,7 +133,8 @@ include everything that should stay. Use these sections:
 
 - `## Goals`: what the project is for, and what a good result looks like.
 - `## Scope`: what's in, and what's out unless the owner says otherwise.
-- `## How we work`: the team's roles and how work moves through the stages;
+- `## How we work`: the team's roles and how work moves through the agreed
+  stages, with the default path to Done;
   branching, testing and review rules; and what needs a person's approval.
 - `## Asking people`: who decides which questions, and how agents ask, for
   example on the ticket with the `needs-human` label.
@@ -162,15 +172,36 @@ your turn and wait for their reply. Go ahead only once they
 explicitly agree to the plan; answers to the earlier questions alone aren't
 enough. If their change leaves the plan unclear, confirm it first.
 
+When work is moving from another queue, the plan also says how it comes over:
+
+- **Open items, from any source:** a one-time import, where you file each chosen
+  open item straight into the stage it belongs in.
+- **New items:** a watcher the owner adds in the board's **Connections** menu,
+  for Jira, Linear, GitHub or PagerDuty. When Connections doesn't support the
+  source or isn't available, offer an automation in **Continue one session**
+  mode instead, that checks the source and files only new items, after
+  searching the board for each item's source link. Either one files only items
+  created after it starts, so it doesn't replace the import.
+- **Tickets kept in step:** if the old queue keeps running, an automation also
+  moves or closes tickets as their source items change.
+- **How often:** ask the owner how often each automation runs. Suggest every 10
+  to 30 minutes, and use the interval they choose.
+- Either way, you hand out the work from then on, so the old dispatcher stops.
+
+Name the limits in a line: you need read access to the old queue, the sync runs
+one way, and the old queue's history stays there.
+
 ## 5. Set up the stages and team
 
 Once the owner explicitly agrees to the plan, set up exactly the stages and
 roles they confirmed, yourself:
 
-- **Stages:** only after the owner explicitly agrees to the plan and confirms a
-  custom workflow, call `omnigent_factory__stages_set` with the full ordered
-  list, keeping existing ids where they fit. Give new stages stable ids and
-  include each stage's instructions. Use `moves` to send tickets from removed
+- **Stages:** only after the owner explicitly agrees to the plan, and only when
+  the agreed stages differ from the current ones, call
+  `omnigent_factory__stages_set` with the full ordered list, keeping existing
+  ids where they fit. Give new stages stable ids, and give each stage
+  instructions of at most 500 characters: what it means, who moves tickets in
+  and out, and what must be true to leave it. Use `moves` to send tickets from removed
   stages to remaining ones. If a stage is for review, keep it active, with id
   `review` or `code_review`, or name it exactly `Review` (any case), so reviewer
   routing still finds it. Do not change the separate review-stage setting.
@@ -194,6 +225,11 @@ roles they confirmed, yourself:
   summary. `omnigent_factory__identity_list` shows which role is the reviewer.
 - Keep each role's id from the reply, or read them again with
   `omnigent_factory__identity_list`.
+- **Moving work:** run an agreed import yourself, filing each open item once
+  with its source link in the ticket description, after searching the board for
+  that link. Create each agreed automation with `sys_scheduled_task_create`, at
+  the interval the owner chose. A Connections watcher
+  is the owner's to add; the summary says where.
 
 If a stage or team tool is missing or refuses, for example because it needs Manager
 access, don't try another way. Note which changes you made and which you
@@ -214,7 +250,8 @@ page and data.
 Reuse the linked Home if one exists. Otherwise look for an overview you already
 made before creating one; build and publish it, then link it yourself with
 `omnigent_factory__home_space_set`. Keep the returned Space id for this session.
-Don't ask the owner to create or link it for you.
+If that tool refuses, record the Space with `omnigent_factory__home_space_suggest`
+so the board offers it to the owner. Don't ask the owner to create or link it for you.
 
 The overview must show this project's progress, with real milestones, results
 or other project-specific data. Show the illustrated empty state until real
@@ -288,8 +325,7 @@ went through, it has the `factory-mandate-proposal` block too.
    - if you set up the project's Home tab, one short line saying the project's
      overview is on it; nothing more about it, and nothing about your setup
      notes;
-   - if custom stages were confirmed, which workflow you set up or why the
-     tool refused;
+   - if the stages changed, which ones you set up or why the tool refused;
    - the first step, after a bold **First step:**, such as the first tickets
      you agreed on, which you'll file when they say go.
 

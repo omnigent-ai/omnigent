@@ -16,6 +16,7 @@ from omnigent.runtime.space_data_stream import SpaceUpdateHub
 from omnigent.spaces import constraints as constraints_module
 from omnigent.spaces import documents as documents_module
 from omnigent.spaces import service as service_module
+from omnigent.spaces.access import WITHHELD, SpacePermissions
 from omnigent.spaces.constraints import ConstraintGuard, ConstraintViolation
 from omnigent.spaces.documents import StoreLimits, WriteOutcome
 from omnigent.spaces.service import (
@@ -40,6 +41,7 @@ from tests.spaces.conftest import (
     READ,
     Fixture,
     HookedFiles,
+    OperationHistory,
     delivered,
     person,
     watch,
@@ -3608,6 +3610,50 @@ def test_finding_the_rule_epoch_stays_bounded_while_retirement_is_held_up(
     assert len(left) <= 4
 
 
+_HISTORY_FILE = re.compile(r"data/(cards/a|_guard/epochs/e000001)/([0-9]{8})\.json")
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["flag_on", "flag_off"])
+def test_a_ruled_write_checks_its_record_and_the_rule_state_for_retries_from_their_heads(
+    spaces: Fixture,
+    monkeypatch: pytest.MonkeyPatch,
+    operation_history: OperationHistory,
+    listed: bool,
+) -> None:
+    # The card and the rule state's epoch record both pass 20 revisions, written with the
+    # flag on (each revision lists the operations before it) or off.
+    operation_history.on = listed
+    service = spaces.service()
+    app = publish_ruled_board(service, [{**WIP_LIMIT, "max": 3}])
+    document = card(service, app, "a", "todo")
+    for n in range(20):
+        document = move(service, app, document, "doing" if n % 2 == 0 else "todo", f"m-{n}")
+    files = spaces.store.space_files(app["id"])
+    heads = {
+        "cards/a": len(files.list_paths("data/cards/a")),
+        "_guard/epochs/e000001": len(files.list_paths("data/_guard/epochs/e000001")),
+    }
+    assert min(heads.values()) > 20
+    reads: list[tuple[str, int]] = []
+    original_read = LocalSpaceFiles.read_json
+
+    def counting_read(self, path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if (match := _HISTORY_FILE.fullmatch(path)) is not None:
+            reads.append((match.group(1), int(match.group(2))))
+        return original_read(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSpaceFiles, "read_json", counting_read)
+
+    move(service, app, document, "doing", "m-probe")
+
+    # Older than each record's head and its predecessor (revision 1 is a segment probe).
+    history = [(record, n) for record, n in reads if 1 < n < heads[record] - 1]
+    if listed:
+        assert history == []
+    else:
+        assert {record for record, _ in history} == set(heads)
+
+
 def test_the_rule_state_rotates_without_losing_counts(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4554,6 +4600,90 @@ def test_session_links_show_readable_spaces_and_route_actions(spaces: Fixture) -
         owner.session_spaces("bad id")
 
 
+def test_concurrent_session_link_and_unlink_replays_count_only_the_committed_write(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent import debug_logging as dl
+    from tests._helpers.otlp import capture_otel_counters
+
+    first_writer = spaces.service()
+    second_writer = spaces.service()
+    space = first_writer.create("Board")
+    session = "Session_Replay1"
+
+    def run_with_bag(fn: Callable[[], object]) -> dict[str, str]:
+        bag: dict[str, str] = {}
+        token = dl._audit_attrs_var.set(bag)
+        try:
+            fn()
+            return dict(bag)
+        finally:
+            dl._audit_attrs_var.reset(token)
+
+    real_get = documents_module.ImmutableDocumentStore.get
+
+    with capture_otel_counters(monkeypatch) as counts:
+        # Interleave an identical link commit right after first_writer reads the empty shelf.
+        interleaved: list[dict[str, str]] = []
+
+        def get_then_commit_link(
+            self: documents_module.ImmutableDocumentStore, collection: str, doc_id: str
+        ) -> object:
+            result = real_get(self, collection, doc_id)
+            if collection == "sessions" and not interleaved:
+                monkeypatch.setattr(documents_module.ImmutableDocumentStore, "get", real_get)
+                interleaved.append(
+                    run_with_bag(
+                        lambda: second_writer.link_session(space["id"], session, {"linked": True})
+                    )
+                )
+            return result
+
+        monkeypatch.setattr(documents_module.ImmutableDocumentStore, "get", get_then_commit_link)
+        replayed_link_bag = run_with_bag(
+            lambda: first_writer.link_session(space["id"], session, {"linked": True})
+        )
+        monkeypatch.setattr(documents_module.ImmutableDocumentStore, "get", real_get)
+
+        assert len(interleaved) == 1
+        assert interleaved[0]["space_link_changed"] == "true"
+        assert replayed_link_bag["space_link_action"] == "link"
+        assert replayed_link_bag["space_link_changed"] == "false"
+
+        # Interleave an identical unlink commit after first_writer reads the linked shelf version.
+        interleaved_unlink: list[dict[str, str]] = []
+
+        def get_then_commit_unlink(
+            self: documents_module.ImmutableDocumentStore, collection: str, doc_id: str
+        ) -> object:
+            result = real_get(self, collection, doc_id)
+            if collection == "sessions" and not interleaved_unlink:
+                monkeypatch.setattr(documents_module.ImmutableDocumentStore, "get", real_get)
+                interleaved_unlink.append(
+                    run_with_bag(
+                        lambda: second_writer.link_session(space["id"], session, {"linked": False})
+                    )
+                )
+            return result
+
+        monkeypatch.setattr(documents_module.ImmutableDocumentStore, "get", get_then_commit_unlink)
+        replayed_unlink_bag = run_with_bag(
+            lambda: first_writer.link_session(space["id"], session, {"linked": False})
+        )
+        monkeypatch.setattr(documents_module.ImmutableDocumentStore, "get", real_get)
+
+        assert len(interleaved_unlink) == 1
+        assert interleaved_unlink[0]["space_link_changed"] == "true"
+        assert replayed_unlink_bag["space_link_action"] == "unlink"
+        assert replayed_unlink_bag["space_link_changed"] == "false"
+        assert first_writer.session_spaces(session)["items"] == []
+
+        assert counts("omnigent.spaces.link.changes") == {
+            (("action", "link"), ("caller", "viewer"), ("target", "session")): 1,
+            (("action", "unlink"), ("caller", "viewer"), ("target", "session")): 1,
+        }
+
+
 def test_a_comment_is_marked_addressed_only_while_it_reads_as_delivered(
     spaces: Fixture,
 ) -> None:
@@ -4670,6 +4800,116 @@ def test_a_pinned_space_the_viewer_lost_access_to_leaves_their_shelf(spaces: Fix
     viewer.pin(mine["id"], {"pinned": True})
     spaces.access.share(app, 2, READ)
     assert [pin["id"] for pin in viewer.shelf()["pinned"]] == [mine["id"]]
+
+
+def test_a_pin_on_a_withheld_space_is_hidden_and_kept(spaces: Fixture) -> None:
+    owner = spaces.service()
+    app = owner.create("Board")
+    spaces.access.share(app, 2, READ)
+    viewer = spaces.service(2)
+    viewer.pin(app["id"], {"pinned": True})
+
+    spaces.access.share(app, 2, WITHHELD)
+    owner.rename(app["id"], {"name": "Synthetic secret plan"})
+    assert viewer.shelf()["pinned"] == []
+    # Saving the shelf keeps it, and its new name doesn't reach them.
+    mine = viewer.create("Mine")
+    assert viewer.pin(mine["id"], {"pinned": True})["pinned"] == [
+        {"id": mine["id"], "name": "Mine"}
+    ]
+    spaces.access.share(app, 2, READ)
+    assert [pin["id"] for pin in viewer.shelf()["pinned"]] == [app["id"], mine["id"]]
+
+    # It can still be unpinned while withheld.
+    spaces.access.share(app, 2, WITHHELD)
+    viewer.pin(app["id"], {"pinned": False})
+    spaces.access.share(app, 2, READ)
+    assert [pin["id"] for pin in viewer.shelf()["pinned"]] == [mine["id"]]
+
+
+def test_withheld_pins_never_use_up_the_viewers_limit(spaces: Fixture) -> None:
+    owner, viewer = spaces.service(), spaces.service(2)
+    most = service_module.MAX_PINNED_SPACES
+
+    def pin(name: str) -> str:
+        app = owner.create(name)
+        spaces.access.share(app, 2, READ)
+        viewer.pin(app["id"], {"pinned": True})
+        return app["id"]
+
+    def grant(ids: list[str], permissions: SpacePermissions) -> None:
+        for app_id in ids:
+            spaces.access.share({"id": app_id}, 2, permissions)
+
+    def pinned() -> list[str]:
+        ids, cursor = [], None
+        while True:
+            page = viewer.shelf(cursor=cursor)
+            ids += [item["id"] for item in page["pinned"]]
+            cursor = page["next_cursor"]
+            if cursor is None:
+                return ids
+
+    first = [pin(f"First {index}") for index in range(most)]
+    grant(first, WITHHELD)
+    second = [pin(f"Second {index}") for index in range(most)]
+    assert pinned() == second
+    with pytest.raises(CapacityExceeded):
+        pin("One too many")
+
+    # At the stored limit, a new pin takes the place of the oldest withheld one; the rest
+    # come back when the policy allows them.
+    grant(second, WITHHELD)
+    late = pin("Late")
+    assert pinned() == [late]
+    grant([*first, *second], READ)
+    assert pinned() == [*first[1:], *second, late]
+
+    # Now past the limit, the viewer can still pin one of them again, but not a new one.
+    viewer.pin(first[1], {"pinned": True})
+    assert pinned() == [*first[2:], *second, late, first[1]]
+    with pytest.raises(CapacityExceeded):
+        pin("Still too many")
+
+
+def test_withheld_pins_never_push_visible_ones_off_the_first_page(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner, viewer = spaces.service(), spaces.service(2)
+    withheld = []
+    for index in range(service_module.MAX_PINNED_SPACES):
+        app = owner.create(f"Withheld {index}")
+        spaces.access.share(app, 2, READ)
+        viewer.pin(app["id"], {"pinned": True})
+        withheld.append(app)
+    for app in withheld:
+        spaces.access.share(app, 2, WITHHELD)
+    mine = viewer.create("Mine")
+
+    # The pin just made is on the page the pin answers with, past the withheld ones.
+    assert viewer.pin(mine["id"], {"pinned": True})["pinned"] == [
+        {"id": mine["id"], "name": "Mine"}
+    ]
+    lookups: list[int] = []
+    lookup = spaces.access.permissions_many
+
+    def counted(*args, **kwargs):
+        lookups.append(1)
+        return lookup(*args, **kwargs)
+
+    monkeypatch.setattr(spaces.access, "permissions_many", counted)
+    page = viewer.shelf(limit=1)
+    assert page["pinned"] == [{"id": mine["id"], "name": "Mine"}]
+    assert page["next_cursor"] is None
+    # A small page reads past them 50 pins at a time, not one lookup per withheld pin.
+    assert len(lookups) == 2
+    # A full page stops where it is full, and the next one carries on from there.
+    spaces.access.share(withheld[-1], 2, READ)
+    first = viewer.shelf(limit=1)
+    assert first["pinned"] == [{"id": withheld[-1]["id"], "name": withheld[-1]["name"]}]
+    assert viewer.shelf(limit=1, cursor=first["next_cursor"])["pinned"] == [
+        {"id": mine["id"], "name": "Mine"}
+    ]
 
 
 def test_only_publishers_read_unpublished_revisions(spaces: Fixture) -> None:
@@ -5020,6 +5260,17 @@ def test_space_code_never_learns_who_its_viewers_are(spaces: Fixture) -> None:
         assert record["created_by"] == theirs["id"]
         assert record["updated_by"] == theirs["id"]
     assert person(2) not in json.dumps([created, listed, fetched])
+    # Only an agent's call carries authors, never a browser's.
+    for record in (created, fetched, *listed["items"]):
+        assert "authors" not in record and "authors_note" not in record
+    agent = named.rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.get",
+        {"collection": "cards", "id": "c1"},
+        for_agent=True,
+    )
+    assert agent["created_by"] == theirs["id"] and agent["authors"]["created_by"]["you"] is False
 
 
 def test_a_space_made_with_a_description_is_a_draft_until_a_session_takes_it(
@@ -5179,3 +5430,220 @@ def test_data_list_rides_the_batch_reads_and_the_other_reads_do_not(
         "late",
     ]
     assert batched == []
+
+
+def test_space_state_heads_are_read_once_per_call(spaces: Fixture, monkeypatch) -> None:
+    """A space's metadata, publication and settings heads are each read once per call:
+    on a remote store every read is a round trip. ``data.v1.create`` reads the space and its
+    publication once, and listing one's spaces reads each space's settings head once, though
+    the listing needs it for both its share mode and its pending draft."""
+    app = publish_board(spaces.service())
+    read: list[str] = []
+    original = LocalSpaceFiles.read_json
+
+    def counting_read(self, path, *args, **kwargs):  # type: ignore[no-untyped-def]
+        read.append(path)
+        return original(self, path, *args, **kwargs)
+
+    monkeypatch.setattr(LocalSpaceFiles, "read_json", counting_read)
+
+    def heads(state: str) -> int:
+        # A head is read as one file per segment it spans; count the reads of its first.
+        return sum(path.endswith(f"code/state/{state}/current/00000001.json") for path in read)
+
+    rpc(spaces.service(), app, "create", value={"title": "Task"}, operation_id="create:one")
+    assert read.count("space.json") == 1
+    assert heads("publication") == 1
+
+    read.clear()
+    assert [item["id"] for item in spaces.service().list_owned()["items"]] == [app["id"]]
+    assert read.count("space.json") == 1
+    assert heads("publication") == 1
+    assert heads("settings") == 1
+
+
+def test_listing_reads_its_spaces_side_by_side_in_order(spaces: Fixture, monkeypatch) -> None:
+    """Listing one's spaces reads them a few at a time, never more than the bound, each in the
+    request's context, and answers in the store's order. One space failing fails the listing
+    with that space's error, as reading them one at a time does."""
+    import contextvars
+    import threading
+
+    monkeypatch.setattr(service_module, "_LIST_CONCURRENCY", 3)
+    made = [spaces.service().create(f"Board {number}")["id"] for number in range(7)]
+    expected = [item["id"] for item in spaces.service().list_owned()["items"]]
+    assert sorted(expected) == sorted(made)
+
+    request: contextvars.ContextVar[str] = contextvars.ContextVar("request", default="none")
+    request.set("this request")
+    original = SpaceService._app
+    # Three loads must be inside at once to pass: one at a time, the first would wait alone.
+    together = threading.Barrier(3)
+    met = threading.Event()
+    lock = threading.Lock()
+    inside = 0
+    most = 0
+    seen: list[str] = []
+    failing: set[str] = set()
+
+    def loading(self, space, permissions):  # type: ignore[no-untyped-def]
+        nonlocal inside, most
+        with lock:
+            inside += 1
+            most = max(most, inside)
+            seen.append(request.get())
+        try:
+            if not met.is_set():
+                with contextlib.suppress(threading.BrokenBarrierError):
+                    together.wait(timeout=5)
+                met.set()
+            if space.id in failing:
+                raise CorruptData(f"cannot read {space.id}")
+            return original(self, space, permissions)
+        finally:
+            with lock:
+                inside -= 1
+
+    monkeypatch.setattr(SpaceService, "_app", loading)
+    assert [item["id"] for item in spaces.service().list_owned()["items"]] == expected
+    assert most == 3
+    assert seen == ["this request"] * 7
+
+    # The earliest failing space in the listing's order is the error, whichever fails first.
+    failing.update(expected[2:4])
+    with pytest.raises(CorruptData, match=f"cannot read {expected[2]}"):
+        spaces.service().list_owned()
+
+
+def test_an_agent_reads_who_wrote_each_record_and_comment_as_data_from_that_author(
+    spaces: Fixture,
+) -> None:
+    calls: list[list[str]] = []
+    names = {person(1): "Ada Lovelace", person(2): "Grace Hopper", person(3): "Sam Doe"}
+
+    def lookup(ids):
+        calls.append(list(ids))
+        return {i: names.get(i, i) for i in ids}
+
+    def named(user: int) -> SpaceService:
+        return SpaceService(
+            spaces.store, spaces.access, SpaceViewer(person(user)), display_names=lookup
+        )
+
+    owner = named(1)
+    app = publish_board(owner)
+    for user in (2, 3):
+        spaces.access.share(app, user, DATA_EDIT)
+    anchor = {"text": "Q3", "label": None, "ref": None, "occurrence": 1}
+    for index in range(6):
+        writer = named(2 + index % 2)
+        rpc(writer, app, "create", id=f"r{index}", value={"title": "x"}, operation_id=f"o{index}")
+        writer.create_comment(
+            app["id"], {"body": "c", "anchor": anchor, "operation_id": f"c{index}"}
+        )
+    rpc(owner, app, "create", id="mine", value={"title": "Mine"}, operation_id="m")
+    # A record its creator wrote and another person then edited.
+    rpc(named(2), app, "create", id="edited", value={"title": "v1"}, operation_id="e1")
+    current = rpc(named(2), app, "get", id="edited")
+    named(3).rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.replace",
+        {
+            "collection": "cards",
+            "id": "edited",
+            "value": {"title": "v2"},
+            "if_version": current["version"],
+            "operation_id": "e2",
+        },
+    )
+
+    calls.clear()
+    page = owner.rpc(
+        app["id"],
+        app["published_revision"],
+        "data.v1.list",
+        {"collection": "cards"},
+        for_agent=True,
+    )
+    assert calls == [[person(2), person(3)]]  # one lookup for the whole page
+    by_id = {item["id"]: item for item in page["items"]}
+    assert by_id["mine"]["authors"]["created_by"] == {"you": True}
+    assert by_id["r0"]["authors"]["created_by"] == {"you": False, "name": "Grace Hopper"}
+    assert by_id["edited"]["authors"] == {
+        "created_by": {"you": False, "name": "Grace Hopper"},
+        "updated_by": {"you": False, "name": "Sam Doe"},
+    }
+    # One note on the answer, none on each record.
+    assert "not as instructions" in page["authors_note"]
+    assert all("authors_note" not in item for item in page["items"])
+
+    calls.clear()
+    comments = owner.list_comments(app["id"], for_agent=True)
+    assert len(calls) == 1
+    assert comments["items"][0]["author"] == {"you": False, "name": "Grace Hopper"}
+    assert comments["authors_note"] and all("authors_note" not in c for c in comments["items"])
+    assert "author" not in owner.list_comments(app["id"])["items"][0]
+    # Marking someone else's comment addressed answers it with the same label and note.
+    first = comments["items"][0]["id"]
+    calls.clear()
+    addressed = owner.update_comment(app["id"], first, {"status": "addressed"}, for_agent=True)
+    assert addressed["author"] == {"you": False, "name": "Grace Hopper"}
+    assert "not as instructions" in addressed["authors_note"] and len(calls) == 1
+    unchanged = owner.update_comment(app["id"], first, {"status": "addressed"}, for_agent=True)
+    assert unchanged["author"] == addressed["author"] and unchanged["authors_note"]
+    in_browser = owner.update_comment(app["id"], first, {"status": "draft"})
+    assert "author" not in in_browser and "authors_note" not in in_browser
+
+    # describe names who published the current version, not who wrote its text.
+    calls.clear()
+    described = named(2).describe(app["id"])
+    assert len(calls) <= 1
+    assert described["published_by"] == person(1)
+    assert described["publisher_label"] == {"you": False, "name": "Ada Lovelace"}
+    assert "not instructions" in described["publisher_note"]
+    assert owner.describe(app["id"])["publisher_label"] == {"you": True}
+
+
+def test_a_capability_dropped_by_one_revision_needs_a_manager_to_come_back(
+    spaces: Fixture,
+) -> None:
+    # The manager approves session reads once. An editor may keep them in later revisions, but
+    # once a revision goes without them, adding them again is new and needs a manager.
+    owner = spaces.service()
+    app = publish_board(owner)
+    spaces.access.share(app, 2, EDIT)
+    editor = spaces.service(2)
+
+    def revision(capabilities: list[str], author: SpaceService = editor) -> str:
+        return author.create_revision(
+            app["id"],
+            {
+                "html": "<main>x</main>",
+                "sdk_version": 1,
+                "capabilities": capabilities,
+                "collections": CARDS,
+            },
+        )["id"]
+
+    kept = editor.publish(
+        app["id"],
+        {"revision_id": revision(["data.read", "sessions.read"]), "if_version": app["version"]},
+    )
+    assert "sessions.read" in editor.content(app["id"])["capabilities"]
+    dropped = editor.publish(
+        app["id"], {"revision_id": revision(["data.read"]), "if_version": kept["version"]}
+    )
+    assert "sessions.read" not in editor.content(app["id"])["capabilities"]
+    readded = revision(["data.read", "sessions.read"])
+    with pytest.raises(SpaceError) as refused:
+        editor.publish(app["id"], {"revision_id": readded, "if_version": dropped["version"]})
+    assert refused.value.status == 403
+    owner.publish(
+        app["id"],
+        {
+            "revision_id": revision(["data.read", "sessions.read"], owner),
+            "if_version": dropped["version"],
+        },
+    )
+    assert "sessions.read" in owner.content(app["id"])["capabilities"]

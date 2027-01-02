@@ -17,9 +17,10 @@ import json
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import batched
 from typing import cast
 
-from sqlalchemy import Engine, bindparam, case, or_, select, true, update
+from sqlalchemy import Engine, bindparam, case, func, or_, select, true, update
 from sqlalchemy import delete as sql_delete
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -41,12 +42,18 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
-from omnigent.server.feature_flags import managed_resume_single_flight_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    managed_resume_single_flight_enabled,
+    rotation_moves_scheduled_tasks_enabled,
+)
+from omnigent.util.uuid import parse_uuid
 
 # A host is considered live only if its row was touched (connect or
 # heartbeat) within this window. The host tunnel writes a heartbeat with
@@ -62,8 +69,25 @@ from omnigent.server.feature_flags import managed_resume_single_flight_enabled
 # (host_is_live's ttl_s); every other check keeps this one.
 HOST_LIVENESS_TTL_S = 90
 
+# Largest primary-key IN list in bounded online_host_ids and get_hosts statements.
+# Cloudflare D1 caps a single statement at 100 binds (workspace_id + <=99 host ids).
+_ONLINE_HOST_IDS_CHUNK_SIZE = 200
+_ONLINE_HOST_IDS_D1_CHUNK_SIZE = 99
+
+
+def _online_host_ids_chunk_size(dialect_name: str) -> int:
+    """Return the primary-key IN-list cap for *dialect_name*."""
+    if dialect_name == "cloudflare_d1":
+        return min(_ONLINE_HOST_IDS_CHUNK_SIZE, _ONLINE_HOST_IDS_D1_CHUNK_SIZE)
+    return _ONLINE_HOST_IDS_CHUNK_SIZE
+
+
 # Expire recovery ownership after a minute without renewal.
 _MANAGED_RECOVERY_LEASE_S = 60
+# Most scheduled tasks one host may have pinned; a host-id rotation moves at most this many.
+HOST_PINNED_TASK_LIMIT = 10_000
+# Most ids one rotation UPDATE names.
+_ROTATION_UPDATE_CHUNK = 500
 # Lifecycle lease kinds, keyed by host: a sandbox relaunch, or an in-place resume.
 MANAGED_RECOVERY_LEASE = "recovery"
 MANAGED_RESUME_LEASE = "resume"
@@ -334,6 +358,36 @@ def delete_unused_host_in_session(session: Session, row: SqlHost) -> Host | None
     return delete_host_in_session(session, row)
 
 
+def require_room_for_pinned_task(session: Session, host_id: str) -> None:
+    """Refuse a new scheduled-task pin on a host that already has the most allowed.
+
+    Off unless ``rotation_moves_scheduled_tasks`` is on, so a rotation can move them all.
+    The count reads at most ``HOST_PINNED_TASK_LIMIT`` ids on the (workspace_id, host_id)
+    index. It isn't locked, so concurrent pins can pass it together; a rotation moves at
+    most the limit either way.
+
+    :raises OmnigentError: ``conflict`` when the host is at the limit.
+    """
+    if not rotation_moves_scheduled_tasks_enabled():
+        return
+    pinned_ids = (
+        select(SqlScheduledTask.id)
+        .where(
+            SqlScheduledTask.workspace_id == current_workspace_id(),
+            SqlScheduledTask.host_id == host_id,
+        )
+        .limit(HOST_PINNED_TASK_LIMIT)
+        .subquery()
+    )
+    pinned = session.scalar(select(func.count()).select_from(pinned_ids)) or 0
+    if pinned >= HOST_PINNED_TASK_LIMIT:
+        raise OmnigentError(
+            f"This host already has the maximum of {HOST_PINNED_TASK_LIMIT:,} "
+            "scheduled tasks pinned to it",
+            code=ErrorCode.CONFLICT,
+        )
+
+
 def host_has_bindings_in_session(
     session: Session, row: SqlHost, *, except_conversation_id: str | None = None
 ) -> bool:
@@ -392,6 +446,11 @@ class HostStore:
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.host_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.host_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
@@ -541,7 +600,11 @@ class HostStore:
                     return reowned
 
             existing_by_name = session.execute(
-                select(SqlHost).where(
+                select(SqlHost)
+                .with_hint(
+                    SqlHost, "FORCE INDEX (uq_hosts_workspace_user_id_name)", dialect_name="mysql"
+                )
+                .where(
                     SqlHost.workspace_id == current_workspace_id(),
                     SqlHost.user_id == user_id,
                     SqlHost.name == name,
@@ -596,7 +659,7 @@ class HostStore:
         now: int,
         harnesses_json: str | None,
     ) -> SqlHost:
-        """Replace a host row's host_id while repointing its conversations.
+        """Replace a host row's host_id while repointing its conversations and tasks.
 
         ``host_id`` is now part of the PK, so an in-place UPDATE is not
         possible via the ORM. The rotation is:
@@ -606,6 +669,8 @@ class HostStore:
         3. DELETE the old row (host_id was the PK member being changed).
         4. INSERT a new row with the new host_id, preserving ``created_at``.
         5. Reattach the captured conversations to the new host_id.
+        6. While ``rotation_moves_scheduled_tasks`` is on, repoint the owner's scheduled
+           tasks pinned to the old host_id, so their runs don't fail with host_not_found.
 
         All steps run inside the caller's transaction so a failure rolls
         the whole upsert back.
@@ -687,7 +752,60 @@ class HostStore:
             )
             session.flush()
 
+        if rotation_moves_scheduled_tasks_enabled():
+            HostStore._repoint_rotated_scheduled_tasks(
+                session, user_id=user_id, old_host_id=old_host_id, new_host_id=new_host_id
+            )
         return new_row
+
+    @staticmethod
+    def _repoint_rotated_scheduled_tasks(
+        session: Session, *, user_id: str | None, old_host_id: str, new_host_id: str
+    ) -> None:
+        """Move the scheduled tasks pinned to a rotated host onto its new host_id.
+
+        A task's run only accepts a host its owner owns, so only this owner's tasks
+        and owner-less ones (from servers without accounts) move. One read on the
+        (workspace_id, host_id) index returns at most ``HOST_PINNED_TASK_LIMIT + 1``
+        pins; at most ``HOST_PINNED_TASK_LIMIT`` move, by primary key, and any past
+        that stay on the old id.
+
+        :param session: The rotation's active session.
+        :param user_id: The host's owner, or ``None`` for an owner-less host.
+        :param old_host_id: The host_id being retired, e.g. ``"3f2a..."``.
+        :param new_host_id: The host_id the host reconnected with.
+        """
+        workspace_id = current_workspace_id()
+        pinned = session.execute(
+            select(SqlScheduledTask.id, SqlScheduledTask.user_id)
+            .where(
+                SqlScheduledTask.workspace_id == workspace_id,
+                SqlScheduledTask.host_id == old_host_id,
+            )
+            .limit(HOST_PINNED_TASK_LIMIT + 1)
+        ).all()
+        if len(pinned) > HOST_PINNED_TASK_LIMIT:
+            _logger.warning(
+                "host %s rotated to %s with more than %d pinned scheduled tasks; "
+                "the rest stay on the old host id",
+                old_host_id,
+                new_host_id,
+                HOST_PINNED_TASK_LIMIT,
+            )
+        # Other owners' tasks could never run on this host, so they stay where they are.
+        movable = sorted(row.id for row in pinned if row.user_id in (user_id, None))
+        for chunk in batched(movable[:HOST_PINNED_TASK_LIMIT], _ROTATION_UPDATE_CHUNK):
+            session.execute(
+                update(SqlScheduledTask)
+                .where(
+                    SqlScheduledTask.workspace_id == workspace_id,
+                    SqlScheduledTask.id.in_(chunk),
+                    SqlScheduledTask.host_id == old_host_id,
+                )
+                .values(host_id=new_host_id)
+            )
+        if movable:
+            session.flush()
 
     def _reown_host_id(
         self,
@@ -921,10 +1039,14 @@ class HostStore:
         row = self.get_host(host_id)
         return row is not None and host_is_live(row)
 
-    def owner_may_have_online_host(self, owner_id: str) -> bool:
+    def owner_may_have_online_host(
+        self, owner_id: str, *, user_hosts_only: bool = False, ttl_s: int | None = None
+    ) -> bool:
         """Refuse only when a bounded owner scan proves no host is live.
 
         More than twenty rows leaves liveness unknown, preserving ordinary creation.
+        ``user_hosts_only`` leaves out server-managed sandboxes; ``ttl_s`` is the
+        liveness window, as in :func:`host_is_live`.
         """
         with self._session("owner_may_have_online_host") as session:
             rows = session.scalars(
@@ -937,8 +1059,11 @@ class HostStore:
                 .limit(21)
             ).all()
             now = now_epoch()
+            hosts = (_row_to_host(row) for row in rows if row.deleted_at is None)
             return len(rows) > 20 or any(
-                row.deleted_at is None and host_is_live(_row_to_host(row), now) for row in rows
+                host_is_live(host, now, ttl_s)
+                for host in hosts
+                if not (user_hosts_only and host.sandbox_provider is not None)
             )
 
     def online_host_ids(self, host_ids: list[str]) -> set[str]:
@@ -960,8 +1085,49 @@ class HostStore:
         """
         if not host_ids:
             return set()
-        unique_ids = list(set(host_ids))
         ref = now_epoch()
+        online_code = encode_host_status("online")
+        if bounded_store_reads_enabled():
+            # Deduplicate DB-equivalent 16-byte UUID spellings (bare hex, dashed, host_-prefixed)
+            # while passing non-UUID and short-decoded strings through verbatim for legacy parity.
+            canonical_ids: set[str] = set()
+            passthrough_ids: list[str] = []
+            for host_id in dict.fromkeys(host_ids):
+                parsed = parse_uuid(host_id)
+                if parsed is not None:
+                    canonical_ids.add(parsed)
+                else:
+                    passthrough_ids.append(host_id)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            chunk_size = _online_host_ids_chunk_size(self._engine.dialect.name)
+            workspace_id = current_workspace_id()
+            multi_chunk = len(query_ids) > chunk_size
+            if multi_chunk:
+                # Release any ambient shared_read_scope() checkout before opening sequential
+                # per-chunk transactions so pool_size=1, max_overflow=0 never deadlocks.
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_chunk else self._session
+            online: set[str] = set()
+            for start in range(0, len(query_ids), chunk_size):
+                chunk = query_ids[start : start + chunk_size]
+                with session_maker("select_online_host_ids") as session:
+                    rows = session.execute(
+                        select(SqlHost.host_id, SqlHost.status, SqlHost.updated_at)
+                        .with_hint(SqlHost, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            SqlHost.workspace_id == workspace_id,
+                            SqlHost.host_id.in_(chunk),
+                            SqlHost.deleted_at.is_(None),
+                        )
+                    ).all()
+                online.update(
+                    row.host_id
+                    for row in rows
+                    if row.status == online_code and row.updated_at >= ref - HOST_LIVENESS_TTL_S
+                )
+            return online
+
+        unique_ids = list(set(host_ids))
         with self._session("select_online_host_ids") as session:
             rows = session.execute(
                 select(SqlHost.host_id, SqlHost.status, SqlHost.updated_at).where(
@@ -970,7 +1136,6 @@ class HostStore:
                     SqlHost.deleted_at.is_(None),
                 )
             ).all()
-        online_code = encode_host_status("online")
         return {
             row.host_id
             for row in rows
@@ -1022,6 +1187,7 @@ class HostStore:
         with self._session("list_current_managed_sandbox_hosts_page") as session:
             stmt = (
                 select(SqlHost)
+                .with_hint(SqlHost, "FORCE INDEX (ix_hosts_sandbox_scan)", dialect_name="mysql")
                 .where(SqlHost.sandbox_id.is_not(None))
                 .order_by(
                     SqlHost.sandbox_id.asc(),
@@ -1063,6 +1229,11 @@ class HostStore:
         with self._session("list_terminating_managed_sandbox_hosts_page") as session:
             stmt = (
                 select(SqlHost)
+                .with_hint(
+                    SqlHost,
+                    "FORCE INDEX (ix_hosts_terminating_sandbox_scan)",
+                    dialect_name="mysql",
+                )
                 .where(SqlHost.terminating_sandbox_id.is_not(None))
                 .order_by(
                     SqlHost.terminating_sandbox_id.asc(),
@@ -1086,23 +1257,36 @@ class HostStore:
         """Fetch the requested non-deleted hosts in the current workspace."""
         if not host_ids:
             return {}
-        with self._session("load_hosts") as session:
-            rows = session.scalars(
-                select(SqlHost).where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    SqlHost.host_id.in_(host_ids),
-                    SqlHost.deleted_at.is_(None),
+        query_ids = list(host_ids)
+        chunk_size = _online_host_ids_chunk_size(self._engine.dialect.name)
+        workspace_id = current_workspace_id()
+        multi_chunk = len(query_ids) > chunk_size
+        if multi_chunk:
+            release_shared_read_session(self._engine)
+        session_maker = self._unshared_session if multi_chunk else self._session
+        hosts: dict[str, Host] = {}
+        for chunk in batched(query_ids, chunk_size):
+            with session_maker("load_hosts") as session:
+                rows = session.scalars(
+                    select(SqlHost).where(
+                        SqlHost.workspace_id == workspace_id,
+                        SqlHost.host_id.in_(chunk),
+                        SqlHost.deleted_at.is_(None),
+                    )
                 )
-            )
-            return {row.host_id: _row_to_host(row) for row in rows}
+                hosts.update((row.host_id, _row_to_host(row)) for row in rows)
+        return hosts
 
-    def get_host(self, host_id: str, *, include_deleted: bool = False) -> Host | None:
+    def get_host(
+        self, host_id: str, *, include_deleted: bool = False, user_id: str | None = None
+    ) -> Host | None:
         """
         Fetch a single host by ID.
 
         :param host_id: Host identifier, e.g.
             ``"host_a1b2c3d4..."``.
         :param include_deleted: Also return tombstoned hosts awaiting sandbox cleanup.
+        :param user_id: When supplied, require this owner in the current workspace.
         :returns: The :class:`Host` if found, otherwise ``None``.
         """
         with self._session("select_host_by_id") as session:
@@ -1110,6 +1294,7 @@ class HostStore:
                 select(SqlHost).where(
                     SqlHost.workspace_id == current_workspace_id(),
                     SqlHost.host_id == host_id,
+                    true() if user_id is None else SqlHost.user_id == user_id,
                     true() if include_deleted else SqlHost.deleted_at.is_(None),
                 )
             ).scalar_one_or_none()
@@ -1133,6 +1318,31 @@ class HostStore:
         # Two point lookups, one per key: the primary key for host_id and the
         # (user_id, name) unique key. One WHERE that ORs the keys can seek only
         # the workspace prefix, so MySQL reads every host row in the workspace.
+        if bounded_store_reads_enabled():
+            with self._session("select_host_identity_taken") as session:
+                if (
+                    session.scalar(
+                        select(SqlHost.host_id)
+                        .with_hint(SqlHost, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(in_workspace, SqlHost.host_id == host_id)
+                        .limit(1)
+                    )
+                    is not None
+                ):
+                    return True
+                return (
+                    session.scalar(
+                        select(SqlHost.host_id)
+                        .with_hint(
+                            SqlHost,
+                            "FORCE INDEX (uq_hosts_workspace_user_id_name)",
+                            dialect_name="mysql",
+                        )
+                        .where(in_workspace, SqlHost.user_id == user_id, SqlHost.name == name)
+                        .limit(1)
+                    )
+                    is not None
+                )
         with self._session("select_host_identity_taken") as session:
             return bool(
                 session.scalar(

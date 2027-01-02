@@ -20,7 +20,14 @@ import {
   UsersIcon,
   XIcon,
 } from "lucide-react";
-import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { create } from "zustand";
 import { ProjectLandingIcon } from "@/components/ProjectIconPicker";
 import { useProjectHomePaletteCommands } from "@/projectHome/useProjectHomePaletteCommands";
@@ -414,22 +421,16 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
     canEdit,
     canCreateSession,
     owner,
+    creatorControls,
     betaAvailable,
     initialStage,
   } = useFactoryProject(projectName);
-  const [searchParams] = useSearchParams();
-  const boardOpen = !searchParams.has("tab");
   let searchLabel = projectId !== null ? "Search tickets" : "Filter sessions";
   if (pending || error) searchLabel = "Search project";
   let createAction = null;
   if (projectId !== null && !isMobile && canEdit) {
     createAction = (
-      <FactoryHeaderBoardActions
-        key={projectId}
-        projectId={projectId}
-        canEdit={canEdit}
-        boardOpen={boardOpen}
-      />
+      <FactoryHeaderBoardActions key={projectId} projectId={projectId} canEdit={canEdit} />
     );
   } else if (projectId !== null && canEdit && !isPhone) {
     createAction = (
@@ -451,7 +452,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
       {projectId !== null && (
         <>
           {/* Phones keep their compact Lead control. */}
-          {boardOpen && isMobile && (
+          {isMobile && (
             <ProjectLeadButton
               projectId={projectId}
               plain={isPhone}
@@ -464,6 +465,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
               projectId={projectId}
               projectName={projectName}
               owner={owner}
+              creatorControls={creatorControls}
               betaAvailable={betaAvailable === true}
               initialStage={initialStage}
               compact={isMobile}
@@ -480,18 +482,15 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
 function FactoryHeaderBoardActions({
   projectId,
   canEdit,
-  boardOpen,
 }: {
   projectId: string;
   canEdit: boolean;
-  boardOpen: boolean;
 }) {
   const closeComposer = () => useProjectComposerStore.getState().setOpen(false);
   const { lead, sessionId, open, toggle } = useProjectLeadToggle(projectId, {
-    enabled: boardOpen,
     onOpen: closeComposer,
   });
-  const hasLead = canEdit && boardOpen && lead !== null && Boolean(sessionId);
+  const hasLead = canEdit && lead !== null && Boolean(sessionId);
   return (
     <>
       {hasLead && (
@@ -541,6 +540,7 @@ function FactoryHeaderConnections({
   projectId,
   projectName,
   owner,
+  creatorControls,
   betaAvailable,
   initialStage,
   compact,
@@ -548,6 +548,7 @@ function FactoryHeaderConnections({
   projectId: string;
   projectName: string;
   owner: boolean;
+  creatorControls: boolean;
   betaAvailable: boolean;
   initialStage: FactoryStage | undefined;
   compact: boolean;
@@ -557,6 +558,7 @@ function FactoryHeaderConnections({
       projectId={projectId}
       projectName={projectName}
       owner={owner}
+      creatorControls={creatorControls}
       initialStage={initialStage}
       slackAvailable={betaAvailable}
       compact={compact}
@@ -652,6 +654,7 @@ function ProjectHomeActionsMenu({
     isMobile ? factory.projectId : null,
     factory.owner,
     factory.reviewStage,
+    factory.mandate,
   )
     ? REVIEWER_SETUP_ATTENTION
     : null;
@@ -691,6 +694,15 @@ function ProjectHomeActionsMenu({
       : null;
   const [sharing, setSharing] = useState<string | null>(null);
   if (sharing !== null && sharing !== shareProjectId) setSharing(null);
+  // A session's Project Share link opens this dialog, and is consumed only once it can.
+  const shareRequested = searchParams.get("share") === "open";
+  useEffect(() => {
+    if (!shareRequested || shareProjectId === null) return;
+    setSharing(shareProjectId);
+    const next = new URLSearchParams(searchParams);
+    next.delete("share");
+    replaceSearchParams(next);
+  }, [shareRequested, shareProjectId, searchParams, replaceSearchParams]);
   // Set as the menu closes, so its focus return doesn't pull focus out of the dialog.
   const opening = useRef<
     "stages" | "mandate" | "share" | "homeSpace" | "tool" | "connections" | null
@@ -1001,6 +1013,7 @@ function ProjectHomeActionsMenu({
           projectId={factory.projectId}
           projectName={projectName}
           owner={factory.owner}
+          creatorControls={factory.creatorControls}
           initialStage={factory.initialStage}
           slackAvailable={factory.betaAvailable}
           panel={{
@@ -1017,7 +1030,7 @@ function ProjectHomeActionsMenu({
       {editingStages !== null && editingStages === stagesProjectId && (
         <FactoryStagesDialog
           projectId={editingStages}
-          owner={factory.owner}
+          creatorControls={factory.creatorControls}
           onClose={() => setEditingStages(null)}
         />
       )}
@@ -1064,6 +1077,8 @@ export function useProjectTicketSearchNavigation() {
     if (query.trim() !== "" && ["home", "rules"].includes(searchParams.get("tab") ?? "")) {
       const next = new URLSearchParams(searchParams);
       next.delete("tab");
+      // The view's chat stays with that view; the Board brings back its own.
+      next.delete(PROJECT_PANEL_SESSION_PARAM);
       replaceSearchParams(next);
     }
   };

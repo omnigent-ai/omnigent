@@ -46,7 +46,7 @@ def test_reply_quotes_append_after_the_draft_and_send_interleaved(
     cards = page.get_by_test_id("composer-reply-quote")
     expect(cards).to_have_count(1)
     expect(cards.first.locator("blockquote")).to_have_text(first_quote)
-    expect(cards.first.locator("blockquote")).to_have_css("border-left-width", "2px")
+    expect(cards.first).to_have_css("border-left-width", "2px")
     expect(page.get_by_role("textbox", name="Reply text before quote 1")).to_have_value(
         "My introduction."
     )
