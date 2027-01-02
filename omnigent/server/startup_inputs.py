@@ -49,6 +49,7 @@ from omnigent.server.scheduled.telemetry import (
 )
 from omnigent.server.schemas import ErrorDetail, SessionEventInput, SessionStartupInput
 from omnigent.server.session_wake import start_held_turn_wake
+from omnigent.session_messages import source_session_id_from_content
 from omnigent.stores.automatic_updates import EXPIRED_AUTOMATIC_LABEL, parse_automatic_expiry
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
@@ -1224,7 +1225,8 @@ class ManagedStartupInputs:
 
         :param session_id: Session/conversation identifier.
         :returns: ``(queued, failed)``, each a list of
-            ``{"pending_id", "content", "created_by"?, "origin"?}`` in submission order.
+            ``{"pending_id", "content", "created_at", "created_by"?, "origin"?,
+            "source_session_id"?}`` in submission order.
             ``failed`` holds inputs no launch or delivery could hand over, so
             clients can show them as undelivered instead of dropping them.
             Each also carries ``preceding_item_ids`` and ``following_item_ids``,
@@ -1246,8 +1248,12 @@ class ManagedStartupInputs:
             entry = {
                 "pending_id": pending_inputs.make_pending_id(session_id, item.id),
                 "content": input_content(item),
+                "created_at": item.created_at,
                 **({"created_by": item.created_by} if item.created_by else {}),
             }
+            source_session_id = source_session_id_from_content(entry["content"])
+            if source_session_id is not None:
+                entry["source_session_id"] = source_session_id
             if isinstance(item.data, MessageData) and item.data.origin is not None:
                 entry["origin"] = item.data.origin
             if waiting:

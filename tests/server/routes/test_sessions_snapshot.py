@@ -118,6 +118,111 @@ def test_snapshot_metadata_resolvers_ignore_malformed_agent_ids() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("runner_id", "row_count", "local_count", "expected"),
+    [
+        pytest.param("runner_remote", 3, 1, 3, id="runner-bound-row-wins"),
+        pytest.param(None, 3, 1, 1, id="unbound-local-wins"),
+        pytest.param("runner_local", 1, 2, 2, id="local-count-wins"),
+    ],
+)
+def test_session_snapshot_pending_elicitation_count_uses_replica_mirror(
+    runner_id: str | None, row_count: int, local_count: int, expected: int
+) -> None:
+    """Only runner-bound snapshots use the persisted count as a cross-replica floor."""
+    conversation = Conversation(
+        id="conv_snapshot_count",
+        created_at=1,
+        updated_at=1,
+        root_conversation_id="conv_snapshot_count",
+        agent_id="ag_snapshot_count",
+        runner_id=runner_id,
+        pending_elicitation_count=row_count,
+    )
+    events = [{"elicitation_id": f"el_{index}"} for index in range(local_count)]
+
+    response = _build_session_response(
+        conversation,
+        [],
+        "running",
+        pending_elicitation_events=events,
+        harness=None,
+    )
+
+    assert response.pending_elicitations == events
+    assert response.pending_elicitations_count == expected
+
+
+@pytest.mark.asyncio
+async def test_startup_input_snapshot_adds_receipt_diagnostic_metadata() -> None:
+    """Durable queued and failed inputs expose time and peer id for metadata readers."""
+    from omnigent.server.startup_inputs import ManagedStartupInputs
+
+    session_id = "conv_snapshot_receipts"
+    conversation = Conversation(
+        id=session_id,
+        created_at=1,
+        updated_at=1,
+        root_conversation_id=session_id,
+        agent_id="ag_snapshot_receipts",
+    )
+    queued = ConversationItem(
+        id="item_queued",
+        type="message",
+        status="incomplete",
+        response_id="resp_pending",
+        created_at=123,
+        data=MessageData(
+            role="user",
+            content=[
+                {
+                    "type": "input_text",
+                    "text": (
+                        '[Message from session conv_peer correlation_id="sample"]'
+                        "\nprivate queued body"
+                    ),
+                }
+            ],
+        ),
+    )
+    failed = ConversationItem(
+        id="item_failed",
+        type="message",
+        status="failed",
+        response_id="resp_failed",
+        created_at=124,
+        data=MessageData(
+            role="user",
+            content=[
+                {
+                    "type": "input_text",
+                    "text": "[Message from session conv_failed_source]\nprivate failed body",
+                }
+            ],
+        ),
+    )
+
+    class _Store:
+        @staticmethod
+        def get_conversation(_session_id: str) -> Conversation:
+            return conversation
+
+        @staticmethod
+        def pending_input_snapshot(
+            _session_id: str, _startup_state: str | None
+        ) -> tuple[list[ConversationItem], dict[str, tuple[list[str], list[str]]]]:
+            return [queued, failed], {failed.id: ([], [])}
+
+    startup = ManagedStartupInputs.__new__(ManagedStartupInputs)
+    startup.conversations = _Store()  # type: ignore[assignment]
+    pending, failed_entries = await startup.snapshot(session_id)
+
+    assert pending[0]["created_at"] == 123
+    assert pending[0]["source_session_id"] == "conv_peer"
+    assert failed_entries[0]["created_at"] == 124
+    assert failed_entries[0]["source_session_id"] == "conv_failed_source"
+
+
 class _ConversationStore:
     """Minimal store that records ``list_items`` calls.
 

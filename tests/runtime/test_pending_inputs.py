@@ -32,6 +32,7 @@ from types import SimpleNamespace
 import pytest
 
 from omnigent.runtime import pending_inputs
+from omnigent.session_messages import source_session_id_from_content
 
 
 def test_unknown_delivery_stage_is_observable_without_overwriting_state(
@@ -231,6 +232,38 @@ def test_record_then_snapshot_preserves_order_and_content() -> None:
     # Content round-trips verbatim (real file ids / text survive replay).
     assert snap[0]["content"] == [_text_block("first")]
     assert snap[1]["content"] == [_text_block("second")]
+
+
+def test_snapshot_has_wall_clock_time_and_peer_source_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Receipt diagnostics use epoch seconds and parse only a leading peer header."""
+    now = 1234.75
+    monkeypatch.setattr(
+        pending_inputs, "time", SimpleNamespace(time=lambda: now, monotonic=lambda: now)
+    )
+    content = [
+        _text_block(
+            '[Message from session conv_peer correlation_id="sample"]\nprivate message body'
+        )
+    ]
+    pending_inputs.record("conv_target", content, origin="loop")
+
+    [entry] = pending_inputs.snapshot_for("conv_target")
+    assert entry["created_at"] == 1234
+    assert entry["source_session_id"] == "conv_peer"
+    assert entry["origin"] == "loop"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ordinary message",
+        "[Message from session conv_peer] trailing text",
+        "[Message from session conv_peer/other]",
+        f"[Message from session {'x' * 129}]",
+    ],
+)
+def test_source_session_id_requires_a_safe_leading_header(text: str) -> None:
+    assert source_session_id_from_content([_text_block(text)]) is None
 
 
 @pytest.mark.parametrize("content_source", ["enqueue", "snapshot", "held_drain"])

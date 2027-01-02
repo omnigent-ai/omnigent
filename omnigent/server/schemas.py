@@ -2704,10 +2704,13 @@ class SessionResponse(BaseModel):
         Empty list when no prompts are outstanding. Sourced from
         the Omnigent server's in-memory
         :mod:`omnigent.runtime.pending_elicitations` index.
+    :param pending_elicitations_count: Outstanding approval prompt count,
+        including the persisted mirror when this session is runner-bound.
     :param pending_inputs: Accepted messages awaiting consumption, each
-        ``{"pending_id", "content"}``. Includes durable managed-startup
-        inputs and native messages awaiting a transcript receipt. Clients
-        restore their pending bubbles from this list after reconnecting.
+        ``{"pending_id", "content", "created_at"}`` with optional
+        ``created_by``, ``origin``, and ``source_session_id``. Includes durable
+        managed-startup inputs and native messages awaiting a transcript receipt.
+        Clients restore their pending bubbles from this list after reconnecting.
         Ordinary native sends use the in-memory
         :mod:`omnigent.runtime.pending_inputs` index; startup inputs also
         survive server restart in the conversation store.
@@ -2833,8 +2836,10 @@ class SessionResponse(BaseModel):
     external_session_id: str | None = None
     terminal_launch_args: list[str] | None = None
     pending_elicitations: list[dict[str, Any]] = Field(default_factory=list)
+    # The persisted mirror keeps prompt counts visible from replicas without the runner tunnel.
+    pending_elicitations_count: int = 0
     # Durable startup inputs plus ordinary native inputs awaiting a receipt.
-    # Each {"pending_id", "content"} restores a pending bubble on reconnect.
+    # Their metadata helps diagnose receipts without changing the bubble content.
     pending_inputs: list[dict[str, Any]] = Field(default_factory=list)
     # Additive: older clients ignore it. Per process, like pending_inputs.
     dropped_pending_inputs: int = 0

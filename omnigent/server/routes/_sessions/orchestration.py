@@ -2207,6 +2207,16 @@ def _build_session_response(
         _blocked_on_for(conv.id, conv.blocked_on),
     )
     waiting_pending_inputs, dropped_pending_inputs = pending_inputs.snapshot_and_dropped(conv.id)
+    pending_events = (
+        pending_elicitation_events
+        if pending_elicitation_events is not None
+        else pending_elicitations.snapshot_for(conv.id)
+    )
+    pending_elicitations_count = (
+        max(len(pending_events), conv.pending_elicitation_count or 0)
+        if conv.runner_id is not None
+        else len(pending_events)
+    )
     sandbox_status = _session_sandbox_status_cache.get(conv.id)
     if (failure_reason := failed_managed_launch_reason(conv)) is not None:
         sandbox_status = SandboxStatus(
@@ -2270,11 +2280,8 @@ def _build_session_response(
         # render — the UI rebuilds blocks from the snapshot on
         # cold load, then live-tails. Empty list when nothing is
         # outstanding (the common case).
-        pending_elicitations=(
-            pending_elicitation_events
-            if pending_elicitation_events is not None
-            else pending_elicitations.snapshot_for(conv.id)
-        ),
+        pending_elicitations=pending_events,
+        pending_elicitations_count=pending_elicitations_count,
         # Replay un-consumed web messages on native-terminal sessions
         # so a client that posted then navigated away / rebound re-
         # hydrates the optimistic bubble. Empty for non-native sessions

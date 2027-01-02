@@ -11324,8 +11324,11 @@ async def test_sys_session_get_info_projects_metadata_and_runner_connectivity(
     assert info["failed_input_ids"] == ["pending_failed"]
     assert info["pending_input_ids_truncated"] is False
     assert info["failed_input_ids_truncated"] is False
+    assert info["pending_inputs"] == [{"pending_id": "pending_handoff"}]
+    assert info["failed_inputs"] == [{"pending_id": "pending_failed"}]
+    assert info["dropped_pending_inputs"] is None
     assert "private task" not in output and "private failure" not in output
-    assert "pending_inputs" not in info and "failed_inputs" not in info
+    assert "content" not in output
     # Metadata-only: the full transcript and usage totals are never embedded.
     assert "items" not in info
     assert "total_cost_usd" not in info
@@ -11514,6 +11517,156 @@ def test_session_input_ids_caps_receipts_and_reports_truncation() -> None:
     identifiers, truncated = _session_input_ids(inputs)
     assert identifiers == [f"pending_{index}" for index in range(MAX_PENDING_INPUTS)]
     assert truncated is True
+
+
+@pytest.mark.parametrize(
+    ("inputs", "expected"),
+    [
+        pytest.param(None, None, id="older-server-omitted-list"),
+        pytest.param({}, None, id="malformed-list"),
+        pytest.param([{}], None, id="missing-pending-id"),
+        pytest.param([], [], id="empty-list"),
+    ],
+)
+def test_session_input_diagnostics_preserves_unknown_evidence(
+    inputs: object, expected: list[dict[str, object]] | None
+) -> None:
+    from omnigent.runner.tool_dispatch import _session_input_diagnostics
+
+    assert _session_input_diagnostics(inputs) == expected
+
+
+@pytest.mark.asyncio
+async def test_sys_session_get_info_projects_cross_replica_prompts_and_receipt_metadata() -> None:
+    """Metadata includes the mirrored prompt count and safe receipt fields only."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "conv_target",
+                    "status": "running",
+                    "pending_elicitations": [],
+                    "pending_elicitations_count": 2,
+                    "dropped_pending_inputs": 3,
+                    "pending_inputs": [
+                        {
+                            "pending_id": "pending_queued",
+                            "created_at": 123.8,
+                            "origin": "loop",
+                            "content": [
+                                {
+                                    "type": "input_text",
+                                    "text": (
+                                        "[Message from session conv_peer]\nprivate queued body"
+                                    ),
+                                }
+                            ],
+                        }
+                    ],
+                    "failed_inputs": [
+                        {
+                            "pending_id": "pending_failed",
+                            "created_at": 124,
+                            "source_session_id": "conv_source",
+                            "origin": "automation",
+                            "content": [{"text": "private failed body"}],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler), base_url="http://server"
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_get_info",
+            arguments=json.dumps({"session_id": "conv_target"}),
+            server_client=server_client,
+            conversation_id="conv_caller",
+        )
+
+    info = json.loads(output)
+    assert info["pending_elicitation_count"] == 2
+    assert info["pending_elicitations"] == []
+    assert info["lifecycle"]["turn_state"] == "waiting_on_input"
+    assert info["dropped_pending_inputs"] == 3
+    assert info["pending_input_ids"] == ["pending_queued"]
+    assert info["failed_input_ids"] == ["pending_failed"]
+    assert info["pending_inputs"] == [
+        {
+            "pending_id": "pending_queued",
+            "created_at": 123,
+            "source_session_id": "conv_peer",
+            "origin": "loop",
+        }
+    ]
+    assert info["failed_inputs"] == [
+        {
+            "pending_id": "pending_failed",
+            "created_at": 124,
+            "source_session_id": "conv_source",
+            "origin": "automation",
+        }
+    ]
+    assert "private queued body" not in output
+    assert "private failed body" not in output
+
+
+@pytest.mark.asyncio
+async def test_sys_session_get_info_handles_older_receipt_snapshot_fields() -> None:
+    """Older servers keep IDs and safe peer parsing while absent evidence stays unknown."""
+    from omnigent.runner.tool_dispatch import execute_tool
+
+    async def _server_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions/conv_target":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "conv_target",
+                    "status": "running",
+                    "pending_inputs": [
+                        {
+                            "pending_id": "pending_old_server",
+                            "content": [
+                                {
+                                    "type": "input_text",
+                                    "text": (
+                                        '[Message from session conv_peer correlation_id="old"]'
+                                        "\nprivate old body"
+                                    ),
+                                }
+                            ],
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_server_handler), base_url="http://server"
+    ) as server_client:
+        output = await execute_tool(
+            tool_name="sys_session_get_info",
+            arguments=json.dumps({"session_id": "conv_target"}),
+            server_client=server_client,
+            conversation_id="conv_caller",
+        )
+
+    info = json.loads(output)
+    assert info["pending_elicitation_count"] == 0
+    assert info["pending_elicitations"] == []
+    assert info["lifecycle"]["turn_state"] == "running"
+    assert info["dropped_pending_inputs"] is None
+    assert info["pending_input_ids"] == ["pending_old_server"]
+    assert info["pending_inputs"] == [
+        {"pending_id": "pending_old_server", "source_session_id": "conv_peer"}
+    ]
+    assert info["failed_inputs"] is None
+    assert "private old body" not in output
 
 
 @pytest.mark.asyncio
