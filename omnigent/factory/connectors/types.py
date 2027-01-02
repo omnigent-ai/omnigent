@@ -6,11 +6,10 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
+from omnigent.factory.connection_ids import SOURCE_SCOPED_ITEM_IDS, identity_event
 from omnigent.util.http_retry import is_rate_limited
 
 RuleProvider = Literal["jira", "linear", "github", "pagerduty"]
-#: Providers whose item numbers are unique only within their source, as GitHub's per repository.
-SOURCE_SCOPED_ITEM_IDS: frozenset[str] = frozenset({"github"})
 
 
 @dataclass(frozen=True)
@@ -87,7 +86,7 @@ class SourceOccurrence:
             self.provider_instance,
             *((self.source_id,) if self.provider in SOURCE_SCOPED_ITEM_IDS else ()),
             self.item_id,
-            self.event,
+            identity_event(self.provider, self.event),
             self.occurrence_id,
         )
 

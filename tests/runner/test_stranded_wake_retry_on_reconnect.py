@@ -212,3 +212,77 @@ async def test_reconnect_skips_stranded_wake_for_drained_inbox(
     finally:
         subagent_work.unregister_subagent_work(child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["recovered", "drained", "stopped"])
+@pytest.mark.parametrize("exhaust_reconnect", [False, True])
+async def test_periodic_pass_retries_stranded_wakes_without_reconnect(
+    _no_wake_backoff: list[float], ending: str, exhaust_reconnect: bool
+) -> None:
+    parent_id = "periodic-parent"
+    child_id = "periodic-child"
+    inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    server_client = _OutageServerClient(parent_id)
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        server_client=server_client,  # type: ignore[arg-type]
+    )
+    subagent_work._session_inboxes_ref[parent_id] = inbox
+    subagent_work.register_subagent_work(
+        parent_session_id=parent_id,
+        child_session_id=child_id,
+        agent="researcher",
+        title="periodic-recovery",
+    )
+    try:
+        async with _runner_client(app) as client:
+            await _strand_a_completion(client, server_client, parent_id, child_id)
+            # Exhaust reconnect rounds too; the periodic pass must remain a backstop.
+            if exhaust_reconnect:
+                await app.state.catch_up_scan()
+                for _ in range(100):
+                    await asyncio.sleep(0)
+            failed_count = len(server_client.failed_posts)
+            assert (failed_count > 3) is exhaust_reconnect
+            server_client.down = False
+            if ending == "drained":
+                inbox.get_nowait()
+            elif ending == "stopped":
+                app.state.shutting_down.set()
+            passed = asyncio.Event()
+
+            async def reconcile() -> None:
+                await app.state.reconcile_pending_subagent_results()
+                passed.set()
+
+            reaper = asyncio.create_task(
+                subagent_work.run_subagent_launch_reaper(
+                    interval_s=0.001, reconcile_pending=reconcile
+                )
+            )
+            try:
+                await asyncio.wait_for(passed.wait(), timeout=5)
+                if ending == "recovered":
+                    await asyncio.wait_for(server_client.delivered_seen.wait(), timeout=5)
+                reaper.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await reaper
+            finally:
+                reaper.cancel()
+                await asyncio.gather(reaper, return_exceptions=True)
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert len(server_client.failed_posts) == failed_count
+            assert len(server_client.delivered_posts) == (1 if ending == "recovered" else 0)
+            posts = server_client.failed_posts + server_client.delivered_posts
+            assert len({post["data"]["stable_id"] for post in posts}) == 1
+            if ending == "recovered":
+                inbox.get_nowait()
+            await app.state.reconcile_pending_subagent_results()
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert len(server_client.delivered_posts) == (1 if ending == "recovered" else 0)
+    finally:
+        subagent_work.unregister_subagent_work(child_id)
+        subagent_work._session_inboxes_ref.pop(parent_id, None)

@@ -3437,7 +3437,7 @@ def test_reattach_marker_stays_fresh_through_an_unsevered_held_poll(
 
     A direct server (no front door) holds the poll for the whole wait, so the
     single touch a per-attempt refresh made went stale after the TTL and the
-    idle reaper killed the parked pane an hour later. Real clock, scaled TTL.
+    idle reaper killed the parked pane an hour later. Real clock, scaled refresh.
     """
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._APPROVAL_WAIT_ROOT", tmp_path / "approval-waits"
@@ -3445,11 +3445,10 @@ def test_reattach_marker_stays_fresh_through_an_unsevered_held_poll(
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge.APPROVAL_WAIT_MARKER_REFRESH_S", 0.05
     )
-    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge.APPROVAL_WAIT_MARKER_TTL_S", 0.5)
     session_id = "conv_direct"
     marker = approval_wait_marker_path(session_id)
     marker.parent.mkdir(parents=True)
-    freshness: list[bool] = []
+    refreshed: list[bool] = []
 
     class _HoldingClient:
         def __init__(self, *, headers: dict[str, str], timeout: object, **_kwargs: object) -> None:
@@ -3463,9 +3462,14 @@ def test_reattach_marker_stays_fresh_through_an_unsevered_held_poll(
 
         def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
             del json
-            for _ in range(3):
-                time.sleep(0.5)  # each hold spans a whole TTL
-                freshness.append(approval_wait_is_fresh(session_id))
+            started = marker.stat().st_mtime
+            deadline = time.monotonic() + 30
+            for held_s in (0.5, 1.0, 1.5):
+                # Compare touch times, not the clock: the test process itself can pause.
+                while marker.stat().st_mtime < started + held_s and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                refreshed.append(marker.stat().st_mtime >= started + held_s)
+                assert approval_wait_is_fresh(session_id)
             return httpx.Response(200, json={"ok": True}, request=httpx.Request("POST", url))
 
     monkeypatch.setattr(native_policy_hook.httpx, "Client", _HoldingClient)
@@ -3479,7 +3483,7 @@ def test_reattach_marker_stays_fresh_through_an_unsevered_held_poll(
     )
 
     assert resp is not None and resp.status_code == 200
-    assert freshness == [True, True, True], "the marker must stay fresh for the whole held poll"
+    assert refreshed == [True, True, True], "the marker must stay fresh for the whole held poll"
     assert not marker.exists()
 
 

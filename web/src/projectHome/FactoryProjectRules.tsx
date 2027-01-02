@@ -1,3 +1,4 @@
+import { creatorControlsFor } from "./useFactoryProject";
 import { FactoryRulesOverview, type RulesSectionKey } from "./FactoryRulesOverview";
 import { LEAD_IDENTITY_ID, type FactorySettings } from "@/lib/factoryApi";
 import { useEffect, useRef, useState } from "react";
@@ -64,12 +65,14 @@ export function FactoryProjectRules({
   onSettings,
   settings,
   owner,
+  creatorControls = creatorControlsFor(settings, owner),
   onMandate,
   onShare,
   onBackToChat,
 }: {
   settings: FactorySettings;
   owner: boolean;
+  creatorControls?: boolean;
   onMandate: () => void;
   onShare: () => void;
   projectId: string;
@@ -217,6 +220,7 @@ export function FactoryProjectRules({
                     reviewStageName={resolveReviewStageName(settings)}
                     projectId={projectId}
                     access={teamAccess(owner, settings.permission_level)}
+                    creatorControls={creatorControls}
                     active={viewActive}
                     focusOnEntry={focusTeamEntry}
                     initialSelection={teamSelection}
@@ -232,6 +236,7 @@ export function FactoryProjectRules({
                   projectId={projectId}
                   settings={settings}
                   owner={owner}
+                  creatorControls={creatorControls}
                   active={active && selected !== "team"}
                   onMandate={onMandate}
                   onStages={onStages}

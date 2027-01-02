@@ -125,6 +125,7 @@ from omnigent.server.routes._errors import session_not_found as _session_not_fou
 from omnigent.server.routes._gzip_route import GZipFileContentRoute, skip_gzip
 from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.server.routes._request_host_check import check_request_host
 from omnigent.server.routes._sessions.common import (
     _logger,
     get_server_runner_router,
@@ -2768,6 +2769,8 @@ def register_resources_routes(
                 host_id=source_host_id,
                 host_store=host_store,
             )
+        if source_host_id is not None:
+            await check_request_host(request, user_id, source_host_id)
 
         path = f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/transfer"
         status, payload = await _proxy_post_to_runner(

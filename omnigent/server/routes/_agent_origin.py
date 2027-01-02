@@ -102,6 +102,7 @@ def resolve_agent_origin(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
     extra_label_keys: tuple[str, ...] = (),
+    conversation_cache: dict[str, Conversation | None] | None = None,
 ) -> AgentOrigin:
     """Verify the session and runner an agent's request claims to come from.
 
@@ -125,6 +126,7 @@ def resolve_agent_origin(
     :param auth_provider: The server's auth provider; ``None`` when auth is off.
     :param conversation_store: Store the sessions are loaded from.
     :param permission_store: Store used to confirm the caller owns them.
+    :param conversation_cache: Request-local rows loaded with the same label projection.
     :returns: The verified origin. Without runner headers, it isn't an agent's and
         nothing is read.
     """
@@ -133,7 +135,7 @@ def resolve_agent_origin(
     auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
 
     # Share reads, but keep cycle detection and the depth limit local to each walk.
-    conversation_cache: dict[str, Conversation | None] = {}
+    conversation_cache = {} if conversation_cache is None else conversation_cache
 
     def owned(session_id: str, *, allow_inactive: bool = False) -> Conversation | None:
         if owner is None or permission_store is None:
@@ -146,7 +148,7 @@ def resolve_agent_origin(
                 permission_store,
                 allow_inactive=allow_inactive,
                 label_keys=(_TURN_LEVEL_CAP_LABEL, *extra_label_keys),
-                conversation_cache=conversation_cache if allow_inactive else None,
+                conversation_cache=conversation_cache,
             )
         except OmnigentError:
             return None
@@ -330,13 +332,17 @@ def require_agent_origin(
     auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
     if not required and (auth_off or ORCHESTRATION_SOURCE_HEADER not in request.headers):
         return None
+    # Imported here to avoid an import cycle with agent_session_scope.
+    from omnigent.server.agent_session_scope import AUTOMATION_SOURCE_LABEL_KEYS
+
+    # The session-scope cache and automation checks reuse this source row.
     origin = resolve_agent_origin(
         request,
         owner=owner,
         auth_provider=auth_provider,
         conversation_store=conversation_store,
         permission_store=permission_store,
-        extra_label_keys=extra_label_keys,
+        extra_label_keys=tuple(dict.fromkeys((*AUTOMATION_SOURCE_LABEL_KEYS, *extra_label_keys))),
     )
     request.state.verified_agent_origin = origin
     if origin.missing is not None:
