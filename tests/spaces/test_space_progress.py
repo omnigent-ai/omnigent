@@ -918,6 +918,7 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
     # A restart whose new runner failed to start the harness: the runner stays connected, but
     # the native child that ran on the old runner was never started again there.
     restart_now = int(time.time())
+    clock["now"] = restart_now
     failed_restart = store.create_conversation(title="Failed restart", runner_id="runner_new")
     stale_mirror = store.create_conversation(
         title="Old native worker",
@@ -926,8 +927,11 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
         runner_id="runner_dead",
         labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
     )
-    # Control: the owner's turn failed, but its native child still runs on the same runner.
+    # Control: the owner's turn failed, but its native child still runs on the same runner. The
+    # child is bound after the heartbeat, so only the shared runner's owner evidence is fresh.
     failed_turn = store.create_conversation(title="Failed turn", runner_id="runner_shared")
+    store.touch_runner_liveness(["runner_new", "runner_shared"], restart_now)
+    store.touch_runner_liveness(["runner_dead"], restart_now - 3600)
     shared_mirror = store.create_conversation(
         title="Background native worker",
         kind="sub_agent",
@@ -935,8 +939,7 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
         runner_id="runner_shared",
         labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
     )
-    store.touch_runner_liveness(["runner_new", "runner_shared"], restart_now)
-    store.touch_runner_liveness(["runner_dead"], restart_now - 3600)
+    assert store.get_conversation(shared_mirror.id).runner_last_seen is None
     for session_id, status in (
         (failed_restart.id, "failed"),
         (stale_mirror.id, "running"),
@@ -981,7 +984,9 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
         runner_id="runner_settled",
         labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
     )
-    store.touch_runner_liveness(["runner_settled"], int(time.time()))
+    settled_now = int(time.time())
+    clock["now"] = settled_now
+    store.touch_runner_liveness(["runner_settled"], settled_now)
     store.set_session_live_status(settled_worker.id, "idle")
     store.set_session_live_status(settled_root.id, "failed")
     settled_states = reader.read([settled_root.id, settled_worker.id])
@@ -994,7 +999,7 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
         sessions=settled_states,
         earlier_open=False,
         next_delivered_at=None,
-        now=int(time.time()),
+        now=settled_now,
     )
     assert settled == progress_module.ActionProgress(
         "finished_unreported", None, (settled_worker.id,)
@@ -1002,6 +1007,7 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
 
     # Ownership follows every native hop up to the live root, not just the immediate parent.
     hops_now = int(time.time())
+    clock["now"] = hops_now
     hops_root = store.create_conversation(title="Multi-hop space", runner_id="runner_hops_live")
     native_hop = store.create_conversation(
         title="Native hop",
@@ -1033,6 +1039,44 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
         now=hops_now,
     )
     assert hops_progress.status == "running"
+
+    # The owner is a parent-linked child on its own runner, which stopped reporting after a
+    # rebind: the mirror under it is offline, whatever the root's heartbeat says.
+    bound_now = int(time.time())
+    clock["now"] = bound_now
+    bound_root = store.create_conversation(title="Idle space", runner_id="runner_bound_root")
+    bound_owner = store.create_conversation(
+        title="Child on its own runner",
+        parent_conversation_id=bound_root.id,
+        runner_id="runner_bound_owner",
+    )
+    bound_mirror = store.create_conversation(
+        title="Mirror under that child",
+        kind="sub_agent",
+        parent_conversation_id=bound_owner.id,
+        runner_id="runner_bound_old",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    store.touch_runner_liveness(["runner_bound_root"], bound_now)
+    store.touch_runner_liveness(["runner_bound_old"], bound_now - 3600)
+    store.set_session_live_status(bound_mirror.id, "running")
+    bound_states = reader.read([bound_root.id, bound_mirror.id])
+    assert bound_states[bound_mirror.id].runner_owner_id == bound_owner.id
+    assert bound_states[bound_root.id].runner_online
+    assert not bound_states[bound_mirror.id].runner_online
+    bound_delivered_at = bound_states[bound_mirror.id].created_at
+    clock["now"] = bound_delivered_at + progress_module.RUNNER_START_GRACE_S + 1
+    bound_progress = derive_progress(
+        {"state": "running", "session_id": bound_mirror.id},
+        Delivery(bound_root.id, bound_delivered_at),
+        sessions=bound_states,
+        earlier_open=False,
+        next_delivered_at=None,
+        now=clock["now"],
+    )
+    assert bound_progress == progress_module.ActionProgress(
+        "interrupted", "runner_offline", (bound_mirror.id,)
+    )
 
 
 @pytest.mark.parametrize("many_sessions", [False, True], ids=["few", "many_sessions"])

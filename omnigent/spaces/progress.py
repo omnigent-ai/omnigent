@@ -567,7 +567,16 @@ class SessionStateReader:
             # host, which means it runs in-process; the silent-running limit still applies.
             # Only the parent link is followed: a session another one started (the creation
             # label) runs on its own runner, so its creator's heartbeat says nothing about it.
-            if session_id in native_runner_owners and session_id not in inherits_owner_liveness:
+            if session_id in inherits_owner_liveness:
+                # A native mirror runs on its owner's runner, so only the owner's evidence counts:
+                # an owner bound to a runner that hasn't reported in is offline.
+                owner_id = native_runner_owners[session_id]
+                if owner_id in own_liveness:
+                    return own_liveness[owner_id]
+                if owner_id in hosted:
+                    return False
+                return runner_online(owner_id)
+            if session_id in native_runner_owners:
                 if session_id in own_liveness:
                     return own_liveness[session_id]
                 if session_id in hosted:
@@ -576,15 +585,13 @@ class SessionStateReader:
             chain: list[str] = []
             current: str | None = session_id
             while current is not None and current not in seen:
-                if current in own_liveness and current not in inherits_owner_liveness:
+                if current in own_liveness:
                     return own_liveness[current]
                 seen.add(current)
                 chain.append(current)
                 parent = conversations.get(current)
                 current = parent.parent_conversation_id if parent is not None else None
-            return not any(
-                link in hosted and link not in inherits_owner_liveness for link in chain
-            )
+            return not any(link in hosted for link in chain)
 
         states = SessionStates()
         states.complete = complete
