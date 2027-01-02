@@ -117,6 +117,7 @@ import type {
 } from "@/lib/events";
 import { createPresenceIdleTracker } from "@/lib/presenceIdle";
 import { randomUUID } from "@/lib/randomUUID";
+import { noteStreamedStatus } from "@/lib/pendingStateLedger";
 import { provesNotDelivered } from "@/lib/sendRefusal";
 import { awaitReconnectDelay } from "@/lib/reconnectBackoff";
 import { rateLimitWaitMs } from "@/lib/throttleWindow";
@@ -12038,6 +12039,7 @@ function patchConversationStatusInCache(
   const working = sessionStatus === "running" || sessionStatus === "waiting";
   const listStatus: NonNullable<Conversation["status"]> =
     sessionStatus === "failed" ? "failed" : working ? "running" : "idle";
+  noteStreamedStatus(conversationId, listStatus);
   queryClient.setQueriesData<InfiniteData<ConversationsPage>>(
     { queryKey: ["conversations"] },
     (data) => {

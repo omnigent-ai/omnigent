@@ -12,7 +12,7 @@ import { HOST_HOLD_RECHECK_MS } from "@/lib/hostHeldSends";
 import { withUncommittedUserBubbles } from "@/components/chat/chatBubbleParts";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
 import type { Conversation } from "@/hooks/useConversations";
-import { useSetConversationMuted } from "@/hooks/useConversations";
+import { fetchConversationsPage, useSetConversationMuted } from "@/hooks/useConversations";
 import type { TerminalInfo } from "@/hooks/useTerminals";
 import { terminalsQueryKey } from "@/hooks/useTerminals";
 import { getAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
@@ -1146,6 +1146,31 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       expect(rows.find((c) => c.id === "conv_abc")?.status).toBe("running");
       // Only the streamed (active) session's row moves; others wait for the poll.
       expect(rows.find((c) => c.id === "conv_other")?.status).toBe("idle");
+    });
+
+    it("keeps a turn that starts while the sidebar list is being read", async () => {
+      let answerList: (response: Response) => void = () => {};
+      fetchMock.mockReturnValueOnce(
+        new Promise<Response>((resolve) => {
+          answerList = resolve;
+        }),
+      );
+      const listRead = fetchConversationsPage({
+        queryClient: client,
+        searchQuery: "",
+        includeArchived: false,
+      });
+      handleSessionEvent({ type: "session_status", conversationId: "conv_abc", status: "running" });
+      answerList(Response.json({ data: [conv("conv_abc", "idle"), conv("conv_other", "idle")] }));
+      expect((await listRead).data.map((row) => row.status)).toEqual(["running", "idle"]);
+      // A read that starts after the report has the last word.
+      fetchMock.mockResolvedValueOnce(Response.json({ data: [conv("conv_abc", "idle")] }));
+      const later = await fetchConversationsPage({
+        queryClient: client,
+        searchQuery: "",
+        includeArchived: false,
+      });
+      expect(later.data[0]?.status).toBe("idle");
     });
 
     it("patches the open session's fetched sidebar row outside the loaded pages", () => {
