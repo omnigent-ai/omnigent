@@ -1,0 +1,202 @@
+"""Keep runner credentials out of uploaded event output."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import re
+from collections.abc import Iterator
+from typing import Any, TypeVar, cast
+from urllib.parse import urlsplit
+
+import httpx
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+_REDACTED = "[REDACTED]"
+_PRIVATE_KEY = re.compile(
+    r"-----BEGIN (?P<label>(?:[A-Z0-9]+[ -])*PRIVATE KEY)-----"
+    r"(?:(?>[^-]+)|-(?!----BEGIN ))*?-----END (?P=label)-----",
+)
+_EVENT_PATH = re.compile(r"/v1/sessions/[^/]+/events$")
+_THREAD_THRESHOLD = 64 * 1024
+_Value = TypeVar("_Value")
+
+
+def _strings(value: object) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, child in value.items():
+            yield from _strings(key)
+            yield from _strings(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _strings(child)
+
+
+class EventRedactor:
+    """Copy only changed branches of an event, without logging its contents."""
+
+    def __init__(self, binding_token: str | None) -> None:
+        self.binding_token = binding_token
+
+    def redact(self, value: _Value) -> _Value:
+        """Preserve unchanged output and copy only branches containing credentials."""
+        if isinstance(value, str):
+            parts: list[str] | None = None
+            end = 0
+            for match in _PRIVATE_KEY.finditer(value):
+                if parts is None:
+                    parts = []
+                prefix = value[end : match.start()]
+                if self.binding_token:
+                    prefix = prefix.replace(self.binding_token, _REDACTED)
+                parts.extend((prefix, _REDACTED))
+                end = match.end()
+            if parts is None:
+                return cast(
+                    "_Value",
+                    value.replace(self.binding_token, _REDACTED) if self.binding_token else value,
+                )
+            suffix = value[end:]
+            if self.binding_token:
+                suffix = suffix.replace(self.binding_token, _REDACTED)
+            parts.append(suffix)
+            return cast("_Value", "".join(parts))
+        if isinstance(value, dict):
+            updated = None
+            for key, child in value.items():
+                clean_key, clean_child = self.redact(key), self.redact(child)
+                if clean_key is not key or clean_child is not child:
+                    if updated is None:
+                        updated = dict(value)
+                    if clean_key != key:
+                        updated.pop(key, None)
+                    updated[clean_key] = clean_child
+            return value if updated is None else cast("_Value", updated)
+        if isinstance(value, list):
+            clean_list = None
+            for index, child in enumerate(value):
+                clean_child = self.redact(child)
+                if clean_child is not child:
+                    if clean_list is None:
+                        clean_list = list(value)
+                    clean_list[index] = clean_child
+            return value if clean_list is None else cast("_Value", clean_list)
+        return value
+
+    async def redact_event(self, value: _Value) -> _Value:
+        # Keep large-output scans off the event-loop thread.
+        if any(len(text) >= _THREAD_THRESHOLD for text in _strings(value)):
+            return await asyncio.to_thread(self.redact, value)
+        return self.redact(value)
+
+
+# Startup owns this snapshot; clients opened later share it without reading env.
+_runner_redactor: EventRedactor | None = None
+
+
+def configure_runner_redaction(binding_token: str | None) -> None:
+    """Install the startup snapshot shared by later upload clients."""
+    global _runner_redactor
+    _runner_redactor = EventRedactor(binding_token)
+
+
+def runner_event_redactor() -> EventRedactor | None:
+    return _runner_redactor
+
+
+def runner_binding_token() -> str | None:
+    """Return the snapshot, consuming the launch environment on first use."""
+    if _runner_redactor is None:
+        from omnigent.runner._entry import _runner_tunnel_binding_token_from_env
+
+        configure_runner_redaction(_runner_tunnel_binding_token_from_env())
+    assert _runner_redactor is not None
+    return _runner_redactor.binding_token
+
+
+class EventUploadClient(httpx.AsyncClient):
+    """Redact event posts before selecting HTTP or tunnel delivery."""
+
+    def __init__(self, *, event_redactor: EventRedactor | None = None, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._event_redactor = event_redactor or runner_event_redactor()
+
+    async def post(self, *args: Any, **kwargs: Any) -> httpx.Response:
+        url = args[0] if args else kwargs.get("url")
+        if (
+            self._event_redactor is not None
+            and isinstance(url, (str, httpx.URL))
+            and _EVENT_PATH.search(urlsplit(str(url)).path)
+        ):
+            value = kwargs.get("json")
+            content = kwargs.get("content")
+            if value is None and isinstance(content, (bytes, str)):
+                with contextlib.suppress(ValueError):
+                    value = json.loads(content)
+            if isinstance(value, (dict, list)):
+                clean = await self._event_redactor.redact_event(value)
+                if clean is not value:
+                    kwargs = {**kwargs, "json": clean}
+                    kwargs.pop("content", None)
+                    if kwargs.get("headers") is not None:
+                        headers = httpx.Headers(kwargs["headers"])
+                        headers.pop("content-length", None)
+                        kwargs["headers"] = headers
+        return await self._post_event(*args, **kwargs)
+
+    async def _post_event(self, *args: Any, **kwargs: Any) -> httpx.Response:
+        return await super().post(*args, **kwargs)
+
+
+class RunnerEventRedactionMiddleware:
+    """Redact complete SSE frames, including replay and direct response output."""
+
+    def __init__(self, app: ASGIApp, *, redactor: EventRedactor) -> None:
+        self.app = app
+        self.redactor = redactor
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        is_sse = False
+        pending = b""
+
+        async def send_redacted(message: Message) -> None:
+            nonlocal is_sse, pending
+            if message["type"] == "http.response.start":
+                is_sse = any(
+                    name.lower() == b"content-type" and value.startswith(b"text/event-stream")
+                    for name, value in message.get("headers", [])
+                )
+            elif message["type"] == "http.response.body" and is_sse:
+                pending += message.get("body", b"")
+                frames = pending.split(b"\n\n")
+                pending = frames.pop()
+                final_tail = not message.get("more_body", False) and bool(pending)
+                if final_tail:
+                    frames.append(pending)
+                    pending = b""
+                output = []
+                for frame_index, frame in enumerate(frames):
+                    lines = frame.split(b"\n")
+                    for index, line in enumerate(lines):
+                        if not line.startswith(b"data: ") or line == b"data: [DONE]":
+                            continue
+                        payload = line[6:]
+                        try:
+                            event = json.loads(payload)
+                        except ValueError:
+                            continue
+                        clean = await self.redactor.redact_event(event)
+                        if clean is not event:
+                            lines[index] = b"data: " + json.dumps(clean).encode("utf-8")
+                    separator = b"" if final_tail and frame_index == len(frames) - 1 else b"\n\n"
+                    output.append(b"\n".join(lines) + separator)
+                message = {**message, "body": b"".join(output)}
+            await send(message)
+
+        await self.app(scope, receive, send_redacted)

@@ -3216,3 +3216,131 @@ async def test_cold_forward_keeps_initiating_item_id(external_item: bool) -> Non
     )
     messages = _translate_input_to_messages(user_items)
     assert messages[-1]["input_item_id"] == "msg_current"
+
+
+@pytest.mark.parametrize("token", ["aB0_" * 10 + "-xY", "short-token", "z"])
+async def test_session_stream_redacts_runner_credentials(token: str) -> None:
+    from copy import deepcopy
+
+    from omnigent.runtime import pending_elicitations
+    from tests.runner.event_samples import credential_output
+
+    output, clean = credential_output(token)
+    event = {"type": "response.output_item.done", **output}
+    prompt = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "redaction-prompt",
+        **output,
+    }
+    original = deepcopy(event)
+    session_id = "redaction-output"
+    async with httpx.AsyncClient(base_url="http://server.test") as server:
+        app = create_runner_app(server_client=server, auth_token=token)
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        queue.put_nowait(event)
+        queue.put_nowait(None)
+        app.state.session_event_queues[session_id] = queue
+        pending_elicitations.record_publish(session_id, prompt)
+        try:
+            async with _runner_client(app) as client:
+                response = await client.get(
+                    f"/v1/sessions/{session_id}/stream",
+                    headers={"authorization": f"Bearer {token}"},
+                )
+            assert response.status_code == 200
+            events = [
+                json.loads(line[6:])
+                for line in response.text.splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+            assert events == [
+                {"type": "session.heartbeat"},
+                {"type": prompt["type"], "elicitation_id": "redaction-prompt", **clean},
+                {"type": event["type"], **clean},
+            ]
+            assert event == original
+            assert pending_elicitations.snapshot_for(session_id) == [prompt]
+        finally:
+            pending_elicitations.resolve(session_id, "redaction-prompt")
+
+
+async def test_direct_response_redacts_runner_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    from omnigent.runtime.harnesses import _HARNESS_MODULES
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+
+    monkeypatch.setitem(_HARNESS_MODULES, "redaction-test", "tests._fixtures.runner_test_harness")
+    token = "resp_"
+    with tempfile.TemporaryDirectory(prefix="redaction-harness-", dir="/tmp") as root:
+        manager = HarnessProcessManager(tmp_parent=Path(root))
+        await manager.start(sweep_orphans=False)
+        try:
+            async with httpx.AsyncClient(
+                base_url="http://server.test",
+                transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={})),
+            ) as server:
+                app = create_runner_app(
+                    server_client=server, process_manager=manager, auth_token=token
+                )
+                async with _runner_client(app) as client:
+                    response = await client.post(
+                        "/v1/sessions/redaction-direct/events",
+                        params={"stream": True},
+                        headers={"authorization": f"Bearer {token}"},
+                        json={
+                            "type": "message",
+                            "role": "user",
+                            "model": "test/turn-opener",
+                            "harness": "redaction-test",
+                            "content": [{"type": "input_text", "text": "hello"}],
+                        },
+                    )
+                assert response.status_code == 200, response.text
+                assert '"type": "response.completed"' in response.text
+                assert token not in response.text
+                assert "[REDACTED]" in response.text
+        finally:
+            await manager.shutdown()
+
+
+async def test_held_report_redacts_runner_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S", "0.001")
+    token = "held-output-token"
+    session_id = "redaction-held-report"
+    body = {"content": [{"type": "input_text", "text": token}]}
+    async with httpx.AsyncClient(base_url="http://server.test") as server:
+        app = create_runner_app(server_client=server, auth_token=token)
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        app.state.session_event_queues[session_id] = queue
+        queue.put_nowait(None)
+        async with _runner_client(app) as client:
+            url = f"/v1/sessions/{session_id}/stream?accepts_input_only_failures=true"
+            headers = {"authorization": f"Bearer {token}"}
+            assert (await client.get(url, headers=headers)).status_code == 200
+            waiter = asyncio.create_task(asyncio.Event().wait())
+            app.state.claude_prompt_waiters[session_id] = waiter
+            app.state.session_message_buffers[session_id] = [body]
+
+            def report_held() -> bool:
+                app.state.has_active_work()
+                return session_id not in app.state.claude_prompt_waiters
+
+            try:
+                await poll_until_async(report_held, timeout_s=budget(5))
+                queue.put_nowait(None)
+                response = await client.get(url, headers=headers)
+                reports = [
+                    json.loads(line[6:])
+                    for line in response.text.splitlines()
+                    if line.startswith("data: {")
+                ]
+                [report] = [event for event in reports if event.get("input_only")]
+                assert report["input_content"] == [{"type": "input_text", "text": "[REDACTED]"}]
+                assert body["content"][0]["text"] == token
+            finally:
+                waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await waiter

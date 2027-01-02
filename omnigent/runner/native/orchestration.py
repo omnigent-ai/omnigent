@@ -3289,10 +3289,10 @@ async def _auto_create_pi_terminal(
     # posts with the tunnel binding token, not a Databricks bearer; the per-turn
     # refresh runs env-scrubbed and can only preserve this header, so bake it in
     # here at launch (harmless additive header on bearer-authenticated servers).
-    from omnigent.runner._entry import _runner_tunnel_binding_token_from_env
+    from omnigent.runner.event_redaction import runner_binding_token
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 
-    binding_token = _runner_tunnel_binding_token_from_env()
+    binding_token = runner_binding_token()
     if binding_token:
         auth_headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
     # Build the Omnigent tool surface (sys_* tools) the Pi extension registers
@@ -7348,11 +7348,11 @@ async def _apply_codex_launch_plan_mode(
 
 def _codex_forwarder_auth_headers(auth_token: str | None) -> dict[str, str]:
     """Keep the runner's binding on its own transcript and child-registration requests."""
-    from omnigent.runner._entry import _runner_tunnel_binding_token_from_env
+    from omnigent.runner.event_redaction import runner_binding_token
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 
     headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
-    binding_token = _runner_tunnel_binding_token_from_env()
+    binding_token = runner_binding_token()
     if binding_token is not None:
         headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
     return headers
