@@ -5818,3 +5818,341 @@ def test_a_failure_is_recorded_even_if_its_wait_cannot_be_worked_out(
     monkeypatch.setattr(sqlalchemy_store, "next_scheduled_time", out_of_time)
     assert _start(store, task.id, run=run).status == "failed"
     assert store.get(task.id).next_run_at == run.scheduled_at + 120
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_inbox_failures_limits_and_empty_store(store, bounded):
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    with serving_features({Feature.BOUNDED_STORE_READS_P2} if bounded else set()):
+        for limit in (0, 101):
+            with pytest.raises(ValueError, match="limit must be between 1 and 100"):
+                store.list_inbox_failures(owner_user_id="owner", limit=limit)
+        assert store.list_inbox_failures(owner_user_id="owner") == ([], None)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_inbox_failures_dense_exclusions_and_tied_cursors(store, linked):
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import (
+        encode_scheduled_task_kind,
+        encode_scheduled_task_run_status,
+        encode_scheduled_task_state,
+    )
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    ws = current_workspace_id()
+    excluded = (_uid("hidden-a"), _uid("hidden-b"))
+    # Both the internal 100-row scan and the public cursor split ties. Deleted
+    # tasks, timers and previous generations cost slots only on the public page.
+    task_ids = [f"{1000 - index:032x}" for index in range(194)]
+    visible = task_ids[150:]
+    filtered = {visible[0], visible[1], visible[2], visible[10]}
+    tasks = [
+        {
+            "workspace_id": ws,
+            "id": task_id,
+            "user_id": "owner",
+            "agent_id": excluded[index % 2] if index < 150 else _uid("visible"),
+            "name": f"task-{index}",
+            "prompt": "continue",
+            "rrule": "FREQ=DAILY",
+            "created_at": 200 if index < 150 else 100,
+            "state": encode_scheduled_task_state(
+                "deleted" if task_id in (visible[0], visible[10]) else "active"
+            ),
+            "kind": encode_scheduled_task_kind("timer" if task_id == visible[1] else "automation"),
+            "account_generation": "old" if task_id == visible[2] else "current",
+        }
+        for index, task_id in enumerate(task_ids)
+    ]
+    runs = [
+        {
+            "workspace_id": ws,
+            "id": _uid(task_id),
+            "scheduled_task_id": task_id,
+            "conversation_id": _uid("linked") if linked else None,
+            "status": encode_scheduled_task_run_status("failed"),
+            "scheduled_at": 300 + index,
+            "finished_at": 400 + index,
+            "error_code": "host_offline",
+        }
+        for index, task_id in enumerate(task_ids)
+    ]
+    # A reused task id with a newer run catches missing workspace filters on either read.
+    with store._engine.begin() as conn:
+        conn.execute(sa.insert(SqlScheduledTask), tasks)
+        conn.execute(sa.insert(SqlScheduledTaskRun), runs)
+        conn.execute(
+            sa.insert(SqlScheduledTask), dict(tasks[-1], workspace_id=ws + 1, created_at=500)
+        )
+        conn.execute(
+            sa.insert(SqlScheduledTaskRun),
+            dict(
+                runs[-1],
+                workspace_id=ws + 1,
+                id=_uid("foreign"),
+                scheduled_at=600,
+                finished_at=601,
+            ),
+        )
+
+    def read_page(bounded, after=None, limit=11):
+        with serving_features({Feature.BOUNDED_STORE_READS_P2} if bounded else set()):
+            return store.list_inbox_failures(
+                owner_user_id="owner",
+                exclude_agent_ids=frozenset(excluded),
+                generation="current",
+                check_generation=True,
+                after=after,
+                limit=limit,
+            )
+
+    assert read_page(False, limit=3) == read_page(True, limit=3) == ([], (100, visible[2]))
+    after = None
+    for start in range(0, len(visible), 11):
+        page = visible[start : start + 11]
+        expected = read_page(False, after)
+        failures, cursor = expected
+        expected_ids = [_uid(task_id) for task_id in page if task_id not in filtered]
+        assert [failure.run_id for failure in failures] == ([] if linked else expected_ids)
+        assert cursor == ((100, page[-1]) if page[-1] != visible[-1] else None)
+        assert read_page(True, after) == expected
+        after = cursor
+
+    with workspace_scope(ws + 1):
+        expected = read_page(False)
+        assert [failure.run_id for failure in expected[0]] == ([] if linked else [_uid("foreign")])
+        assert expected[1] is None
+        assert read_page(True) == expected
+
+
+def test_inbox_failures_preserve_reasons_and_timestamps(store):
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    for state, code, conversation in (
+        ("active", "agent_reported_blocked", _uid("linked")),
+        ("paused", "host_not_found", None),
+        ("active", "host_offline", None),
+    ):
+        task = _session_task(store, code, state=state)
+        store.create_run(
+            run_id=_uid(task.id),
+            scheduled_task_id=task.id,
+            status="failed",
+            scheduled_at=100,
+            finished_at=101 if conversation else None,
+            conversation_id=conversation,
+            error_code=code,
+            error=f"detail for {code}",
+        )
+
+    with serving_features(set()) as active:
+        expected = store.list_inbox_failures(owner_user_id=task.user_id)
+        assert expected[1] is None
+        assert {item.error_code: item.reason for item in expected[0]} == {
+            "agent_reported_blocked": "detail for agent_reported_blocked",
+            "host_not_found": "detail for host_not_found",
+            "host_offline": None,
+        }
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        assert store.list_inbox_failures(owner_user_id=task.user_id) == expected
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_inbox_failures_sql_budget_and_index_plans(store, bounded):
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    tasks = [_session_task(store, f"inbox-budget-{index}") for index in range(5)]
+    newest, hidden, _, boundary, _ = sorted(
+        tasks, key=lambda row: (row.created_at, row.id), reverse=True
+    )
+    for task in tasks:
+        store.create_run(_uid(task.id), task.id, "succeeded", 100)
+    captured = []
+
+    def capture(conn, cursor, statement, params, context, executemany):
+        if statement.lstrip().startswith("SELECT"):
+            captured.append((statement, params, context.compiled.statement))
+
+    engine = store._engine
+    sa.event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with serving_features({Feature.BOUNDED_STORE_READS_P2} if bounded else set()):
+            with recorded_statements(engines=[engine]) as statements:
+                result = store.list_inbox_failures(
+                    owner_user_id=newest.user_id,
+                    exclude_agent_ids=frozenset({hidden.agent_id}),
+                    after=(newest.created_at, newest.id),
+                    limit=2,
+                )
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", capture)
+
+    assert result == ([], (boundary.created_at, boundary.id))
+    (task_sql, task_params, task_stmt), (run_sql, run_params, _) = captured
+    setup = ["PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000"]
+    if engine.dialect.name != "sqlite":
+        setup = []
+    assert statements == [*setup, task_sql, *(setup if bounded else []), run_sql]
+    assert "FROM scheduled_tasks" in task_sql and "LIMIT" in task_sql
+    assert "FROM scheduled_task_runs" in run_sql and run_sql.count("LIMIT") == 2
+    mysql_sql = str(task_stmt.compile(dialect=mysql.dialect()))
+    if bounded:
+        assert "NOT IN" not in task_sql and "NOT IN" not in mysql_sql
+        assert "FORCE INDEX (ix_scheduled_tasks_user_scope)" in mysql_sql
+    else:
+        assert "agent_id NOT IN" in task_sql and "agent_id NOT IN" in mysql_sql
+        assert "FORCE INDEX" not in task_sql and "FORCE INDEX" not in mysql_sql
+    _assert_sqlite_seeks(store, [(task_sql, task_params)], "ix_scheduled_tasks_user_scope")
+    _assert_sqlite_seeks(
+        store, [(run_sql, run_params)], "ix_scheduled_task_runs_scheduled_task_id"
+    )
+
+
+def test_inbox_failures_multiple_scans_in_warmed_single_connection_pool(db_uri, monkeypatch):
+    from omnigent.db import utils as db_utils
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setitem(db_utils._engine_cache, db_utils.normalize_database_url(db_uri), engine)
+            store = SqlAlchemyScheduledTaskStore(db_uri)
+        assert store._engine is engine
+        visible = [_session_task(store, f"pool-visible-{i}") for i in range(2)]
+        task = max(visible, key=lambda row: (row.created_at, row.id))
+        hidden = _uid("pool-hidden")
+        with engine.begin() as conn:
+            conn.execute(
+                sa.insert(SqlScheduledTask),
+                [
+                    {
+                        "id": _uid(f"pool-{index}"),
+                        "user_id": task.user_id,
+                        "name": "excluded",
+                        "agent_id": hidden,
+                        "rrule": "FREQ=DAILY",
+                        "prompt": "continue",
+                        "created_at": task.created_at + 1,
+                    }
+                    for index in range(101)
+                ],
+            )
+
+        with serving_features(set()) as active, shared_read_scope():
+            assert store.get(task.id) is not None
+            assert engine.pool.checkedout() == 1
+            excluded = frozenset({hidden})
+            expected = store.list_inbox_failures(
+                owner_user_id=task.user_id, exclude_agent_ids=excluded, limit=1
+            )
+            assert expected == ([], (task.created_at, task.id))
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            with _task_selects(store) as scans:
+                assert (
+                    store.list_inbox_failures(
+                        owner_user_id=task.user_id, exclude_agent_ids=excluded, limit=1
+                    )
+                    == expected
+                )
+            assert len(scans) == 2
+            assert engine.pool.checkedout() == 0
+            assert store.get(task.id) is not None
+        assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("status", ["succeeded", "failed"])
+def test_inbox_failures_d1_chunks_newest_runs_within_raw_bind_limit(monkeypatch, status):
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import encode_scheduled_task_run_status
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    base = "http://d1.test/db"
+    monkeypatch.setenv("CF_D1_BASE_URL", base)
+    uri = "cloudflare_d1://acct:token@db"
+    run_binds = []
+
+    # Keep D1's SQL compiler and binary codecs. Only the HTTP endpoint runs locally.
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, sql
+        if "FROM scheduled_task_runs" in sql:
+            run_binds.append(len(params))
+        columns, rows = [], []
+        if sql.strip().split()[0].upper() not in {"BEGIN", "COMMIT", "ROLLBACK"}:
+            cursor = backing.execute(sql, params)
+            if cursor.description:
+                columns = [column[0] for column in cursor.description]
+                rows = cursor.fetchall()
+        result = {"results": {"columns": columns, "rows": rows}, "meta": {}, "success": True}
+        return httpx.Response(200, json={"success": True, "result": [result]})
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{base}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            with monkeypatch.context() as patch:
+                patch.setitem(db_utils._engine_cache, uri, engine)
+                store = SqlAlchemyScheduledTaskStore(uri)
+            SqlScheduledTask.__table__.create(engine)
+            SqlScheduledTaskRun.__table__.create(engine)
+            task_ids = [_uid(f"d1-task-{index}") for index in range(30)]
+            with engine.begin() as conn:
+                for index, task_id in enumerate(task_ids):
+                    conn.execute(
+                        sa.insert(SqlScheduledTask).values(
+                            id=task_id,
+                            user_id="owner",
+                            agent_id=_uid("visible"),
+                            name="daily",
+                            prompt="continue",
+                            rrule="FREQ=DAILY",
+                            created_at=100 - index,
+                        )
+                    )
+                    conn.execute(
+                        sa.insert(SqlScheduledTaskRun).values(
+                            id=_uid(task_id),
+                            scheduled_task_id=task_id,
+                            status=encode_scheduled_task_run_status(status),
+                            scheduled_at=100,
+                        )
+                    )
+
+            with serving_features(set()) as active:
+                expected = store.list_inbox_failures(owner_user_id="owner", limit=30)
+                expected_ids = task_ids if status == "failed" else []
+                assert [failure.task_id for failure in expected[0]] == expected_ids
+                assert expected[1] is None
+                assert run_binds == [90]
+                run_binds.clear()
+                active.add(Feature.BOUNDED_STORE_READS_P2)
+                assert store.list_inbox_failures(owner_user_id="owner", limit=30) == expected
+                assert run_binds == [75, 15]
+        finally:
+            engine.dispose()

@@ -78,6 +78,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
@@ -85,6 +86,7 @@ from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.server.scheduled.rrule import RRuleSearchError
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
@@ -140,6 +142,7 @@ from omnigent.stores.scheduled_task_store.dispatch import (
     DispatchCursor,
     TaskCursor,
 )
+from omnigent.util.uuid import uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
@@ -1421,6 +1424,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             self._engine,
             query_name_prefix="omnigent.scheduled_task_store",
         )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.scheduled_task_store",
+            reuse_shared_reads=False,
+        )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.scheduled_task_store",
@@ -2359,6 +2367,155 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """Bound discovery by the owner/task index, then batch indexed newest-run reads."""
         if not 1 <= limit <= 100:
             raise ValueError("limit must be between 1 and 100")
+        if bounded_store_reads_p2_enabled():
+            workspace_id = current_workspace_id()
+            excluded = {uuid_to_bytes(aid).hex() for aid in exclude_agent_ids}
+            deleted_code = encode_scheduled_task_state("deleted")
+            failed_code = encode_scheduled_task_run_status("failed")
+            page_cap = 500
+            max_examined = 10_000
+            examined = 0
+            release_shared_read_session(self._engine)
+            collected: builtins.list[Any] = []
+            scan_cursor = after
+            budget_exhausted_cursor: tuple[int, str] | None = None
+            while len(collected) < limit + 1 and examined < max_examined:
+                batch_limit = min(
+                    page_cap,
+                    max(limit + 1 - len(collected), 100),
+                    max_examined - examined,
+                )
+                stmt = (
+                    select(
+                        SqlScheduledTask.id,
+                        SqlScheduledTask.name,
+                        SqlScheduledTask.created_at,
+                        SqlScheduledTask.state,
+                        SqlScheduledTask.account_generation,
+                        SqlScheduledTask.user_id,
+                        SqlScheduledTask.kind,
+                        SqlScheduledTask.agent_id,
+                    )
+                    .with_hint(
+                        SqlScheduledTask,
+                        "FORCE INDEX (ix_scheduled_tasks_user_scope)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlScheduledTask.workspace_id == workspace_id,
+                        SqlScheduledTask.user_id == owner_user_id,
+                    )
+                    .order_by(SqlScheduledTask.created_at.desc(), SqlScheduledTask.id.desc())
+                    .limit(batch_limit)
+                )
+                if scan_cursor is not None:
+                    stmt = stmt.where(
+                        self._cursor_after(
+                            (SqlScheduledTask.created_at, SqlScheduledTask.id),
+                            scan_cursor,
+                            descending=True,
+                        )
+                    )
+                with self._unshared_session("list_inbox_failures") as session:
+                    raw_page = list(session.execute(stmt).all())
+                examined += len(raw_page)
+                for task in raw_page:
+                    if task.agent_id in excluded:
+                        continue
+                    collected.append(task)
+                    if len(collected) >= limit + 1:
+                        break
+                if len(collected) >= limit + 1:
+                    break
+                if len(raw_page) < batch_limit:
+                    break
+                scan_cursor = (raw_page[-1].created_at, raw_page[-1].id)
+                if examined >= max_examined:
+                    budget_exhausted_cursor = scan_cursor
+                    break
+            page = collected[:limit]
+            if len(collected) > limit:
+                cursor: tuple[int, str] | None = (page[-1].created_at, page[-1].id)
+            else:
+                cursor = budget_exhausted_cursor
+            page = [
+                task
+                for task in page
+                if task.user_id == owner_user_id
+                and task.kind != _TIMER_KIND
+                and task.state != deleted_code
+                and (not check_generation or task.account_generation == generation)
+            ]
+            if not page:
+                return [], cursor
+            # D1 caps binds at 100 (each _newest_run branch binds workspace_id + task_id + limit=3
+            # -> <=25 branches = 75 <= 100 binds).
+            union_chunk = 25 if self._engine.dialect.name == "cloudflare_d1" else 100
+            reason_chunk = 99 if self._engine.dialect.name == "cloudflare_d1" else 200
+            paused_code = encode_scheduled_task_state("paused")
+            newest_runs: dict[str, Any] = {}
+            bounded_failed_runs: builtins.list[tuple[Any, Any]] = []
+            with self._unshared_session("list_inbox_failures") as session:
+                for task_batch in batched(page, union_chunk):
+                    branches = [
+                        select(_newest_run(workspace_id, task.id).subquery())
+                        for task in task_batch
+                    ]
+                    run_stmt = branches[0] if len(branches) == 1 else union_all(*branches)
+                    for run in session.execute(run_stmt):
+                        newest_runs[run.scheduled_task_id] = run
+                for task in page:
+                    run = newest_runs.get(task.id)
+                    if run is not None and _passes_over_newest(
+                        run.status, run.trigger_kind, run.error_code
+                    ):
+                        run = _latest_run(session, workspace_id, task.id, newest=run)
+                    if run is not None and (
+                        run.status == failed_code
+                        and (
+                            run.conversation_id is None
+                            or run.error_code in AGENT_REPORTED_ERROR_CODES.values()
+                        )
+                    ):
+                        bounded_failed_runs.append((task, run))
+                reported_ids = [
+                    run.id
+                    for task, run in bounded_failed_runs
+                    if run.error_code in AGENT_REPORTED_ERROR_CODES.values()
+                    or (
+                        task.state == paused_code and run.error_code in PAUSING_STARTUP_ERROR_CODES
+                    )
+                ]
+                bounded_reasons: dict[str, str | None] = {}
+                for id_batch in batched(sorted(set(reported_ids)), reason_chunk):
+                    bounded_reasons.update(
+                        session.execute(
+                            select(SqlScheduledTaskRun.id, SqlScheduledTaskRun.error)
+                            .with_hint(
+                                SqlScheduledTaskRun, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+                            )
+                            .where(
+                                SqlScheduledTaskRun.workspace_id == workspace_id,
+                                SqlScheduledTaskRun.id.in_(id_batch),
+                            )
+                        )
+                        .tuples()
+                        .all()
+                    )
+            bounded_failures = [
+                AutomationFailure(
+                    task_id=task.id,
+                    task_name=task.name,
+                    run_id=run.id,
+                    scheduled_at=run.scheduled_at,
+                    finished_at=run.finished_at,
+                    error_code=run.error_code,
+                    reason=bounded_reasons.get(run.id),
+                )
+                for task, run in bounded_failed_runs
+            ]
+            return bounded_failures, cursor
+
         with self._session("list_inbox_failures") as session:
             stmt = select(
                 SqlScheduledTask.id,
