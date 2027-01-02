@@ -304,14 +304,55 @@ export function filterConversations(
 export interface CustomSortOrder {
   since: number;
   positions: ReadonlyMap<string, number>;
+  memberPositions?: ReadonlyMap<string, ReadonlyMap<string, number>>;
 }
 
 export function customSortOrder(order: SidebarCustomOrder): CustomSortOrder {
-  return { since: order.since, positions: new Map(order.ids.map((id, index) => [id, index])) };
+  const positions = (ids: readonly string[]) => new Map(ids.map((id, index) => [id, index]));
+  return {
+    since: order.since,
+    positions: positions(order.ids),
+    memberPositions:
+      order.members &&
+      new Map(Object.entries(order.members).map(([family, ids]) => [family, positions(ids)])),
+  };
 }
 
 function customOrderId(row: Conversation): string {
   return row.family?.id ?? row.id;
+}
+
+function isSavedSession(row: Conversation): boolean {
+  return !row.provisional && row.nested_draft_source_id === undefined;
+}
+
+function applyMemberOrder(
+  sorted: Conversation[],
+  positions: ReadonlyMap<string, ReadonlyMap<string, number>>,
+): void {
+  const slots = new Map<string, number[]>();
+  sorted.forEach((row, index) => {
+    if (
+      !row.family ||
+      !positions.has(row.family.id) ||
+      !isIndentedSibling(row) ||
+      !isSavedSession(row)
+    )
+      return;
+    const indices = slots.get(row.family.id) ?? [];
+    indices.push(index);
+    slots.set(row.family.id, indices);
+  });
+  for (const [family, indices] of slots) {
+    const ranks = positions.get(family)!;
+    const members = indices.map((index) => sorted[index]);
+    members.sort(
+      (left, right) => (ranks.get(left.id) ?? ranks.size) - (ranks.get(right.id) ?? ranks.size),
+    );
+    indices.forEach((index, offset) => {
+      sorted[index] = members[offset];
+    });
+  }
 }
 
 // Newest first; equal timestamps fall back to id, so arrival order never shows.
@@ -343,7 +384,7 @@ export function sortConversations(
       (representative.created_at > custom.since ? -1 : Infinity)
     );
   };
-  return [...conversations].sort((a, b) => {
+  const sorted = [...conversations].sort((a, b) => {
     const aSort = sortRow(a);
     const bSort = sortRow(b);
     const aRank = rank(aSort);
@@ -353,6 +394,8 @@ export function sortConversations(
       aRank === -1 ? bSort.created_at - aSort.created_at : effective(bSort) - effective(aSort);
     return byTime || bSort.id.localeCompare(aSort.id);
   });
+  if (custom?.memberPositions) applyMemberOrder(sorted, custom.memberPositions);
+  return sorted;
 }
 
 export function sidebarSortBy(base: SidebarCustomOrder["base"]): SessionSortBy {
@@ -390,6 +433,7 @@ export function moveCustomOrder(
   toId: string,
   activeOverride: ActiveChatOverride | null,
   frozenKeys: Map<string, number> | null,
+  edge?: "before" | "after",
 ): SidebarCustomOrder | null {
   const orderIds = new Map(rows.map((row) => [row.id, customOrderId(row)]));
   const savedIds = [...new Set(order.ids.map((id) => orderIds.get(id) ?? id))];
@@ -417,9 +461,79 @@ export function moveCustomOrder(
   ];
   const from = sequence.indexOf(orderIds.get(fromId) ?? fromId);
   const to = sequence.indexOf(orderIds.get(toId) ?? toId);
-  if (from < 0 || to < 0 || from === to) return null;
+  if (from < 0 || to < 0) return null;
+  const source = edge && rows.find((row) => row.id === fromId);
+  if (source && isIndentedSibling(source)) {
+    // Insert a new root slot only after computing the family's original position.
+    // The leaving child may supply its family's most recent activity timestamp.
+    const slot = to + Number(edge === "after");
+    sequence.splice(slot, 0, fromId);
+    const end = Math.max(newIds.length + savedIds.length, from + 1, slot) + 1;
+    const family = source.family!.id;
+    const members = order.members?.[family];
+    return {
+      ...order,
+      ids: sequence.slice(0, end),
+      ...(members && {
+        members: { ...order.members, [family]: members.filter((id) => id !== fromId) },
+      }),
+    };
+  }
+  if (from === to) return null;
   const savedEnd = Math.max(newIds.length + savedIds.length, from + 1, to + 1);
-  return { ...order, ids: arrayMove(sequence, from, to).slice(0, savedEnd) };
+  const slot = edge ? to - Number(from < to) + Number(edge === "after") : to;
+  if (slot === from) return null;
+  return { ...order, ids: arrayMove(sequence, from, slot).slice(0, savedEnd) };
+}
+
+export function moveMemberOrder(
+  order: SidebarCustomOrder,
+  rows: Conversation[],
+  fromId: string,
+  toId: string,
+  edge: "before" | "after",
+  activeOverride: ActiveChatOverride | null,
+  frozenKeys: Map<string, number> | null,
+): SidebarCustomOrder | null {
+  const source = rows.find((row) => row.id === fromId);
+  const target = rows.find((row) => row.id === toId);
+  if (
+    !source ||
+    !isSavedSession(source) ||
+    !target?.family ||
+    !isIndentedSibling(target) ||
+    !isSavedSession(target) ||
+    fromId === toId
+  )
+    return null;
+  const family = target.family.id;
+  const siblings = sortConversations(
+    rows.filter((row) => row.family?.id === family && isSavedSession(row)),
+    activeOverride,
+    frozenKeys,
+    sidebarSortBy(order.base),
+    customSortOrder(order),
+  ).filter(isIndentedSibling);
+  if (source.family?.id === family) {
+    const from = siblings.indexOf(source);
+    const to = siblings.indexOf(target);
+    if (from < 0 || to < 0 || from === to + (edge === "after" ? 1 : -1)) return null;
+  }
+  const members = { ...order.members };
+  const sequence = [
+    ...new Set([...(members[family] ?? []), ...siblings.map((row) => row.id)]),
+  ].filter((id) => id !== fromId);
+  const to = sequence.indexOf(toId);
+  sequence.splice(to + Number(edge === "after"), 0, fromId);
+  if (source.family && source.family.id !== family && members[source.family.id]) {
+    members[source.family.id] = members[source.family.id].filter((id) => id !== fromId);
+  }
+  members[family] = sequence;
+  return {
+    ...order,
+    ids: source.family ? order.ids : order.ids.filter((id) => id !== fromId),
+    members,
+  };
 }
 
 /**

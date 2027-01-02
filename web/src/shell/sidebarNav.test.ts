@@ -20,6 +20,7 @@ import {
   isSharedAutomationRun,
   migratePinnedConversationIds,
   moveCustomOrder,
+  moveMemberOrder,
   orderByPinnedTimestamp,
   pinOrderWrites,
   placeForksBelowSources,
@@ -1074,6 +1075,127 @@ describe("Custom order", () => {
       "origin",
       "x",
     ]);
+  });
+
+  it("promotes out of unsaved history without moving a less active family head", () => {
+    const family = { id: "F", representative_id: "head", pinned: false };
+    const order = { base: "updated" as const, since: 100, ids: ["saved"] };
+    const rows = [
+      row("saved", 1),
+      { ...row("head", 10), family },
+      { ...row("child", 50), family },
+      row("end", 30),
+    ];
+    const promote = (target: string, edge: "before" | "after") =>
+      moveCustomOrder(order, rows, "child", target, null, null, edge);
+    expect(promote("head", "before")?.ids).toEqual(["saved", "child", "F"]);
+    expect(promote("end", "after")?.ids).toEqual(["saved", "F", "end", "child"]);
+  });
+
+  it("places a promoted session on the requested side even when already adjacent", () => {
+    const order = { base: "created" as const, since: 10, ids: ["nest", "other"] };
+    const family = { id: "nest", representative_id: "head", pinned: false };
+    const rows = [{ ...row("head", 1), family }, row("other", 2), { ...row("child", 3), family }];
+    const place = (target: string, edge: "before" | "after") =>
+      moveCustomOrder(order, rows, "child", target, null, null, edge)?.ids;
+    expect(place("other", "after")).toEqual(["nest", "other", "child"]);
+    expect(place("head", "after")).toEqual(["nest", "child", "other"]);
+    expect(place("head", "before")).toEqual(["child", "nest", "other"]);
+    expect(moveCustomOrder(order, rows, "head", "other", null, null, "before")).toBeNull();
+  });
+
+  describe("member placement", () => {
+    const family = { id: "nest", representative_id: "head", pinned: false };
+    const member = (id: string, time: number) => ({ ...row(id, time), family });
+    const rows = [member("head", 1), member("one", 4), member("two", 3), member("three", 2)];
+    const order: SidebarCustomOrder = {
+      base: "updated",
+      since: 10,
+      ids: ["source", "other", "nest"],
+      members: { nest: ["one", "hidden", "two", "three"], source: ["from", "unloaded"] },
+    };
+    const listed = (saved: SidebarCustomOrder, visible: Conversation[]) =>
+      ids(
+        orderSessionFamilies(
+          sortConversations(visible, null, null, "updated_at", customSortOrder(saved)),
+        ),
+      );
+
+    it("keeps hidden members and the family slot when reordering within a nest", () => {
+      const moved = moveMemberOrder(order, rows, "three", "two", "before", null, null)!;
+      expect(moved.ids).toEqual(order.ids);
+      expect(listed(moved, [...rows, row("other", 2), member("hidden", 20)])).toEqual([
+        "other",
+        "head",
+        "one",
+        "hidden",
+        "three",
+        "two",
+      ]);
+      expect(listed(moved, rows)).toEqual(["head", "one", "three", "two"]);
+    });
+
+    it("places an incoming member even if its automatic position is already adjacent", () => {
+      const from = {
+        ...row("from", 5),
+        family: { ...family, id: "source", representative_id: "parent" },
+      };
+      const moved = moveMemberOrder(order, [...rows, from], "from", "one", "before", null, null)!;
+      expect(moved.ids).toEqual(order.ids);
+      expect(moved.members?.source).toEqual(["unloaded"]);
+      expect(listed(moved, [...rows, member("from", 0)])).toEqual([
+        "head",
+        "from",
+        "one",
+        "two",
+        "three",
+      ]);
+    });
+
+    it("removes a standalone slot without pulling the destination family up on later moves", () => {
+      const original = [...rows, row("source", 6), row("other", 5)];
+      const moved = moveMemberOrder(
+        { ...order, members: undefined },
+        original,
+        "source",
+        "two",
+        "after",
+        null,
+        null,
+      )!;
+      expect(moved.ids).toEqual(["other", "nest"]);
+      expect(listed(moved, [...rows, member("source", 6), row("other", 5)])).toEqual([
+        "other",
+        "head",
+        "one",
+        "two",
+        "source",
+        "three",
+      ]);
+    });
+
+    it("restores member positions without shifting an unsaved family's slot", () => {
+      const saved = { ...order, ids: [], members: { nest: ["three", "two", "one"] } };
+      expect(listed(saved, [...rows, row("outside", 3)])).toEqual([
+        "head",
+        "three",
+        "two",
+        "one",
+        "outside",
+      ]);
+    });
+
+    it("starts with the visible frozen order, keeping drafts out of the saved sequence", () => {
+      const draft = { ...member("draft", 5), provisional: true };
+      const visible = [...rows, draft];
+      const frozen = new Map([["three", 8]]);
+      const initial = startCustomOrder("updated", visible, null, frozen);
+      const moved = moveMemberOrder(initial, visible, "two", "one", "before", null, frozen)!;
+      expect(moved.members?.nest).toEqual(["three", "two", "one"]);
+      expect(listed(moved, visible)).toEqual(["head", "draft", "three", "two", "one"]);
+      expect(moveMemberOrder(initial, visible, "one", "draft", "after", null, frozen)).toBeNull();
+      expect(moveMemberOrder(initial, visible, "draft", "one", "after", null, frozen)).toBeNull();
+    });
   });
 
   it("moves within a list and saves only through the deepest row it touches", () => {

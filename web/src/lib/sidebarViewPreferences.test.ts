@@ -71,6 +71,22 @@ describe("sidebarViewPreferences", () => {
     expect(readSidebarViewPreferences().custom?.ids).toEqual(["a"]);
   });
 
+  it("keeps valid member sequences independently of malformed family entries", () => {
+    const custom = {
+      base: "updated",
+      since: 1,
+      ids: ["nest"],
+      members: { nest: ["b", "a"] },
+    } as const;
+    writeSidebarViewPreferences({ ...DEFAULT_SIDEBAR_VIEW, ordering: "custom", custom });
+    expect(readSidebarViewPreferences().custom).toEqual(custom);
+    localStorage.setItem(
+      "omnigent:sidebar-view",
+      JSON.stringify({ custom: { ...custom, members: { nest: ["b", 2, "a", "b"], other: null } } }),
+    );
+    expect(readSidebarViewPreferences().custom).toEqual(custom);
+  });
+
   it("treats unreadable or full storage as defaults without throwing", () => {
     const getItem = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
       throw new DOMException("Storage is disabled", "SecurityError");
