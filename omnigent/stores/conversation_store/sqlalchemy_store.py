@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -8510,6 +8513,93 @@ class SqlAlchemyConversationStore(ConversationStore):
     ) -> PagedList[SpawnTreeUsage]:
         """Walk the root index for ids and parents, then read usage by those ids."""
         stored_root_id = self._conversation_storage_id(root_conversation_id)
+        if bounded_store_reads_p1_enabled():
+            workspace_id = current_workspace_id()
+            conv_dialect = self._conv_engine.dialect.name
+            meta_dialect = self._engine.dialect.name
+            target = max(0, limit) + 1
+            page_cap = 500
+            multi_page = target > page_cap
+            if multi_page:
+                release_shared_read_session(self._conv_engine)
+            conv_session_maker = self._conv_unshared_session if multi_page else self._conv_session
+            members_list: list[Any] = []
+            after_id: str | None = None
+            while len(members_list) < target:
+                page_limit = min(page_cap, target - len(members_list))
+                stmt = (
+                    select(SqlConversation.id, SqlConversation.parent_conversation_id)
+                    .with_hint(
+                        SqlConversation,
+                        "FORCE INDEX (ix_conversations_root_conversation_id)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlConversation.workspace_id == workspace_id,
+                        SqlConversation.root_conversation_id == stored_root_id,
+                    )
+                )
+                if after_id is not None:
+                    stmt = stmt.where(
+                        keyset_after(conv_dialect, (SqlConversation.id,), (after_id,))
+                    )
+                stmt = stmt.order_by(SqlConversation.id.asc()).limit(page_limit)
+                with conv_session_maker("list_spawn_tree_usage") as session:
+                    page = list(session.execute(stmt).all())
+                members_list.extend(page)
+                if len(page) < page_limit:
+                    break
+                after_id = page[-1].id
+            has_more = len(members_list) > max(0, limit)
+            members_list = members_list[: max(0, limit)]
+            usage_by_id: dict[str, str | None] = {}
+            if members_list:
+                meta_chunk = 99 if meta_dialect == "cloudflare_d1" else 200
+                member_ids = [row.id for row in members_list]
+                multi_meta = len(member_ids) > meta_chunk
+                if multi_meta:
+                    release_shared_read_session(self._engine)
+                meta_session_maker = self._unshared_session if multi_meta else self._session
+                for start in range(0, len(member_ids), meta_chunk):
+                    chunk = member_ids[start : start + meta_chunk]
+                    with meta_session_maker("list_spawn_tree_usage") as session:
+                        for row in session.execute(
+                            select(
+                                SqlConversationMetadata.id,
+                                SqlConversationMetadata.session_usage,
+                            )
+                            .with_hint(
+                                SqlConversationMetadata,
+                                "FORCE INDEX (PRIMARY)",
+                                dialect_name="mysql",
+                            )
+                            .where(
+                                SqlConversationMetadata.workspace_id == workspace_id,
+                                SqlConversationMetadata.id.in_(chunk),
+                            )
+                        ).all():
+                            usage_by_id[str(row.id)] = row.session_usage
+            rows = [
+                SpawnTreeUsage(
+                    id=self._public_conversation_id(str(row.id)),
+                    parent_conversation_id=(
+                        self._public_conversation_id(str(row.parent_conversation_id))
+                        if row.parent_conversation_id is not None
+                        else None
+                    ),
+                    session_usage=json.loads(usage)
+                    if (usage := usage_by_id.get(str(row.id)))
+                    else {},
+                )
+                for row in members_list
+            ]
+            return PagedList(
+                data=rows,
+                first_id=rows[0].id if rows else None,
+                last_id=rows[-1].id if rows else None,
+                has_more=has_more,
+            )
+
         with self._conv_session("list_spawn_tree_usage") as session:
             members = session.execute(
                 select(SqlConversation.id, SqlConversation.parent_conversation_id)
