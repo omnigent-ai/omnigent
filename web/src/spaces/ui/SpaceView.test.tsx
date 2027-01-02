@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   type Space,
@@ -23,6 +23,10 @@ import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceView } from "./SpaceView";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
+
+beforeAll(async () => {
+  await import("@/shell/CommentsPanel");
+});
 
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
@@ -318,7 +322,7 @@ describe("a space beside a session", () => {
     renderView();
     const commentsButton = screen.getByRole("button", { name: "Comments" });
     fireEvent.click(commentsButton);
-    expect(screen.getByText("No open comments.")).toBeInTheDocument();
+    expect(await screen.findByText("No open comments.")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
     expect(screen.queryByText("No open comments.")).toBeNull();
     expect(screen.queryByRole("button", { name: "Close comments" })).toBeNull();

@@ -45,6 +45,7 @@ __all__ = [
     "MAX_SPACE_NAME_CHARS",
     "OWNS_ANY_PAGES",
     "SPACE_ID_PATTERN",
+    "AccessWithheld",
     "BatchResult",
     "Busy",
     "CapacityExceeded",
@@ -84,6 +85,13 @@ class NotFound(StoreError):
     """The space, record or file does not exist."""
 
     code = "NOT_FOUND"
+
+
+class AccessWithheld(NotFound):
+    """The deployment's policy keeps it from the viewer for now, or couldn't be read.
+
+    Answered exactly like :class:`NotFound`; links the viewer saved to it are kept.
+    """
 
 
 class Conflict(StoreError):
@@ -442,7 +450,12 @@ class PrefixedFiles(SpaceFiles):
         self._inner = inner
         self._prefix = prefix
         self.supports_delete = inner.supports_delete
-        self.batches_reads = inner.batches_reads
+
+    @property
+    def batches_reads(self) -> bool:  # type: ignore[override]
+        # Asked only when a list reads in bulk, so the inner store decides then,
+        # not on every access.
+        return self._inner.batches_reads
 
     def _path(self, path: str) -> str:
         validate_relative_path(path)

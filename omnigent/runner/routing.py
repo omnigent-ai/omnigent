@@ -10,8 +10,9 @@ tunnel.
 from __future__ import annotations
 
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import httpx
 
@@ -25,7 +26,7 @@ from omnigent.spec import AgentSpec
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 
 if TYPE_CHECKING:
-    from omnigent.entities import Conversation
+    from omnigent.entities import Agent, Conversation
     from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.host_registry import HostRegistry
@@ -258,6 +259,7 @@ class RunnerRouter:
         conversation_id: str,
         *,
         conversation: Conversation | None = None,
+        agents_by_id: Mapping[str, Agent] | None = None,
     ) -> RoutedRunner:
         """
         Return a runner client for session resource access.
@@ -276,7 +278,18 @@ class RunnerRouter:
             pinned runner is offline, or no online runner is available.
         """
         return self._client_for_session(
-            conversation_id, conversation=conversation, check_runtime=True
+            conversation_id,
+            conversation=conversation,
+            purpose="resources",
+            agents_by_id=agents_by_id,
+        )
+
+    def client_for_session_snapshot(
+        self, conversation_id: str, *, conversation: Conversation
+    ) -> RoutedRunner:
+        """Probe the local runner without looking up a retry address on a miss."""
+        return self._client_for_session(
+            conversation_id, conversation=conversation, purpose="snapshot"
         )
 
     def client_for_session_control(
@@ -291,7 +304,7 @@ class RunnerRouter:
         return self._client_for_session(
             conversation_id,
             conversation=conversation,
-            check_runtime=False,
+            purpose="control",
             label_keys=label_keys,
             ancestry=ancestry,
         )
@@ -301,9 +314,10 @@ class RunnerRouter:
         conversation_id: str,
         *,
         conversation: Conversation | None,
-        check_runtime: bool,
+        purpose: Literal["resources", "snapshot", "control"],
         label_keys: tuple[str, ...] | None = None,
         ancestry: dict[str, Conversation | None] | None = None,
+        agents_by_id: Mapping[str, Agent] | None = None,
     ) -> RoutedRunner:
         conv = conversation
         if conv is not None and conv.id != conversation_id:
@@ -317,6 +331,10 @@ class RunnerRouter:
         if conv.runner_id:
             session = self._registry.get(conv.runner_id)
             if session is None:
+                if purpose == "snapshot":
+                    # Either miss uses the persisted snapshot. Resolving a retry
+                    # address can read the entire parent chain and the host.
+                    raise LookupError("no local runner for snapshot")
                 raise self._runner_absent_error(
                     conv,
                     conv.runner_id,
@@ -324,8 +342,11 @@ class RunnerRouter:
                     label_keys=label_keys,
                     ancestry=ancestry,
                 )
-            if check_runtime:
-                self.require_runtime_support(conv)
+            if purpose != "control":
+                if agents_by_id is None:
+                    self.require_runtime_support(conv)
+                else:
+                    self.require_runtime_support(conv, agents_by_id=agents_by_id)
             return RoutedRunner(
                 runner_id=conv.runner_id,
                 client=self._client_for_runner(conv.runner_id),
@@ -397,7 +418,9 @@ class RunnerRouter:
         connection = self._registry.get(runner_id)
         return connection is not None and capability in connection.hello.capabilities
 
-    def require_runtime_support(self, conversation: Conversation) -> None:
+    def require_runtime_support(
+        self, conversation: Conversation, *, agents_by_id: Mapping[str, Agent] | None = None
+    ) -> None:
         """Validate the connected runner before sending it a restricted agent."""
         connection = self._registry.get(conversation.runner_id) if conversation.runner_id else None
         if connection is None or self._agent_store is None or self._agent_cache is None:
@@ -410,6 +433,7 @@ class RunnerRouter:
             component="runner",
             agent_store=self._agent_store,
             agent_cache=self._agent_cache,
+            agents_by_id=agents_by_id,
         )
 
     async def wait_for_runner(self, runner_id: str, *, timeout_s: float) -> bool:

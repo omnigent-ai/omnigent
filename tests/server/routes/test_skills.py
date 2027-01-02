@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from fastapi import APIRouter, FastAPI, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from omnigent.errors import OmnigentError
@@ -137,6 +137,11 @@ async def test_session_catalog_needs_no_runner_and_allows_shared_editors(
     host_supports_workflows: bool,
 ) -> None:
     app, _, conn, conv, agent, _ = skills_app
+
+    async def refuse(request: Request, user_id: str, host_id: str) -> None:
+        raise HTTPException(status_code=451)
+
+    app.state.host_access_check = refuse
     conn.hello.capabilities = [CAP_WORKFLOWS] if host_supports_workflows else []
     app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "workflows" if workflows_enabled else "-workflows"}

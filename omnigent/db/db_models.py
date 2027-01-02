@@ -106,8 +106,11 @@ class Uuid16(TypeDecorator[str]):
     def result_processor(self, dialect: Dialect, coltype: Any) -> _ResultProcessorType[str]:
         # Runs once per row for every id column, so hand SQLAlchemy the converter
         # itself instead of its per-value wrapper around process_result_value.
-        del dialect, coltype
-        return id_bytes_to_hex
+        to_bytes = self.impl_instance.result_processor(dialect, coltype)
+        if to_bytes is None:  # the driver returns bytes: sqlite, pymysql, psycopg
+            return id_bytes_to_hex
+        # D1 returns blobs as base64 text, which its LargeBinary processor decodes.
+        return lambda value: id_bytes_to_hex(to_bytes(value))
 
 
 class OmnigentBase(DeclarativeBase):
@@ -634,8 +637,10 @@ class SqlSessionPermission(OmnigentBase):
     :param conversation_id: The session being shared, e.g.
         ``"conv_e4f5a6b7..."``.
     :param level: Numeric permission level: ``1`` = read,
-        ``2`` = edit, ``3`` = manage. Each level subsumes the
-        ones below it (comparison is ``>=``).
+        ``2`` = edit, ``3`` = manage, ``4`` = owner, ``5`` = comment.
+        Each level subsumes the ones ranked below it; ``5`` ranks between
+        read and edit, so compare levels by rank, never by their stored
+        integers.
     """
 
     __tablename__ = "session_permissions"
@@ -659,7 +664,7 @@ class SqlSessionPermission(OmnigentBase):
     level: Mapped[int] = mapped_column(Integer, nullable=False)
 
     __table_args__ = (
-        CheckConstraint("level IN (1, 2, 3, 4)", name="ck_session_permissions_level"),
+        CheckConstraint("level IN (1, 2, 3, 4, 5)", name="ck_session_permissions_level"),
         # Lookups by conversation (get_session_owner) filter workspace_id +
         # conversation_id; user_id trails to complete the PK.
         Index(
@@ -881,6 +886,11 @@ class SqlConversationMetadata(OmnigentBase):
     live_status: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     # Outstanding elicitation (approval-prompt) count; NULL = never written.
     pending_elicitation_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Epoch seconds; NULL until observed. One nonzero-count period spans overlapping prompts.
+    # Only explicit readers/writers name it, so ordinary stores work before schema deployment.
+    pending_elicitation_since: Mapped[int | None] = mapped_column(
+        Integer().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
     # Whether the agent's work outlives its ended turn, e.g. a background shell;
     # NULL = never written.
     background_work_running: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
@@ -924,6 +934,7 @@ class SqlConversationMetadata(OmnigentBase):
             "OR typeof(background_work_reported_at) = 'integer'",
             name="ck_conversation_metadata_reported_at_integer",
         ).ddl_if(callable_=_on_sqlite_family),
+        *sqlite_value_checks("conversation_metadata", integers=("pending_elicitation_since",)),
         # Supports list_conversations_by_runner_id and get_runner_ids.
         Index("ix_conversation_metadata_runner_id", "workspace_id", "runner_id", "id"),
         Index("ix_conversation_metadata_host_id", "workspace_id", "host_id", "id"),
@@ -1126,6 +1137,10 @@ class SqlProjectTicket(OmnigentBase):
     number: Mapped[int | None] = mapped_column(
         BigInteger().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
     )
+    # Zero is unspecified; the default preserves inserts from older servers.
+    priority: Mapped[int] = mapped_column(
+        SmallInteger, nullable=False, server_default="0", deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
         *sqlite_value_checks(
@@ -1145,6 +1160,7 @@ class SqlProjectTicket(OmnigentBase):
                 "next_event_position",
                 "created_at",
                 "updated_at",
+                "priority",
             ),
         ),
         # A project's tickets, newest first.
@@ -1155,6 +1171,16 @@ class SqlProjectTicket(OmnigentBase):
             "workspace_id",
             "project_id",
             "stage_id",
+            "created_at",
+            "id",
+        ),
+        # Serves stage pages by priority: levels 1–4, then 0, each newest first.
+        Index(
+            "ix_project_tickets_stage_priority",
+            "workspace_id",
+            "project_id",
+            "stage_id",
+            "priority",
             "created_at",
             "id",
         ),
@@ -1673,6 +1699,9 @@ class SqlConversationItem(ConversationBase):
     )
 
 
+# Width of the ``conversation_labels.key`` column. Route handlers refuse longer keys
+# before any per-key work, so a request cannot make the server scan an oversized key.
+LABEL_KEY_MAX_LEN = 128
 # Width of the ``conversation_labels.value`` column. Exported so the store
 # (and the session-status error-label path) can clamp values to fit instead
 # of letting an over-length write raise ``DataError`` on PostgreSQL.
@@ -1722,7 +1751,7 @@ class SqlConversationLabel(ConversationBase):
         Uuid16(),
         primary_key=True,
     )
-    key: Mapped[str] = mapped_column(String(128), primary_key=True)
+    key: Mapped[str] = mapped_column(String(LABEL_KEY_MAX_LEN), primary_key=True)
     value: Mapped[str] = mapped_column(String(LABEL_VALUE_MAX_LEN))
     updated_at: Mapped[int] = mapped_column(Integer)
 
@@ -2345,6 +2374,8 @@ class SqlScheduledTask(OmnigentBase):
         ),
         # Pages one agent's tasks across owners, e.g. every proactive-agent task.
         Index("ix_scheduled_tasks_agent", "workspace_id", "agent_id", "id"),
+        # Finds the tasks pinned to one host without scanning the workspace's tasks.
+        Index("ix_scheduled_tasks_host_id", "workspace_id", "host_id", "id"),
     )
 
 

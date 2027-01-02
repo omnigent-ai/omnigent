@@ -29,6 +29,7 @@ from playwright.sync_api import FrameLocator, Page, expect
 from tests._helpers.polling import poll_until
 from tests._helpers.session import post_session_bundle
 from tests.e2e_ui.conftest import _build_hello_world_bundle
+from tests.e2e_ui.spaces.space_setup import wait_until_sessions_access_prompt_arms
 
 _APPROVAL_CARD = '[data-testid="approval-card"]'
 _FORM = '[data-testid="ask-user-question-form"]'
@@ -234,6 +235,7 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
 
     # Live status asks once whether the space may see the viewer's sessions.
     frame.get_by_role("button", name="Show live status").click()
+    wait_until_sessions_access_prompt_arms(page)
     page.get_by_role("button", name="Allow", exact=True).click()
     expect(frame.get_by_role("button", name="Live status on")).to_be_visible(timeout=_UI_MS)
 
@@ -261,8 +263,9 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     expect(question_answer).to_be_focused(timeout=10_000)
     assert _pending(base, question_id), "Escape should not answer the question"
 
-    # Reopening after the 1 s rate limit: Answer shows the session's own form beside the card.
-    page.wait_for_timeout(1_100)
+    # Returned focus counts as a gesture only once the first click's activation (about 5 s) has
+    # ended; a click before that is refused. Then Answer shows the session's own form again.
+    page.wait_for_timeout(5_500)
     question_answer.click()
     form = popover.locator(_FORM)
     expect(form.get_by_text(_FORMAT_QUESTION)).to_be_visible(timeout=_UI_MS)
@@ -281,6 +284,7 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
     expect(inbox_items).to_have_count(1, timeout=_UI_MS)
 
     # The approval: approving from the space drains the Inbox and allows the hook.
+    page.wait_for_timeout(1_100)  # The 1 s limit still runs from the last Answer.
     push_card.get_by_role("button", name="Answer").click()
     approval = popover.locator(_APPROVAL_CARD).first
     expect(approval.get_by_text("git push origin release")).to_be_visible(timeout=_UI_MS)
@@ -348,6 +352,7 @@ def test_task_row_answers_a_waiting_session_without_a_why_note(
     expect(frame.get_by_text(_TASK_TITLE).first).to_be_visible(timeout=_UI_MS)
 
     frame.get_by_role("button", name="Show live status").click()
+    wait_until_sessions_access_prompt_arms(page)
     page.get_by_role("button", name="Allow", exact=True).click()
     expect(frame.get_by_role("button", name="Live status on")).to_be_visible(timeout=_UI_MS)
 
@@ -393,6 +398,7 @@ def test_space_card_follows_a_question_asked_again_within_one_tick(
     expect(frame.get_by_text(_QUESTION_TITLE).first).to_be_visible(timeout=_UI_MS)
 
     frame.get_by_role("button", name="Show live status").click()
+    wait_until_sessions_access_prompt_arms(page)
     page.get_by_role("button", name="Allow", exact=True).click()
     expect(frame.get_by_role("button", name="Live status on")).to_be_visible(timeout=_UI_MS)
 

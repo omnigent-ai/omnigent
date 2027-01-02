@@ -46,7 +46,12 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
-from tests.server.helpers import build_agent_bundle, create_test_agent, register_test_runner
+from tests.server.helpers import (
+    build_agent_bundle,
+    create_test_agent,
+    observe_activity,
+    register_test_runner,
+)
 from tests.server.integration.test_session_worktree_create import (
     _HOST_ID,
     _SOURCE_REPO,
@@ -2098,6 +2103,7 @@ async def test_native_subagent_message_uses_native_terminal_forward(
                 "content": [{"type": "input_text", "text": "build the patch"}],
                 "model": expected_model,
                 "harness": harness,
+                "factory_role_automation": False,
                 "agent_id": parent["agent_id"],
                 "agent_revision": parent_agent.bundle_location,
                 # The server's live host-Chrome and chrome_browser answers (off here).
@@ -2387,6 +2393,7 @@ async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
 
     monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", no_terminal_change)
     saved_effort = None if effort == "default" else effort
+    observer = observe_activity()
     response = await client.patch(
         f"/v1/sessions/{child['id']}",
         json={
@@ -2396,6 +2403,9 @@ async def test_codex_side_settings_are_saved_and_forwarded_only_to_child_turn(
     )
     assert response.status_code == 200, response.text
     assert response.json()["model_override"] == "gpt-6-sol"
+    # A side thread's settings are saved for its next turn, and logged as such.
+    (changed,) = observer.named("session.updated")
+    assert (changed.session_id, changed.attributes["deferred"]) == (child_id, True)
     assert response.json()["reasoning_effort"] == saved_effort
     assert response.json()["side_chat_settings_supported"] is True
     refused_reset = await client.patch(
@@ -2521,6 +2531,60 @@ async def test_fork_of_a_closed_codex_side_chat_accepts_messages(
     assert sent.json()["error"]["code"] == "runner_unavailable"
     child_after = (await client.get(f"/v1/sessions/{child_id}")).json()
     assert child_after["labels"][CLOSED_LABEL_KEY] == CLOSED_LABEL_VALUE
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "input_image", "image_url": "data:image/png;base64,AAAA"}],
+        [
+            {"type": "input_text", "text": "Look at this"},
+            {"type": "input_file", "file_id": "file_missing"},
+        ],
+    ],
+    ids=["image-only", "text-and-file"],
+)
+async def test_codex_side_chat_refuses_attachments_before_any_side_effect(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    content: list[dict[str, Any]],
+) -> None:
+    """A Codex side chat takes text only, so an attachment is refused untouched."""
+    parent = await _create_parent_session(client, agent_name="side-attachment")
+    store = SqlAlchemyConversationStore(db_uri)
+    store.set_labels(parent["id"], {"omnigent.wrapper": "codex-native-ui"})
+    store.set_runner_id(parent["id"], "runner_parent")
+    created = await client.post(
+        f"/v1/sessions/{parent['id']}/events",
+        json={
+            "type": "external_codex_subagent_start",
+            "data": {"thread_id": "thread-side", "agent_nickname": "Side chat"},
+        },
+    )
+    assert created.status_code == 202, created.text
+    child_id = created.json()["child_session_id"]
+    items_before = store.list_items(child_id).data
+    runner_lookup = AsyncMock(return_value=None)
+    monkeypatch.setattr(sessions_module, "_get_runner_client", runner_lookup)
+    monkeypatch.setattr(routes_events_module, "_get_runner_client", runner_lookup)
+    resume = AsyncMock()
+    monkeypatch.setattr(routes_events_module, "_resume_codex_side_chat", resume)
+
+    sent = await client.post(
+        f"/v1/sessions/{child_id}/events",
+        json={"type": "message", "data": {"role": "user", "content": content}},
+    )
+
+    assert sent.status_code == 400, sent.text
+    error = sent.json()["error"]
+    assert error["code"] == "invalid_input"
+    assert (
+        error["message"] == "Codex side chats take text only. Remove the attachment and try again."
+    )
+    assert store.list_items(child_id).data == items_before
+    resume.assert_not_awaited()
+    runner_lookup.assert_not_awaited()
 
 
 async def test_subagent_idle_forward_recovers_via_parent_when_child_runner_stale(
@@ -2763,6 +2827,74 @@ async def test_subagent_message_is_rejected_when_heal_finds_no_live_ancestor(
     assert [i["code"] for i in items if i["type"] == "error"] == ["runner_failed_to_start"], items
     # Nothing was dispatched elsewhere: the child stays bound to its own runner.
     assert store.get_conversation(child["id"]).runner_id == runner_before
+
+
+@pytest.mark.parametrize("event_type", ["message", "retry_session"])
+async def test_subagent_wakes_root_runner_when_no_ancestor_runner_is_live(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    event_type: str,
+) -> None:
+    """A message or Retry on a sub-agent relaunches its root's runner, then rebinds to it."""
+    child = await _create_native_child(client, name=f"wake-root-{event_type.replace('_', '-')}")
+    fake_runner = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(204)),
+        base_url="http://runner",
+    )
+    relaunched = False
+
+    async def _ensure(*, session_id: str, conv: Conversation, **_kwargs: object):
+        nonlocal relaunched
+        if session_id == child["id"]:
+            return None, conv
+        relaunched = True
+        return fake_runner, conv
+
+    async def _live_after_relaunch(*_args: Any, **_kwargs: Any) -> httpx.AsyncClient | None:
+        return fake_runner if relaunched else None
+
+    child_reads_after_relaunch: list[tuple[str, ...] | None] = []
+    read_conversation = SqlAlchemyConversationStore.get_conversation
+
+    def _recording_read(
+        store: SqlAlchemyConversationStore,
+        conversation_id: str,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> Conversation | None:
+        if relaunched and conversation_id == child["id"]:
+            child_reads_after_relaunch.append(label_keys)
+        return read_conversation(store, conversation_id, label_keys=label_keys)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "get_conversation", _recording_read)
+    ensure = AsyncMock(side_effect=_ensure)
+    monkeypatch.setattr(routes_events_module, "ensure_runner_connected", ensure)
+    monkeypatch.setattr(routes_events_module, "_get_runner_client", _live_after_relaunch)
+    monkeypatch.setattr(
+        routes_events_module, "_heal_subagent_runner_binding_via_parent", _live_after_relaunch
+    )
+    monkeypatch.setattr(
+        routes_events_module, "_ensure_runner_session_initialized", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(routes_events_module, "_ensure_runner_relay_ready", AsyncMock())
+
+    resp = await client.post(
+        f"/v1/sessions/{child['id']}/events",
+        json={
+            "type": event_type,
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+            if event_type == "message"
+            else {},
+        },
+    )
+
+    assert resp.status_code in {200, 202}, resp.text
+    woken = [call.kwargs["session_id"] for call in ensure.await_args_list]
+    root_id = child["parent_session_id"]
+    assert woken == ([root_id] if event_type == "message" else [child["id"], root_id])
+    if event_type == "retry_session":
+        # Retry refreshes only the rebound runner and keeps the labels it already read.
+        assert child_reads_after_relaunch[:1] == [()]
 
 
 @pytest.mark.parametrize("event_type", ["message", "retry_session"])

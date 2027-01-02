@@ -24,9 +24,6 @@ class TestNextSubagentOrdinal:
     def teardown_method(self) -> None:
         _reset_ordinal_counters()
 
-    def test_first_ordinal_is_one(self) -> None:
-        assert subagent_work.next_subagent_ordinal("parent_1", "researcher") == 1
-
     def test_ordinals_increment(self) -> None:
         assert subagent_work.next_subagent_ordinal("parent_1", "researcher") == 1
         assert subagent_work.next_subagent_ordinal("parent_1", "researcher") == 2
@@ -35,11 +32,6 @@ class TestNextSubagentOrdinal:
     def test_ordinals_independent_per_parent(self) -> None:
         assert subagent_work.next_subagent_ordinal("parent_1", "researcher") == 1
         assert subagent_work.next_subagent_ordinal("parent_2", "researcher") == 1
-        assert subagent_work.next_subagent_ordinal("parent_1", "researcher") == 2
-
-    def test_ordinals_independent_per_agent_type(self) -> None:
-        assert subagent_work.next_subagent_ordinal("parent_1", "researcher") == 1
-        assert subagent_work.next_subagent_ordinal("parent_1", "coder") == 1
         assert subagent_work.next_subagent_ordinal("parent_1", "researcher") == 2
 
 

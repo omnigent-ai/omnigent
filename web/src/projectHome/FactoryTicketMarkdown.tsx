@@ -22,6 +22,7 @@ import { parseMarkdownIntoBlocks } from "streamdown";
 import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
+import type { Element, ElementContent } from "hast";
 import {
   MarkdownLink,
   ProseMarkdown,
@@ -144,7 +145,11 @@ function TicketMarkdownImage({
     <span>{alt || "Attachment unavailable"}</span>
   );
 }
-function TicketMarkdownLink(props: ComponentProps<"a">) {
+function TicketMarkdownLink({
+  openProjectFiles = true,
+  ...props
+}: ComponentProps<"a"> & { openProjectFiles?: boolean }) {
+  if (props.title === TEXT_ATTACHMENT_TITLE) delete props.title;
   const projectId = useContext(TicketMediaProjectContext);
   const pullRequests = useContext(TicketPullRequestsContext);
   const reference = pullRequests && parsePullRequestRefHref(props.href);
@@ -164,11 +169,36 @@ function TicketMarkdownLink(props: ComponentProps<"a">) {
   }
   // File-path links park their href and keep the path on the marked attribute.
   const marked = (props as Record<string, unknown>)[WORKSPACE_FILE_LINK_ATTR];
+  const fileHref = typeof marked === "string" ? marked : props.href;
   const match = /^\/v1\/projects\/([0-9a-f]{32})\/files\/([0-9a-f]{32})\/content$/.exec(
-    typeof marked === "string" ? marked : (props.href ?? ""),
+    fileHref ?? "",
   );
-  return projectId && match?.[1] === projectId && props.title === TEXT_ATTACHMENT_TITLE ? (
-    <FactoryTicketFileLink projectId={projectId} fileId={match[2]}>
+  return projectId && match?.[1] === projectId && openProjectFiles ? (
+    <FactoryTicketFileLink
+      projectId={projectId}
+      fileId={match[2]}
+      renderTrigger={(open) => (
+        <MarkdownLink
+          {...props}
+          onClick={(event) => {
+            props.onClick?.(event);
+            if (pullRequests) event.stopPropagation();
+            if (
+              event.defaultPrevented ||
+              event.currentTarget.hasAttribute("download") ||
+              event.button !== 0 ||
+              event.ctrlKey ||
+              event.metaKey ||
+              event.shiftKey ||
+              event.altKey
+            )
+              return;
+            event.preventDefault();
+            open();
+          }}
+        />
+      )}
+    >
       {props.children}
     </FactoryTicketFileLink>
   ) : (
@@ -178,11 +208,22 @@ function TicketMarkdownLink(props: ComponentProps<"a">) {
     />
   );
 }
-// A linked preview already has an action supplied by its author.
-function TicketMediaLink(props: ComponentProps<"a">) {
+function containsMarkdownMedia(node: ElementContent): boolean {
+  return (
+    node.type === "element" &&
+    (node.tagName === "img" ||
+      node.tagName === "video" ||
+      node.children.some(containsMarkdownMedia))
+  );
+}
+// Linked previews keep their author's action without nesting a viewer trigger.
+function TicketMediaLink(props: ComponentProps<"a"> & { node?: Element }) {
   return (
     <ActivityMediaOpensViewer.Provider value={false}>
-      <TicketMarkdownLink {...props} />
+      <TicketMarkdownLink
+        {...props}
+        openProjectFiles={!props.node?.children.some(containsMarkdownMedia)}
+      />
     </ActivityMediaOpensViewer.Provider>
   );
 }
@@ -196,21 +237,25 @@ export function TicketMarkdown({
   sessionId,
   projectId,
   className,
+  allowLongTokens,
   personMentions,
   roleMentions,
   linkComponent,
   linkedPullRequests,
   incompleteAt,
+  maxMarkdownLength,
 }: {
   children: string;
   sessionId?: string | null;
   projectId?: string;
   className?: string;
+  allowLongTokens?: boolean;
   personMentions?: readonly PersonMentionForm[];
   roleMentions?: readonly RoleMentionForm[];
   linkComponent?: NonNullable<ComponentProps<typeof ProseMarkdown>["components"]>["a"];
   linkedPullRequests?: LoadedTicketPullRequests;
   incompleteAt?: number;
+  maxMarkdownLength?: number;
 }) {
   const pullRequests = useTicketPullRequestReferences(linkedPullRequests);
   return (
@@ -227,9 +272,7 @@ export function TicketMarkdown({
                     ? TICKET_MEDIA_COMPONENTS
                     : linkComponent
                       ? { a: linkComponent }
-                      : linkedPullRequests
-                        ? TICKET_LINK_COMPONENTS
-                        : undefined
+                      : TICKET_LINK_COMPONENTS
                 }
                 // References resolve only through the ticket link component; a caller's own
                 // link component gets them as plain text.
@@ -239,8 +282,10 @@ export function TicketMarkdown({
                     : false
                 }
                 allowWorkspaceImages={Boolean(projectId)}
+                allowLongTokens={allowLongTokens}
                 personMentions={personMentions}
                 roleMentions={roleMentions}
+                maxMarkdownLength={maxMarkdownLength}
               >
                 {document}
               </ProseMarkdown>

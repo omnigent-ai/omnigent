@@ -132,6 +132,7 @@ class _PreResolvedHarnessElicitation:
         re-parked within a short window.
     :param expired_on_runner_crash: Reject late user verdicts for an MCP
         prompt cancelled when its runner crashed.
+    :param question_claim: Parent reservation that wrote an undelivered verdict.
     """
 
     session_id: str
@@ -139,6 +140,7 @@ class _PreResolvedHarnessElicitation:
     result: ElicitationResult | None = None
     request_fingerprint: str | None = None
     expired_on_runner_crash: bool = False
+    question_claim: str | None = None
 
 
 # Maps ``elicitation_id`` to its parked-elicitation state. Populated
@@ -155,6 +157,17 @@ _harness_parked_elicitations: WorkspaceScopedCache[str, _ParkedHarnessElicitatio
 _harness_pre_resolved_elicitations: WorkspaceScopedCache[str, _PreResolvedHarnessElicitation] = (
     WorkspaceScopedCache()
 )
+
+
+def _discard_pre_resolved_harness_elicitation(
+    session_id: str, elicitation_id: str, entry: _PreResolvedHarnessElicitation
+) -> None:
+    """Remove only the caller's cached verdict, preserving any replacement."""
+    if (
+        entry.session_id == session_id
+        and _harness_pre_resolved_elicitations.get(elicitation_id) is entry
+    ):
+        _harness_pre_resolved_elicitations.pop(elicitation_id, None)
 
 
 def reset_for_tests() -> None:

@@ -49,6 +49,7 @@ from omnigent.runtime.tool_output import MAX_TOOL_OUTPUT_BYTES
 from omnigent.server.background_session_titles import BackgroundTitleRequest
 from omnigent.server.host_session_recovery import HostSessionRecoverer
 from omnigent.server.routes._sessions.helpers import (
+    _TUI_INJECT_FORWARD_TIMEOUT_S,
     _NativeTerminalEnsureOutcome,
     _RunnerForwardResult,
 )
@@ -1902,6 +1903,49 @@ async def test_external_session_superseded_publishes_redirect_event(
     assert event["conversation_id"] == session["id"]
     assert event["target_conversation_id"] == "2d1b1a96e3e08f2cd43c0cc4b695ac5d"
     assert event["reason"] == "clear"
+
+
+async def test_external_session_superseded_carries_the_reason(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A native ``/rewind`` reports its reason so clients can tell it from ``/clear``."""
+    published: list[tuple[str, dict[str, Any]]] = []
+    _capture_published(monkeypatch, published)
+
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+
+    resp = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={
+            "type": "external_session_superseded",
+            "data": {
+                "target_conversation_id": "2d1b1a96e3e08f2cd43c0cc4b695ac5d",
+                "reason": "rewind",
+            },
+        },
+    )
+    assert resp.status_code in (200, 202)
+
+    superseded = [ev for _sid, ev in published if ev.get("type") == "session.superseded"]
+    assert [event["reason"] for event in superseded] == ["rewind"]
+
+
+async def test_external_session_superseded_rejects_unknown_reason(
+    client: httpx.AsyncClient,
+) -> None:
+    """A reason outside the supersession vocabulary is rejected, not published."""
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    resp = await client.post(
+        f"/v1/sessions/{session['id']}/events",
+        json={
+            "type": "external_session_superseded",
+            "data": {"target_conversation_id": "conv_new", "reason": "teleport"},
+        },
+    )
+    assert resp.status_code == 400
 
 
 async def test_external_session_superseded_requires_target(
@@ -8556,10 +8600,12 @@ async def test_accumulate_session_usage_prices_from_usage_model(
     assert usage.get("total_cost_usd") == pytest.approx(0.002)
 
 
+@pytest.mark.parametrize("provider_cost", [0.01827875, 0.0])
 async def test_accumulate_session_usage_prefers_provider_cost(
     client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    provider_cost: float,
 ) -> None:
     """A harness-reported ``cost_usd`` is used verbatim, overriding the catalog estimate.
 
@@ -8583,7 +8629,7 @@ async def test_accumulate_session_usage_prefers_provider_cost(
                 "input_tokens": 1000,
                 "output_tokens": 500,
                 "model": "harness-model",
-                "cost_usd": 0.01827875,
+                "cost_usd": provider_cost,
             }
         },
         session["id"],
@@ -8591,8 +8637,8 @@ async def test_accumulate_session_usage_prefers_provider_cost(
     )
     usage = _read_session_usage(db_uri, session["id"])
     # Catalog would charge 1000*1e-3 + 500*2e-3 = 2.0; the provider cost wins.
-    assert usage.get("total_cost_usd") == pytest.approx(0.01827875)
-    assert usage["by_model"]["harness-model"]["total_cost_usd"] == pytest.approx(0.01827875)
+    assert usage.get("total_cost_usd") == pytest.approx(provider_cost)
+    assert usage["by_model"]["harness-model"]["total_cost_usd"] == pytest.approx(provider_cost)
 
 
 async def test_accumulate_session_usage_provider_cost_prices_uncatalogued_model(
@@ -13858,6 +13904,8 @@ async def test_patch_permission_mode_persists_label_and_forwards_event(
         body: dict[str, Any] | None = None
         if request.content:
             body = json.loads(request.content)
+        if body and body.get("type") == "permission_mode_change":
+            assert request.extensions["timeout"]["read"] == _TUI_INJECT_FORWARD_TIMEOUT_S
         captured.append(_ForwardedEffort(url=str(request.url), body=body))
         return httpx.Response(200, json={"permission_mode": confirmed_mode})
 
@@ -13887,6 +13935,7 @@ async def test_patch_permission_mode_persists_label_and_forwards_event(
     assert forwards[0].body == {
         "type": "permission_mode_change",
         "permission_mode": requested_mode,
+        "extended_tui_timeout": True,
     }
 
 
@@ -14033,7 +14082,7 @@ async def test_patch_permission_mode_replaces_standalone_bypass_flag(
     assert resp.json()["labels"]["omnigent.claude_native.permission_mode"] == "auto"
 
 
-@pytest.mark.parametrize("runner_status", [None, 503], ids=["no_runner", "runner_rejects"])
+@pytest.mark.parametrize("runner_status", [503], ids=["runner_rejects"])
 async def test_patch_permission_mode_requires_live_runner_before_persisting(
     client: httpx.AsyncClient,
     runner_status: int | None,
@@ -14041,10 +14090,10 @@ async def test_patch_permission_mode_requires_live_runner_before_persisting(
     """
     A permission-mode switch must not persist unless the pane really moved.
 
-    The mode lives only in the running TUI. If no runner is reachable, or the
-    runner could not reach the mode (e.g. ``auto`` isn't in this session's
-    shift+tab cycle), persisting the label would make the web UI claim auto
-    mode while Claude still prompts on every edit.
+    The mode lives only in the running TUI. If the runner could not reach the
+    mode (e.g. ``auto`` isn't in this session's shift+tab cycle), persisting
+    the label would make the web UI claim auto mode while Claude still prompts
+    on every edit.
     """
     from omnigent.runtime import set_runner_client
 
@@ -14092,6 +14141,38 @@ async def test_patch_permission_mode_requires_live_runner_before_persisting(
     assert "Could not switch to auto mode" in resp.text
     assert "omnigent.claude_native.permission_mode" not in snapshot["labels"]
     assert snapshot["terminal_launch_args"] is None
+
+
+async def test_patch_permission_mode_without_runner_pins_launch_mode(
+    client: httpx.AsyncClient,
+) -> None:
+    """
+    A switch before any runner is bound (sandbox still starting) is accepted.
+
+    No pane is running yet, so there is nothing to drive; the launcher reads
+    ``--permission-mode`` from ``terminal_launch_args`` when Claude spawns.
+    """
+    from omnigent.runtime import set_runner_client
+
+    set_runner_client(None)
+    agent = await create_test_agent(client)
+    session = await _create_session(
+        client,
+        agent["id"],
+        labels={
+            "omnigent.ui": "terminal",
+            "omnigent.wrapper": "claude-code-native-ui",
+        },
+    )
+    resp = await client.patch(
+        f"/v1/sessions/{session['id']}",
+        json={"permission_mode": "auto"},
+    )
+    snapshot = (await client.get(f"/v1/sessions/{session['id']}")).json()
+
+    assert resp.status_code == 200, resp.text
+    assert snapshot["labels"]["omnigent.claude_native.permission_mode"] == "auto"
+    assert snapshot["terminal_launch_args"] == ["--permission-mode", "auto"]
 
 
 async def test_patch_permission_mode_silent_skips_the_switch_without_crashing(
@@ -15765,3 +15846,149 @@ async def test_session_items_empty_cursor_behaves_like_omitted(
     assert with_empty.status_code == 200, with_empty.text
     assert omitted.content == PaginatedList().model_dump_json(by_alias=True).encode()
     assert with_empty.json()["data"] == omitted.json()["data"]
+
+
+async def test_message_forwards_a_genie_session_mode_from_its_launch_args(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """A Genie turn carries the session's mode, read from its launch args on every turn.
+
+    The runner spawns the harness with the mode it was given, so a session that was
+    created on Ask for approval keeps asking after the runner restarts, and one whose
+    owner clears the flag runs with full access on the warm runner, as it would after.
+    """
+    forwarded: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            forwarded.append(json.loads(request.content))
+        return httpx.Response(202, json={"queued": True})
+
+    _capture_published(monkeypatch, [])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        agent = await create_test_agent(
+            client,
+            name="genie-forward-agent",
+            executor={"type": "omnigent", "config": {"harness": "genie"}},
+        )
+        session = await _create_session(
+            client,
+            agent["id"],
+            terminal_launch_args=["--genie-permission-mode", "ask-for-approval"],
+        )
+
+        store = SqlAlchemyConversationStore(db_uri)
+        store.set_host_id(session["id"], "a" * 32, workspace="/restored")
+        conv = store.get_conversation(session["id"])
+        intent = SessionRecovery(
+            conv.host_id,
+            conv.runner_id,
+            100,
+            phase="dispatching",
+            attempt_id="attempt",
+            launch_runner_id=conv.runner_id,
+        )
+        assert store.replace_session_recovery(session["id"], None, intent)
+        assert store.admit_session_recovery(session["id"], intent)
+
+        async def send(text: str) -> None:
+            resp = await client.post(
+                f"/v1/sessions/{session['id']}/events",
+                json={
+                    "type": "message",
+                    "data": {"role": "user", "content": [{"type": "input_text", "text": text}]},
+                },
+            )
+            assert resp.status_code == 202, resp.text
+
+        await send("hello")
+        assert forwarded, "the message reached no runner"
+        assert forwarded[-1]["genie_permission_mode"] == "ask-for-approval"
+
+        cleared = await client.patch(
+            f"/v1/sessions/{session['id']}", json={"terminal_launch_args": []}
+        )
+        assert cleared.status_code == 200, cleared.text
+        await send("again")
+
+    assert forwarded[-1]["genie_permission_mode"] == "full-access"
+
+
+async def test_skill_command_forwards_a_genie_session_mode_from_its_launch_args(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    db_uri: str,
+) -> None:
+    """A skill-command turn carries the mode too, so a respawned harness keeps asking."""
+    forwarded: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/skills/resolve"):
+            payload = json.loads(request.content)
+            skill = SkillSpec(
+                name="grill-me",
+                description="Stress-test a plan.",
+                content="Ask sharp questions one at a time.",
+            )
+            return httpx.Response(
+                200,
+                json={"meta_text": format_skill_meta_text(skill, payload.get("arguments", ""))},
+            )
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            forwarded.append(json.loads(request.content))
+        return httpx.Response(202, json={"queued": True})
+
+    _capture_published(monkeypatch, [])
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(_handler),
+        base_url="http://runner",
+    ) as fake_runner:
+        _route_to_runner(monkeypatch, fake_runner)
+        agent = await create_test_agent(
+            client,
+            name="genie-skill-launch-agent",
+            executor={"type": "omnigent", "config": {"harness": "genie"}},
+            skills=[
+                {
+                    "name": "grill-me",
+                    "description": "Stress-test a plan.",
+                    "content": "Ask sharp questions one at a time.",
+                }
+            ],
+        )
+        session = await _create_session(
+            client,
+            agent["id"],
+            terminal_launch_args=["--genie-permission-mode", "ask-for-approval"],
+        )
+        store = SqlAlchemyConversationStore(db_uri)
+        store.set_host_id(session["id"], "a" * 32, workspace="/restored")
+        conv = store.get_conversation(session["id"])
+        intent = SessionRecovery(
+            conv.host_id,
+            conv.runner_id,
+            100,
+            phase="dispatching",
+            attempt_id="attempt",
+            launch_runner_id=conv.runner_id,
+        )
+        assert store.replace_session_recovery(session["id"], None, intent)
+        assert store.admit_session_recovery(session["id"], intent)
+
+        resp = await client.post(
+            f"/v1/sessions/{session['id']}/events",
+            json={
+                "type": "slash_command",
+                "data": {"kind": "skill", "name": "grill-me", "arguments": "next turn"},
+            },
+        )
+        assert resp.status_code == 202, resp.text
+
+    assert forwarded, "the skill command reached no runner"
+    assert forwarded[-1]["genie_permission_mode"] == "ask-for-approval"

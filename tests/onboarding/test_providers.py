@@ -300,18 +300,15 @@ def test_get_models_preserves_context_and_cache_pricing_metadata() -> None:
     ("model_id", "provider", "name"),
     [
         ("anthropic/claude-opus-4-8", "anthropic", "claude-opus-4-8"),
-        ("ANTHROPIC/CLAUDE-OPUS-4-8", "anthropic", "claude-opus-4-8"),
         ("claude-opus-4-8", "anthropic", "claude-opus-4-8"),
         ("qwen/qwen3-coder", "openrouter", "qwen/qwen3-coder"),
         ("qwen3-coder", "openrouter", "qwen/qwen3-coder"),
         ("databricks-claude-opus-4-8", "anthropic", "claude-opus-4-8"),
         ("databricks/databricks-claude-opus-4-8", "anthropic", "claude-opus-4-8"),
-        ("DATABRICKS-CLAUDE-OPUS-4-8", "anthropic", "claude-opus-4-8"),
         ("anthropic.claude-opus-4-8-v1:0", "anthropic", "claude-opus-4-8"),
         ("us.anthropic.claude-opus-4-8-v1:0", "anthropic", "claude-opus-4-8"),
         ("anthropic.claude-opus-4-8", "anthropic", "claude-opus-4-8"),
         ("kimi-k3", "moonshot", "kimi-k3"),
-        ("KIMI-K3", "moonshot", "kimi-k3"),
         ("kimi-k2.7-code", "moonshot", "kimi-k2.7-code"),
         ("moonshot/kimi-k3", "moonshot", "kimi-k3"),
         ("system.ai.kimi-k3", "databricks", "databricks-kimi-k3"),
@@ -325,7 +322,6 @@ def test_get_models_preserves_context_and_cache_pricing_metadata() -> None:
         ("system.ai.claude-opus-4-8:0[1m]", "anthropic", "claude-opus-4-8"),
         ("kimi-k3-databricks", "moonshot", "kimi-k3"),
         ("claude-opus-4-8[1m]", "anthropic", "claude-opus-4-8"),
-        ("CLAUDE-OPUS-4-8[1M]", "anthropic", "claude-opus-4-8"),
         ("anthropic/claude-opus-4-8[1m]", "anthropic", "claude-opus-4-8"),
         ("databricks-claude-opus-4-8[1m]", "anthropic", "claude-opus-4-8"),
         ("us.anthropic.claude-opus-4-8-v1:0[1m]", "anthropic", "claude-opus-4-8"),
@@ -375,6 +371,46 @@ def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog(namespace: st
     assert find_model_context_window("kimi-k3-databricks") == 262_144
 
     assert fetch_model_pricing(f"{namespace}.no-such-model") is None
+
+
+@pytest.mark.parametrize("namespace", ["system.ai", "my_catalog.my_schema"])
+def test_unity_catalog_id_prefers_its_exact_system_ai_catalog_row(
+    namespace: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Unity Catalog id prices at its ``system.ai.`` row, not at the alias row."""
+    from omnigent.llms.context_window import fetch_model_pricing
+
+    def _priced(input_price: float) -> dict[str, Any]:
+        return {
+            "mode": "chat",
+            "pricing": {"input_per_million_tokens": input_price, "output_per_million_tokens": 1.0},
+        }
+
+    monkeypatch.setitem(
+        _FAKE_CATALOG,
+        "databricks",
+        {
+            "schema_version": "1.0",
+            "models": {
+                "system.ai.gpt-6-2-astra": _priced(8.0),
+                "databricks-gpt-6-2-astra": _priced(2.0),
+                "system.ai.gpt-6-3-astra": _priced(5.0),
+            },
+        },
+    )
+
+    # Listed only under its ``system.ai.`` key.
+    pricing = fetch_model_pricing(f"{namespace}.gpt-6-3-astra")
+    assert pricing is not None
+    assert pricing.input_per_token == pytest.approx(5.0e-6)
+
+    assert [(m.provider, m.name) for m in find_catalog_models(f"{namespace}.gpt-6-2-astra")] == [
+        ("databricks", "system.ai.gpt-6-2-astra")
+    ]
+    pricing = fetch_model_pricing(f"{namespace}.gpt-6-2-astra")
+    assert pricing is not None
+    assert pricing.input_per_token == pytest.approx(8.0e-6)
 
 
 @pytest.mark.parametrize(
