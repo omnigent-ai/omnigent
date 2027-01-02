@@ -935,6 +935,18 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
 
 
 @dataclass(frozen=True)
+class SessionRepairMember:
+    """Metadata and surviving archive state fenced by a missing-history repair."""
+
+    id: str
+    project_id: str | None
+    family_id: str | None
+    runner_id: str | None
+    host_id: str | None
+    archived: bool | None
+
+
+@dataclass(frozen=True)
 class ProfileHostBinding:
     """Prior binding state checked before a profiled host launch."""
 
@@ -2524,6 +2536,16 @@ class ConversationStore(ABC):
 
     def get_session_family(self, session_id: str) -> list[Conversation]:
         """Return family members in stable creation order, including archived members."""
+        raise NotImplementedError
+
+    def get_session_repair_members(self, session_id: str) -> list[SessionRepairMember]:
+        """Read one bounded metadata family, including members with missing history."""
+        raise NotImplementedError
+
+    def repair_missing_session(
+        self, session_id: str, expected: list[SessionRepairMember], labels: dict[str, str]
+    ) -> bool:
+        """Unfile a stopped, archived family only if its complete snapshot still matches."""
         raise NotImplementedError
 
     def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:

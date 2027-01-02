@@ -25,7 +25,7 @@ import {
 } from "@/components/ui/select";
 import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
 import { Switch } from "@/components/ui/switch";
-import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
+import { useProjectConfigRecord, useUpdateProjectConfig } from "@/hooks/useConversations";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useProjectAgentModelChoices } from "@/hooks/useAgentModelChoices";
 import { useStableCallback } from "@/hooks/useStableCallback";
@@ -47,7 +47,8 @@ import {
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
 import { factoryKeys } from "@/lib/factoryApi";
-import type { ProjectConfig } from "@/lib/projectsApi";
+import { grantCovers, LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { isFilteredProjectConfig, type ProjectConfig } from "@/lib/projectsApi";
 import type { LastSandboxRepo } from "@/lib/repoPreferences";
 import {
   isSandboxRepoInCatalog,
@@ -110,11 +111,13 @@ export function ProjectSettingsDialog({
   projectName: string;
 }) {
   const {
-    data: stored,
+    data: projectRecord,
     isLoading,
     isFetching,
     isError,
-  } = useProjectConfig(open ? projectId : null);
+  } = useProjectConfigRecord(open ? projectId : null);
+  const stored = projectRecord?.config;
+  const readOnly = isFilteredProjectConfig(projectRecord);
   // A failed read must not turn a config replacement into an accidental reset.
   const loadFailed = isError;
   // The project's last start fills the fields, as it does the composer, until
@@ -182,7 +185,7 @@ export function ProjectSettingsDialog({
   const [runtimeIssue, setRuntimeIssue] = useState<FactoryRuntimeConfigIssue | null>(null);
   const [factoryPending, setFactoryPending] = useState(false);
   // The save's detached config refetch can settle after the Factory request.
-  const inputsDisabled = isFetching || updateConfig.isPending || factoryPending;
+  const inputsDisabled = readOnly || isFetching || updateConfig.isPending || factoryPending;
   const [placementChanged, setPlacementChanged] = useState(false);
   // A Factory project's repository: the picked one, else a URL typed but not added.
   const [repositories, setRepositories] = useState<LastSandboxRepo[]>([]);
@@ -312,7 +315,14 @@ export function ProjectSettingsDialog({
   const saveSettings = async (enablingFactory = false) => {
     // Guard against submitting a blank draft seeded from a failed load, which
     // the server would read as "clear the stored defaults".
-    if (loadFailed || isLoading || modelBlocked || (enablingFactory && choices.unsupported)) return;
+    if (
+      readOnly ||
+      loadFailed ||
+      isLoading ||
+      modelBlocked ||
+      (enablingFactory && choices.unsupported)
+    )
+      return;
     // A last-start agent that no longer exists saves as the stored agent, even
     // before the fallback effect below has re-rendered the field.
     const savedAgentId = launchAgentGone ? (stored?.agent_id ?? null) : agentId;
@@ -910,12 +920,14 @@ export function ProjectSettingsDialog({
 
           {projectId !== null && (
             <FactoryOptInField
+              projectName={projectName}
               projectId={projectId}
               onOpenLead={closeForLead}
               onEnabledChange={reportFactoryEnabled}
               onPendingChange={setFactoryPending}
               prepareEnable={() => saveSettings(true)}
               disabled={
+                readOnly ||
                 updateConfig.isPending ||
                 (!factoryEnabled &&
                   (isLoading || loadFailed || modelBlocked || choices.unsupported))
@@ -923,6 +935,13 @@ export function ProjectSettingsDialog({
             />
           )}
 
+          {readOnly && (
+            <p className="text-muted-foreground text-ui">
+              {grantCovers(projectRecord?.permission_level ?? 0, LEVEL_MANAGE)
+                ? "These settings can't be changed right now. On a team project, try again in a moment; otherwise only the project owner can change them."
+                : "Only the project owner can change these settings."}
+            </p>
+          )}
           {loadFailed && (
             <p
               className="text-destructive text-ui"
