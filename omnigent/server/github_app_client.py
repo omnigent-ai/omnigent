@@ -12,6 +12,8 @@ sink in separate modules is deliberate. See
 
 from __future__ import annotations
 
+import re
+
 import httpx
 
 from omnigent.server.github_app import (
@@ -29,6 +31,18 @@ _REPOS_PER_PAGE = 100
 # Cap the walk so a user with thousands of repos gets a bounded, fast
 # response for the picker (the newest ~300 by push time).
 _REPOS_MAX_PAGES = 3
+
+# Name search across every account the App is installed on, so repos
+# beyond the recent-push cap stay findable from the picker.
+_USER_INSTALLATIONS_ENDPOINT = "https://api.github.com/user/installations"
+_SEARCH_REPOS_ENDPOINT = "https://api.github.com/search/repositories"
+_SEARCH_RESULTS_PER_PAGE = 50
+_SEARCH_QUERY_MAX_CHARS = 100
+# GitHub tokenizes names on punctuation, so search on lowercased alphanumeric
+# words only: input can't add qualifiers, a leading ``-`` or AND/OR/NOT.
+_SEARCH_TERM_PATTERN = re.compile(r"[A-Za-z0-9]+")
+# Installation account types that map to a search owner qualifier.
+_OWNER_QUALIFIERS = {"Organization": "org", "User": "user"}
 
 _REPO_BRANCHES_ENDPOINT = "https://api.github.com/repos/{full_name}/branches"
 _BRANCHES_PER_PAGE = 100
@@ -134,18 +148,7 @@ class GitHubAppClient:
                 batch = resp.json()
                 if not isinstance(batch, list) or not batch:
                     break
-                for entry in batch:
-                    if not isinstance(entry, dict) or not entry.get("full_name"):
-                        continue
-                    repos.append(
-                        {
-                            "full_name": entry["full_name"],
-                            "clone_url": entry.get("clone_url"),
-                            "default_branch": entry.get("default_branch"),
-                            "private": bool(entry.get("private")),
-                            "pushed_at": entry.get("pushed_at"),
-                        }
-                    )
+                repos.extend(_repo_summaries(batch))
                 if len(batch) < _REPOS_PER_PAGE:
                     break
             else:
@@ -153,6 +156,60 @@ class GitHubAppClient:
                 # was full, so there are almost certainly more repos than shown.
                 truncated = True
         return repos, truncated
+
+    async def search_repos(self, access_token: str, query: str) -> list[dict[str, object]]:
+        """Search repos by name across the accounts the App is installed on.
+
+        Lists the user's App installations, then runs one GitHub repository
+        search limited to those owners, so results stay App-scoped rather than
+        matching every public repo on GitHub.
+
+        :param access_token: A valid user access token.
+        :param query: Free text typed in the picker, e.g. ``"tools"``.
+        :returns: Repos in the same projection as :meth:`list_repos`, best
+            match first; empty when the query has no usable characters or the
+            user has no installations.
+        :raises GitHubAppError: When an API call fails.
+        """
+        # ``in:name`` matches only the repo name, so drop a typed ``owner/`` prefix.
+        name_part = query[:_SEARCH_QUERY_MAX_CHARS].rsplit("/", 1)[-1]
+        terms = [term.lower() for term in _SEARCH_TERM_PATTERN.findall(name_part)]
+        if not terms:
+            return []
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "Accept": "application/vnd.github+json",
+        }
+        async with self._http_client() as client:
+            resp = await client.get(
+                _USER_INSTALLATIONS_ENDPOINT, params={"per_page": 100}, headers=headers
+            )
+            if resp.status_code != 200:
+                raise GitHubAppError(f"GitHub /user/installations returned {resp.status_code}")
+            payload = resp.json()
+            installations = payload.get("installations") if isinstance(payload, dict) else None
+            owners: list[str] = []
+            for installation in installations or []:
+                account = installation.get("account") if isinstance(installation, dict) else None
+                if not isinstance(account, dict) or not account.get("login"):
+                    continue
+                qualifier = _OWNER_QUALIFIERS.get(str(account.get("type")))
+                if qualifier is None:
+                    continue
+                owners.append(f"{qualifier}:{account['login']}")
+            if not owners:
+                return []
+            search = " ".join([*terms, "in:name", "fork:true", *owners])
+            resp = await client.get(
+                _SEARCH_REPOS_ENDPOINT,
+                params={"q": search, "per_page": _SEARCH_RESULTS_PER_PAGE},
+                headers=headers,
+            )
+            if resp.status_code != 200:
+                raise GitHubAppError(f"GitHub /search/repositories returned {resp.status_code}")
+            payload = resp.json()
+        items = payload.get("items") if isinstance(payload, dict) else None
+        return _repo_summaries(items if isinstance(items, list) else [])
 
     async def list_branches(self, access_token: str, full_name: str) -> list[str]:
         """List branch names for ``full_name`` (``owner/repo``), App-scoped.
@@ -203,3 +260,18 @@ class GitHubAppClient:
         if resp.status_code != 200:
             raise GitHubAppError(f"GitHub token endpoint returned {resp.status_code}")
         return token_set_from_payload(resp.json())
+
+
+def _repo_summaries(entries: list[object]) -> list[dict[str, object]]:
+    """Project GitHub repo payloads to the picker's compact shape."""
+    return [
+        {
+            "full_name": entry["full_name"],
+            "clone_url": entry.get("clone_url"),
+            "default_branch": entry.get("default_branch"),
+            "private": bool(entry.get("private")),
+            "pushed_at": entry.get("pushed_at"),
+        }
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("full_name")
+    ]
