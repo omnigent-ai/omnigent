@@ -3,7 +3,7 @@ import { vi } from "vitest";
 
 import type { Suggestion } from "@/lib/proactiveInbox";
 
-export type FakeSuggestionRecord = Suggestion & { resolutionAction?: number };
+export type FakeSuggestionRecord = Suggestion;
 
 export interface FakeSuggestionRequest {
   method: string;
@@ -85,6 +85,9 @@ export function fakeSuggestionServer(
     agent_id: record.agentId,
     status: record.status,
     resolution: record.resolution,
+    resolution_action: record.resolutionAction,
+    feedback_text: record.feedbackText,
+    resolved_at: record.resolvedAt,
     created_at: record.createdAt,
   });
 

@@ -8,7 +8,7 @@ export type SuggestionKind = "followup" | "info" | "reminder";
 export type SuggestionStatus = "unread" | "read" | "done" | "dismissed";
 type UserResolution =
   "none" | "action_taken" | "already_done" | "useful" | "not_relevant" | "incorrect" | "not_now";
-export type SuggestionResolution = UserResolution | "withdrawn";
+export type SuggestionResolution = UserResolution | "withdrawn" | "answered";
 
 export interface SuggestionLink {
   type: "session" | "pr" | "url";
@@ -53,6 +53,9 @@ export interface Suggestion {
   agentId: string;
   status: SuggestionStatus;
   resolution: SuggestionResolution;
+  resolutionAction?: number | null;
+  feedbackText?: string | null;
+  resolvedAt?: number | null;
   createdAt: number;
 }
 
@@ -68,6 +71,9 @@ interface SuggestionWire {
   agent_id?: string;
   status: SuggestionStatus;
   resolution?: SuggestionResolution;
+  resolution_action?: number | null;
+  feedback_text?: string | null;
+  resolved_at?: number | null;
   created_at: number;
 }
 
@@ -105,6 +111,22 @@ export const DISMISS_REASONS: readonly {
   { resolution: "not_now", label: "Not now" },
 ];
 
+/** How a closed item ended, and whether the viewer can put it back in the open list. */
+export function suggestionOutcome(item: Suggestion): { label: string; reopenable: boolean } {
+  const reason = DISMISS_REASONS.find(({ resolution }) => resolution === item.resolution);
+  if (reason) {
+    const label = reason.resolution === "not_now" ? "Dismissed" : reason.label;
+    return { label, reopenable: true };
+  }
+  const chosen = item.actions[item.resolutionAction ?? -1]?.label;
+  const labels: Partial<Record<SuggestionResolution, string>> = {
+    action_taken: chosen ? `You chose “${chosen}”` : "Action taken",
+    answered: "Answered",
+    withdrawn: "Withdrawn by the session",
+  };
+  return { label: labels[item.resolution] ?? "Closed", reopenable: false };
+}
+
 /** What the plain Dismiss click records: the least committal dismissal. */
 export const DISMISS_WITHOUT_REASON: SuggestionUpdate = { resolution: "not_now" };
 
@@ -137,6 +159,9 @@ export function suggestionFromWire(wire: SuggestionWire): Suggestion {
     agentId: wire.agent_id ?? "",
     status: wire.status,
     resolution: wire.resolution ?? "none",
+    resolutionAction: wire.resolution_action,
+    feedbackText: wire.feedback_text,
+    resolvedAt: wire.resolved_at,
     createdAt: wire.created_at,
   };
 }

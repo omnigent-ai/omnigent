@@ -1,6 +1,8 @@
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
+import { Toaster } from "@/components/ui/sonner";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 // Tests for the Inbox page (`/inbox`) — the cross-session list of pending
 // approval prompts, unseen file comments, failed automations and suggestions.
@@ -2132,6 +2134,77 @@ describe("agent suggestions", () => {
       componentId: "inbox.suggestion.dismiss.useful",
       componentKind: "button",
     });
+  });
+
+  it("undoes a dismissal from its toast, and offers no Undo when the dismissal failed", async () => {
+    useRealProactiveInbox();
+    const fake = fakeSuggestionServer(
+      [suggestion({ status: "read" })],
+      identityModule.authenticatedFetch,
+    );
+    // Toasts outlive the page that showed them.
+    toast.dismiss();
+    render(<Toaster />);
+    renderPage(undefined, false, {}, { inbox_items_available: true });
+    fireEvent.click(await screen.findByRole("button", { name: /Ramp up the flag/ }));
+    fake.failures.patch = 1;
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    await screen.findByText(/Couldn’t save your response/);
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+
+    expect(await screen.findByTestId("inbox-suggestion")).toBeInTheDocument();
+    expect(fake.patches.map(({ body }) => body)).toEqual([
+      { resolution: "not_now" },
+      { resolution: "none" },
+    ]);
+  });
+
+  it("lists closed suggestions on their own tab, last closed first, and reopens one", async () => {
+    useRealProactiveInbox();
+    const closed = (id: string, resolvedAt: number, overrides: Partial<Suggestion>) =>
+      suggestion({ id, title: id, status: "done", resolvedAt, ...overrides });
+    const fake = fakeSuggestionServer(
+      [
+        suggestion(),
+        closed("acted", 1_700_000_100, { resolution: "action_taken", resolutionAction: 0 }),
+        closed("dismissed", 1_700_000_300, {
+          status: "dismissed",
+          resolution: "incorrect",
+          feedbackText: "Wrong flag",
+        }),
+      ],
+      identityModule.authenticatedFetch,
+    );
+    const { unmount } = renderPage(undefined, false, {}, { inbox_items_available: true });
+    await screen.findByTestId("inbox-suggestion");
+    const askedForClosed = () => fake.requests.some(({ url }) => url.includes("status=done"));
+    expect(askedForClosed()).toBe(false);
+
+    selectTab("Closed");
+
+    const cards = await screen.findAllByTestId("inbox-closed-suggestion");
+    expect(askedForClosed()).toBe(true);
+    expect(cards[0]).toHaveTextContent("dismissed — Incorrect");
+    expect(cards[1]).toHaveTextContent("acted — You chose “Ramp to 50%”");
+    expect(screen.queryByTestId("inbox-mark-all-read")).toBeNull();
+    // What the header counts is what is still open.
+    expect(screen.getByText("1 suggestion (1 unread)")).toBeInTheDocument();
+    for (const card of cards) fireEvent.click(within(card).getByRole("button"));
+    expect(cards[0]).toHaveTextContent("Wrong flag");
+    expect(within(cards[1]).queryByRole("button", { name: "Reopen" })).toBeNull();
+    fireEvent.click(within(cards[0]).getByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(screen.getAllByTestId("inbox-closed-suggestion")).toHaveLength(1));
+    selectTab("All");
+    await waitFor(() => expect(screen.getAllByTestId("inbox-suggestion")).toHaveLength(2));
+
+    // A return visit starts from what is open.
+    selectTab("Closed");
+    unmount();
+    renderPage(undefined, false, {}, { inbox_items_available: true });
+    expect(screen.getByRole("tab", { name: "All" })).toHaveAttribute("aria-selected", "true");
   });
 
   it("offers the next page of suggestions", () => {

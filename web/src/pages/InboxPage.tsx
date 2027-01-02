@@ -48,6 +48,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useEffect, useId, useState, type ReactNode } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
@@ -113,6 +114,7 @@ import {
   PROACTIVE_INBOX_QUERY_ROOT,
   suggestionKindLabel,
   suggestionLinkTarget,
+  suggestionOutcome,
   suggestionPreview,
   unreadCountText,
   type Suggestion,
@@ -213,11 +215,13 @@ async function sendUserMessage(
 
 // The per-item fallback lists only unread items to mark read.
 const UNREAD_ONLY = ["unread"] as const;
+const CLOSED_STATUSES = ["done", "dismissed"] as const;
 
 const INBOX_TABS: { value: InboxFilter; label: string }[] = [
   { value: "all", label: "All" },
   { value: "awaiting", label: "Awaiting response" },
   { value: "advisor", label: PROACTIVE_AGENT_DISPLAY_NAME },
+  { value: "closed", label: "Closed" },
 ];
 
 const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
@@ -232,6 +236,10 @@ const EMPTY_STATES: Record<InboxFilter, { title: string; body: string }> = {
   advisor: {
     title: `No suggestions from ${PROACTIVE_AGENT_DISPLAY_NAME}`,
     body: "Follow-ups, related information, and reminders about your recent work will show up here.",
+  },
+  closed: {
+    title: "Nothing closed yet",
+    body: "Items you act on or dismiss show up here.",
   },
 };
 
@@ -304,9 +312,12 @@ export function InboxPage() {
     advisorAvailable && advisorSettingsQuery.isError && advisorSettings === undefined;
   const filter: InboxFilter = storedFilter === "advisor" && !advisorTab ? "all" : storedFilter;
   const advisorOnly = filter === "advisor";
+  const closedOnly = filter === "closed";
   const isAdvisorItem = (item: Suggestion) =>
     advisorSettings !== undefined && item.agentId === advisorSettings.agent_id;
+  const closedInbox = useProactiveInbox(identityReady && closedOnly, CLOSED_STATUSES);
   const proactiveInbox = useProactiveInbox(identityReady, OPEN_SUGGESTION_STATUSES);
+  const listedInbox = closedOnly ? closedInbox : proactiveInbox;
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
   // Manual expand/collapse toggles keyed by entry key. Anything not in
@@ -363,9 +374,9 @@ export function InboxPage() {
   const visibleComments = showUnread ? commentInbox.items : [];
   const visibleAutomations = showUnread ? automationInbox.items : [];
   const visibleInterrupted = showUnread ? interruptedRuns.items : [];
-  const listedSuggestions = proactiveInbox.items;
+  const listedSuggestions = listedInbox.items;
   const visibleSuggestions =
-    showSuggestions && proactiveInbox.enabled
+    showSuggestions && listedInbox.enabled
       ? advisorOnly
         ? listedSuggestions.filter(isAdvisorItem)
         : listedSuggestions
@@ -440,7 +451,7 @@ export function InboxPage() {
     !(advisorOnly && advisorSettings === undefined) &&
     proactiveInbox.hasMarkAllContinuation(scopeAgentId);
   const showMarkAllRead =
-    filter !== "awaiting" && (markAllReadCount > 0 || markingAll || resumingMarkAll);
+    filter !== "awaiting" && !closedOnly && (markAllReadCount > 0 || markingAll || resumingMarkAll);
   /** Refetch, then report that the walk stopped partway: its remaining rows
       may hold open items or only closed history — the walk stopped either
       way. */
@@ -534,7 +545,7 @@ export function InboxPage() {
     ...visibleSuggestions.map((item) => ({
       kind: "suggestion" as const,
       key: `suggestion:${item.id}`,
-      at: item.createdAt,
+      at: closedOnly ? (item.resolvedAt ?? item.createdAt) : item.createdAt,
       item,
     })),
     ...visibleAutomations.map((item) => ({
@@ -578,18 +589,20 @@ export function InboxPage() {
   // approvals exist, we just couldn't fetch them) and get a banner.
   const assembling =
     (!advisorOnly &&
+      !closedOnly &&
       (conversationsQuery.isLoading ||
         isFetchingNextPage ||
         snapshotQueries.some((q) => q.isLoading) ||
         commentInbox.isLoading)) ||
     (showUnread && automationInbox.isLoading) ||
-    (showSuggestions && (proactiveInbox.isLoading || (advisorOnly && advisorSettingsPending)));
+    (showSuggestions && (listedInbox.isLoading || (advisorOnly && advisorSettingsPending)));
   const failedSnapshots = snapshotQueries.filter((q) => q.isError);
-  const failedSessionCount = advisorOnly
-    ? 0
-    : failedSnapshots.length +
-      commentInbox.failedCount +
-      Number(Boolean(conversationsQuery.isError));
+  const failedSessionCount =
+    advisorOnly || closedOnly
+      ? 0
+      : failedSnapshots.length +
+        commentInbox.failedCount +
+        Number(Boolean(conversationsQuery.isError));
 
   const chooseFilter = (value: InboxFilter) => {
     setFilter(value);
@@ -683,6 +696,18 @@ export function InboxPage() {
         }
       });
   };
+  const reopenSuggestion = async (id: string) => {
+    if (await proactiveInbox.update(id, { resolution: "none" })) {
+      // The open list no longer holds the item, so a refetch puts it back.
+      void queryClient.invalidateQueries({ queryKey: [PROACTIVE_INBOX_QUERY_ROOT] });
+    }
+  };
+  const dismissSuggestion = async (id: string, change: SuggestionUpdate, done: boolean) => {
+    if (!(await proactiveInbox.update(id, change))) return;
+    toast(done ? "Marked as done" : "Dismissed", {
+      action: { label: "Undo", onClick: () => void reopenSuggestion(id) },
+    });
+  };
   const rowsById = new Map(allRows.map((row) => [row.id, row]));
   const renderEntry = (entry: InboxEntry) => {
     const expanded = expandedOverrides[entry.key] ?? entry.key === defaultExpandedKey;
@@ -690,6 +715,20 @@ export function InboxPage() {
       trackClick(`inbox.${entry.kind}.toggle_expanded`, "button");
       setExpandedOverrides((prev) => ({ ...prev, [entry.key]: !expanded }));
     };
+    if (entry.kind === "suggestion" && closedOnly) {
+      return (
+        <ClosedSuggestionCard
+          key={entry.key}
+          item={entry.item}
+          at={entry.at}
+          sourceRow={rowsById.get(entry.item.sourceSessionId)}
+          fromAdvisor={isAdvisorItem(entry.item)}
+          expanded={expanded}
+          onToggle={onToggle}
+          onReopen={() => void reopenSuggestion(entry.item.id)}
+        />
+      );
+    }
     if (entry.kind === "suggestion") {
       const { item } = entry;
       const resolve = (change: SuggestionUpdate) => void proactiveInbox.update(item.id, change);
@@ -768,7 +807,7 @@ export function InboxPage() {
                 className={OUTLINE_ACTION}
                 componentId="inbox.suggestion.dismiss"
                 disabled={replying}
-                onClick={() => resolve(DISMISS_WITHOUT_REASON)}
+                onClick={() => void dismissSuggestion(item.id, DISMISS_WITHOUT_REASON, false)}
               >
                 Dismiss
               </Button>
@@ -791,7 +830,11 @@ export function InboxPage() {
                       key={reason.resolution}
                       onSelect={() => {
                         trackClick(`inbox.suggestion.dismiss.${reason.resolution}`, "button");
-                        resolve({ resolution: reason.resolution });
+                        void dismissSuggestion(
+                          item.id,
+                          { resolution: reason.resolution },
+                          reason.resolution === "already_done",
+                        );
                       }}
                     >
                       {reason.label}
@@ -1156,13 +1199,13 @@ export function InboxPage() {
         </div>
       )}
 
-      {showSuggestions && proactiveInbox.isError && (
+      {showSuggestions && listedInbox.isError && (
         <div role="alert" className="mb-4 flex items-center gap-2 text-ui text-destructive">
           Couldn’t load suggestions.
           <Button
             variant="outline"
             size="sm"
-            onClick={() => void proactiveInbox.refetch()}
+            onClick={() => void listedInbox.refetch()}
             componentId="inbox.retry_suggestions"
           >
             Retry suggestions
@@ -1195,14 +1238,14 @@ export function InboxPage() {
         failedSessionCount === 0 &&
         !(showUnread && automationInbox.isError) &&
         !(advisorOnly && advisorSettingsFailed) &&
-        !(showSuggestions && proactiveInbox.isError) &&
+        !(showSuggestions && listedInbox.isError) &&
         visibleCount === 0 && (
           <div className="flex flex-col items-center gap-2 py-16 text-center">
             <InboxIcon className="size-8 text-muted-foreground/50" />
             <p className="text-ui font-medium">
-              {(!advisorOnly && hasNextPage) ||
+              {(!advisorOnly && !closedOnly && hasNextPage) ||
               (showUnread && automationInbox.hasNextPage) ||
-              (showSuggestions && proactiveInbox.hasNextPage)
+              (showSuggestions && listedInbox.hasNextPage)
                 ? "Nothing waiting in the loaded items"
                 : emptyState.title}
             </p>
@@ -1224,7 +1267,7 @@ export function InboxPage() {
           </div>
         )}
       </div>
-      {!advisorOnly && hasNextPage && (
+      {!advisorOnly && !closedOnly && hasNextPage && (
         <Button
           variant="outline"
           disabled={conversationsQuery.isFetching}
@@ -1235,15 +1278,15 @@ export function InboxPage() {
           {isFetchingNextPage ? "Loading…" : "Load more sessions"}
         </Button>
       )}
-      {showSuggestions && proactiveInbox.hasNextPage && (
+      {showSuggestions && listedInbox.hasNextPage && (
         <Button
           variant="outline"
-          disabled={proactiveInbox.isFetchingNextPage}
-          onClick={() => void proactiveInbox.fetchNextPage()}
+          disabled={listedInbox.isFetchingNextPage}
+          onClick={() => void listedInbox.fetchNextPage()}
           componentId="inbox.load_more_suggestions"
           className="mt-4"
         >
-          {proactiveInbox.isFetchingNextPage ? "Loading…" : "Load more suggestions"}
+          {listedInbox.isFetchingNextPage ? "Loading…" : "Load more suggestions"}
         </Button>
       )}
       {showUnread && automationInbox.hasNextPage && (
@@ -1459,6 +1502,64 @@ function SuggestionOrigin({ sessionId, row }: { sessionId: string; row?: Convers
       </Link>
       {agentLabel && agentLabel !== title && <span className="shrink-0">· {agentLabel}</span>}
     </p>
+  );
+}
+
+/** A suggestion the viewer or its session closed: how it ended, and a way back. */
+function ClosedSuggestionCard({
+  item,
+  at,
+  sourceRow,
+  fromAdvisor,
+  expanded,
+  onToggle,
+  onReopen,
+}: {
+  item: Suggestion;
+  at: number;
+  sourceRow?: Conversation;
+  fromAdvisor: boolean;
+  expanded: boolean;
+  onToggle: () => void;
+  onReopen: () => void;
+}) {
+  const { label, reopenable } = suggestionOutcome(item);
+  return (
+    <InboxCard
+      testId="inbox-closed-suggestion"
+      dataKind={item.kind}
+      tile={<KindTile icon={CheckIcon} tone="gray" />}
+      kindLabel={suggestionKindLabel(item.kind)}
+      title={item.title}
+      preview={label}
+      at={at}
+      unread={false}
+      expanded={expanded}
+      onToggle={onToggle}
+    >
+      <p className="text-ui font-medium">{item.title}</p>
+      <p className="text-ui whitespace-pre-wrap break-words text-muted-foreground">
+        {item.feedbackText ? `${label}\n${item.feedbackText}` : label}
+      </p>
+      <FileViewerContext.Provider value={null}>
+        <FilePathAwareMessageResponse>{item.bodyMd}</FilePathAwareMessageResponse>
+      </FileViewerContext.Provider>
+      <SuggestionLinks item={item} />
+      {!fromAdvisor && <SuggestionOrigin sessionId={item.sourceSessionId} row={sourceRow} />}
+      {reopenable && (
+        <InboxActions>
+          <Button
+            variant="outline"
+            size="xs"
+            className={OUTLINE_ACTION}
+            componentId="inbox.suggestion.reopen"
+            onClick={onReopen}
+          >
+            Reopen
+          </Button>
+        </InboxActions>
+      )}
+    </InboxCard>
   );
 }
 
