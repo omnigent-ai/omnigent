@@ -513,11 +513,11 @@ async def test_send_text_same_loop_enqueues_without_loop_wakeup(
     session = reg.register("r1", _NoopWS(), _hello())
     wakeups: list[object] = []
     monkeypatch.setattr(session.loop, "call_soon_threadsafe", lambda *a, **k: wakeups.append(a))
-    reg.open_request("r1", "req1")
+    reg.open_request("r1", "req1", cancel_on_abandon=True)
 
     # Driving the coroutine by hand: the fast path finishes without suspending on a Future.
     with pytest.raises(StopIteration):
-        reg.send_text(session, "payload", request_id="req1").send(None)
+        reg.send_request(session, "payload", request_id="req1").send(None)
 
     assert wakeups == []
     frame = session.outbound_queue.get_nowait()
@@ -549,8 +549,8 @@ async def test_send_text_same_loop_raises_on_closed_request() -> None:
     reg.open_request("r1", "req1")
     reg.close_request("r1", "req1")
 
-    with pytest.raises(ConnectionError, match="already closed"):
-        await reg.send_text(session, "data", request_id="req1")
+    with pytest.raises(ConnectionError, match="closed before tunnel enqueue"):
+        await reg.send_request(session, "data", request_id="req1")
     assert session.outbound_queue.empty()
 
 
