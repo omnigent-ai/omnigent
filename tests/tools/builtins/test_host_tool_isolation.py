@@ -455,7 +455,7 @@ def _connect(
 @pytest.fixture
 def fake_connection(monkeypatch: pytest.MonkeyPatch) -> list[object]:
     _FakeConnection.started_in = []
-    monkeypatch.setattr(mcp_manager, "McpServerConnection", _FakeConnection)
+    monkeypatch.setattr("omnigent.tools.mcp.McpServerConnection", _FakeConnection)
     return _FakeConnection.started_in
 
 
