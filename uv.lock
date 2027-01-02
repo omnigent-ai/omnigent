@@ -1118,7 +1118,7 @@ sandbox = [
 
 [[package]]
 name = "daytona"
-version = "2.10.0"
+version = "2.20.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -1127,9 +1127,9 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ab/03/57116aed3b8b554eb36942a13818b4485f0f5fa702515200921a50a19986/daytona-2.10.0.tar.gz", hash = "sha256:64c670b5348c261a92d551bf3b83f809333c84366675751395d1c7692d64e8ee", size = 1535232, upload-time = "2026-12-09T11:11:16.307Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ae/41/f980cd3635bc900d0dbb197315b53b46298592cb5631033017b467ca8f32/daytona-2.20.0.tar.gz", hash = "sha256:b908d425f3cf3d59391c06f38413ea4b0791f26e647b4d6c20abdc2d0faa1fca", size = 1737552, upload-time = "2026-12-25T18:52:05.646Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ab/6c/f54294967092d8cc1131776e81e56f1a1d7d0eaf1035724afff60a99586c/daytona-2.10.0-py3-none-any.whl", hash = "sha256:5e0785ef1e56b97a72c1f0a45527c3f72e3d781137540d862f4e56fd46641004", size = 1893963, upload-time = "2026-12-09T11:11:14.149Z" },
+    { url = "https://files.pythonhosted.org/packages/28/1f/cf1fca33698595893c090fb9f30327ba60682e3cd9d5224ffb41c8659966/daytona-2.20.0-py3-none-any.whl", hash = "sha256:0aa81d6ebc91a34b467ba67ebf560cbf6fbca66299346d95c266768718018d5f", size = 2084229, upload-time = "2026-12-25T18:52:03.256Z" },
 ]
 
 [[package]]
@@ -3412,7 +3412,7 @@ requires-dist = [
     { name = "databricks-sdk", marker = "extra == 'all'", specifier = ">=0.159" },
     { name = "databricks-sdk", extras = ["sandbox"], marker = "extra == 'all'", specifier = ">=0.153,<1" },
     { name = "databricks-sdk", extras = ["sandbox"], marker = "extra == 'databricks'", specifier = ">=0.159,<1" },
-    { name = "daytona", marker = "extra == 'daytona'", specifier = ">=2.8,<3" },
+    { name = "daytona", marker = "extra == 'daytona'", specifier = ">=2.20,<3" },
     { name = "e2b", marker = "extra == 'e2b'", specifier = ">=2.26,<3" },
     { name = "fastapi", specifier = ">=0.100,<1" },
     { name = "filelock", specifier = ">=3.0" },

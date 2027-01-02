@@ -21,13 +21,18 @@ later launches reuse the image and start in seconds.
 pip install 'omnigent[daytona]'   # installs the daytona SDK extra
 ```
 
+The provider needs Daytona SDK 2.20 or later. From 6 January 2027 Daytona
+[queues sandbox starts](https://www.daytona.com/docs/lifecycle#capacity-queue)
+while it has no free capacity, and 2.20 is the
+[first version that handles queued starts](https://www.daytona.com/changelog/capacity-waits-mac-reservation-terms-and-tls-passthrough-domains).
+
 Omnigent uses the Daytona SDK's v2 client, which connects to Daytona Cloud.
-To stay on Daytona v0 until Daytona retires it, pin Omnigent 0.26, the last
-release on Daytona v0. For a self-hosted Daytona, use Omnigent 0.25, the last
-release on Daytona SDK 0.x, which honors `DAYTONA_API_URL`:
+To stay on Daytona v0, pin Omnigent 0.27, the last release on Daytona v0. For
+a self-hosted Daytona, use Omnigent 0.25, the last release on Daytona SDK
+0.x, which honors `DAYTONA_API_URL`:
 
 ```bash
-pip install 'omnigent[daytona]>=0.26,<0.27'   # Daytona v0
+pip install 'omnigent[daytona]>=0.27,<0.28'   # Daytona v0
 pip install 'omnigent[daytona]>=0.25,<0.26'   # self-hosted Daytona
 ```
 
@@ -53,7 +58,7 @@ can reach any public `server_url` and model endpoint.
 
 ## Upgrading from Daytona v0
 
-Omnigent 0.26 and earlier ran on Daytona v0. Later releases run on
+Omnigent 0.27 and earlier ran on Daytona v0. Later releases run on
 Daytona v2 only, and Omnigent can't reach sandboxes it created on v0:
 
 - A managed session recorded on a v0 sandbox gets a fresh v2 sandbox on
@@ -77,7 +82,7 @@ Before you upgrade:
 Upgrade every server replica at once. A server on one platform can't find
 sandboxes created on the other, so while old and new replicas run side by
 side, each replaces the other's sandboxes with fresh ones, and the replaced
-sandboxes keep billing. The same happens if you roll back to 0.26: sessions
+sandboxes keep billing. The same happens if you roll back to 0.27: sessions
 get fresh v0 sandboxes, so delete the v2 sandboxes labelled `omnigent-name`
 from the [dashboard](https://app.daytona.com) or with
 `daytona sandbox delete <id>`.
@@ -373,6 +378,14 @@ the Modal guide.
   hours by default) after its last keepalive and keeps its disk, which
   still bills while stopped. Omnigent deletes a managed sandbox when its
   session is deleted.
+- **Waiting for capacity.** While Daytona has no free capacity, Omnigent
+  waits up to 15 minutes for a new sandbox (image import included) or a
+  stopped one. Daytona queues the start of a stopped sandbox for up to 10
+  minutes; a second wake follows that start and doesn't extend its time in
+  the queue. If Daytona accepted the start late, the wake waits up to 15 more
+  minutes, until the start has left the queue. The launch or wake then fails
+  and says so. A new sandbox that did not start is deleted; a stopped one
+  keeps its files, and the next message or `connect` tries again.
 - **First launch per image is slow.** Omnigent imports each image
   reference once per project and region (about a minute for the ~4 GB host
   image); later launches reuse it (seconds). A moving tag such as `:latest`

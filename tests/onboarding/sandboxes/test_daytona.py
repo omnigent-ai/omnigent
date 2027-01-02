@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
+import inspect
 import os
 import re
 import sys
+import types
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -57,12 +60,34 @@ class _FakeConflictError(_FakeDaytonaError):
     """Stands in for ``daytona.v2.ConflictError``."""
 
 
+class _FakeRequestTimeoutError(_FakeDaytonaError):
+    """Stands in for ``daytona.v2.RequestTimeoutError``, raised when a wait runs out."""
+
+
 class _FakeTerminalStateError(_FakeConflictError):
     """Stands in for ``daytona.v2.SandboxTerminalStateError``."""
 
-    def __init__(self, sandbox_id: str, state: str) -> None:
-        super().__init__(f"sandbox {sandbox_id} reached terminal state {state}")
+    def __init__(
+        self,
+        sandbox_id: str,
+        state: str,
+        *,
+        reason: str | None = None,
+        operation: str | None = None,
+    ) -> None:
+        super().__init__(
+            f"{operation} did not complete: sandbox {sandbox_id} is {state}"
+            if operation
+            else f"sandbox {sandbox_id} reached terminal state {state}"
+        )
+        self.sandbox_id = sandbox_id
         self.state = state
+        self.reason = reason
+        self.operation = operation
+
+
+class _FakeQueueTimeoutError(_FakeTerminalStateError):
+    """Stands in for ``daytona.v2.QueueTimeoutError``."""
 
 
 @dataclass
@@ -70,8 +95,8 @@ class _FakeResources:
     """Stands in for ``daytona.v2.Resources``."""
 
     cpu: float | None = None
-    memory: float | None = None
-    disk: float | None = None
+    memory_mib: int | None = None
+    disk_mib: int | None = None
 
 
 @dataclass
@@ -237,6 +262,18 @@ class _WaitCall:
     timeout: float
 
 
+@dataclass
+class _StartCall:
+    """One recorded ``Sandbox.start`` invocation."""
+
+    timeout: float
+    queue_timeout_seconds: int | None
+
+
+# Daytona gives up a queued start before the client stops waiting for it.
+_START = _StartCall(timeout=900.0, queue_timeout_seconds=600)
+
+
 class _FakeSandbox:
     """
     Recording stand-in for a Daytona v2 ``Sandbox`` handle.
@@ -249,6 +286,17 @@ class _FakeSandbox:
         self.id = sandbox_id
         self.state = state
         self.error: str | None = None
+        # A start Daytona accepted that has not run the sandbox yet. The state
+        # still reads as stopped while it waits for capacity.
+        self.start_pending = False
+        self.last_error: str | None = None
+        # What successive reads show of a pending start, front-first: "pending",
+        # "cancelled", "QUEUE_TIMEOUT" or "502" (the read fails). Empty lets the
+        # next wait see it run.
+        self.pending_reads: list[str] = []
+        self.wait_timeout_error: type[Exception] = _FakeRequestTimeoutError
+        self.read_error: type[Exception] = _FakeDaytonaError
+        self.start_raises: Exception | None = None
         self.process = _FakeProcess(lambda: self.state == "started")
         self.fs = _FakeFileSystem()
         self.pty = _FakePty()
@@ -256,7 +304,7 @@ class _FakeSandbox:
         # each transition in its target.
         self.settle_states: list[str] = []
         self.waits: list[_WaitCall] = []
-        self.start_calls: list[float] = []
+        self.start_calls: list[_StartCall] = []
         self.stop_calls: list[float] = []
         self.lifecycle_policy: _LifecyclePolicy | None = None
         self.lifecycle_updates: list[int] = []
@@ -273,17 +321,32 @@ class _FakeSandbox:
         """Record the wait and settle in its (first) target state."""
         recorded = until if isinstance(until, str) else tuple(until)
         self.waits.append(_WaitCall(recorded, timeout))
+        if self.pending_reads:
+            raise self.wait_timeout_error("sandbox failed to reach the requested state")
+        self.start_pending = False
         self._settle(until if isinstance(until, str) else until[0])
         return self
 
-    def start(self, *, timeout: float) -> None:
+    def refresh_data(self) -> None:
+        """Show the next scripted read of a pending start."""
+        read = self.pending_reads.pop(0)
+        if read == "502":
+            raise self.read_error("bad gateway")
+        self.start_pending = read == "pending"
+        if read == "QUEUE_TIMEOUT":
+            self.last_error = read
+
+    def start(self, *, timeout: float = 60, queue_timeout_seconds: int | None = None) -> None:
         """Record the start and settle it."""
-        self.start_calls.append(timeout)
+        self.start_calls.append(_StartCall(timeout, queue_timeout_seconds))
+        if self.start_raises is not None:
+            raise self.start_raises
         self._settle("started")
 
-    def stop(self, *, timeout: float) -> None:
-        """Record the stop and settle it."""
+    def stop(self, *, timeout: float = 60) -> None:
+        """Record the stop, which also cancels a pending start, and settle it."""
         self.stop_calls.append(timeout)
+        self.start_pending = False
         self._settle("stopped")
 
     def update_lifecycle_policy(
@@ -340,6 +403,8 @@ class _FakeDaytonaState:
         sandbox, or ``None`` for normal lookup.
     :param delete_raises: Exceptions successive ``delete`` calls raise
         before succeeding (popped front-first).
+    :param v2: The ``daytona.v2`` module the launcher sees, whose errors
+        capacity tests raise.
     """
 
     create_calls: list[_CreateCall] = field(default_factory=list)
@@ -351,19 +416,22 @@ class _FakeDaytonaState:
     create_raises: Exception | None = None
     get_raises: Exception | None = None
     delete_raises: list[Exception] = field(default_factory=list)
+    v2: types.ModuleType = field(default_factory=lambda: types.ModuleType("daytona.v2"))
 
 
-def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
+def _install_fake_daytona(
+    monkeypatch: pytest.MonkeyPatch, sdk_v2: types.ModuleType | None = None
+) -> _FakeDaytonaState:
     """
     Inject fake ``daytona`` and ``daytona.v2`` modules into ``sys.modules``
     and return their recorder state.
 
     :param monkeypatch: pytest monkeypatch (restores sys.modules after
         the test).
+    :param sdk_v2: The installed SDK's ``daytona.v2``, to use its own types
+        with the fake client, or ``None`` for the fake types.
     :returns: The state object the fake records into.
     """
-    import types
-
     state = _FakeDaytonaState()
 
     class _Images:
@@ -425,23 +493,39 @@ def _install_fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
     fake_v2.DaytonaError = _FakeDaytonaError  # type: ignore[attr-defined]
     fake_v2.NotFoundError = _FakeNotFoundError  # type: ignore[attr-defined]
     fake_v2.ConflictError = _FakeConflictError  # type: ignore[attr-defined]
+    fake_v2.RequestTimeoutError = _FakeRequestTimeoutError  # type: ignore[attr-defined]
     fake_v2.SandboxTerminalStateError = _FakeTerminalStateError  # type: ignore[attr-defined]
+    fake_v2.QueueTimeoutError = _FakeQueueTimeoutError  # type: ignore[attr-defined]
+    if sdk_v2 is not None:
+        fake_v2 = sdk_v2
     fake = types.ModuleType("daytona")
     fake.Daytona = _RootClient  # type: ignore[attr-defined]
     fake.v2 = fake_v2  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "daytona", fake)
     monkeypatch.setitem(sys.modules, "daytona.v2", fake_v2)
+    state.v2 = fake_v2
     return state
 
 
+# Runs a test with the fake's error types and, where the SDK is installed, its own.
+_with_sdk_errors = pytest.mark.parametrize(
+    "fake_daytona", ["fake-errors", "sdk-errors"], indirect=True
+)
+
+
 @pytest.fixture()
-def fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
+def fake_daytona(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> _FakeDaytonaState:
     """
     Install the fake SDK with credentials present.
 
+    :param request: ``"sdk-errors"`` as its parameter uses the installed SDK's types.
     :param monkeypatch: pytest monkeypatch fixture.
     :returns: The fake's recorder state.
     """
+    use_sdk = getattr(request, "param", None) == "sdk-errors"
+    sdk_v2 = pytest.importorskip("daytona.v2") if use_sdk else None
     monkeypatch.setenv("DAYTONA_API_KEY", "dtn_test_key")
     # A developer's ambient config must not leak into tests that assert
     # the defaults.
@@ -456,7 +540,7 @@ def fake_daytona(monkeypatch: pytest.MonkeyPatch) -> _FakeDaytonaState:
         "OMNIGENT_MANAGED_KEEPALIVE_INTERVAL_S",
     ):
         monkeypatch.delenv(name, raising=False)
-    return _install_fake_daytona(monkeypatch)
+    return _install_fake_daytona(monkeypatch, sdk_v2)
 
 
 # ── prepare ─────────────────────────────────────────────────
@@ -519,7 +603,7 @@ def test_provision_registers_official_image_and_creates_persistent_sandbox(
     assert create.options == {
         "env": None,
         "labels": {"omnigent-name": "managed-abc"},
-        "resources": _FakeResources(cpu=2, memory=4, disk=None),
+        "resources": _FakeResources(cpu=2, memory_mib=4096, disk_mib=None),
         "secrets": None,
         # Stop/start keeps the workspace only on persistent sandboxes.
         "persistent": True,
@@ -535,13 +619,13 @@ def test_provision_registers_official_image_and_creates_persistent_sandbox(
 
 
 def test_provision_applies_configured_sizing(fake_daytona: _FakeDaytonaState) -> None:
-    """Configured sizes reach ``Resources``; unset ones keep the defaults."""
+    """Configured GiB sizes reach ``Resources`` in MiB; unset ones keep the defaults."""
     DaytonaSandboxLauncher(cpu=4, memory=8, disk=20).provision("managed-big")
     DaytonaSandboxLauncher(memory=16).provision("managed-ram")
 
     big, ram = fake_daytona.create_calls
-    assert big.options["resources"] == _FakeResources(cpu=4, memory=8, disk=20)
-    assert ram.options["resources"] == _FakeResources(cpu=2, memory=16, disk=None)
+    assert big.options["resources"] == _FakeResources(cpu=4, memory_mib=8192, disk_mib=20480)
+    assert ram.options["resources"] == _FakeResources(cpu=2, memory_mib=16384, disk_mib=None)
 
 
 @pytest.mark.parametrize(
@@ -678,7 +762,7 @@ def test_provision_from_managed_snapshot(
         "HOST_SETTING": "test-value",
         "OMNIGENT_RUNNER_ENV_PASSTHROUGH": _PROXY_PASSTHROUGH,
     }
-    assert create.options["resources"] == _FakeResources(cpu=4, memory=8)
+    assert create.options["resources"] == _FakeResources(cpu=4, memory_mib=8192)
     assert create.options["network_policy"] == {
         "outbound_proxy": {"url": "https://proxy.example.com"}
     }
@@ -918,14 +1002,48 @@ def test_provision_wraps_sdk_errors_with_provider_reason(
         DaytonaSandboxLauncher().provision("a")
 
 
-def test_provision_fails_when_the_sandbox_does_not_start(
+@pytest.mark.parametrize("state", ["queued", "creating"])
+def test_provision_deletes_a_sandbox_that_does_not_start(
+    fake_daytona: _FakeDaytonaState, state: str
+) -> None:
+    """
+    Create returns however its wait ends. A sandbox still waiting then fails the
+    launch and is deleted: the caller never learns its id, so it would otherwise
+    start later unused, next to the one a retry creates.
+    """
+    fake_daytona.created_state = state
+
+    with pytest.raises(click.ClickException, match=rf"sbx-new-1.*state: {state}"):
+        DaytonaSandboxLauncher().provision("a")
+    assert fake_daytona.deleted == ["sbx-new-1"]
+
+
+@_with_sdk_errors
+def test_provision_reports_missing_capacity_and_deletes_the_failed_sandbox(
     fake_daytona: _FakeDaytonaState,
 ) -> None:
-    """Create returns however its wait ends; a sandbox still starting fails the launch."""
-    fake_daytona.created_state = "creating"
+    """Daytona keeps a create that ran out of queue time as a failed sandbox for a day."""
+    fake_daytona.sandboxes["sbx-1"] = _FakeSandbox("sbx-1", "error")
+    fake_daytona.create_raises = fake_daytona.v2.QueueTimeoutError(
+        "sbx-1", "error", reason="queue_timed_out", operation="create"
+    )
 
-    with pytest.raises(click.ClickException, match=r"sbx-new-1.*state: creating"):
+    with pytest.raises(click.ClickException, match="no free capacity for a new sandbox"):
         DaytonaSandboxLauncher().provision("a")
+    assert fake_daytona.deleted == ["sbx-1"]
+
+
+def test_provision_names_an_unstarted_sandbox_it_cannot_delete(
+    fake_daytona: _FakeDaytonaState, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failed cleanup leaves the launch error in place and says what to delete by hand."""
+    fake_daytona.created_state = "queued"
+    fake_daytona.delete_raises = [_FakeDaytonaError("forbidden")]
+
+    with pytest.raises(click.ClickException, match="did not start"):
+        DaytonaSandboxLauncher().provision("a")
+    warning = " ".join(capsys.readouterr().out.split())
+    assert "could not delete sandbox 'sbx-new-1'" in warning
 
 
 def test_launcher_reuses_one_client(fake_daytona: _FakeDaytonaState) -> None:
@@ -979,18 +1097,17 @@ def test_self_hosted_api_url_is_refused(
         assert launcher.provision("a") == "sbx-new-1"
 
 
-@pytest.mark.parametrize("v2_installed", [False, True], ids=["sdk-0.x", "sdk-before-2.8"])
+@pytest.mark.parametrize("v2_installed", [False, True], ids=["sdk-0.x", "sdk-before-2.20"])
 def test_missing_or_old_sdk_gives_install_hint(
     fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch, v2_installed: bool
 ) -> None:
-    """SDK 0.x has no ``daytona.v2``; SDK 2.x before 2.8 lacks the outbound proxy types."""
-    import types
+    """SDK 0.x has no ``daytona.v2``; SDK 2.x before 2.20 cannot limit a queued start."""
+    if v2_installed:
+        monkeypatch.delattr(fake_daytona.v2, "QueueTimeoutError")
+    else:
+        monkeypatch.setitem(sys.modules, "daytona.v2", None)
 
-    monkeypatch.setitem(
-        sys.modules, "daytona.v2", types.ModuleType("daytona.v2") if v2_installed else None
-    )
-
-    with pytest.raises(click.ClickException, match=r"omnigent\[daytona\]"):
+    with pytest.raises(click.ClickException, match=r"SDK 2\.20 or later.*omnigent\[daytona\]"):
         DaytonaSandboxLauncher().provision("a")
     assert fake_daytona.create_calls == []
 
@@ -1136,7 +1253,7 @@ def test_attach_starts_stopped_sandbox(fake_daytona: _FakeDaytonaState) -> None:
 
     launcher.attach(sandbox_id)
 
-    assert sandbox.start_calls == [900.0]
+    assert sandbox.start_calls == [_START]
     assert sandbox.state == "started"
 
 
@@ -1190,9 +1307,191 @@ def test_resume_settles_each_state_before_starting(
 
     starts = 0 if state in {"started", "starting", "queued"} else 1
     assert sandbox.waits == waits
-    assert sandbox.start_calls == [900.0] * starts
+    assert sandbox.start_calls == [_START] * starts
     assert sandbox.idle_resets == starts
     assert sandbox.state == "started"
+
+
+def _sandbox_with_pending_start(
+    fake_daytona: _FakeDaytonaState, state: str, reads: Sequence[str] = ()
+) -> _FakeSandbox:
+    """
+    Register a sandbox whose start, sent by another request, has not run it yet.
+
+    :param fake_daytona: The fake's recorder state.
+    :param state: The state it reads as meanwhile.
+    :param reads: What successive reads show; see ``_FakeSandbox.pending_reads``.
+    """
+    sandbox = _FakeSandbox("sbx-1", state)
+    sandbox.start_pending = True
+    sandbox.pending_reads = list(reads)
+    sandbox.wait_timeout_error = fake_daytona.v2.RequestTimeoutError
+    sandbox.read_error = fake_daytona.v2.DaytonaError
+    fake_daytona.sandboxes[sandbox.id] = sandbox
+    return sandbox
+
+
+@_with_sdk_errors
+@pytest.mark.parametrize("state", ["stopped", "stopping", "creating", "starting"])
+def test_resume_follows_a_start_that_is_already_pending(
+    fake_daytona: _FakeDaytonaState, state: str
+) -> None:
+    """
+    Daytona refuses a second start, and a sandbox whose start waits for capacity
+    reads as stopped, or still as stopping when the read lags.
+    """
+    sandbox = _sandbox_with_pending_start(fake_daytona, state, ["pending", "pending"])
+
+    DaytonaSandboxLauncher().resume(sandbox.id)
+
+    assert sandbox.state == "started"
+    assert sandbox.start_calls == []
+    # The request that sent the start may be gone, so nothing else would do this.
+    assert sandbox.idle_resets == 1
+
+
+@_with_sdk_errors
+def test_resume_reports_a_pending_start_that_finds_no_capacity(
+    fake_daytona: _FakeDaytonaState,
+) -> None:
+    """The queue timeout of a followed start is reported, not started over."""
+    sandbox = _sandbox_with_pending_start(fake_daytona, "stopped", ["pending", "QUEUE_TIMEOUT"])
+
+    with pytest.raises(click.ClickException, match="no free capacity") as exc:
+        DaytonaSandboxLauncher().resume(sandbox.id)
+
+    assert not isinstance(exc.value, SandboxGoneError)
+    assert sandbox.start_calls == []
+
+
+@_with_sdk_errors
+def test_resume_starts_a_sandbox_whose_pending_start_was_cancelled(
+    fake_daytona: _FakeDaytonaState,
+) -> None:
+    """A stop that cancelled the followed start must not leave this wake without one."""
+    sandbox = _sandbox_with_pending_start(fake_daytona, "stopped", ["cancelled"])
+
+    DaytonaSandboxLauncher().resume(sandbox.id)
+
+    assert sandbox.start_calls == [_START]
+    assert sandbox.state == "started"
+
+
+@_with_sdk_errors
+def test_resume_gives_up_on_a_start_that_stays_pending(
+    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A start sent from the Daytona dashboard may wait for a day; the wake must not."""
+    monkeypatch.setattr("omnigent.onboarding.sandboxes.daytona._RESUME_TIMEOUT_S", 0.0)
+    sandbox = _sandbox_with_pending_start(fake_daytona, "stopped", ["pending"])
+
+    with pytest.raises(click.ClickException, match="may still be starting; try again later"):
+        DaytonaSandboxLauncher().resume(sandbox.id)
+    assert sandbox.start_calls == []
+
+
+@_with_sdk_errors
+@pytest.mark.parametrize(
+    ("reads", "error"),
+    [
+        # A failed read must not end the wake with its start still queued.
+        (["502", "pending"], None),
+        (["pending", "QUEUE_TIMEOUT"], "no free capacity to start sandbox"),
+        (["pending", "cancelled"], "start did not complete: sandbox sbx-1 is stopped"),
+    ],
+    ids=["runs", "no-capacity", "stopped-elsewhere"],
+)
+def test_resume_that_times_out_first_follows_its_own_start(
+    fake_daytona: _FakeDaytonaState, reads: list[str], error: str | None
+) -> None:
+    """
+    Refused attempts shorten the wake's wait but not the queue, so the start can
+    outlive it. Left alone, it could run the sandbox later with no host; a stop
+    could hit one that is already booting. The wake sees its start to the end.
+    """
+    sandbox = _sandbox_with_pending_start(fake_daytona, "stopped", reads)
+    sandbox.start_pending = False
+    sandbox.start_raises = fake_daytona.v2.RequestTimeoutError("still waiting to start")
+
+    if error is None:
+        DaytonaSandboxLauncher().resume(sandbox.id)
+        assert (sandbox.state, sandbox.idle_resets) == ("started", 1)
+    else:
+        with pytest.raises(click.ClickException, match=error) as exc:
+            DaytonaSandboxLauncher().resume(sandbox.id)
+        assert not isinstance(exc.value, SandboxGoneError)
+    assert sandbox.start_calls == [_START]
+    assert sandbox.stop_calls == []
+
+
+@_with_sdk_errors
+@pytest.mark.parametrize("method", ["resume", "attach", "prepare_connect"])
+def test_start_without_capacity_keeps_the_sandbox_for_a_retry(
+    fake_daytona: _FakeDaytonaState, method: str
+) -> None:
+    """
+    A start that finds no capacity in time says so and leaves the sandbox stopped.
+    It must not read as gone, which would launch a second sandbox and lose the
+    workspace; the next attempt starts the same one.
+    """
+    sandbox = _FakeSandbox("sbx-1", "stopped")
+    sandbox.start_raises = fake_daytona.v2.QueueTimeoutError("sbx-1", "stopped", operation="start")
+    fake_daytona.sandboxes[sandbox.id] = sandbox
+    launcher = DaytonaSandboxLauncher()
+
+    with pytest.raises(
+        click.ClickException, match=r"^Daytona had no free capacity to start sandbox 'sbx-1'"
+    ) as exc:
+        getattr(launcher, method)(sandbox.id)
+
+    assert not isinstance(exc.value, SandboxGoneError)
+    assert sandbox.start_calls == [_START]
+    assert (fake_daytona.create_calls, fake_daytona.deleted) == ([], [])
+
+    sandbox.start_raises = None
+    getattr(launcher, method)(sandbox.id)
+    assert sandbox.state == "started"
+
+
+@_with_sdk_errors
+@pytest.mark.parametrize("other_start_pending", [True, False])
+def test_resume_follows_a_start_accepted_just_before_its_own(
+    fake_daytona: _FakeDaytonaState, other_start_pending: bool
+) -> None:
+    """
+    Two wakes can both read ``stopped`` before either start is accepted. The one
+    refused follows the other; a conflict with no start behind it still surfaces.
+    """
+    sandbox = _sandbox_with_pending_start(
+        fake_daytona, "stopped", ["pending"] if other_start_pending else ["cancelled"]
+    )
+    sandbox.start_pending = False
+    sandbox.start_raises = fake_daytona.v2.ConflictError("sandbox start already in progress")
+
+    if other_start_pending:
+        DaytonaSandboxLauncher().resume(sandbox.id)
+        assert sandbox.state == "started"
+    else:
+        with pytest.raises(click.ClickException, match="already in progress"):
+            DaytonaSandboxLauncher().resume(sandbox.id)
+    assert sandbox.start_calls == [_START]
+
+
+def test_fake_sandbox_matches_the_installed_sdk() -> None:
+    """The fakes take no option that the SDK they stand in for lacks."""
+    v2 = pytest.importorskip("daytona.v2")
+
+    for name in ("start", "stop", "wait", "refresh_data", "reset_idle_timer"):
+        fake_options = inspect.signature(getattr(_FakeSandbox, name)).parameters
+        sdk_options = inspect.signature(getattr(v2.Sandbox, name)).parameters
+        assert fake_options.keys() <= sdk_options.keys()
+    assert {"start_pending", "last_error", "state"} <= set(dir(v2.Sandbox))
+    sdk_sizes = {size.name for size in dataclasses.fields(v2.Resources)}
+    assert {size.name for size in dataclasses.fields(_FakeResources)} <= sdk_sizes
+    # The launcher catches these in order, narrowest first.
+    assert issubclass(v2.QueueTimeoutError, v2.SandboxTerminalStateError)
+    assert issubclass(v2.SandboxTerminalStateError, v2.ConflictError)
+    assert not issubclass(v2.QueueTimeoutError, v2.RequestTimeoutError)
 
 
 def test_resume_deleted_sandbox_requests_recreation(fake_daytona: _FakeDaytonaState) -> None:
@@ -1230,7 +1529,7 @@ def test_stop_parks_sandbox_for_in_place_resume(fake_daytona: _FakeDaytonaState)
 
     launcher.resume(sandbox_id)
 
-    assert sandbox.start_calls == [900.0]
+    assert sandbox.start_calls == [_START]
 
 
 @pytest.mark.parametrize(
@@ -1263,6 +1562,18 @@ def test_stop_settles_each_state_without_conflicting_transitions(
     assert sandbox.stop_calls == stop_calls
     assert sandbox.start_calls == []
     assert fake_daytona.deleted == []
+
+
+@pytest.mark.parametrize("state", ["stopped", "creating"])
+def test_stop_cancels_a_pending_start(fake_daytona: _FakeDaytonaState, state: str) -> None:
+    """A sandbox waiting for capacity reads as stopped, but would run once there is some."""
+    sandbox = _sandbox_with_pending_start(fake_daytona, state)
+
+    DaytonaSandboxLauncher().stop(sandbox.id)
+
+    assert sandbox.stop_calls == [900.0]
+    assert sandbox.waits == []
+    assert (sandbox.state, sandbox.start_pending) == ("stopped", False)
 
 
 @pytest.mark.parametrize(
@@ -1532,7 +1843,7 @@ def test_named_reconnect_starts_a_stopped_cli_sandbox_before_editing_it(
         host_name="dev-box",
     )
 
-    assert sandbox.start_calls == [900.0]
+    assert sandbox.start_calls == [_START]
     assert sandbox.lifecycle_policy == _LifecyclePolicy(86400)
     [name_edit] = sandbox.process.run_calls
     assert "dev-box" in name_edit

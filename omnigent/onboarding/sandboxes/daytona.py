@@ -29,6 +29,10 @@ Platform notes that shape this launcher:
   (``sandbox.daytona.auto_delete_interval``) removes sandboxes that stay
   stopped. Stopped sandboxes start in place; the dead-sandbox relaunch
   path replaces one that was deleted.
+- **Creates and starts can wait for capacity.** When no host has room,
+  Daytona queues a create or a start, for up to a day by default. Both get
+  a shorter limit here, so no sandbox starts long after its caller gave up,
+  and a start that is already pending is followed rather than sent again.
 - **Registry images are registered first.** v2 creates sandboxes only
   from registered images, so :meth:`DaytonaSandboxLauncher.provision`
   imports the host image under a name derived from its reference; an
@@ -50,6 +54,7 @@ Platform notes that shape this launcher:
 from __future__ import annotations
 
 import codecs
+import contextlib
 import hashlib
 import math
 import os
@@ -157,6 +162,13 @@ _CREATE_TIMEOUT_S: float = 900.0
 # than the SDK's 60-second default.
 _RESUME_TIMEOUT_S: float = 900.0
 
+# How long a start may wait for free capacity before Daytona gives up and leaves
+# the sandbox stopped. The rest of _RESUME_TIMEOUT_S covers the restore and boot.
+_START_QUEUE_TIMEOUT_S: int = 600
+
+# How often to check whether a start sent by another request has ended.
+_PENDING_START_CHECK_S: float = 30.0
+
 # The lifetime timer cannot be disabled; 24 hours is the base plan's maximum.
 # Used when `auto_stop_minutes` is unset, so an idle sandbox stops a day after
 # its last keepalive.
@@ -193,16 +205,16 @@ def _ensure_sdk() -> None:
 
     Called at the top of every launcher entry point because the SDK is
     an optional dependency — the base ``omnigent`` install does not
-    pull it in. SDK 0.x has no ``daytona.v2``, and SDK 2.x before 2.8
-    lacks the outbound proxy types, so either gets the install hint.
+    pull it in. SDK 0.x has no ``daytona.v2``, and SDK 2.x before 2.20
+    cannot limit or recognize a queued start, so either gets the install hint.
 
-    :raises click.ClickException: When Daytona SDK 2.8 or later is not installed.
+    :raises click.ClickException: When Daytona SDK 2.20 or later is not installed.
     """
     try:
-        from daytona.v2 import OutboundProxyInput  # noqa: F401  # presence probe only
+        from daytona.v2 import QueueTimeoutError  # noqa: F401  # presence probe only
     except ImportError as exc:
         raise click.ClickException(
-            "The Daytona SDK 2.8 or later is required for the 'daytona' sandbox "
+            "The Daytona SDK 2.20 or later is required for the 'daytona' sandbox "
             "provider. Install it with `pip install 'omnigent[daytona]'`, then set "
             "DAYTONA_API_KEY (create a key at https://app.daytona.com)."
         ) from exc
@@ -304,6 +316,14 @@ def _unusable_state_error(
     return click.ClickException(
         f"Daytona sandbox '{sandbox_id}' is in state {handle.state!r}{reason_suffix}; "
         f"it cannot be safely {transition}."
+    )
+
+
+def _no_capacity_error(sandbox_id: str) -> click.ClickException:
+    """Explain a start that found no free capacity before its queue timeout."""
+    return click.ClickException(
+        f"Daytona had no free capacity to start sandbox '{sandbox_id}' in time. "
+        "Its files are kept; try again later."
     )
 
 
@@ -679,17 +699,27 @@ class DaytonaSandboxLauncher(SandboxLauncher):
                 image,
                 env=env_vars or None,
                 labels={"omnigent-name": name},
-                resources=v2.Resources(cpu=self._cpu, memory=self._memory, disk=self._disk),
+                resources=v2.Resources(
+                    cpu=self._cpu,
+                    memory_mib=self._memory * 1024,
+                    disk_mib=self._disk * 1024 if self._disk is not None else None,
+                ),
                 secrets=self._secret_attachments(),
                 persistent=True,
                 lifecycle_policy=self._lifecycle_policy(),
                 region=region,
                 wait_seconds=wait_s,
-                # Daytona deletes a sandbox that never starts within this budget.
+                # Covers the wait for free capacity and the boot.
                 create_timeout_seconds=wait_s,
                 **network_options,
             )
         except v2.DaytonaError as exc:
+            if isinstance(exc, v2.SandboxTerminalStateError):
+                self._discard_unstarted(exc.sandbox_id)
+            if isinstance(exc, v2.QueueTimeoutError):
+                raise click.ClickException(
+                    "Daytona had no free capacity for a new sandbox in time; try again later."
+                ) from exc
             # SDK boundary: surface the provider's reason (quota, image
             # pull failure, missing secret, …) as the launcher-contract
             # error type so the managed-launch 502 — and a waiting message
@@ -697,13 +727,77 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             raise click.ClickException(f"Daytona sandbox creation failed: {exc}") from exc
         sandbox_id = str(handle.id)
         if handle.state != "started":
+            # Create returns when its wait ends, with the sandbox possibly still queued.
+            self._discard_unstarted(sandbox_id)
             raise click.ClickException(
                 f"Daytona sandbox '{sandbox_id}' did not start within "
-                f"{int(_CREATE_TIMEOUT_S)} seconds (state: {handle.state})."
+                f"{int(_CREATE_TIMEOUT_S)} seconds (state: {handle.state}). Daytona may "
+                "have no free capacity; try again later."
             )
         self._sandboxes[sandbox_id] = handle
         click.echo(f"  → created {sandbox_id}")
         return sandbox_id
+
+    def _discard_unstarted(self, sandbox_id: str) -> None:
+        """
+        Delete a sandbox whose creation failed, warning if that fails too.
+
+        The caller never learns its id, so nothing else would delete it if it
+        started later, and a retry creates another sandbox.
+
+        :param sandbox_id: The sandbox that did not start.
+        """
+        from daytona import v2
+
+        try:
+            self.terminate(sandbox_id)
+        except v2.DaytonaError as exc:
+            ui.console.print(
+                f"  → warning: could not delete sandbox '{sandbox_id}', which did not "
+                f"start ({exc}); delete it from the Daytona dashboard.",
+                style="omni.warning",
+                markup=False,
+            )
+
+    def _follow_start(self, handle: DaytonaSandbox, sandbox_id: str) -> bool:
+        """
+        Wait out a pending start, sent here or by another request; Daytona refuses a second one.
+
+        This waits for longer than :data:`_START_QUEUE_TIMEOUT_S`, so a start sent
+        here has left Daytona's queue by the end.
+
+        :param handle: The sandbox handle.
+        :param sandbox_id: The sandbox's id, for error messages.
+        :returns: ``True`` once the sandbox runs, or ``False`` when the start
+            ended without running it, e.g. because a stop cancelled it.
+        :raises click.ClickException: When the start found no free capacity, or
+            is still pending after :data:`_RESUME_TIMEOUT_S`.
+        """
+        from daytona import v2
+
+        click.echo("  → waiting for a start that is already pending")
+        deadline = time.monotonic() + _RESUME_TIMEOUT_S
+        while True:
+            with contextlib.suppress(v2.RequestTimeoutError):
+                handle.wait(until="started", timeout=_PENDING_START_CHECK_S)
+                if not handle.start_pending:
+                    return True
+            try:
+                # The wait only sees the sandbox start; a read also shows a start that ended.
+                handle.refresh_data()
+            except v2.DaytonaError:
+                pass  # The next wait retries it, or raises it if it lasts.
+            else:
+                if not handle.start_pending:
+                    break
+            if time.monotonic() >= deadline:
+                raise click.ClickException(
+                    f"Daytona sandbox '{sandbox_id}' did not start in time and may still be "
+                    "starting; try again later."
+                )
+        if handle.last_error == "QUEUE_TIMEOUT":
+            raise _no_capacity_error(sandbox_id)
+        return handle.state == "started"
 
     def _start_existing(self, handle: DaytonaSandbox, sandbox_id: str) -> None:
         """
@@ -711,7 +805,16 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
         A paused sandbox cold-starts too: its saved processes would include a
         stale host, and the managed resume path starts a fresh one.
+
+        :raises click.ClickException: When the sandbox cannot be started, or
+            Daytona has no free capacity for it in time.
         """
+        from daytona import v2
+
+        # Checked before the state: a sandbox whose start waits for capacity reads as stopped.
+        if handle.start_pending and self._follow_start(handle, sandbox_id):
+            handle.reset_idle_timer()
+            return
         state = handle.state
         if state == "started":
             return
@@ -725,13 +828,34 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         elif state not in _PARKED_STATES:
             raise _unusable_state_error(handle, sandbox_id, "resumed in place")
         click.echo(f"  → starting sandbox (state: {state})")
-        handle.start(timeout=_RESUME_TIMEOUT_S)
+        try:
+            handle.start(timeout=_RESUME_TIMEOUT_S, queue_timeout_seconds=_START_QUEUE_TIMEOUT_S)
+        except v2.QueueTimeoutError as exc:
+            raise _no_capacity_error(sandbox_id) from exc
+        except v2.RequestTimeoutError as exc:
+            # Refused attempts shorten this wait but not the queue, so the start can outlive
+            # it. Follow it: a stop could hit a sandbox that is already booting.
+            if not self._follow_start(handle, sandbox_id):
+                raise v2.SandboxTerminalStateError(
+                    sandbox_id, handle.state, operation="start"
+                ) from exc
+        except v2.SandboxTerminalStateError:
+            raise
+        except v2.ConflictError:
+            # Another request's start may have been accepted since the read above.
+            if not self._follow_start(handle, sandbox_id):
+                raise
         # The idle-delete clock froze while stopped; restart it so a resumed
         # sandbox is not deleted before its first keepalive.
         handle.reset_idle_timer()
 
     def _stop_existing(self, handle: DaytonaSandbox, sandbox_id: str) -> None:
         """Bring a persisted sandbox to a stopped state without deleting it."""
+        if handle.start_pending:
+            # A stop cancels the start, which would otherwise run the sandbox later.
+            click.echo("  → cancelling a pending start")
+            handle.stop(timeout=_RESUME_TIMEOUT_S)
+            return
         state = handle.state
         if state in _PARKED_STATES:
             return
@@ -740,7 +864,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             handle.wait(until=_PARKED_WAIT_TARGETS, timeout=_RESUME_TIMEOUT_S)
             return
         if state in _STARTING_STATES:
-            # Daytona rejects a stop while a start is in flight.
+            # Still being created: let that finish first.
             click.echo(f"  → waiting for sandbox (state: {state})")
             handle.wait(until="started", timeout=_RESUME_TIMEOUT_S)
         elif state != "started":
