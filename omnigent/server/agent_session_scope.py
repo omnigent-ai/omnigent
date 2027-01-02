@@ -211,11 +211,13 @@ class AgentSessionScope:
         *,
         loaded: Conversation | None = None,
         cache: dict[str, Any] | None = None,
+        loaded_rows: dict[str, Any] | None = None,
     ) -> int | None:
         """Keep the lowest ancestry cap; unresolved ancestry permits only Viewer access.
 
         Call only while forwarded caps are enabled. Reuse a source already read with
         both immutable and forwarded cap labels. Cached rows need those labels too.
+        Copy reusable lineage rows into *loaded_rows* without changing the input cache.
         """
         from omnigent.server.factory_turn_cap import effective_level_cap
 
@@ -229,6 +231,8 @@ class AgentSessionScope:
         lineage = (
             self._lineage(source, cache, label_keys=label_keys) if source is not None else None
         )
+        if loaded_rows is not None:
+            loaded_rows.update(cache)
         if lineage is None:
             return LEVEL_READ
         caps = [

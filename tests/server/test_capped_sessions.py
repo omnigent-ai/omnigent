@@ -192,10 +192,12 @@ async def test_factory_cap_checks_reuse_the_verified_origin_labels(
     source_level_cap = access._source_level_cap
     observations: list[list[str]] = []
 
-    def cap_from_loaded_origin(request: Request, source_session_id: str) -> int | None:
+    def cap_from_loaded_origin(
+        request: Request, source_session_id: str, **kwargs: Any
+    ) -> int | None:
         with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
             try:
-                return source_level_cap(request, source_session_id)
+                return source_level_cap(request, source_session_id, **kwargs)
             finally:
                 assert statements == [], "The verified origin already contains the cap"
                 observations.append(statements)
@@ -699,19 +701,54 @@ async def test_orchestration_create_keeps_an_older_childs_cap(
 
 
 @pytest.mark.parametrize("flag_on", [False, True], ids=["off", "on"])
-@pytest.mark.parametrize("child", [False, True], ids=["root", "child"])
-async def test_project_cap_statement_budget(client_for: Any, db_uri: str, flag_on, child):  # noqa: F811
+@pytest.mark.parametrize(
+    ("source_kind", "expected"),
+    [("root", 25), ("child", 30), ("side-chat-of-unfiled-child", 35)],
+    ids=["root", "child", "side-chat-of-unfiled-child"],
+)
+async def test_project_cap_statement_budget(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    flag_on,
+    source_kind,
+    expected,
+):
     client = client_for("factory,factory_forwarded_turn_caps" if flag_on else "factory")
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     headers = await (
         _older_child(client, db_uri, project_id, LEVEL_EDIT)
-        if child
+        if source_kind == "child"
         else _created_session(client, db_uri, project_id, LEVEL_EDIT)
     )
+    if source_kind == "side-chat-of-unfiled-child":
+        from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+        from omnigent.stores.conversation_store import (
+            SIDE_CHAT_LABEL_KEY,
+            SIDE_CHAT_SOURCE_LABEL_KEY,
+        )
+        from tests.server.integration.test_sessions_attribution import _bind_runner
+
+        app = client._transport.app
+        store = app.state.factory.conversation_store
+        child = store.create_conversation(
+            agent_id=IDENTITY_AGENT_ID,
+            parent_conversation_id=headers[ORCHESTRATION_SOURCE_HEADER],
+            kind="sub_agent",
+            sub_agent_name="helper",
+        )
+        side = store.fork_conversation(
+            child.id,
+            extra_labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: child.id},
+        )
+        app.state.permission_store.grant(ALICE, side.id, LEVEL_OWNER)
+        headers = {
+            **HEADERS,
+            **_bind_runner(db_uri, side.id),
+            ORCHESTRATION_SOURCE_HEADER: side.id,
+        }
     with recorded_statements(db_uri, own_work_only=True) as statements:
         listed = await client.get(f"/v1/projects/{project_id}/identities", headers=headers)
     assert listed.status_code == 200, listed.text
-    expected = 30 if child else 25
     assert len(statements) == expected, (len(statements), statements)
 
 

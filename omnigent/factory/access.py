@@ -226,7 +226,13 @@ class FactoryAccess:
     announce_projects_changed: Callable[[str | None], None] | None = None
 
 
-def _source_level_cap(request: Request, source_session_id: str) -> int | None:
+def _source_level_cap(
+    request: Request,
+    source_session_id: str,
+    *,
+    cache: dict[str, Conversation | None] | None = None,
+    loaded_rows: dict[str, Conversation | None] | None = None,
+) -> int | None:
     """Read the verified source's cap, including older children's ancestry while enabled.
 
     Independently authenticated owner requests and intentionally uncapped delegation
@@ -245,7 +251,8 @@ def _source_level_cap(request: Request, source_session_id: str) -> int | None:
             return request.app.state.agent_session_scope.inherited_level_cap(
                 source_session_id,
                 loaded=source,
-                cache=request.state.factory_origin_conversation_cache,
+                cache=cache,
+                loaded_rows=loaded_rows,
             )
         return effective_level_cap(source.labels, forwarded=False)
     except OmnigentError as exc:
@@ -339,7 +346,6 @@ async def require_project(
         conversation_cache: dict[str, Conversation | None] | None = (
             {} if request.state.factory_forwarded_cap_enabled else None
         )
-        request.state.factory_origin_conversation_cache = conversation_cache
         # An agent's request must name the session it came from, bound to its runner.
         source = (
             require_agent_origin(
@@ -360,7 +366,15 @@ async def require_project(
             else None
         )
         level = caller.level
-        level_cap = None if source is None else _source_level_cap(request, source)
+        # Cap reads need cap labels; home-project reads may add narrower rows.
+        home_cache = None if conversation_cache is None else dict(conversation_cache)
+        level_cap = (
+            None
+            if source is None
+            else _source_level_cap(
+                request, source, cache=conversation_cache, loaded_rows=home_cache
+            )
+        )
         if level_cap is not None:
             from omnigent.server.factory_turn_cap import REMEDY
 
@@ -391,7 +405,7 @@ async def require_project(
             if home is not None and home_project_id is None:
                 # A child filed only through its parent counts as in that parent's project.
                 resolved, home_project_id = request.app.state.agent_session_scope.filed_project(
-                    home.id, loaded=home, cache=conversation_cache
+                    home.id, loaded=home, cache=home_cache
                 )
                 if not resolved:
                     raise not_found()
