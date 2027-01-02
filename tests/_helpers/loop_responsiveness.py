@@ -239,9 +239,24 @@ SERVER_LOOP_TIMINGS_BOOTSTRAP = (
 import asyncio
 import json
 import os
+import sys
+import threading
+import traceback
 import uvicorn
 
+try:
+    import resource
+except ImportError:
+    resource = None
+
 main_loop = uvicorn.Server.main_loop
+
+
+def thread_switches():
+    if sys.platform != "linux" or not hasattr(resource, "RUSAGE_THREAD"):
+        return None
+    usage = resource.getrusage(resource.RUSAGE_THREAD)
+    return usage.ru_nvcsw, usage.ru_nivcsw
 
 
 async def monitored_loop(server):
@@ -251,31 +266,68 @@ async def monitored_loop(server):
     loop_holds = []
     previous_thread_cpu = time.thread_time()
     previous_process_cpu = time.process_time()
+    previous_switches = thread_switches()
+    last_tick = time.monotonic()
+    loop_thread_id = threading.get_ident()
+    stopped = threading.Event()
+
+    def watchdog():
+        due = time.monotonic() + 0.005
+        captured_tick = None
+        while not stopped.wait(0.005):
+            now = time.monotonic()
+            tick_at = last_tick
+            lateness = max(0.0, now - due)
+            # A late wake still matters if the loop ticked first after a process pause.
+            if (now - tick_at >= 0.050 or lateness >= 0.050) and tick_at != captured_tick:
+                frame = sys._current_frames().get(loop_thread_id)
+                stack = "unavailable"
+                if frame is not None:
+                    stack = "".join(traceback.format_stack(frame, limit=15))
+                name = (
+                    f"watchdog wake-lateness {lateness * 1000:.1f} ms "
+                    f"loop-no-tick {(now - tick_at) * 1000:.1f} ms\\n{stack}"
+                )
+                lag.append((name, min(tick_at, due - 0.005), now))
+                captured_tick = tick_at
+            due = time.monotonic() + 0.005
 
     def tick(due):
-        nonlocal timer, previous_thread_cpu, previous_process_cpu
+        nonlocal timer, previous_thread_cpu, previous_process_cpu, previous_switches, last_tick
         now = time.monotonic()
         thread_cpu = time.thread_time()
         process_cpu = time.process_time()
+        switches = thread_switches()
         if now - due >= 0.001:
             # High thread CPU means a busy loop; high process CPU alone points to other threads.
-            # Low CPU in both suggests the process was descheduled.
+            # Low CPU in both needs the watchdog to separate blocking from descheduling.
             name = (
                 f"loop lag thread-cpu {(thread_cpu - previous_thread_cpu) * 1000:.1f} ms "
                 f"process-cpu {(process_cpu - previous_process_cpu) * 1000:.1f} ms"
             )
+            if switches is not None and previous_switches is not None:
+                name += (
+                    f" context-switches voluntary {switches[0] - previous_switches[0]}"
+                    f" involuntary {switches[1] - previous_switches[1]}"
+                )
             lag.append((name, due, now))
             loop_holds.append((process_cpu - previous_process_cpu, due, now))
         previous_thread_cpu = thread_cpu
         previous_process_cpu = process_cpu
+        previous_switches = switches
+        last_tick = now
         timer = loop.call_later(0.005, tick, now + 0.005)
 
     timer = loop.call_soon(tick, time.monotonic())
+    watcher = threading.Thread(target=watchdog, name="loop-watchdog", daemon=True)
+    watcher.start()
     gc.callbacks.append(recorder)
     try:
         await main_loop(server)
     finally:
         timer.cancel()
+        stopped.set()
+        watcher.join()
         gc.callbacks.remove(recorder)
         with open(os.environ["E2E_SERVER_TIMINGS"], "w") as output:
             json.dump({"events": lag + recorder.pauses, "loop_holds": loop_holds}, output)
@@ -414,7 +466,7 @@ def format_stall_diagnostics(
 
         overlaps("probe", slow.gc_pauses)
         if server_events is not None:
-            overlaps("server (loop lag >=1 ms or GC)", server_events)
+            overlaps("server (loop lag >=1 ms, watchdog or GC)", server_events)
 
     diagnostics.extend(
         f"  pytest {name} {offset(start)}..{offset(end)}"

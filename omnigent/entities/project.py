@@ -31,6 +31,9 @@ class Project:
         empty dict when none are stored. The key vocabulary is owned by the
         client; the store persists and returns it whole. These are hints the
         new-chat dialog pre-fills, not enforced requirements.
+    :param owner_team: The team that owns the project, as Factory's project reads map it;
+        ``None`` for a personal project, and on reads that don't map it.
+    :param team_read: Whether this read mapped ``owner_team``, so ``None`` means personal.
     """
 
     id: str
@@ -39,6 +42,8 @@ class Project:
     created_at: int
     updated_at: int | None = None
     config: dict[str, Any] = field(default_factory=dict)
+    owner_team: str | None = None
+    team_read: bool = field(default=False, compare=False, repr=False)
 
 
 def is_project_owner(project: Project | None, user_id: str | None) -> bool:
