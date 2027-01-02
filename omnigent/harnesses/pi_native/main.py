@@ -209,11 +209,16 @@ def pi_version(
                 [executable, "--version"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=5.0,
                 env=probe_env,
                 cwd=cwd,
             )
     except Exception:  # noqa: BLE001
+        return None
+    # Failed launchers can print a runtime version, not the CLI's version.
+    if result.returncode != 0:
         return None
     # Older Pi (mariozechner package) prints the version to stderr via
     # console.error; newer Pi (earendil-works) prints to stdout via

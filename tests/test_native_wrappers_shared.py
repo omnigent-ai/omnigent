@@ -14,6 +14,7 @@ import asyncio
 import contextlib
 import importlib
 import json
+import os
 import warnings
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, replace
@@ -972,8 +973,8 @@ def test_pi_falls_back_to_deprecated_env_with_a_warning(
 
 
 class _Completed:
-    def __init__(self, stdout: str = "", stderr: str = "") -> None:
-        self.stdout, self.stderr = stdout, stderr
+    def __init__(self, stdout: str = "", stderr: str = "", returncode: int = 0) -> None:
+        self.stdout, self.stderr, self.returncode = stdout, stderr, returncode
 
 
 @pytest.mark.parametrize(
@@ -998,12 +999,35 @@ def test_pi_version_parses_cli_output(
 
     def fake_run(argv: list[str], **kwargs: object) -> _Completed:
         calls.append(argv)
+        assert kwargs.get("encoding") == "utf-8"
+        assert kwargs.get("errors") == "replace"
         return _Completed(stdout, stderr)
 
     monkeypatch.setattr("omnigent.inner._proc.run_isolated", fake_run)
 
     assert pi.pi_version("/bin/pi") == expected
     assert calls == [["/bin/pi", "--version"]]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub")
+def test_pi_version_ignores_nonzero_exit_and_replaces_invalid_utf8(
+    pi: ModuleType, tmp_path: Path
+) -> None:
+    import stat
+    import sys
+
+    failing = tmp_path / "pi-failing"
+    failing.write_text("#!/bin/sh\necho 'v22.14.0' >&2\nexit 1\n")
+    failing.chmod(failing.stat().st_mode | stat.S_IXUSR)
+    assert pi.pi_version(str(failing)) is None
+    assert pi.pi_supports_approve(str(failing)) is False
+
+    non_utf8 = tmp_path / "pi-non-utf8"
+    non_utf8.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write(b'0.80.0\\n\\x81\\n')\n"
+    )
+    non_utf8.chmod(non_utf8.stat().st_mode | stat.S_IXUSR)
+    assert pi.pi_version(str(non_utf8)) == (0, 80, 0)
 
 
 def test_pi_version_is_none_when_the_probe_fails(
