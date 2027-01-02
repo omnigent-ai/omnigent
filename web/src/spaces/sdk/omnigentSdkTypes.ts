@@ -138,7 +138,8 @@ export interface OmnigentClientContext {
   /**
    * `id` is opaque and stable within this space, and is what records' `createdBy` and
    * `updatedBy` hold for the viewer, so `record.createdBy === context.viewer.id` tells the
-   * viewer's own. `displayName` is a real name, or `null` when the server has none; never a
+   * viewer's own. Records that came with a copy of a space name an ID of no viewer.
+   * `displayName` is a real name, or `null` when the server has none; never a
    * login or email.
    */
   viewer: { id: string; displayName: string | null };

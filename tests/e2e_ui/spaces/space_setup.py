@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import httpx
-from playwright.sync_api import FrameLocator, Locator, Page, Request
+from playwright.sync_api import FrameLocator, Locator, Page, Request, expect
 
 from tests._helpers.session import post_session_bundle
 from tests.e2e_ui.conftest import _build_hello_world_bundle
@@ -15,6 +15,19 @@ PAGE_HTML = (
     '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Probe</title></head>'
     f'<body><h1>Probe</h1><p id="story">{STORY}</p></body></html>'
 )
+
+_SESSIONS_ACCESS_PROMPT = "Let this space see your sessions?"
+# The host's access prompts ignore answers for this long after they show
+# (SPACE_PENDING_INPUT_ARM_DELAY_MS in web/src/spaces/host/SpacePendingInputPopover.tsx).
+_ACCESS_PROMPT_ARM_MS = 250
+
+
+def wait_until_sessions_access_prompt_arms(page: Page) -> None:
+    """Wait until the sessions-access prompt shows and takes answers."""
+    prompt = page.get_by_role("dialog", name=_SESSIONS_ACCESS_PROMPT)
+    expect(prompt).to_be_visible(timeout=20_000)
+    # The delay runs from the render that showed the prompt, which comes before it is seen.
+    page.wait_for_timeout(_ACCESS_PROMPT_ARM_MS + 50)
 
 
 def session(base: str) -> str:

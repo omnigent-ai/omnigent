@@ -25,6 +25,7 @@ import { useSessionIndicatorState } from "@/hooks/useSessionIndicatorState";
 import type { SessionState } from "@/hooks/useSessionState";
 import { useSidebarDisplayPagination } from "@/hooks/useSidebarDisplayPagination";
 import { SidebarDataContext } from "@/hooks/useSidebarData";
+import { isPlainPrimaryClick } from "@/lib/isPlainPrimaryClick";
 import { Link, useLocation, useRebasePath } from "@/lib/routing";
 import { createStoredPreference } from "@/lib/storedChoicePreference";
 import { cn } from "@/lib/utils";
@@ -39,7 +40,7 @@ import { SIDEBAR_HOVER_HIGHLIGHT, SIDEBAR_ROW } from "@/shell/sidebarStyles";
 import type { PinnedSpace } from "@/spaces/api/spaceApi";
 import { sessionIdFromPath, spaceBoardPath } from "@/spaces/host/spacePages";
 import { IN_APP_SPACE_OPEN } from "./spaceNavigation";
-import { isPlainSpaceClick, useOpenSpaceInPlace } from "./useOpenSpaceInPlace";
+import { useOpenSpaceInPlace } from "./useOpenSpaceInPlace";
 import { useSpaceStartId } from "./SpaceRailTabs";
 import {
   useLinkedSpacesSync,
@@ -188,7 +189,7 @@ function PinnedSpaceRow({
           onClick={(event) => {
             onNavigate?.(event);
             // A click for a new tab keeps the link's own behavior.
-            if (!isPlainSpaceClick(event)) return;
+            if (!isPlainPrimaryClick(event)) return;
             event.preventDefault();
             onOpen(pin.id);
           }}

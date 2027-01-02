@@ -36,7 +36,7 @@ from typing import Any, cast
 import httpx
 
 from omnigent.debug_logging import debug_event
-from omnigent.mcp_selection import mcp_service_path
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE, mcp_service_path
 from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.unprompted_tools import POLICY_REVIEWED_AUTOMATION_TOOLS
 from omnigent.runner import pending_approvals
@@ -150,26 +150,6 @@ def _input_response(
     if content is not None:
         response["content"] = cast(object, content)
     return response
-
-
-def _tool_result_text(result: _JsonObject) -> str:
-    """Flatten an MCP ``tools/call`` result into the tool output string."""
-    content = result.get("content", [])
-    is_error = result.get("isError", False)
-    if isinstance(content, list):
-        parts: list[str] = []
-        for raw_block in content:
-            block = _json_object(raw_block)
-            if block is None or block.get("type") != "text":
-                continue
-            block_text = block.get("text")
-            if isinstance(block_text, str):
-                parts.append(block_text)
-        text = "\n".join(p for p in parts if p)
-        if is_error:
-            return json.dumps({"error": text})
-        return text if text else json.dumps(result)
-    return json.dumps(result)
 
 
 def _json_object_list(value: object) -> list[_JsonObject]:
@@ -818,7 +798,32 @@ class ProxyMcpManager:
             ):
                 return await self._execute_locally(local_executor, result, tool_name)
 
-            return _tool_result_text(result)
+            # ── Normal result (ALLOW or post-approval execution) ──────────
+            content = result.get("content", [])
+            is_error = result.get("isError", False)
+            if isinstance(content, list):
+                parts: list[str] = []
+                for raw_block in content:
+                    block = _json_object(raw_block)
+                    if block is None or block.get("type") != "text":
+                        continue
+                    block_text = block.get("text")
+                    if isinstance(block_text, str):
+                        parts.append(block_text)
+                text = "\n".join(p for p in parts if p)
+                if is_error:
+                    return json.dumps({"error": text})
+                if managed and service == FACTORY_MCP_SERVICE and wire_name == "ticket_get_url":
+                    from omnigent.runner.factory_ticket_links import complete_ticket_url
+
+                    return complete_ticket_url(
+                        self._omnigent_client,
+                        self._session_id,
+                        text,
+                        generation=request_generation,
+                    )
+                return text if text else json.dumps(result)
+            return json.dumps(result)
 
     async def _execute_locally(
         self, local_executor: _LocalExecutor, directive: _JsonObject, tool_name: str
@@ -859,7 +864,9 @@ class ProxyMcpManager:
             return json.dumps({"error": message})
         result = _json_object(execution.content.get("result")) or {}
         output = result.get("output", "")
-        return _tool_result_text({"content": [{"type": "text", "text": output}]})
+        if isinstance(output, str) and output:
+            return output
+        return json.dumps({"content": [{"type": "text", "text": output}]})
 
     async def prewarm(self, spec: AgentSpec) -> None:
         """No-op — the Omnigent server warms connections lazily via ServerMcpPool.
