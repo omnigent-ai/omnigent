@@ -29,6 +29,10 @@ Configuration is via environment variables:
                         Defaults to ``/data/artifacts`` (the volume
                         mount point used by docker-compose).
   HOST, PORT            Bind address. Default ``0.0.0.0:8000``.
+
+Spaces (the ``spaces`` feature) are kept under ``<ARTIFACT_DIR>/spaces``, on the
+artifact volume, unless the config file sets ``space_location``. With a remote
+(S3/R2) artifact store they need ``space_location``, or they stay off.
 """
 
 from __future__ import annotations
@@ -267,6 +271,30 @@ def _select_artifact_store(resolved_config: _ResolvedConfig) -> ArtifactStore:
     return LocalArtifactStore(str(resolved_config.artifact_dir))
 
 
+def _space_location(resolved_config: _ResolvedConfig) -> str | None:
+    """Where the server keeps spaces, or ``None`` when no persistent place is known.
+
+    The config's ``space_location``, resolved as ``omnigent server`` resolves it, else
+    ``<artifact_dir>/spaces`` on the local artifact volume. The CLI's
+    ``<data_dir>/spaces`` default is not on a volume in the image. With a remote
+    artifact store, ``artifact_dir`` is only scratch that may not outlive the
+    container, so spaces need an explicit ``space_location`` there.
+
+    :param resolved_config: The resolved startup configuration.
+    :returns: e.g. ``"/data/artifacts/spaces"``, or ``None``.
+    """
+    cfg = resolved_config.cfg
+    if not cfg.get("space_location"):
+        if resolved_config.artifact_store_uri:
+            return None
+        return str(resolved_config.artifact_dir / "spaces")
+    from omnigent.cli import _space_location as cli_space_location
+    from omnigent.server.server_config import resolve_config_path
+
+    config_path = resolve_config_path()
+    return cli_space_location(cfg, str(config_path) if config_path is not None else None)
+
+
 def _resolve_execution_timeout(cfg: dict[str, Any]) -> int:
     """Return the configured execution limit or the RuntimeCaps default."""
     return int(cfg.get("execution_timeout") or 7200)
@@ -364,6 +392,20 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     # session); the startup catch-all below logs it.
     sandbox_config = parse_sandbox_config(cfg.get("sandbox"))
     artifact_store = _select_artifact_store(resolved_config)
+
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+    from omnigent.stores.space_store.local import LocalSpaceStore
+
+    # As under `omnigent server`: with spaces off the store does no cleanup and touches
+    # nothing until a deleted account notes its spaces' cleanup.
+    spaces_on = resolve_feature_flags().enabled(Feature.SPACES)
+    space_location = _space_location(resolved_config)
+    space_store = LocalSpaceStore(space_location, maintain=spaces_on) if space_location else None
+    if space_location is None and spaces_on:
+        logger.warning(
+            "Spaces stay off: with a remote artifact store, set `space_location` in the "
+            "server config to a directory on a persistent volume."
+        )
 
     agent_cache = AgentCache(
         artifact_store=artifact_store,
@@ -482,6 +524,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
         scheduled_task_store=scheduled_task_store,
         project_store=project_store,
         memory_store=memory_store,
+        space_store=space_store,
         auth_provider=auth_provider,
         account_store=account_store,
         policy_modules=cfg.get("policy_modules"),
