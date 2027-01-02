@@ -52,6 +52,22 @@ def test_codex_native_accepts_max_and_ultra() -> None:
     assert validate_effort("max", "codex", CODEX_NATIVE_EFFORTS) == "max"
 
 
+def test_codex_native_accepts_persistent() -> None:
+    """Codex-native model catalogs can offer the model-specific persistent level."""
+    assert validate_effort("persistent", "codex", CODEX_NATIVE_EFFORTS) == "persistent"
+
+
+def test_persistent_preserved_in_session_metadata_vocabulary() -> None:
+    """Session metadata keeps the catalog-reported level verbatim."""
+    assert validate_effort("persistent", "session metadata", EFFORT_VALUES) == "persistent"
+
+
+def test_pi_does_not_inherit_codex_persistent_level() -> None:
+    """``persistent`` is Codex-native; pi still validates its own ladder."""
+    with pytest.raises(ValueError, match="not supported"):
+        validate_effort("persistent", "pi", PI_EFFORTS)
+
+
 def test_ultra_preserved_in_session_metadata_vocabulary() -> None:
     """A terminal-observed ``ultra`` effort change is stored as ``ultra``.
 
@@ -193,9 +209,9 @@ def test_routing_settings_effort_caps_reach_the_clamp() -> None:
 
 
 def test_pi_ladder_is_the_full_canonical_set() -> None:
-    """pi accepts every canonical effort, so nothing is rejected at validation."""
-    assert PI_EFFORTS == EFFORT_VALUES
-    for effort in sorted(EFFORT_VALUES):
+    """pi accepts every canonical effort it supports, excluding Codex-only levels."""
+    assert frozenset(EFFORT_VALUES - {"persistent"}) == PI_EFFORTS
+    for effort in sorted(PI_EFFORTS):
         assert validate_effort(effort, "pi", PI_EFFORTS) == effort
     with pytest.raises(ValueError):
         validate_effort("turbo", "pi", PI_EFFORTS)

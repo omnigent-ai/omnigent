@@ -272,6 +272,32 @@ async def test_create_session_with_reasoning_effort_persists(
     assert get.json()["reasoning_effort"] == "high"
 
 
+async def test_create_session_persists_codex_persistent_effort(
+    client: httpx.AsyncClient,
+) -> None:
+    """Create-time ``persistent`` survives session metadata validation.
+
+    Codex-native model catalogs report this level for GPT-6.3-Astra, so the
+    shared metadata vocabulary must accept it before harness-specific clamping.
+    """
+    agent = await create_test_agent(client)
+    resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "initial_items": [],
+            "reasoning_effort": "persistent",
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    created = resp.json()
+    assert created["reasoning_effort"] == "persistent"
+
+    get = await client.get(f"/v1/sessions/{created['id']}")
+    assert get.status_code == 200
+    assert get.json()["reasoning_effort"] == "persistent"
+
+
 async def test_create_session_rejects_invalid_reasoning_effort(
     client: httpx.AsyncClient,
 ) -> None:

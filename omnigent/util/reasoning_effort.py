@@ -8,7 +8,19 @@ from types import MappingProxyType
 
 from omnigent.llms.errors import PermanentLLMError
 
-EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+# ``persistent`` is a Codex-native model-specific level reported by the model
+# catalog; provider-specific sets below decide whether a harness accepts it.
+EFFORT_ORDER = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+)
 EFFORT_VALUES = frozenset(EFFORT_ORDER)
 EFFORT_CLEAR_VALUES = frozenset({"default", "off", "reset"})
 
@@ -38,7 +50,8 @@ COPILOT_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
 # pi's ``--thinking`` ladder is ``off|minimal|low|medium|high|xhigh|max``. Its
 # ``off`` is omnigent's ``none`` — ``off`` is reserved here as a
 # clear-to-default sentinel — so :func:`to_pi_thinking_level` translates.
-PI_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+# Pi does not carry Codex-native's model-specific ``persistent`` level.
+PI_EFFORTS = frozenset(EFFORT_ORDER[:-1])
 
 #: pi's spelling of "no thinking", i.e. canonical ``none``.
 PI_THINKING_OFF = "off"
@@ -146,7 +159,7 @@ def efforts_for_harness(harness: str | None) -> frozenset[str] | None:
 
 def format_supported(values: Iterable[str]) -> str:
     """Return a stable comma-separated supported-values string."""
-    order = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+    order = list(EFFORT_ORDER)
     values_set = set(values)
     return ", ".join(value for value in order if value in values_set)
 

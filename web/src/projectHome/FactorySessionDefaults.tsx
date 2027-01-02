@@ -22,9 +22,17 @@ import { FactoryAgentLabel } from "./FactoryHarnessLabel";
 
 /** Select sentinel for "Agent default"; Radix Select can't hold an empty value. */
 const AGENT_DEFAULT = "__agent_default__";
-const ALL_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"].map(
-  (value) => ({ value, label: normalizeEffortLabel(value) }),
-);
+const ALL_EFFORTS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent",
+].map((value) => ({ value, label: normalizeEffortLabel(value) }));
 
 export function FactorySessionDefaults({
   projectId,
