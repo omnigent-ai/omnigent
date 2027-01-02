@@ -2,8 +2,9 @@
 
 While the runner is up, the live Claude CLI compacts its own context, so a
 session whose server-side history is larger than the model's context window
-keeps working. A runner restart loses that CLI; the next turn must still fit
-the window instead of failing with ``Prompt is too long``.
+keeps working. A runner restart loses that CLI; the next turn, with its replayed
+history and the agent's instructions, must still fit the window instead of
+failing with ``Prompt is too long``.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 import yaml
 
 from tests._helpers.live_server import terminate_process
@@ -28,14 +30,11 @@ from tests.e2e.conftest import (
 )
 
 _MODEL = "claude-sonnet-4-20250514"
-_CONTEXT_WINDOW_TOKENS = 100_000
-_WARM_TURNS = 12
-_REPLY_WORDS = 5_500
 _COMPACTION_PROMPT = "Your task is to create a detailed summary of the conversation so far"
 
 
-def _filler(turn: int) -> str:
-    return " ".join(f"w{turn}x{index % 997}" for index in range(_REPLY_WORDS))
+def _filler(turn: int, words: int) -> str:
+    return " ".join(f"w{turn}x{index % 997}" for index in range(words))
 
 
 def _ask(
@@ -54,26 +53,40 @@ def _runner_online(client: httpx.Client, runner_id: str) -> bool:
     return bool(client.get(f"/v1/runners/{runner_id}/status").json().get("online"))
 
 
+@pytest.mark.parametrize(
+    ("context_window", "instructions", "warm_turns", "reply_words"),
+    [
+        pytest.param(100_000, "You are a terse assistant.", 12, 5_500, id="long-history"),
+        pytest.param(
+            60_000, "You are a terse assistant. " * 4_000, 9, 2_500, id="large-instructions"
+        ),
+    ],
+)
 def test_long_claude_sdk_session_answers_after_runner_restart(
-    tmp_path: Path, isolated_mock_llm_server_url: str
+    tmp_path: Path,
+    isolated_mock_llm_server_url: str,
+    context_window: int,
+    instructions: str,
+    warm_turns: int,
+    reply_words: int,
 ) -> None:
     mock_url = isolated_mock_llm_server_url
     httpx.post(
-        f"{mock_url}/mock/context_window", json={"max_input_tokens": _CONTEXT_WINDOW_TOKENS}
+        f"{mock_url}/mock/context_window", json={"max_input_tokens": context_window}
     ).raise_for_status()
     configure_mock_llm(
         mock_url,
-        [{"text": "<summary>Earlier turns exchanged filler text.</summary>"}] * 10,
+        [{"text": "<summary>Earlier turns exchanged filler text.</summary>"}] * 20,
         match=_COMPACTION_PROMPT,
     )
-    runner_env = {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(_CONTEXT_WINDOW_TOKENS)}
+    runner_env = {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(context_window)}
     spec = {
         "name": "long-claude-sdk-session",
-        "prompt": "You are a terse assistant.",
+        "prompt": instructions,
         "executor": {
             "harness": "claude-sdk",
             "model": _MODEL,
-            "context_window": _CONTEXT_WINDOW_TOKENS,
+            "context_window": context_window,
             "auth": {"type": "api_key", "api_key": "mock-key", "base_url": mock_url},
         },
     }
@@ -97,8 +110,9 @@ def test_long_claude_sdk_session_answers_after_runner_restart(
         session_id = created.json()["session_id"]
         bind_session_runner(client.patch, "", session_id, stack.runner_id)
 
-        for turn in range(1, _WARM_TURNS + 1):
-            warm = _ask(client, mock_url, session_id, f"warm-{turn:02d}-{uid}", _filler(turn))
+        for turn in range(1, warm_turns + 1):
+            reply = _filler(turn, reply_words)
+            warm = _ask(client, mock_url, session_id, f"warm-{turn:02d}-{uid}", reply)
             assert warm["status"] == "completed", (
                 f"warm turn {turn} failed before any restart: {warm['error']}\n{stack.log_tail()}"
             )
@@ -106,7 +120,7 @@ def test_long_claude_sdk_session_answers_after_runner_restart(
             "the warm Claude CLI never compacted, so the history did not outgrow the window"
         )
         history = client.get(f"/v1/sessions/{session_id}").json()["items"]
-        assert len(json.dumps(history)) > 4 * _CONTEXT_WINDOW_TOKENS
+        assert len(json.dumps(history)) > 4 * context_window
 
         previous_runner = stack.runner
         terminate_process(previous_runner)
