@@ -94,6 +94,29 @@ it("keeps one spot per configured harness through session switches and eviction"
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it("names a native child from its snapshot wrapper in the strip and breakdown", () => {
+  const client = renderBar();
+  client.setQueryData(["session", "child"], {
+    labels: { "omnigent.wrapper": "claude-code-native-ui-subagent" },
+  });
+  act(() => {
+    bindConversationForTest("child", {
+      sessionHarness: "openai-agents",
+      boundAgentName: "claude-native-ui",
+      subAgentName: "general-purpose",
+    });
+  });
+
+  const toggle = screen.getByRole("button", { name: /Usage/ });
+  expect(toggle).toHaveAccessibleName(/Claude Code/);
+  expect(within(toggle).getByTitle("Claude Code")).toHaveTextContent("Claude Code");
+  expect(toggle).not.toHaveTextContent(/General-purpose|openai-agents|claude-native-ui/);
+  fireEvent.click(toggle);
+  const panel = screen.getByRole("dialog", { name: "Usage breakdown" });
+  expect(within(panel).getByText("Claude Code")).toBeInTheDocument();
+  expect(panel).not.toHaveTextContent(/General-purpose|openai-agents|claude-native-ui/);
+});
+
 it("waits for a live harness and gates each session’s cost on the catalog", () => {
   const loading = conversationRegistry.acquire("loading");
   conversationRegistry.acquire("temp:draft").setState({ sessionHarness: "pi" });

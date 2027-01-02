@@ -1,4 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { useQueries } from "@tanstack/react-query";
 import { AlertTriangleIcon, ChevronDownIcon } from "lucide-react";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import { Badge } from "@/components/ui/badge";
@@ -6,6 +7,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { type Host, useHosts } from "@/hooks/useHosts";
 import { useNowSelector } from "@/hooks/useNow";
+import { sessionQueryOptions } from "@/hooks/useSession";
 import { useLoadedConversation } from "@/hooks/useSidebarData";
 import {
   capitalizeAgentName,
@@ -18,10 +20,14 @@ import { formatSessionCostUsd } from "@/lib/formatCost";
 import { getOmnigentServerIdentity } from "@/lib/host";
 import { authenticatedFetch, getIdentityStatus, subscribeIdentity } from "@/lib/identity";
 import { parseRateLimits } from "@/lib/sse";
-import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
+import {
+  nativeCodingAgentForHarness,
+  nativeCodingAgentForSubagentWrapper,
+  WRAPPER_LABEL_KEY,
+} from "@/lib/nativeCodingAgents";
 import { formatDuration, formatMessageTimestamp } from "@/lib/relativeTime";
 import { isTempConvId } from "@/lib/tempConversationId";
-import type { RateLimitWindow } from "@/lib/types";
+import type { RateLimitWindow, Session } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useChatStore } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
@@ -237,7 +243,19 @@ function noSubscription() {
 /** One spot per harness. Session costs can already include sub-agents. */
 export function UsageBar() {
   const snapshot = useSyncExternalStore(subscribe, liveSessions, liveSessions);
-  const sessions = JSON.parse(snapshot) as UsageEntry[];
+  const liveEntries = JSON.parse(snapshot) as UsageEntry[];
+  // A native child can report its parent's agent and a generic harness.
+  const wrappers = useQueries({
+    queries: liveEntries.map(({ id }) => ({
+      ...sessionQueryOptions(id),
+      enabled: false,
+      select: (session: Session) => session.labels?.[WRAPPER_LABEL_KEY],
+    })),
+  });
+  const sessions = liveEntries.map((entry, index) => {
+    const child = nativeCodingAgentForSubagentWrapper(wrappers[index]?.data);
+    return child ? { ...entry, harness: child.harness, agent: null } : entry;
+  });
   const activeId = useChatStore((state) => state.conversationId);
   const { data: hosts = [] } = useHosts({ enabled: false });
   const selectedId = useChatStore((state) => state.sessionHostId);
