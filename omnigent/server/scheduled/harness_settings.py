@@ -8,7 +8,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
 from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.entities import Conversation, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
@@ -42,6 +41,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.util.uuid import parse_uuid
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 _logger = logging.getLogger(__name__)
 

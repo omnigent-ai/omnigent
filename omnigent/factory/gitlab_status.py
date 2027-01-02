@@ -18,10 +18,10 @@ from urllib.parse import quote, urlsplit
 import httpx
 from cachetools import LRUCache
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.git_providers import EnvInstances, ParsedPullRequest
 from omnigent.git_providers.gitlab import GitLabProvider, instance_authority
 from omnigent.util.tls import client_ssl_context
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 _CACHE_TTL_S = 300.0
 _TIMEOUT_S = 6.0

@@ -89,7 +89,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 # Terminal turn-lifecycle event types. Any of these clears the
 # conversation's in-flight entry: the turn is over, so its streamed

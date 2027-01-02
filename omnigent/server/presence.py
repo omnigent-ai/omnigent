@@ -56,8 +56,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.runtime import session_stream
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 # Delay between a user's last stream disconnecting and their leave
 # being broadcast. Must comfortably exceed the client's transparent

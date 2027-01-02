@@ -18,9 +18,9 @@ from typing import Any
 import httpx
 from cachetools import LRUCache
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.factory.connectors.types import ResponseClass, classify_response
 from omnigent.util.http_retry import parse_retry_after
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 #: Longest one request may wait for each step of its answer, in seconds.
 READ_TIMEOUT_S = 6.0

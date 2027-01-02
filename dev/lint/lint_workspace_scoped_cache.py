@@ -9,8 +9,8 @@ on a shared pod.
 
 This hook requires every module-level cache-like global under
 ``omnigent/server`` and ``omnigent/runtime`` to be a
-:class:`~omnigent.db.workspace_cache.WorkspaceScopedCache` /
-:class:`~omnigent.db.workspace_cache.WorkspaceScopedSet` (which namespace
+:class:`~omnigent.workspace_cache.WorkspaceScopedCache` /
+:class:`~omnigent.workspace_cache.WorkspaceScopedSet` (which namespace
 every key by workspace). A global whose key is already globally unique
 (``call_id``, ``runner_id``, ``elicitation_id``, task objects, …) or already
 contains the workspace id is exempted inline, ruff-style, with a
@@ -200,7 +200,7 @@ def _iter_scannable_paths() -> list[Path]:
 RULE_NAME = "workspace-scoped-cache"
 HINT = (
     "Module-level caches under omnigent/server and omnigent/runtime must be "
-    "WorkspaceScopedCache / WorkspaceScopedSet (omnigent.db.workspace_cache) so keys are "
+    "WorkspaceScopedCache / WorkspaceScopedSet (omnigent.workspace_cache) so keys are "
     "namespaced by workspace and cannot leak across tenants. If the key is already "
     "globally unique (call_id, runner_id, elicitation_id, task objects) or already "
     "contains the workspace id, exempt it inline with "

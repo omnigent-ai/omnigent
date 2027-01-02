@@ -228,7 +228,6 @@ from fastapi import HTTPException
 
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.db.utils import builtin_agent_id, now_epoch
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, await_joined, to_thread_joined
@@ -259,6 +258,7 @@ from omnigent.stores.host_store import (
     HostStore,
     host_is_live,
 )
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 if TYPE_CHECKING:
     from omnigent.onboarding.sandboxes import SandboxHostLauncher

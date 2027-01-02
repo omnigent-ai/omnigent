@@ -28,7 +28,6 @@ from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.factory.assignees import assigned_identity
 from omnigent.factory.beta import attribution_snapshot, kpis, pr_metrics
 from omnigent.factory.beta.cost import SPEND_DAYS_MAX, total_key
@@ -40,6 +39,7 @@ from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.stages import project_stages
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 if TYPE_CHECKING:
     from omnigent.factory.beta.tools import BetaToolCall

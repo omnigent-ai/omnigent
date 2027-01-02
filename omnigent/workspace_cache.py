@@ -37,7 +37,7 @@ from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from contextlib import contextmanager, suppress
 from typing import Any, Generic, TypeVar, overload
 
-from omnigent.db.db_models import current_workspace_id
+from omnigent.workspace_context import current_workspace_id
 
 K = TypeVar("K")
 V = TypeVar("V")

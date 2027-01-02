@@ -29,7 +29,7 @@ import threading
 from collections.abc import AsyncIterator
 from typing import Any
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 # Subscriber registry: user_key -> set of (queue, event_loop) pairs, namespaced
 # by workspace so the same user_id in two workspaces on one pod never shares a

@@ -28,7 +28,6 @@ from starlette.datastructures import Headers
 from starlette.types import Message, Receive, Scope, Send
 
 from omnigent.cli_invocation import cli_invocation
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
     add_audit_attrs,
     debug_event,
@@ -426,6 +425,7 @@ from omnigent.util.session_lifecycle import (
     is_session_closed,
     title_without_closed_marker,
 )
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 # The root labels a sub-agent's runner recovery reads: the closed marker, side-chat routing,
 # and the requested host and recorded repositories a sandbox wake uses. Its access check

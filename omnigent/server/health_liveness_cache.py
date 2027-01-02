@@ -20,8 +20,8 @@ from collections.abc import Callable, Iterable
 
 from cachetools import LRUCache
 
-from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.stores.conversation_store import SessionConnectivity
+from omnigent.workspace_cache import WorkspaceScopedCache
 
 HEALTH_LIVENESS_TTL_S = 2.0
 # Enough for every session a busy server's tabs show; LRU beyond that.
