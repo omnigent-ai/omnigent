@@ -87,6 +87,11 @@ another explicit attempt; there is no automatic second lookup. Exact recorded
 retries still return their receipt after current authorization checks. Reserve
 receipt capacity for a correction independently of the 32 request-ID bound.
 
+Public operations accept only launch-owner `TrustedRevokeEvidence` for local
+recovery. Portable recovery evidence stays inside the authenticated remote
+verifier and its internal execution path. The Factory adapter has no recovery
+verifier or transport and refuses supplied recovery evidence instead of forwarding it.
+
 Downstream adapters must supply `TrustedHostBinding.bound_expires_at`, the launch
 owner's attestation of the host deadline in UTC, and `host_clock_bound_us` from
 retained trusted launch evidence. The lookup supplies `project_clock_bound_us`
@@ -125,6 +130,14 @@ receipts never reset a deadline. Out-of-window remote replies may already have
 applied: store their conservative expiry when verifiable, keep them pending and
 require explicit withdrawal. Errors after possible application are marked
 `may_have_applied`; a pre-dispatch clock refusal is not.
+
+An exact saved acknowledgement is replayed after current caller and approval
+authority and strict intent/operation/reply conflict checks, before new-proof
+record, attempt and clock freshness checks. An approved-grant duplicate now
+fails `authority_lost` if approval authority has been lost; previously it returned
+the saved receipt. Replay performs no provider work or duplicate receipt/audit
+write and never proves current effective access. Both confirmation and pending
+delivery apply this rule, including the shared local/remote pending path.
 
 If clock trust is lost after access was applied, an explicitly authorized exact
 withdrawal is still allowed. Before sending it, commit one pending receipt and
