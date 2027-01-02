@@ -1,16 +1,17 @@
-import { getApiBasePath, getBasePath } from "./basePath";
+import { getApiBasePath, getBasePath, withBasePath } from "./basePath";
 import { SLICE_KEY_PARAM } from "./routingKey";
-import { projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
+import { projectHomePath, projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
 
-const PROJECT_FILE_CONTENT = /^\/v1\/projects\/([^/]+)\/files\/[^/]+\/content$/;
+const PROJECT_FILE_CONTENT = /^\/v1\/projects\/([^/]+)\/files\/([^/]+)\/content$/;
 
-/** The project id of a same-origin project-file content URL, or null for any other URL. */
-function projectFileProjectId(url: URL): string | null {
+/** The file identity in a same-origin project-file content URL, or null for any other URL. */
+function projectFileIds(url: URL): { projectId: string; fileId: string } | null {
   if (url.origin !== window.location.origin) return null;
   for (const base of ["", getBasePath(), getApiBasePath()]) {
     if (!url.pathname.startsWith(base)) continue;
     const match = PROJECT_FILE_CONTENT.exec(url.pathname.slice(base.length));
-    if (match) return decodeURIComponent(match[1]);
+    if (match)
+      return { projectId: decodeURIComponent(match[1]), fileId: decodeURIComponent(match[2]) };
   }
   return null;
 }
@@ -27,7 +28,7 @@ export function withProjectSliceKey(href: string): string {
   try {
     const url = new URL(href, document.baseURI);
     if (url.searchParams.has(SLICE_KEY_PARAM)) return href;
-    const projectId = projectFileProjectId(url);
+    const projectId = projectFileIds(url)?.projectId ?? null;
     if (projectId === null) return href;
     // Keep the existing query encoding intact for saved links and pins.
     url.search += `${url.search ? "&" : "?"}${SLICE_KEY_PARAM}=${encodeURIComponent(projectId)}`;
@@ -77,12 +78,49 @@ export function projectFileLinkWithoutSliceKey(
   if (!href || href.trimStart().startsWith("#")) return null;
   try {
     const url = new URL(href, document.baseURI);
-    const projectId = projectFileProjectId(url);
+    const projectId = projectFileIds(url)?.projectId ?? null;
     if (projectId === null) return null;
     if (usage === "navigation") return projectHrefWithoutSliceKey(url, href);
     if (url.searchParams.getAll(SLICE_KEY_PARAM).some((key) => key !== projectId)) return null;
     url.searchParams.delete(SLICE_KEY_PARAM);
     return url.href;
+  } catch {
+    return null;
+  }
+}
+
+/** The project home URL that opens one file in the viewer, under the deployment prefix. */
+export function projectFileViewerUrl(
+  rebasePath: (path: string) => string,
+  projectName: string | undefined,
+  projectId: string,
+  fileId: string,
+): URL {
+  const link = new URL(
+    withBasePath(rebasePath(projectHomePath(projectName ?? projectId, projectId))),
+    document.baseURI,
+  );
+  link.searchParams.set("artifact", fileId);
+  return link;
+}
+
+/** Navigation to API content opens the app viewer so the host can authenticate its reads. */
+export function projectFileContentViewerUrl(
+  href: string,
+  rebasePath: (path: string) => string = (path) => path,
+): URL | null {
+  if (!href || href.trimStart().startsWith("#")) return null;
+  try {
+    const url = new URL(href, document.baseURI);
+    if (url.searchParams.has("download")) return null;
+    const ids = projectFileIds(url);
+    if (!ids) return null;
+    const viewer = projectFileViewerUrl(rebasePath, undefined, ids.projectId, ids.fileId);
+    for (const parameter of ["comment", "ticket", "full"]) {
+      const value = url.searchParams.get(parameter);
+      if (value !== null) viewer.searchParams.set(parameter, value);
+    }
+    return viewer;
   } catch {
     return null;
   }

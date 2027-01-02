@@ -2460,7 +2460,7 @@ def test_interrupt_reads_agy_status_with_a_short_timeout(
     _seed_state(tmp_path)
     agy_status.entries = [_summary("IDLE")]
     agy_status.screens = [False, True]
-    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 1.0)
+    monkeypatch.setattr(executor_mod, "_TURN_POLL_INTERVAL_S", 60.0)
     executor = _executor(tmp_path)
 
     async def _drive() -> tuple[bool, list[ExecutorEvent], float]:

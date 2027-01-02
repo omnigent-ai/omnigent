@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import contextlib
 import json
 import logging
 import secrets
@@ -84,6 +85,7 @@ from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.scheduled.rrule import RRuleSearchError
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
     STALE_RUN_MAX_AGE_SECONDS,
@@ -91,13 +93,18 @@ from omnigent.server.scheduled.run_reconciler import (
 from omnigent.server.scheduled.schedule import (
     DEFERRED_START_DEADLINE_S,
     EVENT_TRIGGER_KEY_PREFIX,
+    FAILURE_PAUSE_COUNT,
+    FAILURE_PAUSE_MIN_SPAN_S,
     HOST_OFFLINE_ERROR_CODES,
+    PAUSING_STARTUP_ERROR_CODES,
     RATE_LIMITED_STARTUP_ERROR_CODE,
+    RETRYABLE_STARTUP_ERROR_CODES,
     continued_sandbox_host_id,
     deferred_start_delay_s,
     earlier_trigger_keys,
     encode_event_trigger,
     events_share_hosts,
+    failure_backoff_s,
     fits_reminder,
     is_event_trigger_key,
     is_queued_trigger_key,
@@ -222,6 +229,15 @@ _SCHEDULE_KIND, _MANUAL_KIND, _RETRY_KIND = (
     encode_scheduled_task_run_trigger_kind(kind) for kind in ("schedule", "manual", "retry")
 )
 _UNFINISHED_RETRY_STATUSES = (_PENDING, _STARTING)
+_FAILED, _RUNNING, _SUCCEEDED = (
+    encode_scheduled_task_run_status(status) for status in ("failed", "running", "succeeded")
+)
+_STARTED_RUN_STATUSES = frozenset({_RUNNING, _SUCCEEDED})
+# Failures of the start itself, even in a run whose prompt was already saved or on its way.
+_FAILED_START_CODES = RETRYABLE_STARTUP_ERROR_CODES | {"runner_start_failed", "startup_expired"}
+# Newest runs read to count failed starts in a row. Many retries in between can make the
+# count fall short, which only shortens the wait.
+_FAILED_STARTS_READ_LIMIT = 50
 _NOT_DISPATCHED, _DISPATCHED = (
     encode_scheduled_task_run_prompt_dispatch(state) for state in ("not_started", "started")
 )
@@ -1170,6 +1186,28 @@ def _latest_run(
     return max(candidates, key=lambda run: (run.scheduled_at, run.id), default=newest)
 
 
+def _failed_starts_in_a_row(session: Session, task: SqlScheduledTask) -> tuple[int, int]:
+    """How many of the task's scheduled runs in a row failed to start, and when the first did.
+
+    Skipped and unfinished runs, failed retries and failed Run now requests are passed over.
+    Any run that started ends the count, even if its turn failed later.
+    """
+    failures, first_failed_at = 0, 0
+    newest = _newest_run(task.workspace_id, task.id, limit=_FAILED_STARTS_READ_LIMIT)
+    for run in session.execute(newest.add_columns(SqlScheduledTaskRun.prompt_dispatch)):
+        # A sandbox run saves its prompt before the sandbox starts, so the code decides too.
+        started_then_failed = (
+            run.status == _FAILED
+            and run.prompt_dispatch == _DISPATCHED
+            and run.error_code not in _FAILED_START_CODES
+        )
+        if run.status in _STARTED_RUN_STATUSES or started_then_failed:
+            break
+        if run.status == _FAILED and run.trigger_kind == _SCHEDULE_KIND:
+            failures, first_failed_at = failures + 1, run.finished_at or run.scheduled_at
+    return failures, first_failed_at
+
+
 def _purge_finished_deleted_task(
     session: Session, task: SqlScheduledTask | None, run: SqlScheduledTaskRun
 ) -> None:
@@ -1294,6 +1332,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         next_run_at=row.next_run_at,
         project_id=row.project_id,
         delegation_ref=row.delegation_ref,
+        owner_team=row.owner_team,
     )
 
 
@@ -1424,6 +1463,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         kind: str = "automation",
         schedule_anchor: int | None = None,
         trigger_config: dict[str, Any] | None = None,
+        owner_team: str | None = None,
     ) -> ScheduledTask:
         """Insert a new scheduled task with a required recurring ``rrule``.
 
@@ -1465,6 +1505,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 prompt=_joined_prompt(trigger_config, prompt),
                 rrule=rrule,
                 user_id=user_id,
+                owner_team=owner_team,
                 agent_id=agent_id,
                 timezone=timezone,
                 model_override=model_override,
@@ -1552,7 +1593,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 .order_by(asc(SqlScheduledTask.created_at), asc(SqlScheduledTask.id))
             )
             if owner_user_id is not None:
-                stmt = stmt.where(SqlScheduledTask.user_id == owner_user_id).with_hint(
+                # A team's task is no person's, its creator's included.
+                stmt = stmt.where(
+                    SqlScheduledTask.user_id == owner_user_id,
+                    SqlScheduledTask.owner_team.is_(None),
+                ).with_hint(
                     SqlScheduledTask,
                     "FORCE INDEX (ix_scheduled_tasks_user_scope)",
                     dialect_name="mysql",
@@ -1602,7 +1647,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             rows = session.execute(stmt).scalars().all()
         cursor = (rows[-1].created_at, rows[-1].id) if len(rows) == limit else None
         deleted = encode_scheduled_task_state("deleted")
-        return [_to_entity(row) for row in rows if row.state != deleted], cursor, len(rows)
+        # A team's task is no person's: filtered after paging, like deleted rows.
+        owned = [row for row in rows if row.state != deleted and row.owner_team is None]
+        return [_to_entity(row) for row in owned], cursor, len(rows)
 
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100
@@ -2321,6 +2368,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 SqlScheduledTask.account_generation,
                 SqlScheduledTask.user_id,
                 SqlScheduledTask.kind,
+                SqlScheduledTask.owner_team,
             ).where(
                 SqlScheduledTask.workspace_id == current_workspace_id(),
                 SqlScheduledTask.user_id == owner_user_id,
@@ -2346,6 +2394,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 task
                 for task in page
                 if task.user_id == owner_user_id
+                and task.owner_team is None
                 and task.kind != _TIMER_KIND
                 and task.state != encode_scheduled_task_state("deleted")
                 and (not check_generation or task.account_generation == generation)
@@ -2379,11 +2428,16 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     )
                 ):
                     failed_runs.append((task, run))
-            # One primary-key read for the reasons, only when an agent reported a failure.
+            # One primary-key read for the reasons, only when an agent reported a failure or
+            # one paused its automation.
             reported_ids = [
                 run.id
-                for _, run in failed_runs
+                for task, run in failed_runs
                 if run.error_code in AGENT_REPORTED_ERROR_CODES.values()
+                or (
+                    task.state == encode_scheduled_task_state("paused")
+                    and run.error_code in PAUSING_STARTUP_ERROR_CODES
+                )
             ]
             reasons: dict[str, str | None] = {}
             if reported_ids:
@@ -2846,10 +2900,16 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         if not self._dispatch_enabled:
             row.next_run_at = None
             return
+        row.next_run_at = self._next_run_after(row, after)
+        if row.next_run_at is None and row.state == encode_scheduled_task_state("active"):
+            row.state = encode_scheduled_task_state("completed")
+
+    def _next_run_after(self, row: SqlScheduledTask, after: int) -> int | None:
+        """The schedule's next occurrence after *after*, or a trigger's next poll if sooner."""
         task = _to_entity(row)
-        row.next_run_at = next_scheduled_time(task, after)
+        next_run_at = next_scheduled_time(task, after)
         if (
-            row.next_run_at is not None
+            next_run_at is not None
             and self._trigger_poll_seconds is not None
             and is_trigger_automation(task)
         ):
@@ -2857,9 +2917,66 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             # though never past its schedule's next occurrence.
             seconds = self._trigger_poll_seconds
             delay = seconds(task) if callable(seconds) else seconds
-            row.next_run_at = min(row.next_run_at, after + delay)
-        if row.next_run_at is None and row.state == encode_scheduled_task_state("active"):
-            row.state = encode_scheduled_task_state("completed")
+            next_run_at = min(next_run_at, after + delay)
+        return next_run_at
+
+    def _apply_failure_backoff(
+        self, session: Session, task: SqlScheduledTask, run: SqlScheduledTaskRun, now: int
+    ) -> bool:
+        """Slow or pause a task that keeps failing to start; return whether it paused.
+
+        The caller holds the task lock and has set *run*'s outcome. See the protocol.
+        """
+        if (
+            # A timer keeps only its newest run, so it has no failures in a row to count.
+            task.kind == _TIMER_KIND
+            or task.state != encode_scheduled_task_state("active")
+            or task.next_run_at is None
+        ):
+            return False
+
+        def next_run_after(after: int) -> int | None:
+            # Recording the outcome matters more than moving the next run.
+            with contextlib.suppress(RRuleSearchError):
+                return self._next_run_after(task, after)
+            return None
+
+        if run.status in _STARTED_RUN_STATUSES:
+            # The automation can start again, so a wait it was given ends.
+            task.next_run_at = min(task.next_run_at, next_run_after(now) or task.next_run_at)
+            return False
+        if run.status != _FAILED or run.trigger_kind != _SCHEDULE_KIND:
+            return False
+        failures, first_failed_at = _failed_starts_in_a_row(session, task)
+        paused = (
+            run.error_code in PAUSING_STARTUP_ERROR_CODES
+            and failures >= FAILURE_PAUSE_COUNT
+            and now - first_failed_at >= FAILURE_PAUSE_MIN_SPAN_S
+            # An edit since this run was claimed may have fixed the cause.
+            and (task.updated_at or 0) < (run.fired_at or 0)
+        )
+        if paused:
+            task.state = encode_scheduled_task_state("paused")
+            task.next_run_at = None
+            task.updated_at = now
+            _drop_ruled_out_retry(session, task, now)
+            _drop_queued_run(session, task, now, "task_paused")
+            notice = (
+                f"Paused because the last {failures} scheduled runs failed to start. "
+                "Once this is fixed, resume the automation."
+            )
+        else:
+            wait = failure_backoff_s(failures)
+            later = next_run_after(now + wait) if wait else None
+            if later is None or later <= task.next_run_at:
+                return False
+            task.next_run_at = later
+            notice = (
+                f"The last {failures} scheduled runs failed to start, so the next one waits "
+                "longer. Use Run now to try sooner."
+            )
+        run.error = f"{run.error.rstrip('. ')}. {notice}" if run.error else notice
+        return paused
 
     def configure_dispatch(self, enabled: bool) -> None:
         """Select cursor maintenance before serving requests, using the app's release flag."""
@@ -3758,6 +3875,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         error_code: str | None = None,
         retryable: bool = False,
         followers: Sequence[str] = (),
+        failure_backoff: bool = False,
     ) -> ScheduledTaskRun | None:
         """Transition only a matching startup lease.
 
@@ -3809,7 +3927,13 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.finished_at = timestamp if outcome in {"succeeded", "failed", "skipped"} else None
             row.error = error
             row.error_code = error_code
+            paused_task = (
+                failure_backoff
+                and task is not None
+                and self._apply_failure_backoff(session, task, row, timestamp)
+            )
             result = _run_to_entity(row)
+            result.paused_task = paused_task
             retried = False
             if retryable and outcome in {"failed", "skipped"} and task is not None:
                 retried = _schedule_retry(session, task, row, timestamp)
