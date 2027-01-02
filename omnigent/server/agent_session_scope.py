@@ -9,10 +9,13 @@ The scope only removes reach; each route still enforces its ordinary permissions
 from __future__ import annotations
 
 import asyncio
+from _thread import LockType
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from itertools import batched
+from threading import Lock
+from time import monotonic
 from typing import Any, Literal
 
 from sqlalchemy.engine import make_url
@@ -28,7 +31,16 @@ from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.ask_only_mcp import PI_ASK_MCP_PATH_SUFFIX
-from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
+from omnigent.server.auth import (
+    CONNECTION_IDENTITY_KEY,
+    LEVEL_MANAGE,
+    LEVEL_READ,
+    AuthProvider,
+    ConnectionIdentity,
+    UnifiedAuthProvider,
+    auth_mode,
+    authenticate_connection,
+)
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._agent_origin import (
@@ -76,6 +88,15 @@ _SOURCE_SCOPE_KEY = "omnigent.agent_scope_source"
 _SOURCE_ROWS_SCOPE_KEY = "omnigent.agent_scope_source_rows"
 _EVENT_ANCESTRY_KEY = "omnigent.agent_event_ancestry"
 _FORK_ANCESTRY_KEY = "omnigent.agent_fork_ancestry"
+_STREAM_ACCOUNT_KEY = "omnigent.agent_stream_account"
+_STREAM_ACCOUNT_TTL_S = 30.0
+
+
+@dataclass
+class _StreamAccount:
+    lock: LockType = field(default_factory=Lock)
+    identity: ConnectionIdentity | None = None
+    read_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -122,6 +143,33 @@ class AgentSessionScope:
         if "agent_scope_owner" in connection.scope:
             return connection.scope["agent_scope_owner"]
         return self._auth_provider.get_user_id(connection) if self._auth_provider else None
+
+    def _fresh_account_connection(self, connection: HTTPConnection) -> HTTPConnection:
+        provider = self._auth_provider
+        if (
+            "agent_scope_owner" in connection.scope
+            or not isinstance(provider, UnifiedAuthProvider)
+            or auth_mode(provider) != "accounts"
+        ):
+            return connection
+        scope = {
+            key: dict(value) if isinstance(value, dict) else value
+            for key, value in dict(connection.scope).items()
+            if key != CONNECTION_IDENTITY_KEY
+        }
+        view = HTTPConnection(scope)
+        entry = connection.scope.setdefault(_STREAM_ACCOUNT_KEY, _StreamAccount())
+        # Stream checks share one read window, including concurrent worker calls.
+        with entry.lock:
+            now = monotonic()
+            if entry.identity is None or (
+                entry.identity.user_id is not None and now - entry.read_at >= _STREAM_ACCOUNT_TTL_S
+            ):
+                identity = authenticate_connection(provider, view)
+                entry.identity = identity
+                entry.read_at = now
+            scope[CONNECTION_IDENTITY_KEY] = entry.identity
+        return view
 
     def _get(self, session_id: str | None, cache: dict[str, Any]) -> Any | None:
         normalized = normalize_uuid(session_id) if session_id else None
@@ -463,6 +511,8 @@ class AgentSessionScope:
         """
         if not agent_scope_enabled(connection):
             return
+        if fresh_source:
+            connection = self._fresh_account_connection(connection)
         ancestry = connection.scope.get(_EVENT_ANCESTRY_KEY)
         if cache is None:
             cache = {} if ancestry is None else ancestry
@@ -811,9 +861,17 @@ class AgentSessionScope:
             return False
         return caller.level >= LEVEL_MANAGE
 
-    def hidden_ids(self, connection: HTTPConnection, conversations: list[Any]) -> set[str]:
+    def hidden_ids(
+        self,
+        connection: HTTPConnection,
+        conversations: list[Any],
+        *,
+        fresh_identity: bool = False,
+    ) -> set[str]:
         if not agent_scope_enabled(connection):
             return set()
+        if fresh_identity:
+            connection = self._fresh_account_connection(connection)
         cache: dict[str, Any] = {}
         source = self.source(connection, cache)
         if source is None:

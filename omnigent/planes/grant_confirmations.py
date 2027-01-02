@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from uuid import uuid4
 
+from omnigent.entities.project import is_project_owner
 from omnigent.planes.grant_decisions import assess_access
 from omnigent.planes.grant_operations import (
     AuthenticatedGrantActor,
@@ -325,7 +326,7 @@ class RemoteGrantOperations:
         _require(
             command.actor == record.request.requester
             or (
-                command.actor.principal_id == found.current.project.user_id
+                is_project_owner(found.current.project, command.actor.principal_id)
                 and command.actor.session_id is None
             ),
             "cannot_revoke",
@@ -344,7 +345,7 @@ class RemoteGrantOperations:
         evidence = await self._send(call)
         if evidence is None or self._confirmation(call, evidence) is None:
             return None
-        return operations.execute(
+        return operations._execute(
             actor,
             command,
             recovery=_VerifiedRevokeEvidence(

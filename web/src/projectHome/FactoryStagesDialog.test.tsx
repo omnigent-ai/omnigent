@@ -6,7 +6,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys, type FactorySettings } from "@/lib/factoryApi";
-import { LEVEL_EDIT, LEVEL_READ } from "@/lib/permissionsApi";
+import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import type * as ConversationsModule from "@/hooks/useConversations";
 import { ProjectHomeTitle } from "./ProjectHomeHeader";
 
@@ -48,6 +48,7 @@ type Stage = Record<string, unknown>;
 /** Serves the project's *stages* at *level*, and *counts* of tickets by stage. */
 function serve({
   stages,
+  creatorControls,
   level = LEVEL_EDIT,
   counts = {},
   summaryFails = false,
@@ -57,6 +58,7 @@ function serve({
   reviewStageFailures = 0,
 }: {
   stages: Stage[];
+  creatorControls?: boolean;
   level?: number;
   counts?: Record<string, number>;
   summaryFails?: boolean;
@@ -99,6 +101,7 @@ function serve({
             stages: { stages },
             stage_settings_fingerprint: "settings-before",
             review_stage: reviewStage,
+            creator_controls: creatorControls,
             permission_level: level,
           },
         ];
@@ -244,6 +247,37 @@ describe("Factory stage editor", () => {
     expect(retry.moves).toEqual({});
     expect(writes[3].body).toEqual({ review_stage: "merged" });
   });
+
+  it.each([true, false])(
+    "uses creator controls for a Manager's review stage (%s)",
+    async (creatorControls) => {
+      ownership.owned = false;
+      const recorded = serve({
+        stages: END_STAGES,
+        reviewStage: "review",
+        creatorControls,
+        level: LEVEL_MANAGE,
+      });
+      renderHeader();
+      await screen.findByRole("button", { name: "Project actions for Payments" });
+      expect(screen.queryByRole("button", { name: "Project settings" })).toBeNull();
+      const dialog = await openEditor();
+      await within(dialog).findByRole("textbox", { name: "Stage name 1" });
+      if (!creatorControls) {
+        expect(within(dialog).queryByRole("combobox", { name: "Review stage" })).toBeNull();
+        return;
+      }
+      fireEvent.click(within(dialog).getByRole("combobox", { name: "Review stage" }));
+      fireEvent.click(await screen.findByRole("option", { name: "Merged" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save stages" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Edit stages" })).toBeNull());
+      expect(recorded).toContainEqual({
+        method: "PATCH",
+        path: `/v1/projects/${PROJECT_ID}/factory/settings`,
+        body: { review_stage: "merged" },
+      });
+    },
+  );
 
   it("lets the owner pick a stage's color and icon, and any stage as the review stage", async () => {
     const recorded = serve({ stages: END_STAGES, reviewStage: "review" });

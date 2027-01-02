@@ -477,7 +477,8 @@ class FactoryGrantAdapter:
                 if isinstance(data, RecoverGrant)
                 else None,
             )
-            receipt = operations.execute(authenticated, command, recovery=verified.recovery)
+            _require(verified.recovery is None, "unverified_recovery")
+            receipt = operations.execute(authenticated, command)
             return GrantAdapterResult(
                 "denied" if receipt.command.action == "deny" else "recorded",
                 receipt=receipt,

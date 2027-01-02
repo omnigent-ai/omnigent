@@ -3,7 +3,11 @@
 from collections.abc import Mapping
 from typing import Any
 
+from omnigent.factory.connection_ids import EVENT_IDS
+
 from .types import Item, PageResult, SourceOccurrence, check_response, timestamp
+
+_ASSIGNEE_CHANGED = EVENT_IDS["jira"]["assignee_changed"]
 
 
 def issue_source_id(issue: dict[str, Any]) -> str:
@@ -78,7 +82,9 @@ def parse_page(
                         SourceOccurrence(
                             **common,
                             provider="jira",
-                            occurrence_id=str(history["id"]),
+                            occurrence_id=_ASSIGNEE_CHANGED.ids(
+                                str(history["id"]), common["item_id"]
+                            ).occurrence,
                             event="assignee_changed",
                             occurred_at=timestamp(history["created"]),
                             attributes={
