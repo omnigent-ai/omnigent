@@ -202,6 +202,15 @@ repos:
         files: ^(omnigent/api/.*(\.proto|_pb2\.pyi?|_connect\.py)|web/src/gen/.*_pb\..*)$
         pass_filenames: false
 
+      # Fail if the connection read text changed without regenerating the web's copy (or
+      # vice versa). Verify-only, like protobuf-bindings-fresh; the script needs no packages.
+      - id: connection-reads-fresh
+        name: connection read text is up to date
+        language: system
+        entry: .venv/bin/python scripts/gen_connection_reads.py --check
+        files: ^(omnigent/factory/connection_reads\.json|scripts/gen_connection_reads\.py|web/src/gen/factory/.*)$
+        pass_filenames: false
+
       # Hold the API protos to buf's STANDARD style rules (buf.yaml). buf comes
       # from web's devDependencies, like the other JS tools these hooks run.
       - id: buf-lint

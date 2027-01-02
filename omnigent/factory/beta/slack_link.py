@@ -65,12 +65,13 @@ from omnigent.factory.beta.store import (
     day_of,
     held_claim,
 )
-from omnigent.factory.beta.watcher_health import manager_operation_expired
+from omnigent.factory.beta.watcher_health import holds_manager_operation, manager_operation_expired
 from omnigent.factory.managed_tasks import (
     SLACK,
     ConnectionProvider,
     WatcherTarget,
     connection_label,
+    lead_not_started_reason,
     target_provider,
 )
 from omnigent.factory.mentions import person_display_name
@@ -78,7 +79,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.sharing_policy import require_factory_sharing_allowed
 from omnigent.factory.slack_manager_routing import MANAGER_SETUP_REPLAY_HEADER
 from omnigent.factory.slack_trigger import ManagerPlacement
-from omnigent.factory.team import FactoryTeam, require_factory_team
+from omnigent.factory.team import FactoryTeam, project_team
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.auth import LEVEL_READ
 from omnigent.server.routes.scheduled_task_permissions import (
@@ -435,6 +436,12 @@ def _claim_link(
     return _link_json(binding_id, payload, factory, team)
 
 
+def _lead_not_started(link: dict[str, Any]) -> dict[str, Any]:
+    """*link*'s view when its manager can't be set up because the Lead isn't running."""
+    reason = lead_not_started_reason(SLACK)
+    return {**link, "manager_state": "lead_not_started", "manager_reason": reason}
+
+
 @contextmanager
 def manager_operation(
     store: SqlAlchemyBetaFactoryStore, target: WatcherTarget, *, deleting: bool = False
@@ -466,7 +473,7 @@ def manager_operation(
         current = store.get_doc(*key)
         if current is None:
             raise OmnigentError(f"This project has no such {label}", code=ErrorCode.NOT_FOUND)
-        if current.payload.get("manager_operation") != marker:
+        if not holds_manager_operation(current.payload, marker, store.now()):
             raise OmnigentError(f"The {label} changed; retry", code=ErrorCode.CONFLICT)
         try:
             yield current.payload
@@ -789,43 +796,27 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         *,
         team: FactoryTeam | None,
     ) -> None:
-        """Add each link view's manager state, and why it needs action, the same for every
-        route. A view's stored payload, when given, is judged without reading it again."""
+        """Add each link view's watcher health, judged as a connection rule's is, the same for
+        every route. A view's stored payload, when given, is judged without reading it again."""
         from omnigent.factory.beta.slack_manager import manager_lead_started, manager_state
 
+        if not links:
+            return
+        factory = request.app.state.factory
+        can_manage = caller.has_creator_controls(team)
         # Shared health checks use the live owner's generation, never the reader's.
-        with await owner_scope(request, caller, bool(links)):
-            reason = None
-            lead_started: bool | None = None
-            if links:
-                if caller.has_creator_controls(team):
-                    try:
-                        placement = await check_manager_host(request, caller, None, team=team)
-                        lead_started = placement is not None
-                        if placement is None:
-                            reason = "Start the Lead, then use Repair to set up its Slack manager"
-                    except OmnigentError as error:
-                        lead_started = True
-                        reason = error.message
-                else:
-                    lead_started = await asyncio.to_thread(
-                        manager_lead_started, request.app.state.factory, caller.project
-                    )
+        with await owner_scope(request, caller, True):
+            lead_started = await asyncio.to_thread(manager_lead_started, factory, caller.project)
             for found, payload in links:
                 found["manager_state"] = await asyncio.to_thread(
                     manager_state,
-                    request.app.state.factory,
+                    factory,
                     caller.project,
                     found,
                     payload=payload,
                     lead_started=lead_started,
+                    can_manage=can_manage,
                 )
-                if found["manager_state"] in ("needs_repair", "lead_not_started"):
-                    found["manager_reason"] = (
-                        found.get("manager_reason")
-                        or reason
-                        or "Use Repair to restore this Slack manager"
-                    )
 
     @router.get(base + "/links")
     async def get_slack_links(
@@ -836,7 +827,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, Any]:
         """One page of the Slack channels the project is linked to, in link id order."""
         factory = request.app.state.factory
-        team = await asyncio.to_thread(require_factory_team, factory, caller.project)
+        team = await asyncio.to_thread(project_team, factory, caller.project)
         page = await asyncio.to_thread(
             _link_page, factory, caller.project.id, team=team, after=after, limit=limit
         )
@@ -853,6 +844,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     "linked_at": found["linked_at"],
                     "desired_state": found["desired_state"],
                     "manager_state": found["manager_state"],
+                    "health": found["health"],
                     "allow_lead_reply": found["allow_lead_reply"],
                     "ask_ticket_link": found["ask_ticket_link"],
                     "post_as_bot": found["post_as_bot"],
@@ -940,11 +932,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise placement_error
             if saved_task is None and (existing is not None or not found.get("manager_task_id")):
                 if placement is None:
-                    found["manager_state"] = "lead_not_started"
-                    found["manager_reason"] = (
-                        "Start the Lead, then use Repair to set up its Slack manager"
-                    )
-                    return found
+                    return _lead_not_started(found)
                 started = await request.app.state.factory.slack_manager_executor.run(
                     ensure_manager,
                     request.app.state.factory,
@@ -964,7 +952,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if current is not None:
                 found = _link_json(found["id"], current.payload, request.app.state.factory, team)
             found["manager_state"] = await asyncio.to_thread(
-                manager_state, request.app.state.factory, caller.project, found
+                manager_state, request.app.state.factory, caller.project, found, can_manage=True
             )
             return found
         except OmnigentError as error:
@@ -1065,11 +1053,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise OmnigentError(
                     "This project has no such Slack link", code=ErrorCode.NOT_FOUND
                 )
-            binding["manager_state"] = "lead_not_started"
-            binding["manager_reason"] = (
-                "Start the Lead, then use Repair to set up its Slack manager"
-            )
-            return binding
+            return _lead_not_started(binding)
         loop = asyncio.get_running_loop()
 
         def interrupt(session_id: str) -> None:
@@ -1119,7 +1103,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if residual is not None:
             found["manager_residual"] = residual
         found["manager_state"] = await asyncio.to_thread(
-            manager_state, request.app.state.factory, caller.project, found
+            manager_state, request.app.state.factory, caller.project, found, can_manage=True
         )
         return found
 
@@ -1144,7 +1128,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if found.get("manager_task_id"):
             await sync_manager(request, found["manager_task_id"])
         found["manager_state"] = await asyncio.to_thread(
-            manager_state, request.app.state.factory, caller.project, found
+            manager_state, request.app.state.factory, caller.project, found, can_manage=True
         )
         return found
 

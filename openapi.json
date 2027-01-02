@@ -23556,7 +23556,7 @@
         ]
       },
       "patch": {
-        "description": "Update one of the caller's projects (e.g. rename).\n\n**Parameters**\n\n- `body` \u2014 Fields to change; `None` fields are left unchanged.\n\n**Returns:** The updated project as a serialized dict.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated, 404 if not found / not owned, 409 if the new name collides with another of the caller's projects.",
+        "description": "Update one of the caller's projects (e.g. rename), or a team's Factory project\nthat its Manager edits in person, as the owner would. The Factory settings, where\nonly the owner turns Factory on and links the Home space, never change here.\n\n**Parameters**\n\n- `body` \u2014 Fields to change; `None` fields are left unchanged.\n\n**Returns:** The updated project as a serialized dict.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 if unauthenticated, 404 if not found / not owned or managed by a team's Manager, 409 if the new name collides with another of the owner's projects, 503 if the project's team can't be read.",
         "operationId": "update_project_v1_projects__project_id__patch",
         "parameters": [
           {

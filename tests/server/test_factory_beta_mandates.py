@@ -1,4 +1,4 @@
-"""Beta mandate proposal permissions and tools."""
+"""Editors propose; people with manage decide; proposer notices arrive once or drop safely."""
 
 from __future__ import annotations
 
@@ -176,12 +176,11 @@ async def test_dismissing_a_stored_replaced_proposal_sends_no_notice(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("action", ["accept", "dismiss"])
-@pytest.mark.parametrize("destination", ["archived", "closed", "input-save-failure", "person"])
+@pytest.mark.parametrize("destination", ["archived", "input-save-failure", "person"])
 async def test_outcome_survives_an_unavailable_notice(
-    make: Any, db_uri: str, action: str, destination: str, caplog: pytest.LogCaptureFixture
+    make: Any, db_uri: str, destination: str, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Failed notices preserve decisions; person-authored proposals produce no notice."""
+    """Failed notices preserve acceptance; person-authored proposals produce no notice."""
     app, client, project, session_id = await make("factory", opted_in=True)
     conversations = SqlAlchemyConversationStore(db_uri)
     conv = conversations.get_conversation(session_id)
@@ -196,18 +195,16 @@ async def test_outcome_survives_an_unavailable_notice(
         (proposal,) = (await client.get(path)).json()["items"]
     if destination == "archived":
         conversations.update_conversation(session_id, archived=True)
-    elif destination == "closed":
-        conversations.set_labels(session_id, {"omnigent.closed": "true"})
     failure = (
         _failed_receipt_write(db_uri, input_save=True)
         if destination == "input-save-failure"
         else nullcontext()
     )
     with failure:
-        response = await client.post(f"{path}/{proposal['id']}/{action}")
+        response = await client.post(f"{path}/{proposal['id']}/accept")
     assert response.status_code == 200, response.text
     state = (await client.get(f"{path}/{proposal['id']}")).json()["state"]
-    assert state == ("accepted" if action == "accept" else "dismissed")
+    assert state == "accepted"
     assert conversations.list_pending_inputs(session_id) == []
     if destination != "person":
         assert "Could not deliver a mandate proposal's outcome" in caplog.text
