@@ -3094,7 +3094,6 @@ def _create_native_codex_session(
     model: str | None = None,
     labels: dict[str, str] | None = None,
     terminal_launch_args: list[str] | None = None,
-    title: str | None = None,
 ) -> str:
     """Register the ``codex-native`` wrapper agent and bind its session.
 
@@ -3120,13 +3119,10 @@ def _create_native_codex_session(
     :param model: Optional Codex model to pin in the wrapper spec.
     :param labels: Extra session labels set at create, before Codex launches.
     :param terminal_launch_args: Codex launch flags, e.g. a permission preset's.
-    :param title: Session name; a named session skips the background title request.
     :returns: The new session/conversation id.
     """
     # Keep workspace session-local; runner-wide cwd changes other file surfaces.
     metadata: dict[str, object] = {"workspace": str(_REPO_ROOT), "labels": labels or {}}
-    if title is not None:
-        metadata["title"] = title
     if terminal_launch_args is not None:
         metadata["terminal_launch_args"] = terminal_launch_args
     created = create_native_session(
@@ -3493,10 +3489,11 @@ def mocked_native_codex_session(
         )
         _wait_until_ready(proc, runner_proc)
 
-        # A background title request would take one of the sidecar's scripted replies.
-        session_id = _create_native_codex_session(
-            base_url, runner_id, model=model, title="Mocked Codex"
-        )
+        session_id = _create_native_codex_session(base_url, runner_id, model=model)
+        # Named, so a background title request can't take one of the scripted replies.
+        httpx.patch(
+            f"{base_url}/v1/sessions/{session_id}", json={"title": "Mocked Codex"}, timeout=10.0
+        ).raise_for_status()
 
         def _restart_server() -> None:
             """Recycle only the server, preserving the runner and Codex turn."""
