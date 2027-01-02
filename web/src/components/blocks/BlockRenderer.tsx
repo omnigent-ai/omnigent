@@ -932,6 +932,7 @@ function renderItem(
           explicitlyCancelled={item.explicitlyCancelled}
           startedAt={item.startedAt}
           duration={item.duration}
+          truncatedOutputItemId={item.truncatedOutputItemId}
         />
       );
     }

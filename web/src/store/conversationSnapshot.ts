@@ -79,7 +79,12 @@ export async function fetchConversationSnapshot(
     withRetries(readSession),
     withRetries((attempt) =>
       withDeadline(
-        (signal) => fetchSessionItemsPage(id, { limit: INITIAL_WINDOW_ITEMS, signal }),
+        (signal) =>
+          fetchSessionItemsPage(id, {
+            limit: INITIAL_WINDOW_ITEMS,
+            signal,
+            previewToolOutput: true,
+          }),
         attempt,
       ),
     ),

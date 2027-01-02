@@ -40,6 +40,7 @@ import {
   updateSession,
   validationDetailMessage,
 } from "./sessionsApi";
+import { isFunctionCallOutputItem } from "./conversationItems";
 import { BACKGROUND_SESSION_TITLES_STORAGE_KEY } from "./backgroundSessionTitlesPreferences";
 import { getSessionHost, setSessionHost } from "./sessionHost";
 
@@ -2262,6 +2263,71 @@ describe("fetchSessionItemsPage", () => {
     expect(String(fetchMock.mock.calls[0]![0])).toBe(
       "/v1/sessions/conv_abc/items?limit=25&order=desc&after=msg_50",
     );
+  });
+
+  it("asks for tool output previews, loads card, JSON edit and orphan results in full, and keeps a preview whose full read fails", async () => {
+    const call = (id: string, name: string) => ({
+      id: `fc_${id}`,
+      response_id: "resp_1",
+      type: "function_call",
+      status: "completed",
+      name,
+      arguments: "{}",
+      call_id: id,
+    });
+    const preview = (id: string, output = "head") => ({
+      id: `fco_${id}`,
+      response_id: "resp_1",
+      type: "function_call_output",
+      status: "completed",
+      call_id: id,
+      output,
+      output_truncated: true,
+    });
+    fetchMock.mockImplementation(async (url: string) => {
+      const itemId = /\/items\/([^/?]+)$/.exec(url)?.[1];
+      if (itemId === undefined) {
+        return mockJsonResponse({
+          object: "list",
+          data: [
+            preview("read"),
+            call("read", "Read"),
+            preview("ask"),
+            call("ask", "AskUserQuestion"),
+            preview("edit", "The file a.py has been updated."),
+            call("edit", "Edit"),
+            preview("json_edit", '{"content": [{"type": "text"'),
+            call("json_edit", "mcp__omnigent__sys_os_edit"),
+            preview("orphan"),
+          ],
+          has_more: true,
+        });
+      }
+      if (itemId === "fco_orphan") return mockJsonResponse({}, { ok: false, status: 500 });
+      return mockJsonResponse({ id: itemId, type: "function_call_output", output: "full" });
+    });
+
+    const page = await fetchSessionItemsPage("conv_a", { previewToolOutput: true });
+
+    const urls = fetchMock.mock.calls.map(([url]) => String(url));
+    expect(urls[0]).toBe(
+      `/v1/sessions/conv_a/items?limit=${SESSION_HISTORY_PAGE_SIZE}&order=desc&tool_output=preview`,
+    );
+    expect(urls.slice(1).sort()).toEqual([
+      "/v1/sessions/conv_a/items/fco_ask",
+      "/v1/sessions/conv_a/items/fco_json_edit",
+      "/v1/sessions/conv_a/items/fco_orphan",
+    ]);
+    const outputs = Object.fromEntries(
+      page.items.filter(isFunctionCallOutputItem).map((item) => [item.id, item.output]),
+    );
+    expect(outputs).toEqual({
+      fco_orphan: "head",
+      fco_json_edit: "full",
+      fco_edit: "The file a.py has been updated.",
+      fco_ask: "full",
+      fco_read: "head",
+    });
   });
 });
 

@@ -2,6 +2,7 @@ import { createElement } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { CapabilitiesContext } from "@/lib/CapabilitiesContext";
@@ -17,6 +18,13 @@ import { ToolCard, ToolGroupSummary, formatToolDuration } from "./ToolCard";
 import { getOutputPreview } from "./ToolCodePanel";
 import type * as ToolViewsModule from "./toolViews";
 import type { ToolView } from "./toolViews";
+import type * as SessionsApiModule from "@/lib/sessionsApi";
+
+const fetchSessionItem = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionsApiModule>()),
+  fetchSessionItem,
+}));
 
 // Tests register the views they exercise here, in place of the real registry.
 const registeredViews = vi.hoisted(() => new Map<string, ToolView>());
@@ -458,6 +466,39 @@ describe("ToolCard rendering", () => {
     });
     fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
     expect(screen.getByTestId("tool-error-box")).toHaveTextContent("permission denied");
+  });
+
+  it("loads a truncated output in full when the row expands, with a retry on failure", async () => {
+    fetchSessionItem
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ id: "fco_1", output: "the whole output" });
+    const { container } = render(
+      createElement(
+        ConversationScopeContext.Provider,
+        { value: "conv_1" },
+        createElement(
+          TooltipProvider,
+          null,
+          createElement(ToolCard, {
+            name: "my_tool",
+            arguments: {},
+            output: "the whole",
+            state: "output-available",
+            truncatedOutputItemId: "fco_1",
+          }),
+        ),
+      ),
+    );
+    expect(fetchSessionItem).not.toHaveBeenCalled();
+
+    fireEvent.click(container.querySelector<HTMLElement>('[data-slot="collapsible-trigger"]')!);
+    expect(screen.getByRole("status")).toHaveTextContent("Loading the full output");
+    expect(screen.queryByText("the whole")).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+
+    expect(await screen.findByText("the whole output")).toBeInTheDocument();
+    expect(fetchSessionItem).toHaveBeenCalledTimes(2);
+    expect(fetchSessionItem).toHaveBeenLastCalledWith("conv_1", "fco_1", expect.any(AbortSignal));
   });
 
   it("renders a pending output placeholder while input-available with no output", () => {
