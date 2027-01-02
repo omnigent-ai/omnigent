@@ -12,6 +12,7 @@
 import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
+import { clientRetryAllows } from "@/lib/queryRetry";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import { isTempConvId } from "@/lib/tempConversationId";
 import {
@@ -91,6 +92,7 @@ export function useFileDiff(
   const environment = useWorkspaceEnvironment(conversationId);
   const isInChangedFiles = changedFiles.data?.data.some((f) => f.path === path) ?? false;
 
+  const clientRetry = queryClient.getDefaultOptions().queries?.retry;
   const requestedBeforeDiscovery =
     options.requested && changedFiles.data === undefined && !changedFiles.isError;
 
@@ -104,11 +106,16 @@ export function useFileDiff(
       serveable !== false &&
       environment.data?.available !== false &&
       (isInChangedFiles || !!requestedBeforeDiscovery),
-    // An old diff link may point to a now-unchanged file; don't retry its expected 404.
-    ...(requestedBeforeDiscovery && {
-      retry: (failureCount: number, error: Error) =>
-        !(error instanceof ApiError && error.status === 404) && failureCount < 3,
-    }),
+    retry: (failureCount: number, error: Error) => {
+      if (error instanceof ApiError) {
+        // A 502 relays the workspace's own failure, such as a git timeout, which
+        // Changes shows at once; the diff reloads when Changes next succeeds.
+        if (error.status === 502) return false;
+        // An old diff link may point to a now-unchanged file; don't retry its expected 404.
+        if (requestedBeforeDiscovery && error.status === 404) return false;
+      }
+      return clientRetryAllows(clientRetry, failureCount, error);
+    },
     staleTime: 5_000,
   });
 }

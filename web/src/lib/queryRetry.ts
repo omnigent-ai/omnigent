@@ -1,3 +1,4 @@
+import type { DefaultOptions } from "@tanstack/react-query";
 import { ApiError, WRONG_REPLICA_CODE } from "@/lib/apiError";
 import { rateLimitWaitMs } from "@/lib/throttleWindow";
 
@@ -45,6 +46,27 @@ export function isRetryableRequestError(error: unknown): boolean {
  */
 export function isLastingRefusal(error: unknown): error is ApiError & { status: 401 | 403 | 404 } {
   return error instanceof ApiError && LASTING_REFUSAL_STATUSES.has(error.status);
+}
+
+/** A query client's default `retry`: a count, a yes/no, a decision per failure, or unset. */
+export type ClientRetry = NonNullable<DefaultOptions<Error>["queries"]>["retry"];
+
+/**
+ * Whether a query client's default `retry` allows another attempt, for a query
+ * whose own `retry` only adds exceptions to it.
+ *
+ * @param clientRetry - The query client's default `retry`; `undefined` is TanStack's 3 tries.
+ * @param failureCount - Failures so far, starting at 0.
+ * @param error - The latest failure.
+ */
+export function clientRetryAllows(
+  clientRetry: ClientRetry,
+  failureCount: number,
+  error: Error,
+): boolean {
+  if (typeof clientRetry === "function") return clientRetry(failureCount, error);
+  if (typeof clientRetry === "number") return failureCount < clientRetry;
+  return clientRetry ?? failureCount < 3;
 }
 
 /**

@@ -225,9 +225,14 @@ describe("useFileDiff — requested diff before discovery", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])(
-    "does not retry an early 404 when discovery resolves mid-request: %s",
-    async (discoveryResolves) => {
+  it.each([
+    [404, false],
+    [404, true],
+    [502, false],
+    [502, true],
+  ])(
+    "does not retry an early %i when discovery resolves mid-request: %s",
+    async (status, discoveryResolves) => {
       setHooks({ serveable: true });
       let resolveResponse!: (response: Response) => void;
       fetchMock.mockReturnValue(
@@ -240,7 +245,7 @@ describe("useFileDiff — requested diff before discovery", () => {
         setHooks({ serveable: true, changedPaths: ["a.ts"] });
         rerender();
       }
-      resolveResponse(mockResponse({}, { ok: false, status: 404 }));
+      resolveResponse(mockResponse({}, { ok: false, status }));
       await waitFor(() => expect(result.current.isError).toBe(true));
       expect(result.current.failureCount).toBe(1);
       expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -310,6 +315,43 @@ describe("useFileDiff — error handling", () => {
     expect(result.current.error).toMatchObject({
       message: "git status timed out after 5.0s",
     });
+  });
+
+  it("surfaces a failed git read from its first response under the app's retry default", async () => {
+    setHooks({ serveable: true, changedPaths: ["a.ts"] });
+    fetchMock.mockResolvedValue(
+      mockResponse({ detail: "git status timed out after 30.0s" }, { ok: false, status: 502 }),
+    );
+    // The app's QueryClient keeps TanStack's default of three retries.
+    const { result } = renderDiff("conv_1", "a.ts", {}, 3);
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).toMatchObject({ message: "git status timed out after 30.0s" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the client's retries for a failure another attempt may clear", async () => {
+    setHooks({ serveable: true, changedPaths: ["a.ts"] });
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 503 }))
+      .mockResolvedValueOnce(mockResponse({ path: "a.ts", before: "old", after: "new" }));
+    const { result } = renderDiff("conv_1", "a.ts", {}, 3);
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("reloads a failed git read once the changed-files list next succeeds", async () => {
+    setHooks({ serveable: true, changedPaths: ["a.ts"] });
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ detail: "git status timed out after 30.0s" }, { ok: false, status: 502 }),
+    );
+    const { result, rerender } = renderDiff("conv_1", "a.ts", {}, 3);
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    fetchMock.mockResolvedValueOnce(mockResponse({ path: "a.ts", before: "old", after: "new" }));
+    setHooks({ serveable: true, changedPaths: ["a.ts"], dataUpdatedAt: 2 });
+    rerender();
+    await waitFor(() => expect(result.current.data?.after).toBe("new"));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 

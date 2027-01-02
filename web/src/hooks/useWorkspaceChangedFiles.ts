@@ -16,7 +16,6 @@
 
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import {
-  type DefaultOptions,
   type QueryClient,
   type UseQueryResult,
   useQueries,
@@ -31,7 +30,7 @@ import { useSession } from "@/hooks/useSession";
 import { livenessRowFromSession, useSessionLiveness } from "@/hooks/useSessionLiveness";
 import { apiErrorFromResponse } from "@/lib/apiError";
 import { authenticatedFetch } from "@/lib/identity";
-import { isRetryableRequestError } from "@/lib/queryRetry";
+import { type ClientRetry, clientRetryAllows, isRetryableRequestError } from "@/lib/queryRetry";
 import { listDirectoryViaWorkspaceApi, searchFilesViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { useChatStore } from "@/store/chatStore";
@@ -1466,9 +1465,6 @@ export function workspaceDirectoryQuery(
   };
 }
 
-/** A query client's default `retry`: a count, a yes/no, a decision per failure, or unset. */
-type ClientRetry = NonNullable<DefaultOptions<Error>["queries"]>["retry"];
-
 /**
  * A folder listing's `retry` option: a refusal, such as a folder outside the session's reach,
  * answers the same way every time, so it shows at once. Anything another attempt might change
@@ -1479,12 +1475,8 @@ type ClientRetry = NonNullable<DefaultOptions<Error>["queries"]>["retry"];
 export function folderListingRetry(
   clientRetry: ClientRetry,
 ): (failureCount: number, error: Error) => boolean {
-  return (failureCount, error) => {
-    if (!isRetryableRequestError(error)) return false;
-    if (typeof clientRetry === "function") return clientRetry(failureCount, error);
-    if (typeof clientRetry === "number") return failureCount < clientRetry;
-    return clientRetry ?? failureCount < 3;
-  };
+  return (failureCount, error) =>
+    isRetryableRequestError(error) && clientRetryAllows(clientRetry, failureCount, error);
 }
 
 /**
