@@ -341,6 +341,10 @@ if attempt == 1 and first_mode == "resource_unavailable":
     print('Thread spawn failed.: Os { code: 11, kind: WouldBlock, '
           'message: "Resource temporarily unavailable" }', file=sys.stderr, flush=True)
     sys.exit(1)
+if attempt == 1 and first_mode == "signed_in_no_listener":
+    print("Open https://sso.example.com/oauth2/v1/authorize to sign in.", file=sys.stderr)
+    print("Signed in; starting Codex.", file=sys.stderr, flush=True)
+    first_mode = "no_listener"
 if attempt == 1 and first_mode == "no_listener":
     # Bound but never listening: connects are refused; the sleep outlasts the
     # test's readiness budget without lingering if teardown ever regresses.
@@ -390,7 +394,10 @@ def _free_port_outside_the_ephemeral_range() -> int:
     raise RuntimeError("no free loopback port between 20000 and 29999")
 
 
-@pytest.mark.parametrize("first_mode", ["no_listener", "no_initialize", "resource_unavailable"])
+@pytest.mark.parametrize(
+    "first_mode",
+    ["no_listener", "signed_in_no_listener", "no_initialize", "resource_unavailable"],
+)
 async def test_start_recovers_a_preinitialization_failure_on_the_same_transport(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -475,6 +482,73 @@ async def test_start_recovers_a_preinitialization_failure_on_the_same_transport(
         await client.close()
     finally:
         await server.close()
+
+
+_SIGN_IN_PARKED_LAUNCHER = """\
+#!/bin/sh
+touch "$FAKE_LAUNCHER_STATE_DIR/attempt-$$"
+echo "launcher: Logging in via SSO..." >&2
+echo "launcher: If the browser does not open automatically, please open the following URL:" >&2
+printf '\\n\\thttps://sso.example.com/oauth2/v1/authorize?client_id=example&state=abc123\\n\\n' >&2
+exec sleep 60
+"""
+
+
+async def test_start_reports_a_launcher_sign_in_prompt_on_the_configured_app_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A configured app-server launcher parked on a sign-in prompt surfaces the sign-in step."""
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+    from omnigent.runner.native.orchestration import _native_terminal_start_error_payload
+
+    source_home = tmp_path / "source-codex-home"
+    source_home.mkdir()
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    monkeypatch.setattr(codex_native_app_server, "_APP_SERVER_READY_TIMEOUT_SECONDS", 3.0)
+    _set_codex_version(monkeypatch, (0, 147, 0))
+    monkeypatch.setattr(CodexNativeAppServer, "_trust_policy_hooks", _fake_trust_policy_hooks)
+    monkeypatch.setattr(
+        codex_native_app_server,
+        "_start_codex_model_discovery_process",
+        AsyncMock(side_effect=OSError("no provider attribution probe in this test")),
+    )
+    state_dir = tmp_path / "launcher-state"
+    state_dir.mkdir()
+    launcher = tmp_path / "sign-in-launcher"
+    launcher.write_text(_SIGN_IN_PARKED_LAUNCHER)
+    launcher.chmod(0o755)
+    server = _test_app_server(
+        tmp_path,
+        tmp_path / "codex-home",
+        tmp_path / "bridge",
+        workspace,
+        env={"FAKE_LAUNCHER_STATE_DIR": str(state_dir)},
+    )
+    server.app_server_command = (str(launcher),)
+    server.listen_url = f"ws://127.0.0.1:{_free_port_outside_the_ephemeral_range()}"
+
+    try:
+        with pytest.raises(Exception) as excinfo:
+            await asyncio.wait_for(server.start(), timeout=30)
+        # Every launcher run starts another browser sign-in.
+        attempts = list(state_dir.glob("attempt-*"))
+        assert len(attempts) == 1
+        assert not psutil.pid_exists(int(attempts[0].name.removeprefix("attempt-")))
+    finally:
+        await server.close()
+
+    payload = _native_terminal_start_error_payload(
+        excinfo.value, "Codex", session_id="conv_sign_in"
+    )
+    assert payload["code"] == "databricks_sign_in_pending", payload
+    assert payload["title"] == "Codex can't start until you sign in to Databricks"
+    assert payload["message"].startswith(
+        "Codex's launcher waited 3s for a sign-in that didn't finish, so it was stopped. "
+        "Send your message again and finish the sign-in it starts."
+    )
+    assert "sso.example.com" not in payload["message"]
 
 
 async def test_start_cancellation_closes_reused_client_and_app_server(
