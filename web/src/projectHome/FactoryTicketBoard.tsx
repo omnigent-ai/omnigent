@@ -1205,7 +1205,7 @@ const FactoryProjectHomeContent = memo(function FactoryProjectHomeContent({
             key={projectId}
             projectId={projectId}
             canEdit={canEditBoard(level)}
-            creatorControls={creatorControls}
+            canManage={teamAccess(owner, level).canManage}
             selectedPath={memorySelection?.projectId === projectId ? memorySelection.path : null}
             onSelectPath={(path) => setMemorySelection(path === null ? null : { projectId, path })}
             onClose={closeTool}

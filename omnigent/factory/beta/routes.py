@@ -272,20 +272,15 @@ class BetaRoute(APIRoute):
 
 
 def memory_routes(router: APIRouter, gate: BetaGate) -> None:
-    """Readers browse memory; shared writes need Edit and role writes need creator controls."""
+    """Readers browse memory; shared writes need Edit and role writes need Manager access."""
     base = "/v1/projects/{project_id}/memory"
     reader = Annotated[BetaCaller, Depends(gate.project())]
     editor = Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_EDIT))]
 
-    async def require_memory_write(request: Request, caller: BetaCaller, path: str) -> None:
-        if in_prefix(validate_path(path), "/identities"):
-            try:
-                await require_creator(request.app.state.factory, caller)
-            except OmnigentError as exc:
-                # Project readers need an access refusal, not a hidden-project response.
-                if exc.code == ErrorCode.NOT_FOUND:
-                    raise _needs_more_access() from exc
-                raise
+    def require_memory_write(caller: BetaCaller, path: str) -> None:
+        # The gate lets only people through, so this Manager acts in person.
+        if in_prefix(validate_path(path), "/identities") and caller.level < LEVEL_MANAGE:
+            raise _needs_more_access()
 
     @router.put(f"{base}/entry")
     async def memory_write(
@@ -293,7 +288,7 @@ def memory_routes(router: APIRouter, gate: BetaGate) -> None:
         body: MemoryWrite,
         caller: editor,
     ) -> dict[str, str]:
-        await require_memory_write(request, caller, body.path)
+        require_memory_write(caller, body.path)
         memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
         try:
             return await asyncio.to_thread(memory.write, body.path, body.text)
@@ -307,7 +302,7 @@ def memory_routes(router: APIRouter, gate: BetaGate) -> None:
         body: MemoryEdit,
         caller: editor,
     ) -> dict[str, str | int]:
-        await require_memory_write(request, caller, body.path)
+        require_memory_write(caller, body.path)
         memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
         try:
             return await asyncio.to_thread(memory.edit, body.path, body.edits, body.append_text)
@@ -330,7 +325,7 @@ def memory_routes(router: APIRouter, gate: BetaGate) -> None:
         path: str,
         caller: editor,
     ) -> dict[str, bool]:
-        await require_memory_write(request, caller, path)
+        require_memory_write(caller, path)
         memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
         return {"deleted": await asyncio.to_thread(memory.delete, path)}
 

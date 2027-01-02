@@ -2463,6 +2463,40 @@ describe("Factory project navigation", () => {
     ).toEqual([]);
   });
 
+  it.each([
+    { role: "Editor", level: LEVEL_EDIT, editable: false },
+    { role: "Manager", level: LEVEL_MANAGE, editable: true },
+  ])(
+    "offers a shared personal project's $role edit controls on role memory: $editable",
+    async ({ level, editable }) => {
+      const rolePath = "/identities/reviewer/checkpoint";
+      serve({
+        owned: false,
+        level,
+        betaAvailable: true,
+        override: (_method, path, _body, url) => {
+          if (path === `${readerMemoryBase}/entry`) {
+            return [200, { path: url.searchParams.get("path"), text: "Role note" }];
+          }
+          if (path !== `${readerMemoryBase}/entries`) return undefined;
+          return [
+            200,
+            { entries: [{ path: rolePath, snippet: "Role note" }], next_page_token: null },
+          ];
+        },
+      });
+      renderHome(true, `/projects/Payments?tool=memory`);
+      fireEvent.click(await screen.findByRole("button", { name: "identities" }));
+      fireEvent.click(await screen.findByRole("button", { name: "reviewer" }));
+      fireEvent.click(await screen.findByRole("button", { name: "checkpoint" }));
+      expect(await screen.findByText("Role note", { selector: "pre" })).toBeVisible();
+      expect(screen.queryByRole("button", { name: `Edit ${rolePath}` }) !== null).toBe(editable);
+      expect(screen.queryByRole("checkbox", { name: `Select ${rolePath}` }) !== null).toBe(
+        editable,
+      );
+    },
+  );
+
   it("pages a reader's Memory list through failures and retry", async () => {
     const { recorded, listReads } = serveReaderMemory();
     fireEvent.click(await screen.findByRole("tab", { name: "Memory" }));

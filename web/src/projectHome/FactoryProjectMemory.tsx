@@ -72,7 +72,7 @@ function projectMemoryOperations(projectId: string): MemoryOperations {
 export function FactoryProjectMemory({
   projectId,
   canEdit,
-  creatorControls,
+  canManage,
   selectedPath,
   onSelectPath,
   onClose,
@@ -80,7 +80,8 @@ export function FactoryProjectMemory({
 }: {
   projectId: string;
   canEdit: boolean;
-  creatorControls: boolean;
+  /** Manager access, which a role's own memory needs; the server is the gate. */
+  canManage: boolean;
   selectedPath: string | null;
   onSelectPath: (path: string | null) => void;
   onClose: () => void;
@@ -125,7 +126,7 @@ export function FactoryProjectMemory({
             operations={projectMemoryOperations(projectId)}
             canEdit={canEdit}
             canEditPath={(path) =>
-              creatorControls || (path !== "/identities" && !path.startsWith("/identities/"))
+              canManage || (path !== "/identities" && !path.startsWith("/identities/"))
             }
             selectedPath={selectedPath}
             onSelectPath={onSelectPath}

@@ -341,30 +341,52 @@ async def test_memory_routes_round_trip_and_share_levels(make: Any, db_uri: str)
     assert (await client.get(f"{base}/entry", params={"path": body["path"]})).status_code == 404
 
 
+#: Each caller's refusal message, or None where the role memory change goes through.
+ROLE_MEMORY_CALLERS = {
+    "owner": None,
+    "reader": "You need more access to the project for this",
+    "editor": "You need more access to the project for this",
+    "personal_manager": None,
+    "team_manager": None,
+    "agent_of_a_manager": "Only a person can do this, not an agent",
+}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
-@pytest.mark.parametrize("team", [False, True], ids=["personal", "team"])
-@pytest.mark.parametrize("who", ["owner", "editor", "manager"])
-async def test_role_memory_routes_require_creator_controls(
-    make: Any, db_uri: str, method: str, team: bool, who: str
+@pytest.mark.parametrize("who", ROLE_MEMORY_CALLERS)
+async def test_role_memory_routes_require_a_manager_in_person(
+    make: Any, db_uri: str, method: str, who: str
 ) -> None:
-    """Role memory mutations require creator controls while entries remain readable."""
+    """Role memory changes need Manager access in person, on any project; entries stay readable."""
     from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.factory.team import FactoryTeam
     from tests._helpers.factory_team import team_hook
     from tests._helpers.home_space import share_project
+    from tests.server.routes.test_factory_routes import _from_agent
 
     app, client, project, _ = await make("factory", opted_in=True, people=True)
-    team_hook(app.state.factory, FactoryTeam("team", "principal", "host") if team else None)
-    headers = {} if who == "owner" else {"X-Forwarded-Email": BOB}
+    team_hook(
+        app.state.factory,
+        FactoryTeam("team", "principal", "host") if who == "team_manager" else None,
+    )
+    levels = {"reader": LEVEL_READ, "editor": LEVEL_EDIT}
     if who != "owner":
-        share_project(db_uri, project, BOB, LEVEL_EDIT if who == "editor" else LEVEL_MANAGE)
+        share_project(db_uri, project, BOB, levels.get(who, LEVEL_MANAGE))
+    headers = (
+        {}
+        if who == "owner"
+        else _from_agent(db_uri, BOB)
+        if who == "agent_of_a_manager"
+        else {"X-Forwarded-Email": BOB}
+    )
     endpoint = f"/v1/projects/{project}/memory/entry"
     path = f"/identities/{LEAD_IDENTITY_UUID}/working-state"
     original = {"path": path, "text": "Status: pending"}
     assert (await client.put(endpoint, json=original)).status_code == 200
-    assert (await client.get(endpoint, params={"path": path}, headers=headers)).json() == original
-    permitted = who == "owner" or (team and who == "manager")
+    reader = headers if who != "agent_of_a_manager" else {"X-Forwarded-Email": BOB}
+    assert (await client.get(endpoint, params={"path": path}, headers=reader)).json() == original
+    refusal = ROLE_MEMORY_CALLERS[who]
 
     async def change(target: str) -> httpx.Response:
         if method == "DELETE":
@@ -377,12 +399,10 @@ async def test_role_memory_routes_require_creator_controls(
         return await client.request(method, endpoint, json=body, headers=headers)
 
     response = await change(path)
-    assert response.status_code == (200 if permitted else 403), response.text
+    assert response.status_code == (403 if refusal else 200), response.text
     stored = await client.get(endpoint, params={"path": path})
-    if not permitted:
-        assert (
-            response.json()["error"]["message"] == "You need more access to the project for this"
-        )
+    if refusal:
+        assert response.json()["error"]["message"] == refusal
         assert stored.json() == original
         missing = f"/identities/{LEAD_IDENTITY_UUID}/new-note"
         assert (await change(missing)).status_code == 403
@@ -398,7 +418,7 @@ async def test_role_memory_routes_require_creator_controls(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
-async def test_memory_route_path_validation_precedes_creator_controls(
+async def test_memory_route_path_validation_precedes_the_manager_check(
     make: Any, db_uri: str, method: str
 ) -> None:
     """Directory roots and noncanonical paths keep their validation response for Editors."""

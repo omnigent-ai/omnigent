@@ -29,11 +29,11 @@ afterEach(() => {
 
 function Panel({
   canEdit,
-  creatorControls,
+  canManage,
   selectedPath = null,
 }: {
   canEdit: boolean;
-  creatorControls: boolean;
+  canManage: boolean;
   selectedPath?: string | null;
 }) {
   const [path, setPath] = useState(selectedPath);
@@ -43,7 +43,7 @@ function Panel({
       <FactoryProjectMemory
         projectId="example-project"
         canEdit={canEdit}
-        creatorControls={creatorControls}
+        canManage={canManage}
         selectedPath={path}
         onSelectPath={setPath}
         onClose={vi.fn()}
@@ -53,11 +53,11 @@ function Panel({
   );
 }
 
-function mount(canEdit: boolean, selectedPath: string | null = null, creatorControls = true) {
+function mount(canEdit: boolean, selectedPath: string | null = null, canManage = true) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = render(
     <QueryClientProvider client={client}>
-      <Panel canEdit={canEdit} creatorControls={creatorControls} selectedPath={selectedPath} />
+      <Panel canEdit={canEdit} canManage={canManage} selectedPath={selectedPath} />
     </QueryClientProvider>,
   );
   return { ...view, client };
@@ -459,18 +459,18 @@ it.each([false, true])("keeps personal controls out and respects canEdit=%s", as
 });
 
 it.each([
-  { path: rolePath, creatorControls: false, editable: false },
-  { path: sharedPath, creatorControls: false, editable: true },
-  { path: rolePath, creatorControls: true, editable: true },
+  { path: rolePath, canManage: false, editable: false },
+  { path: sharedPath, canManage: false, editable: true },
+  { path: rolePath, canManage: true, editable: true },
 ])(
-  "gates entry controls for $path with creatorControls=$creatorControls",
-  async ({ path, creatorControls, editable }) => {
+  "gates entry controls for $path with canManage=$canManage",
+  async ({ path, canManage, editable }) => {
     vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
       const url = new URL(String(input), "https://example.test");
       if (url.pathname === `${base}/entry`) return Response.json({ path, text: "Saved note" });
       return Response.json({ entries: [{ path }], next_page_token: null });
     });
-    mount(true, path, creatorControls);
+    mount(true, path, canManage);
     expect(await screen.findByText("Saved note", { selector: "pre" })).toBeVisible();
     expect(screen.queryByRole("button", { name: `Edit ${path}` }) !== null).toBe(editable);
     const parts = path.split("/").filter(Boolean);
