@@ -381,9 +381,20 @@ async def test_last_approval_retires_only_optional_work(
     client_protocol = "h2" if protocol == "h2-fallback" else protocol
     async with _local_origin(ca_paths, upstream_protocol) as origin, AsyncExitStack() as stack:
         grants = SandboxNetworkGrants({(_HOST, origin.port)}, max_duration=60)
+        sibling_grants = SandboxNetworkGrants({(_HOST, origin.port)}, max_duration=60)
+        proxy = await _proxy(stack, ca_paths, _HOST, origin.port, grants)
+        sibling = await _proxy(stack, ca_paths, _HOST, origin.port, sibling_grants)
+
+        async def optional_status(current):
+            async with _client(current, _HOST, origin.port, client_protocol, ca_paths[2]) as probe:
+                return await probe.result(await probe.send("/optional/ok"))
+
+        for current in (proxy, sibling):
+            assert await optional_status(current) == 403
         _approve(grants, _HOST, origin.port)
         _approve(grants, _HOST, origin.port, approval_id="review")
-        proxy = await _proxy(stack, ca_paths, _HOST, origin.port, grants)
+        assert await optional_status(proxy) == 200
+        assert await optional_status(sibling) == 403
         baseline = await stack.enter_async_context(
             _client(proxy, _HOST, origin.port, client_protocol, ca_paths[2])
         )
@@ -428,6 +439,8 @@ async def test_last_approval_retires_only_optional_work(
             assert await baseline.result(await baseline.send("/baseline/ok")) == 200
         else:
             assert await asyncio.wait_for(baseline.reader.read(), 5) == b"b"
+        for current in (proxy, sibling):
+            assert await optional_status(current) == 403
         await asyncio.wait_for(proxy.stop(), 10)
         assert grants.inspect(_HOST, origin.port).closed
         assert not proxy._client_tasks

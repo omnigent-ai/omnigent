@@ -14,11 +14,15 @@ export interface SpaceConsentScope {
   revisionId: string;
   /** Whether the viewer owns the space: only then does an Allow carry over to new revisions. */
   ownsSpace: boolean;
+  /** The capabilities the revision on screen has been granted. */
+  capabilities: readonly string[];
 }
 
 interface RememberedEntry {
   revisionId: string;
   at: number;
+  /** The capabilities the revision had when the viewer allowed it; absent in older entries. */
+  capabilities?: string[];
 }
 
 type RememberedMap = Record<string, RememberedEntry>;
@@ -43,7 +47,13 @@ function scopeKey(scope: SpaceConsentScope): string {
 function isRememberedEntry(value: unknown): value is RememberedEntry {
   if (typeof value !== "object" || value === null) return false;
   const entry = value as Record<string, unknown>;
-  return typeof entry.revisionId === "string" && typeof entry.at === "number";
+  return (
+    typeof entry.revisionId === "string" &&
+    typeof entry.at === "number" &&
+    (entry.capabilities === undefined ||
+      (Array.isArray(entry.capabilities) &&
+        entry.capabilities.every((item) => typeof item === "string")))
+  );
 }
 
 /** The stored map, or null when storage is unavailable or its value is not a map. */
@@ -90,9 +100,16 @@ export function isSpaceConsentRemembered(scope: SpaceConsentScope): boolean {
   if (revokedInThisTab.has(revocationKey(scope.kind, scope.viewerId, scope.spaceId))) return false;
   const entry = readMap()?.[scopeKey(scope)];
   if (entry === undefined) return false;
-  // In a space they own, the viewer's Allow covers its new revisions too; elsewhere a new
-  // revision, which someone else may have published, asks again.
-  return entry.revisionId === scope.revisionId || scope.ownsSpace;
+  if (entry.revisionId === scope.revisionId) return true;
+  // In a space they own, the viewer's Allow covers a new revision that asks for nothing more than
+  // the one they allowed. An entry stored without its capabilities can't show that, so it asks
+  // again; elsewhere a new revision, which someone else may have published, always asks again.
+  const allowed = entry.capabilities;
+  return (
+    scope.ownsSpace &&
+    allowed !== undefined &&
+    scope.capabilities.every((capability) => allowed.includes(capability))
+  );
 }
 
 /** Stores the viewer's Allow for this scope and revision, keeping the newest entries. */
@@ -104,7 +121,11 @@ export function rememberSpaceConsent(scope: SpaceConsentScope): void {
   if (revokedInThisTab.has(revocation)) {
     map = withoutKeys(map, keysIn(map, scope.kind, scope.viewerId, scope.spaceId));
   }
-  map[scopeKey(scope)] = { revisionId: scope.revisionId, at: Date.now() };
+  map[scopeKey(scope)] = {
+    revisionId: scope.revisionId,
+    at: Date.now(),
+    capabilities: [...scope.capabilities].sort(),
+  };
   const kept = Object.entries(map)
     .sort(([, left], [, right]) => right.at - left.at)
     .slice(0, MAX_ENTRIES);

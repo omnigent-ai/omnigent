@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 from typing import TypeVar
 
@@ -79,6 +80,9 @@ def test_items_are_scoped_to_their_owner(store: SqlAlchemyInboxItemStore) -> Non
     assert store.get_by_dedupe_key("bob", "v1:aaa") is None
     assert store.update(created.id, "bob", status="read", now=10) is None
     assert store.list_for_user("bob") == ([], None)
+    for owner, source in [("bob", _SESSION), ("alice", "f" * 32)]:
+        assert store.withdraw(created.id, owner, source_session_id=source, now=1) is None
+    assert store.get(created.id, "alice") == created
 
 
 def test_same_key_for_another_owner_is_allowed(store: SqlAlchemyInboxItemStore) -> None:
@@ -93,16 +97,39 @@ def test_duplicate_key_raises(store: SqlAlchemyInboxItemStore) -> None:
         store.create(_new())
 
 
-def test_session_cap_is_enforced_in_the_insert(store: SqlAlchemyInboxItemStore) -> None:
-    for n in range(INBOX_ITEMS_PER_SESSION):
-        store.create(_new(dedupe_key=f"v1:{n}"))
+@pytest.mark.parametrize("status", ["unread", "read"])
+def test_withdraw_closes_an_open_item(store: SqlAlchemyInboxItemStore, status: str) -> None:
+    item = store.create(_new())
+    store.update(item.id, "alice", status=status, now=1)
+    expected = replace(item, status="dismissed", resolution="withdrawn", resolved_at=2)
+    assert store.withdraw(item.id, "alice", source_session_id=_SESSION, now=2) == (expected, True)
+    assert store.get_by_dedupe_key("alice", item.dedupe_key) == expected
 
-    with pytest.raises(InboxSessionCapError):
+
+def test_session_cap_is_enforced_in_the_insert(
+    store: SqlAlchemyInboxItemStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 100
+    monkeypatch.setattr("omnigent.stores.inbox_item_store.sqlalchemy_store.now_epoch", lambda: now)
+    items = [store.create(_new(f"v1:{n}")) for n in range(INBOX_ITEMS_PER_SESSION)]
+    with pytest.raises(InboxSessionCapError) as exc:
         store.create(_new(dedupe_key="v1:over"))
+    assert exc.value.retry_after_s is None
     # A full session reports a repeat of one of its items as a duplicate, not the cap.
     with pytest.raises(DuplicateInboxItemError):
         store.create(_new(dedupe_key="v1:0"))
     store.create(_new(dedupe_key="v1:other-session", source_session_id="f" * 32))
+
+    store.withdraw(items[0].id, "alice", source_session_id=_SESSION, now=now)
+    now += 86_399
+    with pytest.raises(InboxSessionCapError) as exc:
+        store.create(_new("v1:new"))
+    assert exc.value.retry_after_s == 1
+    now += 1
+    store.create(_new("v1:new"))
+    with pytest.raises(InboxSessionCapError) as exc:
+        store.create(_new("v1:over"))
+    assert exc.value.retry_after_s is None
 
 
 def test_server_cards_count_toward_but_are_never_refused_by_the_session_cap(
@@ -119,7 +146,8 @@ def test_server_cards_count_toward_but_are_never_refused_by_the_session_cap(
     with pytest.raises(InboxSessionCapError):
         store.create(_new(dedupe_key="v1:over"))
     # A server card still posts, and its duplicate rule still holds.
-    store.create(_new(dedupe_key=f"{SERVER_CARD_KEY_PREFIX}v1:notice"))
+    notice = store.create(_new(dedupe_key=f"{SERVER_CARD_KEY_PREFIX}v1:notice"))
+    assert store.withdraw(notice.id, "alice", source_session_id=_SESSION, now=1) is None
     with pytest.raises(DuplicateInboxItemError):
         store.create(_new(dedupe_key=f"{SERVER_CARD_KEY_PREFIX}v1:notice"))
 
@@ -555,6 +583,13 @@ def test_update_records_the_answer_and_when_it_was_given(
     assert (acted.status, acted.resolution, acted.resolution_action) == ("done", "action_taken", 0)
     assert (acted.resolved_at, acted.feedback_text) == (200, "thanks")
     assert store.get(created.id, "alice") == acted
+    assert store.withdraw(created.id, "alice", source_session_id=_SESSION, now=201) == (
+        acted,
+        False,
+    )
+    # An answer received after a replacement preflight still owns its key.
+    with pytest.raises(DuplicateInboxItemError):
+        store.create(_new(), retire_item_id=created.id)
 
     # Reopening clears the action but keeps the comment; a late read mark changes nothing.
     reopened = store.update(created.id, "alice", status="read", resolution="none", now=300)
