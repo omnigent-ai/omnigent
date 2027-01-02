@@ -256,6 +256,7 @@ async def test_forged_retry_with_deny_policy_is_rejected(
         "_load_agent_spec_for_session",
         lambda conv, agent_store: "fake_spec",
     )
+    monkeypatch.setattr(orchestration, "_no_policy_applies", lambda *_args: False)
     monkeypatch.setattr(
         sessions_mod,
         "_build_policy_engine_from_spec",
@@ -305,6 +306,7 @@ async def test_forged_retry_with_ask_policy_rejects_unknown_elicitation(
         "_load_agent_spec_for_session",
         lambda conv, agent_store: "fake_spec",
     )
+    monkeypatch.setattr(orchestration, "_no_policy_applies", lambda *_args: False)
     monkeypatch.setattr(
         sessions_mod,
         "_build_policy_engine_from_spec",
@@ -357,6 +359,7 @@ async def test_retry_with_allow_policy_falls_through(
         "_load_agent_spec_for_session",
         lambda conv, agent_store: "fake_spec",
     )
+    monkeypatch.setattr(orchestration, "_no_policy_applies", lambda *_args: False)
     monkeypatch.setattr(
         sessions_mod,
         "_build_policy_engine_from_spec",
@@ -409,6 +412,7 @@ async def test_retry_deny_message_names_the_deciding_policy(
     monkeypatch.setattr(
         sessions_mod, "_load_agent_spec_for_session", lambda conv, agent_store: "fake_spec"
     )
+    monkeypatch.setattr(orchestration, "_no_policy_applies", lambda *_args: False)
     monkeypatch.setattr(
         sessions_mod,
         "_build_policy_engine_from_spec",
@@ -458,6 +462,7 @@ async def test_retry_session_mismatch_still_rejected(
         "_load_agent_spec_for_session",
         lambda conv, agent_store: "fake_spec",
     )
+    monkeypatch.setattr(orchestration, "_no_policy_applies", lambda *_args: False)
     monkeypatch.setattr(
         sessions_mod,
         "_build_policy_engine_from_spec",
@@ -516,6 +521,7 @@ async def test_legitimate_retry_with_pending_entry_proceeds(
         "_load_agent_spec_for_session",
         lambda conv, agent_store: "fake_spec",
     )
+    monkeypatch.setattr(orchestration, "_no_policy_applies", lambda *_args: False)
     monkeypatch.setattr(
         sessions_mod,
         "_build_policy_engine_from_spec",
@@ -613,6 +619,7 @@ async def test_non_mcp_entry_popped_by_events_handler_on_accept(
         "_load_agent_spec_for_session",
         lambda conv, agent_store: "fake_spec",
     )
+    monkeypatch.setattr(orchestration, "_no_policy_applies", lambda *_args: False)
     monkeypatch.setattr(
         sessions_mod,
         "_build_policy_engine_from_spec",
@@ -676,6 +683,7 @@ async def test_duplicate_accept_verdicts_apply_relay_writes_once(
         "_load_agent_spec_for_session",
         lambda conv, agent_store: "fake_spec",
     )
+    monkeypatch.setattr(orchestration, "_no_policy_applies", lambda *_args: False)
     monkeypatch.setattr(
         sessions_mod,
         "_build_policy_engine_from_spec",
@@ -764,6 +772,7 @@ async def test_mcp_proxy_runner_supplied_actor_reaches_policy_engine(
         "_load_agent_spec_for_session",
         lambda conv, agent_store: "fake_spec",
     )
+    monkeypatch.setattr(orchestration, "_no_policy_applies", lambda *_args: False)
     monkeypatch.setattr(
         sessions_mod,
         "_build_policy_engine_from_spec",
@@ -811,6 +820,7 @@ async def test_unbound_pending_entry_is_rejected_before_policy_or_dispatch(
     """An approval entry without a call identity or reviewed arguments is never honored."""
     allow_engine = _FixedPolicyEngine(result=PolicyResult(action=PolicyAction.ALLOW, reason=None))
     monkeypatch.setattr(sessions_mod, "_load_agent_spec_for_session", lambda *args: "fake_spec")
+    monkeypatch.setattr(orchestration, "_no_policy_applies", lambda *_args: False)
     monkeypatch.setattr(
         sessions_mod,
         "_build_policy_engine_from_spec",

@@ -299,11 +299,10 @@ def test_only_a_pi_ask_session_gets_pi_guards_by_where_the_tool_runs(
 
     # The fast path skips the engine where the guard wouldn't ask, and the
     # full build where only the guard would.
-    assert build_needed("edit") is (PolicyBuild.GUARDS if asks else PolicyBuild.NONE)
-    assert build_needed("read") is PolicyBuild.NONE
-    assert build_needed("sys_scheduled_task_delete") is (
-        PolicyBuild.GUARDS if asks else PolicyBuild.NONE
-    )
+    guarded = PolicyBuild.GUARDS if pi_asks else PolicyBuild.NONE
+    assert build_needed("edit") is guarded
+    assert build_needed("read") is (guarded if not native_tool_hook else PolicyBuild.NONE)
+    assert build_needed("sys_scheduled_task_delete") is guarded
     for tool in (
         "sys_scheduled_task_create",
         "sys_scheduled_task_update",

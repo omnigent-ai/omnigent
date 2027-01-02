@@ -263,9 +263,9 @@ async def test_a_tool_result_policy_added_during_the_call_sees_the_result(
 ) -> None:
     """A session policy added while the tool ran reads the parsed result.
 
-    The decision is re-made on the fresh TOOL_RESULT engine, which then parses
-    and evaluates the result itself: two engine builds and two tree listings,
-    exactly as when the policy existed from the start. ``detect_thrashing``
+    The pre-call check finds no policy and builds no engine; the decision is
+    re-made on the fresh TOOL_RESULT engine, which then parses and evaluates
+    the result itself: one engine build and one tree listing. ``detect_thrashing``
     records each result it sees as an error (1) or not (0), so the recorded
     window shows it read the real, error-looking text.
     """
@@ -293,7 +293,7 @@ async def test_a_tool_result_policy_added_during_the_call_sees_the_result(
     conversation = call.store.get_conversation(call.session_id)
     assert conversation is not None
     assert conversation.session_state["_thrashing_results"] == [1]
-    assert len([s for s in statements if _TREE_LISTING.search(s)]) == 2, statements
+    assert len([s for s in statements if _TREE_LISTING.search(s)]) == 1, statements
 
 
 @pytest.mark.parametrize(

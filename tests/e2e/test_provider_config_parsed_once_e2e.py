@@ -11,8 +11,8 @@ The server, runner, MCP proxy and model client are real; the model endpoint is
 the e2e mock. A bootstrap counts every parse of the server's ``config.yaml``.
 After a warm-up, the test runs 5 turns and 20 MCP tool calls (8 of them at
 once): the server may parse the file at most once. Then it rewrites the file,
-as ``omni setup`` does, and after the write settles makes 3 more tool calls:
-the server must re-parse it exactly once, so the edit takes effect.
+as ``omni setup`` does, and after the write settles runs a turn and 3 more tool
+calls: the server must re-parse it exactly once, so the edit takes effect.
 
 Run:
     uv run --no-sync pytest tests/e2e/test_provider_config_parsed_once_e2e.py -v -s
@@ -211,6 +211,7 @@ def test_turns_and_tool_calls_parse_the_global_config_once(
             os.replace(staged, config_path)
             time.sleep(_SETTLE_S)
             rewritten = time.time()
+            turns.append(turn("after the edit"))
             calls += [tool_call(client) for _ in range(3)]
             rewrite_parses = _parses_since(hits, rewritten)
     finally:
@@ -225,6 +226,6 @@ def test_turns_and_tool_calls_parse_the_global_config_once(
         "calls (expected at most 1: the file didn't change)"
     )
     assert rewrite_parses == 1, (
-        f"the server parsed config.yaml {rewrite_parses} times across 3 tool calls after it "
-        "was rewritten (expected exactly 1: the edit, read once)"
+        f"the server parsed config.yaml {rewrite_parses} times across a turn and 3 tool calls "
+        "after it was rewritten (expected exactly 1: the edit, read once)"
     )

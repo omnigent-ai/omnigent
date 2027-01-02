@@ -1369,6 +1369,23 @@ class ConversationStore(ABC):
         """Read a list cursor's root and ordering values without loading metadata."""
         ...
 
+    def get_agent_ids(self, conversation_ids: list[str]) -> dict[str, str | None]:
+        """Return ``conversation_id -> agent_id`` for a batch of sessions.
+
+        Missing ids are omitted; ids without a bound agent map to ``None``.
+        Stores that can should read only this column; this default reads
+        each whole conversation.
+        """
+        conversations = (
+            self.get_conversation(conversation_id, label_keys=())
+            for conversation_id in set(conversation_ids)
+        )
+        return {
+            conversation.id: conversation.agent_id
+            for conversation in conversations
+            if conversation is not None
+        }
+
     def get_conversation_placement(self, conversation_id: str) -> ConversationPlacement | None:
         """Return where the session sits, or ``None`` if it does not exist.
 

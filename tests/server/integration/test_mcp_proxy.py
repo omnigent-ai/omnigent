@@ -640,7 +640,7 @@ async def test_a_watcher_from_a_person_started_chain_runs_without_its_card(
 
 
 # Statements of one watch hop for a two-session chain, PRAGMA checkouts excluded.
-_WATCH_HOP_QUERIES = 18
+_WATCH_HOP_QUERIES = 15
 
 
 async def test_a_watch_hop_statement_count_is_fixed(

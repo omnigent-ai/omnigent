@@ -108,6 +108,7 @@ async def test_registry_tools_are_attached_discovered_and_executed_on_server(
     # A normal call must still stop at the existing policy gate.
     from omnigent.policies.types import PolicyResult
     from omnigent.server.routes import sessions as sessions_mod
+    from omnigent.server.routes._sessions import orchestration
     from omnigent.spec.types import PolicyAction
     from tests.server.routes.test_sessions_mcp_proxy_policy_retry import (
         _engine_factory_expecting_preload,
@@ -115,6 +116,7 @@ async def test_registry_tools_are_attached_discovered_and_executed_on_server(
     )
 
     engine = _FixedPolicyEngine(PolicyResult(action=PolicyAction.DENY, reason="Operator blocked"))
+    monkeypatch.setattr(orchestration, "_no_policy_applies", lambda *_args: False)
     monkeypatch.setattr(
         sessions_mod, "_build_policy_engine_from_spec", _engine_factory_expecting_preload(engine)
     )
