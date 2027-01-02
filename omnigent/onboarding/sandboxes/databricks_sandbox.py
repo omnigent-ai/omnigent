@@ -710,7 +710,7 @@ class DatabricksSandboxLauncher(SandboxLauncher):
         # Resumable: always (re)write, so a removed host_config is cleaned up.
         config_write = render_host_config_write_command(host_config or {})
         workspace_root, host_waits = self._resolve_workspace_root(
-            sandbox_id, repos, config_write=config_write if repos else None
+            sandbox_id, repos, config_write=config_write
         )
         workspace = workspace_root
         dial_gate = new_host_dial_gate_path() if host_waits else None
@@ -720,8 +720,6 @@ class DatabricksSandboxLauncher(SandboxLauncher):
             workspace = self._clone_repos(sandbox_id, workspace_root, repos, on_stage)
             if on_stage is not None:
                 on_stage("starting")
-        if not repos:
-            self.run(sandbox_id, config_write)
         # The launch token rides in the exec request's `envs`, inherited by the
         # detached supervisor and every host restart — never in argv, where any
         # process in the sandbox could read it from `ps`.
