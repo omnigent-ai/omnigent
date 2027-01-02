@@ -1,8 +1,8 @@
-"""A rule watcher's first line and the provider definition fields it reads."""
+"""A rule watcher's first line, the provider definition fields it reads, and its prompt."""
 
 from __future__ import annotations
 
-import re
+import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -15,16 +15,13 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRule,
     parse_first_line,
 )
+from omnigent.factory.beta.watcher_prompt import rule_watcher_configuration
 from omnigent.factory.connectors.types import CAPABILITIES, RuleProvider, SourceOccurrence
-from omnigent.factory.managed_tasks import (
-    GITHUB_ACCOUNT_INSTRUCTIONS,
-    PROVIDERS,
-    RULE_PROVIDERS,
-    first_line_text,
-)
+from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS, first_line_text
 from omnigent.factory.session_messaging import rule_context
 
-TEMPLATES = Path(__file__).parents[2] / "web/src/components/scheduled/triggerTemplates.ts"
+# The whole configuration existing GitHub rule watchers were saved with, never regenerated.
+GITHUB_WATCHER = Path(__file__).parent / "fixtures/github_issue_opened_watcher.json"
 SITE = "https://jira.example.test"
 # Each provider with a rule watcher: its event, stored scope, and item 12's reference and URL.
 WATCHED = {
@@ -127,9 +124,12 @@ def test_a_rule_providers_definition_reads_the_shared_tables(source: str) -> Non
         assert provider.poll_instructions and provider.first_line is not None
 
 
-def test_github_account_instructions_match_personal_automations() -> None:
-    template = re.search(
-        r'const GITHUB_ACCOUNT_INSTRUCTIONS =((?:\s*"[^"]*"\s*\+?)+);', TEMPLATES.read_text()
+def test_a_github_rule_watcher_keeps_its_saved_configuration() -> None:
+    """Health and forwards compare each saved watcher with this configuration, so any changed
+    byte would send every existing GitHub rule watcher to Repair and refuse its forwards."""
+    event, scope, _, _ = WATCHED["github"]
+    rule = _rule("github")
+    configuration = rule_watcher_configuration(
+        PROVIDERS["github"], rule.project_id, rule.id, scope["repository"], [event], scope
     )
-    assert template is not None
-    assert "".join(re.findall(r'"([^"]*)"', template[1])) == GITHUB_ACCOUNT_INSTRUCTIONS
+    assert configuration == json.loads(GITHUB_WATCHER.read_text(encoding="utf-8"))

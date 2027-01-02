@@ -21,6 +21,7 @@ from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_routes, notifications, project_settings
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
+from omnigent.factory.agent_rules import PROJECT_OR_SERVER_AGENT
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
     LEAD_IDENTITY_UUID,
@@ -34,6 +35,7 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import IDENTITY_START_TIMEOUT_SECONDS
 from omnigent.factory.share_provider import SqlProjectShareProvider
+from omnigent.factory.team import FactoryTeam
 from omnigent.factory.ticket_store import (
     NOTIFICATION_DIGEST_PENDING,
     NOTIFICATION_PENDING,
@@ -56,6 +58,7 @@ from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_RE
 from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.schemas import ProjectSessionCreateRequest
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
@@ -69,6 +72,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests._helpers.factory_team import team_hook
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import is_write_statement, recorded_statements
@@ -89,6 +93,7 @@ from tests.server.test_factory_tools import _as, _call, _with_tools
 
 pytestmark = pytest.mark.asyncio
 LEAD = "orchestrator"
+TEAM = FactoryTeam("team-a", "team-principal@example.test", "host-team")
 
 
 @pytest_asyncio.fixture
@@ -1898,6 +1903,204 @@ async def test_only_the_owner_and_the_owners_agents_see_owner_only_settings(
             assert local_view.json()["session_overrides"] == {}
     finally:
         local_app.state.factory.close()
+
+
+@pytest.mark.parametrize(
+    "who",
+    [
+        "owner",
+        "owner_agent",
+        "manager",
+        "manager_agent",
+        "capped",
+        "editor",
+        "personal_manager",
+        "unreadable",
+    ],
+)
+async def test_a_team_projects_manager_in_person_reads_owner_only_settings_for_one_team_read(
+    board: Any, db_uri: str, tmp_path: Path, who: str
+) -> None:
+    """Reads show the owner-only settings to the owner, the owner's agents and a team
+    project's Manager in person, who reads the team once a request, never once a role.
+    A team that can't be read still answers the read, as though the project were personal."""
+    client, app, project_id = board
+    agent_id = _server_agent(db_uri, tmp_path)
+    overrides = {"workspace": "/work/pm", "model": "m1"}
+    roles = [
+        await _create(client, project_id, name, agent_id=agent_id, session_overrides=overrides)
+        for name in ("PM", "QA")
+    ]
+    _share(db_uri, project_id, LEVEL_EDIT if who == "editor" else LEVEL_MANAGE)
+    manager_agent, capped = _from_agent(db_uri, BOB), _from_agent(db_uri, BOB)
+    SqlAlchemyConversationStore(db_uri).set_labels(
+        capped[ORCHESTRATION_SOURCE_HEADER], {TURN_LEVEL_CAP_LABEL: str(LEVEL_EDIT)}
+    )
+    headers = {
+        "owner": AS_ALICE,
+        "owner_agent": _from_agent(db_uri, ALICE),
+        "manager": AS_BOB,
+        "manager_agent": manager_agent,
+        "capped": capped,
+        "editor": AS_BOB,
+        "personal_manager": AS_BOB,
+        "unreadable": AS_BOB,
+    }[who]
+    calls = team_hook(
+        app.state.factory,
+        None if who == "personal_manager" else TEAM,
+        error=RuntimeError("teams unavailable") if who == "unreadable" else None,
+    )
+    single = await client.get(_url(project_id, f"/{roles[0]}"), headers=headers)
+    got = len(calls)
+    listed = await client.get(_url(project_id), headers=headers)
+    reads = (got, len(calls) - got)
+    assert single.status_code == listed.status_code == 200, (single.text, listed.text)
+    shown = who in ("owner", "owner_agent", "manager")
+    views = [single.json(), *(row for row in listed.json()["data"] if row["id"] in roles)]
+    assert len(views) == 3
+    for view in views:
+        assert view["session_overrides"] == (overrides if shown else {"model": "m1"})
+        assert view.get("agent_id") == (agent_id if shown else None)
+    # Team reads by the get, then by the list. A personal project's Manager reads the team
+    # too, to learn that the project is personal.
+    assert (
+        reads
+        == {
+            "owner": (0, 0),
+            "owner_agent": (0, 0),
+            "manager": (1, 1),
+            "manager_agent": (0, 0),
+            "capped": (0, 0),
+            "editor": (0, 0),
+            "personal_manager": (1, 1),
+            "unreadable": (1, 1),
+        }[who]
+    )
+
+
+async def test_a_team_projects_manager_in_person_sets_and_clears_a_launch_override(
+    board: Any, db_uri: str, tmp_path: Path
+) -> None:
+    """A team project's Manager in person sets, changes and clears a launch override and
+    the agent, reading the team once for each write that names one, and never for an edit
+    that doesn't. Their mode is checked against the owner's harness, which their write keeps.
+    Their agent is refused, and a team that can't be read refuses the write."""
+    client, app, project_id = board
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    calls = team_hook(app.state.factory, TEAM)
+    key, (value, other) = "host_id", LAUNCH_OVERRIDES["host_id"]
+    agent_id = _server_agent(db_uri, tmp_path)
+    created = await client.post(
+        _url(project_id),
+        json={"name": "PM", "agent_id": agent_id, "session_overrides": {key: value}},
+        headers=AS_BOB,
+    )
+    assert created.status_code == 200, created.text
+    assert (created.json()["agent_id"], created.json()["session_overrides"]) == (
+        agent_id,
+        {key: value},
+    )
+    reads, url = {"create": len(calls)}, _url(project_id, f"/{created.json()['id']}")
+    stored = app.state.factory.identities.get_identity
+
+    async def patch(step: str, body: dict[str, Any], headers: dict[str, str] = AS_BOB) -> Any:
+        calls.clear()
+        response = await client.patch(url, json=body, headers=headers)
+        reads[step] = len(calls)
+        return response
+
+    changed = await patch("change", {"session_overrides": {key: other}})
+    assert changed.status_code == 200 and changed.json()["session_overrides"] == {key: other}
+    tuned = await patch("tune", {"session_overrides": MANAGER_OVERRIDES})
+    assert tuned.status_code == 200, tuned.text
+    assert stored(project_id, created.json()["id"]).session_overrides == {
+        key: other,
+        **MANAGER_OVERRIDES,
+    }
+    agent = await patch("agent", {"session_overrides": {key: value}}, _from_agent(db_uri, BOB))
+    assert agent.status_code == 403, agent.text
+    # The agent runs Claude; the owner's Codex harness stays through a mode-only write.
+    codex = {key: other, "harness": "codex-native"}
+    owner = await client.patch(url, json={"session_overrides": codex}, headers=AS_ALICE)
+    assert owner.status_code == 200, owner.text
+    codex["permission_mode"] = "read-only"
+    mode = await patch("mode", {"session_overrides": {"permission_mode": "read-only"}})
+    assert mode.status_code == 200 and mode.json()["session_overrides"] == codex, mode.text
+    plan = await patch("plan", {"session_overrides": {"permission_mode": "plan"}})
+    assert plan.status_code == 400 and "'codex-native'" in plan.text, plan.text
+    unset = await patch("unset", {"session_overrides": {"harness": None}})
+    assert unset.status_code == 400 and "'claude-native'" in unset.text, unset.text
+    assert stored(project_id, created.json()["id"]).session_overrides == codex
+    cleared = await patch("clear", {"agent_id": None, "session_overrides": dict.fromkeys(codex)})
+    assert cleared.status_code == 200, cleared.text
+    assert (cleared.json()["agent_id"], cleared.json()["owner_set"]) == (None, [])
+    calls = team_hook(app.state.factory, None, error=RuntimeError("teams unavailable"))
+    unread = await patch("unreadable", {"session_overrides": {key: value}})
+    assert unread.status_code == 503, unread.text
+    assert stored(project_id, created.json()["id"]).session_overrides == {}
+    # The store's test runs every owner-only key; the routes need only one.
+    assert reads == {
+        "create": 1,
+        "change": 1,
+        "tune": 0,
+        "agent": 0,
+        "mode": 1,
+        "plan": 1,
+        "unset": 1,
+        "clear": 1,
+        "unreadable": 1,
+    }
+
+
+async def test_a_team_projects_manager_chooses_a_project_or_server_agent_not_the_owners_own(
+    board: Any, db_uri: str, tmp_path: Path
+) -> None:
+    """Only the owner gives a role one of the owner's personal agents, whether a Manager
+    names it or copies it from another role. An echo of the owner's choice still saves, and
+    a Manager's copy reads the team once where the owner's reads none."""
+    client, app, project_id = board
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    calls = team_hook(app.state.factory, TEAM)
+    executor = {
+        "type": "omnigent",
+        "config": {"harness": "claude-native", "permission_mode": "default"},
+    }
+    personal = (await create_test_agent(client, user=ALICE, executor=executor))["id"]
+    server = _server_agent(db_uri, tmp_path)
+    chosen, plain = (
+        await _create(client, project_id, "PM", agent_id=personal),
+        await _create(client, project_id, "QA"),
+    )
+    echoed = await client.patch(
+        _url(project_id, f"/{chosen}"), json={"agent_id": personal}, headers=AS_BOB
+    )
+    assert echoed.status_code == 200, echoed.text
+    refused = await client.patch(
+        _url(project_id, f"/{plain}"), json={"agent_id": personal}, headers=AS_BOB
+    )
+    assert refused.status_code == 400 and PROJECT_OR_SERVER_AGENT in refused.text
+    served = await client.patch(
+        _url(project_id, f"/{plain}"), json={"agent_id": server}, headers=AS_BOB
+    )
+    assert served.status_code == 200, served.text
+    placement = f"/v1/projects/{project_id}/factory/identities/{plain}/placement"
+    copy = {
+        "agent": {"from": "identity", "identity_id": chosen},
+        "expected": dict.fromkeys(("host_id", "workspace", "use_worktree", "base_branch"))
+        | {"agent_id": server},
+    }
+    calls.clear()
+    copied = await client.put(placement, json=copy, headers=AS_BOB)
+    reads = {"manager": len(calls)}
+    assert copied.status_code == 422 and PROJECT_OR_SERVER_AGENT in copied.text
+    assert app.state.factory.identities.get_identity(project_id, plain).agent_id == server
+    calls.clear()
+    owned = await client.put(placement, json=copy, headers=AS_ALICE)
+    reads["owner"] = len(calls)
+    assert owned.status_code == 200, owned.text
+    assert app.state.factory.identities.get_identity(project_id, plain).agent_id == personal
+    assert reads == {"manager": 1, "owner": 0}
 
 
 async def test_a_manager_still_sets_model_effort_cost_control_and_subagent_routing(
