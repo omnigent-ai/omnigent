@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -3114,6 +3117,143 @@ class SqlAlchemyConversationStore(ConversationStore):
         """One ``SELECT`` per database for the ids' activity and usage."""
         if not conversation_ids:
             return {}
+        if bounded_store_reads_p1_enabled():
+            workspace_id = current_workspace_id()
+            seen_bytes: set[bytes] = set()
+            canonical_ids: list[str] = []
+            passthrough_ids: list[str] = []
+            for cid in dict.fromkeys(conversation_ids):
+                try:
+                    decoded = uuid_to_bytes(cid)
+                except ValueError:
+                    passthrough_ids.append(cid)
+                    continue
+                if decoded in seen_bytes:
+                    continue
+                seen_bytes.add(decoded)
+                if len(decoded) == 16:
+                    canonical_ids.append(decoded.hex())
+                else:
+                    passthrough_ids.append(cid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            conv_chunk = 99 if self._conv_engine.dialect.name == "cloudflare_d1" else 200
+            label_chunk = 98 if self._conv_engine.dialect.name == "cloudflare_d1" else 200
+            meta_chunk = 99 if self._engine.dialect.name == "cloudflare_d1" else 200
+            multi_conv = len(query_ids) > conv_chunk
+            if multi_conv:
+                release_shared_read_session(self._conv_engine)
+            conv_session_maker = self._conv_unshared_session if multi_conv else self._conv_session
+            updated_rows: list[Any] = []
+            for start in range(0, len(query_ids), conv_chunk):
+                chunk = query_ids[start : start + conv_chunk]
+                with conv_session_maker("get_session_activity") as session:
+                    updated_rows.extend(
+                        session.execute(
+                            select(
+                                SqlConversation.id,
+                                SqlConversation.updated_at,
+                                SqlConversation.archived,
+                            )
+                            .with_hint(
+                                SqlConversation,
+                                "FORCE INDEX (PRIMARY)",
+                                dialect_name="mysql",
+                            )
+                            .where(
+                                SqlConversation.workspace_id == workspace_id,
+                                SqlConversation.id.in_(chunk),
+                            )
+                        ).all()
+                    )
+            if not updated_rows:
+                return {}
+            found_ids = sorted({row.id for row in updated_rows})
+            multi_label = len(found_ids) > label_chunk
+            if multi_label and not multi_conv:
+                release_shared_read_session(self._conv_engine)
+            label_session_maker = (
+                self._conv_unshared_session if (multi_conv or multi_label) else self._conv_session
+            )
+            current_runs_map: dict[str, str] = {}
+            for start in range(0, len(found_ids), label_chunk):
+                chunk = found_ids[start : start + label_chunk]
+                with label_session_maker("get_session_activity") as session:
+                    for cid, val in session.execute(
+                        select(SqlConversationLabel.conversation_id, SqlConversationLabel.value)
+                        .with_hint(
+                            SqlConversationLabel,
+                            "FORCE INDEX (PRIMARY)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            SqlConversationLabel.workspace_id == workspace_id,
+                            SqlConversationLabel.conversation_id.in_(chunk),
+                            SqlConversationLabel.key == SCHEDULED_TASK_RUN_LABEL_KEY,
+                        )
+                    ).all():
+                        current_runs_map[cid] = val
+            multi_meta = len(found_ids) > meta_chunk
+            if multi_meta:
+                release_shared_read_session(self._engine)
+            meta_session_maker = self._unshared_session if multi_meta else self._session
+            meta_rows_list: list[Any] = []
+            for start in range(0, len(found_ids), meta_chunk):
+                chunk = found_ids[start : start + meta_chunk]
+                with meta_session_maker("get_session_activity") as session:
+                    meta_rows_list.extend(
+                        session.execute(
+                            select(
+                                SqlConversationMetadata.id,
+                                SqlConversationMetadata.live_status,
+                                SqlConversationMetadata.session_usage,
+                                SqlConversationMetadata.pending_elicitation_count,
+                                SqlConversationMetadata.runner_id,
+                                SqlConversationMetadata.blocked_on,
+                                SqlConversationMetadata.runner_last_seen,
+                            )
+                            .with_hint(
+                                SqlConversationMetadata,
+                                "FORCE INDEX (PRIMARY)",
+                                dialect_name="mysql",
+                            )
+                            .where(
+                                SqlConversationMetadata.workspace_id == workspace_id,
+                                SqlConversationMetadata.id.in_(chunk),
+                            )
+                        ).all()
+                    )
+            statuses = {row.id: row.live_status for row in meta_rows_list}
+            pending_counts = {row.id: row.pending_elicitation_count for row in meta_rows_list}
+            runner_ids = {row.id: row.runner_id for row in meta_rows_list}
+            blocked = {row.id: row.blocked_on for row in meta_rows_list}
+            runner_seen = {row.id: row.runner_last_seen for row in meta_rows_list}
+            costs = {
+                row.id: json.loads(row.session_usage).get("total_cost_usd")
+                for row in meta_rows_list
+                if row.session_usage
+            }
+            bounded_activity: dict[str, SessionActivity] = {}
+            for row in updated_rows:
+                status = statuses.get(row.id)
+                try:
+                    live_status = (
+                        decode_session_live_status(status) if status is not None else None
+                    )
+                except ValueError:
+                    live_status = None
+                bounded_activity[row.id] = SessionActivity(
+                    updated_at=row.updated_at,
+                    live_status=live_status,
+                    total_cost_usd=costs.get(row.id),
+                    pending_elicitation_count=pending_counts.get(row.id),
+                    runner_id=runner_ids.get(row.id),
+                    archived=bool(row.archived),
+                    current_run_id=current_runs_map.get(row.id),
+                    blocked_on=blocked.get(row.id) or None,
+                    runner_last_seen=runner_seen.get(row.id),
+                )
+            return bounded_activity
+
         unique_ids = list(set(conversation_ids))
         with self._conv_session("get_session_activity") as session:
             updated = session.execute(
