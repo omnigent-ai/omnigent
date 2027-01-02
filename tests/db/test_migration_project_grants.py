@@ -82,7 +82,7 @@ def _schema(engine: sa.Engine) -> dict[str, Any]:
 
 
 def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -> None:
-    """The real chain adds only grant tables; empty downgrade undoes exactly them."""
+    """The chain and bootstrap agree; downgrade only undoes empty grant tables."""
     uri = f"sqlite:///{tmp_path / 'grants.db'}"
     engine = sa.create_engine(uri)
     bootstrap = sa.create_engine(f"sqlite:///{tmp_path / 'bootstrap.db'}")
@@ -124,6 +124,27 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
         assert _schema(engine) == before
         migrate(_REVISION)
         assert _schema(engine) == after
+
+        grants = sa.Table("project_grants", sa.MetaData(), autoload_with=engine)
+        grant_row = {
+            "workspace_id": 1,
+            "project_id": b"p" * 16,
+            "grant_id_digest": b"g" * 32,
+            "grant_kind": 1,
+            "revision": 1,
+            "status": 1,
+            "generation": 1,
+            "pending_operation_id_digest": None,
+            "payload": b'{"v":1}',
+        }
+        with engine.begin() as connection:
+            connection.execute(grants.insert(), grant_row)
+        # A grant without events must still protect the events table and its index.
+        with pytest.raises(RuntimeError, match="Grant tables must be empty before downgrade"):
+            migrate(_PREVIOUS, downgrade=True)
+        assert _schema(engine) == after
+        with engine.connect() as connection:
+            assert connection.execute(sa.select(grants)).mappings().one() == grant_row
     finally:
         bootstrap.dispose()
         engine.dispose()
