@@ -1608,6 +1608,14 @@ def _continuing_one_time_automation(session_id: str) -> dict[str, object]:
         (True, "create", False, 200),
         (True, "update", False, 200),
         (False, "unresolved_lineage_create", True, 400),
+        (False, "unresolved_lineage_update", True, 400),
+        (False, "child_create", True, 400),
+        (False, "child_update", True, 400),
+        (False, "owner_flag_off_create", True, 400),
+        (False, "owner_flag_off_update", True, 400),
+        (False, "no_lead_create", True, 400),
+        (False, "child_no_lead_create", True, 400),
+        (False, "missing_project_create", True, 400),
     ],
 )
 async def test_agent_made_automation_skip_mode_follows_its_projects_factory(
@@ -1631,13 +1639,48 @@ async def test_agent_made_automation_skip_mode_follows_its_projects_factory(
     factory = auth_app.state.factory
     assert factory.project_active(factory.project(project_id)) is factory_on
     source, agent_headers = _factory_project_agent(auth_app, db_uri, project_id)
-    if operation == "unresolved_lineage_create":
+    automation = _continuing_one_time_automation(source)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    if operation.startswith("child_"):
+        source = _owned_session(
+            db_uri,
+            parent_conversation_id=source,
+            terminal_launch_args=["--permission-mode", "default"],
+        )
+        conversations.set_runner_id(
+            source, token_bound_runner_id(agent_headers[RUNNER_TUNNEL_TOKEN_HEADER])
+        )
+        agent_headers[ORCHESTRATION_SOURCE_HEADER] = source
+        assert conversations.get_conversation(source).project_id is None
+    if operation.startswith("unresolved_lineage_"):
         from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
 
-        conversations = SqlAlchemyConversationStore(db_uri)
         conversations.set_conversation_project(source, None)
         conversations.set_labels(source, {SIDE_CHAT_SOURCE_LABEL_KEY: uuid.uuid4().hex})
-    automation = _continuing_one_time_automation(source)
+    if operation.startswith("owner_flag_off_"):
+        from omnigent.server.feature_flags import Feature, FeatureFlags
+
+        # Per-user flags come from the deployment's provider; this one turns Factory off
+        # for the project owner only.
+        class OwnerFlags(FeatureFlags):
+            def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+                if feature == Feature.FACTORY:
+                    return user_id != "alice@example.com"
+                return super().enabled_for(feature, user_id)
+
+        auth_app.state.feature_flags = OwnerFlags(auth_app.state.feature_flags.enabled_features)
+        assert factory.may_be_enabled()
+        assert not factory.enabled_for("alice@example.com")
+    if operation.endswith("no_lead_create"):
+        factory.identities.delete_project_identities(project_id)
+        assert not factory.settings.lead_exists(project_id)
+    if operation.startswith("owner_flag_off_") or operation.endswith("no_lead_create"):
+        assert not factory.project_active(factory.project(project_id, refresh_gate=False))
+    if operation == "missing_project_create":
+        # Sessions keep their filing when the project row goes.
+        assert SqlAlchemyProjectStore(db_uri).delete(project_id, user_id="alice@example.com")
+        assert factory.project(project_id, refresh_gate=False) is None
+        assert conversations.get_conversation(source).project_id == project_id
     if inherited:
         SqlAlchemyConversationStore(db_uri).set_labels(
             source, {"omnigent.claude_native.permission_mode": "bypassPermissions"}
@@ -1674,9 +1717,11 @@ async def test_agent_made_automation_skip_mode_follows_its_projects_factory(
         _owned_session(db_uri, agent_id=agent_id)
         automation = _create_body(agent_id=agent_id, project_id=project_id)
     before_agents = {agent.id for agent in agents.list_user_agents("alice@example.com").data}
+    tasks = auth_app.state.scheduled_task_store
+    updating = operation.endswith("update")
     transport = httpx.ASGITransport(app=auth_app, client=("192.0.2.10", 12345))
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as agent:
-        if operation != "update":
+        if not updating:
             response = await agent.post(
                 "/v1/scheduled-tasks",
                 json={**automation, "permission_mode": mode},
@@ -1687,6 +1732,7 @@ async def test_agent_made_automation_skip_mode_follows_its_projects_factory(
                 "/v1/scheduled-tasks", json=automation, headers=HEADERS
             )
             assert created.status_code == 200, created.text
+            before = tasks.get(created.json()["id"])
             response = await agent.patch(
                 f"/v1/scheduled-tasks/{created.json()['id']}",
                 json={"permission_mode": mode},
@@ -1698,6 +1744,13 @@ async def test_agent_made_automation_skip_mode_follows_its_projects_factory(
         assert {
             agent.id for agent in agents.list_user_agents("alice@example.com").data
         } == before_agents
+        if updating:
+            assert tasks.get(created.json()["id"]) == before
+        else:
+            assert tasks.list(owner_user_id="alice@example.com") == []
+    else:
+        saved = tasks.get(response.json()["id"])
+        assert saved is not None and saved.permission_mode == mode
 
 
 @pytest.mark.parametrize("auth_app", ["policies"], indirect=True)

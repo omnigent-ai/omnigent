@@ -141,6 +141,29 @@ async def _wait_for_state(elicitation_id: str, state: str) -> None:
             await asyncio.sleep(0.01)
 
 
+def _hold_abandonment_grace(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> asyncio.Event:
+    """Keep abandoned waits from being cleaned up until the returned event is set."""
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes._sessions import orchestration
+
+    monkeypatch.setattr(sessions, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.2)
+    grace_expired = asyncio.Event()
+    request.addfinalizer(grace_expired.set)
+
+    async def controlled_sleep(delay: float, result=None):
+        if delay == sessions._HARNESS_ELICITATION_REPARK_GRACE_S:
+            await grace_expired.wait()
+            return result
+        return await asyncio.sleep(delay, result)
+
+    monkeypatch.setattr(
+        orchestration, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": controlled_sleep})
+    )
+    return grace_expired
+
+
 async def test_kiro_mirror_recovers_unconfirmed_hook_without_advancing_queue(
     client: httpx.AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -359,22 +382,9 @@ async def test_kiro_child_delivery_stays_pending_in_parent_until_receipt(
     disconnected: bool,
 ) -> None:
     from omnigent.server.routes import sessions
-    from omnigent.server.routes._sessions import orchestration
-
-    monkeypatch.setattr(sessions, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.2)
-    grace_expired = asyncio.Event()
-    request.addfinalizer(grace_expired.set)
-
-    async def controlled_sleep(delay: float, result=None):
-        if delay == sessions._HARNESS_ELICITATION_REPARK_GRACE_S:
-            await grace_expired.wait()
-            return result
-        return await asyncio.sleep(delay, result)
 
     # Hold abandonment cleanup until the pending-card and receipt checks finish.
-    monkeypatch.setattr(
-        orchestration, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": controlled_sleep})
-    )
+    grace_expired = _hold_abandonment_grace(monkeypatch, request)
     agent = await create_test_agent(client, "kiro-child-delivery")
     parent = await create_session_for_agent(client, agent["id"])
     child = (
@@ -519,11 +529,14 @@ async def test_invalid_kiro_delivery_metadata_is_rejected(
 
 @pytest.mark.parametrize("ending", ["disconnect", "sending", "repark", "receipt", "new_attempt"])
 async def test_kiro_abandoned_wait_cleanup(
-    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, ending: str
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    ending: str,
 ) -> None:
     from omnigent.server.routes import sessions
 
-    monkeypatch.setattr(sessions, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.1)
+    grace_expired = _hold_abandonment_grace(monkeypatch, request)
     agent = await create_test_agent(client, "kiro-cleanup")
     sid = await create_session_for_agent(client, agent["id"])
     eid = f"elicit_kiro_{sid}"
@@ -574,6 +587,7 @@ async def test_kiro_abandoned_wait_cleanup(
                 f"/v1/sessions/{sid}/events",
                 json={"type": "external_elicitation_resolved", "data": {"elicitation_id": eid}},
             )
+        grace_expired.set()
         await asyncio.gather(*clears)
         survives = ending in ("repark", "new_attempt")
         snapshot = (await client.get(f"/v1/sessions/{sid}")).json()
