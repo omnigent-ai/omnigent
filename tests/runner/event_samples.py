@@ -41,6 +41,7 @@ def credential_output(token: str) -> tuple[dict[str, Any], dict[str, Any]]:
             pem_marker("END", "RSA PRIVATE KEY"),
         )
     )
+    # The two keys share the five dashes between END and the next BEGIN.
     shared_dashes = pem_block("RSA PRIVATE KEY") + pem_block("RSA PRIVATE KEY").removeprefix(
         "-----"
     )
