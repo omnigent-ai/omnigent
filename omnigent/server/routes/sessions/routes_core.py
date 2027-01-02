@@ -101,6 +101,7 @@ from omnigent.planes.api import RoleSessionRequest
 from omnigent.planes.session_harness import resolve_continuation_harness
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
+    RUNNER_TUNNEL_MARKER_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id, routing_host_session
@@ -536,6 +537,22 @@ def _owner_only_label_values(labels: Mapping[str, str], canonical_key: str) -> l
 # chats. Past this a long run of side chats returns a short page with
 # ``has_more``, and the client continues from ``last_id``.
 _SIDE_CHAT_PAGE_REREADS = 3
+
+
+def _is_person_initial_input(request: Request, event: SessionEventInput) -> bool:
+    """Whether a session's initial input is a person's own message.
+
+    Mirrors the events route's live check, so a saved "!command" from an agent,
+    runner or workflow never runs as a native shell command (SEC-38889).
+    """
+    return (
+        event.workflow_run_id is None
+        and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
+        and not request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER)
+        and not request.headers.get(RUNNER_TUNNEL_MARKER_HEADER)
+        and event.type == "message"
+        and event.data.get("role", "user") == "user"
+    )
 
 
 def _cursor_filter_digest(value: str | None) -> str | None:
@@ -1549,6 +1566,7 @@ def register_core_routes(
             user_id=user_id,
             headers=request.headers,
             first=first,
+            human_input=_is_person_initial_input(request, event),
             user_authored=user_authored,
         )
         if not first:

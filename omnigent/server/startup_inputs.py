@@ -279,6 +279,18 @@ async def restore_pending_inputs(
     return saved_inputs
 
 
+def _saved_human_input(human_input: bool) -> bool:
+    """Whether a saved input may run a native shell command: the caller vouched for a person's
+    input, and no scheduled run is in scope (SEC-38889)."""
+    return human_input and current_scheduled_run() is None
+
+
+def _delivered_human_input(options: StartupInputOptions | None) -> bool:
+    """Whether a saved input came from a person. One saved before the marker existed (None)
+    keeps the owner-only check it was accepted under (SEC-38889)."""
+    return options is not None and options.human_input is not False
+
+
 @dataclass
 class StartupInputContext:
     """The accepted sender's identity, independent of the browser's lifetime."""
@@ -288,6 +300,7 @@ class StartupInputContext:
     user_id: str | None
     input_id: str
     submitted: bool = False
+    human_input: bool = False
     #: The input row's created_at, so claims can address it by its full primary key.
     input_created_at: int | None = None
     factory_level_cap: int | None = None
@@ -834,6 +847,7 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
+        human_input: bool = False,
         user_authored: bool = False,
         factory_level_cap: int | None = None,
         factory_source_session_id: str | None = None,
@@ -889,6 +903,7 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
+                    human_input=_saved_human_input(human_input),
                     user_authored=user_authored
                     and not (
                         factory_delivery
@@ -1806,6 +1821,7 @@ class ManagedStartupInputs:
                 ),
                 item.created_by,
                 item.id,
+                human_input=_delivered_human_input(options),
                 factory_level_cap=options.factory_level_cap if options else None,
                 input_created_at=item.created_at,
                 waiting_inputs=waiting_inputs,

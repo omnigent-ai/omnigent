@@ -1,6 +1,7 @@
 """Codex shell input uses the same owner boundary as direct environment shell."""
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -266,3 +267,82 @@ async def test_codex_automated_message_requires_target_access_and_stays_model_in
     ]
     assert "authorized_native_shell_command" not in messages[0]
     assert dict(runner.post_headers)[_EVENT_PATH] == {}
+
+
+async def _codex_executor_events(
+    content: object, monkeypatch: pytest.MonkeyPatch, bridge_dir: Path
+) -> list[Any]:
+    """Deliver *content* to the real codex-native executor without shell authorization."""
+    from omnigent.inner.codex_native_executor import CodexNativeExecutor
+    from tests.inner.test_codex_native_executor import _FakeCodexNativeClient, _seed_bridge
+
+    _FakeCodexNativeClient.requests = []
+    _FakeCodexNativeClient.created = []
+    _FakeCodexNativeClient.next_turn = 1
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server.CodexAppServerClient", _FakeCodexNativeClient
+    )
+    _seed_bridge(bridge_dir)
+    executor = CodexNativeExecutor(bridge_dir=bridge_dir)
+    return [
+        event async for event in executor.run_turn([{"role": "user", "content": content}], [], "")
+    ]
+
+
+@pytest.mark.parametrize("relay", ["runner", "marker", "orchestration"])
+async def test_codex_shell_relayed_with_owner_credentials_stays_model_input(
+    codex_client: tuple[httpx.AsyncClient, _ShellRunnerClient, Conversation],
+    relay: str,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """SEC-38889: a "!command" an agent or runner posts as the owner reaches the model.
+
+    The forwarded input goes through the real codex-native executor, which refuses an
+    unauthorized "!command", so withholding the shell header alone fails this test.
+    """
+    from omnigent.inner.executor import TurnComplete
+    from tests.inner.test_codex_native_executor import _FakeCodexNativeClient
+
+    client, runner, _conv = codex_client
+    from omnigent.runner.identity import RUNNER_TUNNEL_MARKER_HEADER
+
+    content = [{"type": "input_text", "text": "!printf relayed"}]
+    headers = {"X-Forwarded-Email": "owner@example.com"}
+    if relay == "marker":
+        # A runner that started without a binding token sends only the marker.
+        headers[RUNNER_TUNNEL_MARKER_HEADER] = "1"
+    else:
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = "shell-test-owner"
+    if relay == "orchestration":
+        headers[ORCHESTRATION_SOURCE_HEADER] = _SOURCE_IDS["owner"]
+    response = await client.post(_EVENT_PATH, json=_message(content), headers=headers)
+    messages = [payload for path, payload in runner.post_json_calls if path == _EVENT_PATH]
+    if relay == "orchestration":
+        assert response.status_code == 202, response.text
+        assert len(messages) == 1
+        assert dict(runner.post_headers)[_EVENT_PATH] == {}
+    for path, sent_headers in runner.post_headers:
+        if path == _EVENT_PATH:
+            assert CODEX_SHELL_AUTHORIZED_HEADER not in sent_headers
+    for payload in messages:
+        assert "authorized_native_shell_command" not in payload
+        events = await _codex_executor_events(payload["content"], monkeypatch, tmp_path)
+        assert [type(event) for event in events] == [TurnComplete]
+        [(_method, params)] = [
+            request for request in _FakeCodexNativeClient.requests if request[0] == "turn/start"
+        ]
+        assert params["input"][0]["text"].endswith("\n!printf relayed")
+
+
+async def test_codex_executor_refuses_an_unlabelled_relayed_shell_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The same text without the server's label is refused, which the label avoids."""
+    from omnigent.inner.executor import ExecutorError
+
+    content = [{"type": "input_text", "text": "!printf relayed"}]
+    events = await _codex_executor_events(content, monkeypatch, tmp_path)
+    assert len(events) == 1
+    assert isinstance(events[0], ExecutorError)
+    assert events[0].code == "codex_shell_authorization_required"

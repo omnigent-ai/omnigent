@@ -358,6 +358,11 @@ class StartupInputOptions(BaseModel):
     scheduled_run: ScheduledRunLogContext | None = None
     #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
     automatic: str | None = None
+    # A person (not an agent, runner or automation) submitted this input. Only
+    # their inputs may run a native shell command directly (SEC-38889). Every save
+    # sets it; None marks an input saved before the field existed, which keeps the
+    # earlier owner-only check.
+    human_input: bool | None = None
     #: Server-owned person provenance, excluded from retry identity.
     user_authored: SkipJsonSchema[bool] = False
     #: Server-only cap retained with a forwarded input, never copied from client options.

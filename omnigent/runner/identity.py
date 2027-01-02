@@ -82,6 +82,24 @@ ACTIVE_WATCHES_HEADER = "X-Omnigent-Active-Watches"
 # The non-HTTP scheme is deliberate: a browser computes ``Origin`` from
 # the page URL and can never emit this value.
 OMNIGENT_INTERNAL_WS_ORIGIN = "omnigent://internal"
+# The runner sends this on every server request it makes, with or without a
+# tunnel binding token, so the server can tell a runner's relay from a person's
+# input. It carries no secret and can only make input non-human (SEC-38889).
+RUNNER_TUNNEL_MARKER_HEADER = "X-Omnigent-Runner-Tunnel-Marker"
+
+
+def runner_tunnel_headers(binding_token: str | None) -> dict[str, str]:
+    """Return the tunnel headers a runner sends on its server requests.
+
+    :param binding_token: The runner's tunnel binding token, or ``None`` for a
+        runner started without one, e.g. the loopback development flow.
+    """
+    headers = {RUNNER_TUNNEL_MARKER_HEADER: "1"}
+    if binding_token is not None:
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
+    return headers
+
+
 # "1" enables per-session workspace isolation so each session
 # gets its own subdirectory. Set by shared-host servers; single-user
 # CLI flows leave it unset (agent sees the project root directly).
