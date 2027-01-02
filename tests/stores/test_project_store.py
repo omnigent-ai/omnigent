@@ -20,6 +20,8 @@ from sqlalchemy.exc import IntegrityError
 import omnigent.factory.ticket_store as ticket_store_module
 import omnigent.stores.project_store.sqlalchemy_store as project_store_module
 from omnigent.db.db_models import (
+    ConversationBase,
+    OmnigentBase,
     SqlProject,
     SqlProjectShare,
     SqlProjectTicketCounter,
@@ -35,7 +37,7 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     _ticket_counter_storage_exists,
     _ticket_number_schema_ready,
 )
-from tests._helpers.statements import recorded_statements
+from tests._helpers.statements import is_write_statement, recorded_statements
 
 
 # projects.id is a Uuid16 column (16 raw bytes) read back as bare 32-char hex.
@@ -1055,6 +1057,46 @@ def test_update_rejects_a_stale_config_snapshot(
         )
 
     assert conflict.value.code == ErrorCode.CONFLICT
+
+
+def test_project_resend_conditional_write_keeps_owner_edit(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    project_id = _uid("placement-resend")
+    owner = "owner@example.test"
+    checked = {"host_id": _uid("original-host"), "workspace": "/work"}
+    project = store.create(project_id, "P", owner, checked)
+    owners = {**checked, "host_id": _uid("another-host")}
+    store.update(project_id, user_id=owner, config=owners)
+    tables = {
+        table.name: table
+        for base in (OmnigentBase, ConversationBase)
+        for table in base.metadata.sorted_tables
+    }
+
+    def snapshot() -> dict[str, list[Any]]:
+        with store._engine.connect() as connection:
+            return {
+                name: sorted(connection.execute(sa.select(table)).fetchall(), key=repr)
+                for name, table in tables.items()
+                if name not in {"hosts", "users"}
+            }
+
+    before = snapshot()
+    with recorded_statements(engines=[store._engine]) as statements:
+        with pytest.raises(OmnigentError) as error:
+            store.update(
+                project_id,
+                user_id=owner,
+                name="Stale rename",
+                config=checked,
+                expected_runtime_config=checked,
+            )
+    assert error.value.code == ErrorCode.CONFLICT
+    assert snapshot() == before
+    assert not [sql for sql in statements if is_write_statement(sql)]
+    saved = store.get(project_id, user_id=owner)
+    assert saved is not None and saved.config == owners and saved.name == project.name
 
 
 def test_update_runtime_guard_ignores_unrelated_factory_metadata(
