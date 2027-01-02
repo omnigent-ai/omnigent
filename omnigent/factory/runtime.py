@@ -57,6 +57,7 @@ from omnigent.factory.identity_store import (
     retired_identities,
 )
 from omnigent.factory.project_settings import (
+    PROJECT_TEAM_OPTIONS,
     SqlAlchemyFactorySettingsStore,
     factory_enabled,
     factory_settings,
@@ -384,8 +385,6 @@ class _ProjectReader:
         )
 
     def get(self, project_id: str) -> Project | None:
-        from sqlalchemy.orm import undefer
-
         parsed = parse_id(project_id)
         if parsed is None:
             return None
@@ -393,14 +392,13 @@ class _ProjectReader:
             row = session.get(
                 SqlProject,
                 (current_workspace_id(), parsed),
-                options=[undefer(SqlProject.owner_team)],
+                options=PROJECT_TEAM_OPTIONS,
             )
             return team_project(row) if row is not None else None
 
     def get_many(self, project_ids: Iterable[str]) -> dict[str, Project]:
         """Read distinct project primary keys in the current workspace for any owner."""
         from sqlalchemy import select
-        from sqlalchemy.orm import undefer
 
         parsed = {value for project_id in project_ids if (value := parse_id(project_id))}
         if not parsed:
@@ -408,7 +406,7 @@ class _ProjectReader:
         with self._session("select_factory_projects") as session:
             rows = session.scalars(
                 select(SqlProject)
-                .options(undefer(SqlProject.owner_team))
+                .options(*PROJECT_TEAM_OPTIONS)
                 .where(
                     SqlProject.workspace_id == current_workspace_id(), SqlProject.id.in_(parsed)
                 )

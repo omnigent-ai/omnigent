@@ -23,7 +23,7 @@ from omnigent.factory.beta.store import (
 from omnigent.factory.connection_ids import EVENT_IDS, SOURCE_SCOPED_ITEM_IDS
 from omnigent.factory.connectors.types import RuleProvider, SourceOccurrence
 from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS, first_line_source
-from omnigent.server.auth import canonical_owner
+from omnigent.factory.run_scope import run_principal
 from omnigent.server.routes.scheduled_task_permissions import (
     ConnectionOwner,
     scheduled_task_owner_id,
@@ -95,12 +95,8 @@ class ConnectionRule:
 
 
 def connection_owner(project: Project, team: FactoryTeam | None = None) -> ConnectionOwner:
-    """Who *project*'s connections belong to: its verified *team*, or else its owner, or the
-    local user on a single-user server, as each rule's ``account_ref.principal_user_id``
-    records it."""
-    if team is not None:
-        return ConnectionOwner("team", team.owner_team)
-    return ConnectionOwner("user", canonical_owner(project.user_id))
+    """Who *project*'s connections belong to, as :func:`run_principal` decides."""
+    return run_principal(project, team).owner
 
 
 def stored_connection_owner(principal: str | None, task: ScheduledTask | None) -> ConnectionOwner:
