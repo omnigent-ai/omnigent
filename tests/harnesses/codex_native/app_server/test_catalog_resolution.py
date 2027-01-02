@@ -134,49 +134,87 @@ async def test_codex_launch_models_lists_a_profile_launch_from_its_workspace(
 
 
 @pytest.mark.parametrize(
-    ("live_listing", "cached_listing", "expected"),
+    ("live_listing", "cached_listing", "configured_model", "expected"),
     [
         pytest.param(
             ("system.ai.gpt-5-6-sol", "system.ai.gpt-6-1-sol", "system.ai.glm-5-2"),
             ["system.ai.gpt-5-6-sol"],
+            None,
             DatabricksCodexModelListing(
                 ("system.ai.gpt-6-1-sol", "system.ai.gpt-5-6-sol", "system.ai.glm-5-2")
             ),
             id="live",
         ),
         pytest.param(
-            (), ["system.ai.gpt-5-6-sol"], DatabricksCodexModelListing(), id="empty-live"
+            (), ["system.ai.gpt-5-6-sol"], None, DatabricksCodexModelListing(), id="empty-live"
         ),
         pytest.param(
             OSError("listing failed"),
             ["system.ai.gpt-5-6-sol", "system.ai.gpt-6-1-sol"],
+            None,
             DatabricksCodexModelListing(
                 ("system.ai.gpt-6-1-sol", "system.ai.gpt-5-6-sol"), cached=True
             ),
             id="cache",
         ),
         pytest.param(
-            OSError("listing failed"), None, DatabricksCodexModelListing(), id="no-listing"
+            OSError("listing failed"), None, None, DatabricksCodexModelListing(), id="no-listing"
         ),
         pytest.param(
             OSError("listing failed"),
             ValueError("bad state"),
+            None,
             DatabricksCodexModelListing(),
             id="cache-unreadable",
+        ),
+        pytest.param(
+            ("system.ai.gpt-5-6-sol", "system.ai.gpt-6-1-sol", "system.ai.glm-5-2"),
+            None,
+            "gpt-5.6-sol",
+            DatabricksCodexModelListing(
+                ("system.ai.gpt-5-6-sol", "system.ai.gpt-6-1-sol", "system.ai.glm-5-2")
+            ),
+            id="configured-live",
+        ),
+        pytest.param(
+            OSError("listing failed"),
+            ["system.ai.gpt-6-1-sol", "system.ai.glm-5-2"],
+            "system.ai.glm-5-2",
+            DatabricksCodexModelListing(
+                ("system.ai.glm-5-2", "system.ai.gpt-6-1-sol"), cached=True
+            ),
+            id="configured-cache",
+        ),
+        pytest.param(
+            ("system.ai.gpt-5-6-sol", "system.ai.gpt-6-1-sol"),
+            None,
+            "gpt-9.9-unserved",
+            DatabricksCodexModelListing(("system.ai.gpt-6-1-sol", "system.ai.gpt-5-6-sol")),
+            id="configured-unserved",
         ),
     ],
 )
 def test_databricks_profile_codex_models_reads_live_then_cached_listing(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     live_listing: tuple[str, ...] | Exception,
     cached_listing: list[str] | Exception | None,
+    configured_model: str | None,
     expected: DatabricksCodexModelListing,
 ) -> None:
-    """The live listing decides, even when empty; a failed read uses any readable cached copy."""
+    """The live listing decides, even when empty; a failed read uses any readable cached copy.
+
+    A served ``config.toml`` model leads either listing; Codex's catalog orders the rest.
+    """
     from types import SimpleNamespace
 
     from omnigent.harnesses.codex_native import app_server
 
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    if configured_model is not None:
+        (codex_home / "config.toml").write_text(f'model = "{configured_model}"\n')
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
     monkeypatch.setattr(
         app_server, "_databricks_gateway_host", Mock(return_value="https://h.example.com/")
     )
@@ -326,6 +364,7 @@ def test_resolve_databricks_codex_model_matches_servable_ids(
 
     monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(tmp_path / "databrickscfg"))
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
     servable = ("system.ai.gpt-5-6-sol", "system.ai.gpt-5-6-luna")
     with (
         patch(
@@ -351,6 +390,77 @@ def test_resolve_databricks_codex_model_matches_servable_ids(
             _resolve_databricks_codex_model("https://h.example.com", "prof", "databricks-gpt-9-9")
             == "databricks-gpt-9-9"
         )
+
+
+def test_unpinned_profile_launch_uses_the_configured_codex_model_when_served(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Default launch keeps the user's ``config.toml`` model over Codex's top-ranked id."""
+    from types import SimpleNamespace
+
+    from omnigent.harnesses.codex_native import app_server
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text("[prof]\nhost = https://h.example.com/\n")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text('model = "system.ai.gpt-6-sol"\n')
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(
+        app_server,
+        "_codex_catalog_models",
+        lambda: [
+            {"slug": "gpt-6-astra", "priority": 1, "visibility": "list"},
+            {"slug": "gpt-6-sol", "priority": 2, "visibility": "list"},
+        ],
+    )
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        Mock(return_value=SimpleNamespace(token="tok")),
+    )
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models",
+        Mock(return_value=("system.ai.gpt-6-sol", "system.ai.gpt-6-astra")),
+    )
+
+    launch = app_server._databricks_launch_materialization(model=None, profile="prof")
+
+    assert launch.model == "system.ai.gpt-6-sol"
+    assert 'model="system.ai.gpt-6-sol"' in launch.config_overrides
+
+
+def test_explicit_profile_launch_model_wins_over_the_configured_codex_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit pick launches even when ``config.toml`` names another served model."""
+    from types import SimpleNamespace
+
+    from omnigent.harnesses.codex_native import app_server
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text("[prof]\nhost = https://h.example.com/\n")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text('model = "system.ai.gpt-6-sol"\n')
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(app_server, "_codex_catalog_models", list)
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        Mock(return_value=SimpleNamespace(token="tok")),
+    )
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models",
+        Mock(return_value=("system.ai.gpt-6-sol", "system.ai.gpt-6-astra")),
+    )
+
+    launch = app_server._databricks_launch_materialization(model="gpt-6-astra", profile="prof")
+
+    assert launch.model == "system.ai.gpt-6-astra"
+    assert 'model="system.ai.gpt-6-astra"' in launch.config_overrides
 
 
 def test_resolve_databricks_codex_model_discovery_failure_warns_without_traceback(
