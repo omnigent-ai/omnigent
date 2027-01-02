@@ -72,6 +72,21 @@ where React's `setState` throws `window is not defined`. Both `dist/index.mjs` a
 the patch for the new version, or drop it once upstream clears the previous timer.
 `components/ui/hover-card.test.tsx` fails if a version bump drops the fix.
 
+## `@radix-ui/react-menu@2.2.1`
+
+Records the pointer's horizontal direction when it leaves a menu item, before deciding whether
+it is heading for an open submenu. Upstream updates the direction only from `pointermove` on the
+menu, which runs after the item's own handlers, and starts it as `right`. After a vertical
+approach, leaving a trigger toward a submenu that opened to the left read as moving away: the
+parent menu took focus and the submenu closed before the pointer reached it. Both
+`dist/index.mjs` and `dist/index.js` are patched; source maps remain upstream's.
+
+2.2.2 corrects the direction for the leave check alone (radix-ui/primitives#4037), so the first
+move onto a parent-menu item after the leave still read the stale direction. 2.3.3 records the
+leave as this patch does, so drop the patch when upgrading to 2.3.3 or later.
+`components/composer/HarnessPicker.test.tsx` ("left submenu ... after a vertical approach")
+fails if a version bump drops the fix.
+
 ## `streamdown@2.5.0`
 
 Backports the element re-render fix from streamdown 2.6.0

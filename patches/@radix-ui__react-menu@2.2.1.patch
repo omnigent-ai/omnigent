@@ -1,0 +1,30 @@
+diff --git a/dist/index.js b/dist/index.js
+index 16093978940f31b3c2e0947caf971b764f0ca454..c0217d719cf017827920937b6b1463c13e420ad4 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -315,6 +315,10 @@ var MenuContentImpl = /* @__PURE__ */ React.forwardRef(
+     }, []);
+     (0, import_react_focus_guards.useFocusGuards)();
+     const isPointerMovingToSubmenu = React.useCallback((event) => {
++      if (event.type === "pointerleave" && event.clientX !== lastPointerXRef.current) {
++        pointerDirRef.current = event.clientX > lastPointerXRef.current ? "right" : "left";
++        lastPointerXRef.current = event.clientX;
++      }
+       const isMovingTowards = pointerDirRef.current === pointerGraceIntentRef.current?.side;
+       return isMovingTowards && isPointerInGraceArea(event, pointerGraceIntentRef.current?.area);
+     }, []);
+diff --git a/dist/index.mjs b/dist/index.mjs
+index 10ac48bd44116ba4ce0f131020b7d13a3a65cb0e..30c8940c777bf5d77fad09efc2322de935afd00a 100644
+--- a/dist/index.mjs
++++ b/dist/index.mjs
+@@ -254,6 +254,10 @@ var MenuContentImpl = /* @__PURE__ */ React.forwardRef(
+     }, []);
+     useFocusGuards();
+     const isPointerMovingToSubmenu = React.useCallback((event) => {
++      if (event.type === "pointerleave" && event.clientX !== lastPointerXRef.current) {
++        pointerDirRef.current = event.clientX > lastPointerXRef.current ? "right" : "left";
++        lastPointerXRef.current = event.clientX;
++      }
+       const isMovingTowards = pointerDirRef.current === pointerGraceIntentRef.current?.side;
+       return isMovingTowards && isPointerInGraceArea(event, pointerGraceIntentRef.current?.area);
+     }, []);

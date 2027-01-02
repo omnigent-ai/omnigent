@@ -157,6 +157,29 @@ function focusSelectedMenuItem(content: HTMLElement): void {
   selected?.focus();
 }
 
+export function HarnessPickerSubTrigger({
+  onPointerLeave,
+  ...props
+}: ComponentProps<typeof DropdownMenuSubTrigger>) {
+  return (
+    <DropdownMenuSubTrigger
+      {...props}
+      onPointerLeave={(event) => {
+        onPointerLeave?.(event);
+        const target = event.relatedTarget;
+        // Entering this trigger's own flyout is not leaving it, even when no grace area applies.
+        if (
+          target instanceof Element &&
+          target.closest('[role="menu"]')?.getAttribute("aria-labelledby") ===
+            event.currentTarget.id
+        ) {
+          event.preventDefault();
+        }
+      }}
+    />
+  );
+}
+
 export function HarnessPickerSubContent({
   focusSelected = false,
   onSelectedFocus,
