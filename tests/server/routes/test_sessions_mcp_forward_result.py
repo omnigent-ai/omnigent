@@ -53,7 +53,7 @@ from tests._helpers.statements import recorded_statements
 _TOOL = "big__emit"
 _ARGUMENTS = {"n": 32, "kind": "text"}
 _UPPER = f"{__name__}._upper_results"
-# The spawn-tree listing every engine build makes.
+# The spawn-tree listing an engine build makes when one of its policies may read usage.
 _TREE_LISTING = re.compile(r"FROM conversations\b.*\broot_conversation_id\b", re.S)
 
 
@@ -264,8 +264,8 @@ async def test_a_tool_result_policy_added_during_the_call_sees_the_result(
     """A session policy added while the tool ran reads the parsed result.
 
     The decision is re-made on the fresh TOOL_RESULT engine, which then parses
-    and evaluates the result itself: two engine builds and two tree listings,
-    exactly as when the policy existed from the start. ``detect_thrashing``
+    and evaluates the result itself. Of the two engine builds, only that one holds
+    the new policy, so it alone lists the spawn tree. ``detect_thrashing``
     records each result it sees as an error (1) or not (0), so the recorded
     window shows it read the real, error-looking text.
     """
@@ -293,7 +293,7 @@ async def test_a_tool_result_policy_added_during_the_call_sees_the_result(
     conversation = call.store.get_conversation(call.session_id)
     assert conversation is not None
     assert conversation.session_state["_thrashing_results"] == [1]
-    assert len([s for s in statements if _TREE_LISTING.search(s)]) == 2, statements
+    assert len([s for s in statements if _TREE_LISTING.search(s)]) == 1, statements
 
 
 @pytest.mark.parametrize(

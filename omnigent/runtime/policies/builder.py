@@ -179,6 +179,22 @@ _ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC = FunctionPolicySpec(
 )
 
 
+# Builtins that never read ``context.usage`` or ``subtree_usage``. An engine holding
+# only these skips the spawn-tree load that seeds usage; any other policy may read it.
+_USAGE_FREE_POLICY_PATHS = frozenset(
+    spec.function.path
+    for spec in (
+        _ASK_ON_ADD_POLICY_SPEC,
+        _ASK_ON_SCHEDULED_TASK_CHANGE_SPEC,
+        _CHECK_SCHEDULED_TASK_CHANGE_SPEC,
+        _ASK_ON_SCHEDULED_TASK_CHANGE_EXCEPT_REMINDERS_SPEC,
+        _ASK_BEFORE_PI_CHANGES_SPEC,
+        _ASK_BEFORE_PI_BRIDGED_CHANGES_SPEC,
+    )
+    if spec.function is not None
+) | {"omnigent.policies.builtins.safety.block_skills"}
+
+
 def pi_ask_path_required_policies(tool_name: str) -> tuple[str, ...]:
     """
     The guards an engine must hold to run *tool_name* on Pi's ask-only path.
@@ -386,6 +402,22 @@ def _get_cost_policy_oldest_period(specs: list[PolicySpec]) -> str | None:
 
     # Find the period with the oldest start date
     return min(periods, key=period_start_date)
+
+
+def _policies_read_usage(specs: Sequence[PolicySpec]) -> bool:
+    """
+    Return whether any policy in *specs* may read the usage seeds.
+
+    :param specs: Policy specs the engine would hold.
+    :returns: ``False`` only when every spec is a builtin in
+        :data:`_USAGE_FREE_POLICY_PATHS`.
+    """
+    return not all(
+        isinstance(s, FunctionPolicySpec)
+        and s.function is not None
+        and s.function.path in _USAGE_FREE_POLICY_PATHS
+        for s in specs
+    )
 
 
 def _needs_subtree_usage(specs: list[PolicySpec]) -> bool:
@@ -1073,6 +1105,26 @@ def build_policy_engine(
         if conversation is not None
         else conversation_store.get_conversation(conversation_id)
     )
+    db_default_policy_specs = _load_default_policy_specs(policy_store)
+    admin_policy_specs: list[PolicySpec] = db_default_policy_specs + list(default_policies or [])
+    root_policy_specs_by_root: dict[str, list[PolicySpec]] = {}
+
+    def load_root_policy_specs(root: str) -> list[PolicySpec]:
+        if root not in root_policy_specs_by_root:
+            root_policy_specs_by_root[root] = _load_session_policy_specs(root, policy_store)
+        return root_policy_specs_by_root[root]
+
+    def policies_read_usage(row: Conversation) -> bool:
+        child = _resolve_sub_agent_spec(spec, row)
+        child_specs = list(child.guardrails.policies or []) if child and child.guardrails else []
+        inherited = (
+            load_root_policy_specs(row.root_conversation_id)
+            if row.root_conversation_id != conversation_id
+            else []
+        )
+        specs = session_policy_specs + agent_policy_specs + admin_policy_specs
+        return _policies_read_usage(specs + child_specs + inherited)
+
     # The row in hand only SUGGESTS a tree root. Loading the tree verifies it
     # and reports the root actually used, so everything downstream — the rows,
     # the root's own policies, the accounting sums — comes from one snapshot.
@@ -1084,15 +1136,28 @@ def build_policy_engine(
     tree: list[Conversation | SpawnTreeUsage] = []
     root_conversation_id = conversation_id
     tree_paged = False
-    if conv is not None:
+    tree_skipped = False
+    if conv is not None and not policies_read_usage(conv):
+        # The tree only seeds usage, so read just this row and its root.
+        rows = conversation_store.get_conversations([conversation_id, conv.root_conversation_id])
+        fresh_row = rows.get(conversation_id)
+        if fresh_row is None or not policies_read_usage(fresh_row):
+            root_conversation_id = (fresh_row or conv).root_conversation_id
+            tree = [
+                rows[row_id]
+                for row_id in {conversation_id, root_conversation_id}
+                if row_id in rows
+            ]
+            tree_skipped = True
+        else:
+            conv = fresh_row
+    if conv is not None and not tree_skipped:
         tree, root_conversation_id, tree_paged = _load_verified_tree(
             conversation_id,
             conversation_store,
             conv.root_conversation_id,
             lambda root, store: _load_policy_tree_pages(root, store, conversation_id),
         )
-    db_default_policy_specs = _load_default_policy_specs(policy_store)
-    admin_policy_specs: list[PolicySpec] = db_default_policy_specs + list(default_policies or [])
     all_policy_specs = session_policy_specs + agent_policy_specs + admin_policy_specs
 
     label_defs = dict((guardrails.labels or {}) if guardrails else {})
@@ -1206,7 +1271,7 @@ def build_policy_engine(
     # VERIFIED root, after the refresh: reading them from the caller's
     # suggested root inherited another tree's guardrails.
     if root_conversation_id != conversation_id:
-        root_policy_specs = _load_session_policy_specs(root_conversation_id, policy_store)
+        root_policy_specs = load_root_policy_specs(root_conversation_id)
         # Keep the root copy of an exact duplicate so attaching the same
         # policy to a child cannot reorder the authoritative root pipeline.
         child_policy_specs = [p for p in session_policy_specs if p not in root_policy_specs]
@@ -1256,7 +1321,7 @@ def build_policy_engine(
     # preserves while reusing the single tree load.
     initial_usage = (
         _normalize_usage_for_engine(_sum_subtree_usage(tree, root_conversation_id))
-        if conv is not None and root_conv is not None
+        if conv is not None and root_conv is not None and not tree_skipped
         else {}
     )
     # Conditional injection (#1a): only compute subtree usage when a
@@ -1411,6 +1476,11 @@ def build_policy_engine(
         initial_labels=initial_labels,
         initial_session_state=initial_session_state,
         initial_usage=initial_usage,
+        load_usage=(
+            partial(_policy_usage_seed, conversation_id, conversation_store)
+            if tree_skipped
+            else None
+        ),
         initial_subtree_usage=initial_subtree_usage,
         initial_user_daily_cost=initial_user_daily_cost,
         token_pricing=token_pricing,

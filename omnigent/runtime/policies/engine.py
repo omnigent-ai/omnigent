@@ -251,6 +251,14 @@ def _context_path(ctx: EvaluationContext) -> str:
     return path if isinstance(path, str) else ""
 
 
+def _seed_usage(usage: dict[str, float] | None) -> dict[str, float]:
+    seeded = dict(usage or INITIAL_USAGE)
+    # Persisted usage from before cache-token tracking lacks these keys.
+    seeded.setdefault("cache_read_input_tokens", 0)
+    seeded.setdefault("cache_creation_input_tokens", 0)
+    return seeded
+
+
 class PolicyEngine:
     """
     Owns policies + label state for one workflow execution.
@@ -292,6 +300,9 @@ class PolicyEngine:
         from the conversation's persisted ``session_usage`` at
         engine-build time so counters survive across turns.
         Defaults to all-zeros when no prior usage exists.
+    :param load_usage: Reads the usage seed on first use instead of
+        *initial_usage*. Policies never see a seed that was not read, so
+        the builder defers it only when no policy reads usage.
     :param token_pricing: Full per-token pricing from the MLflow
         catalog, including cache-read and cache-write rates.
         ``None`` when pricing is unavailable — ``total_cost_usd``
@@ -326,6 +337,7 @@ class PolicyEngine:
         initial_labels: dict[str, str],
         initial_session_state: dict[str, Any] | None = None,
         initial_usage: dict[str, float] | None = None,
+        load_usage: Callable[[], dict[str, float]] | None = None,
         initial_subtree_usage: dict[str, float] | None = None,
         initial_user_daily_cost: list[dict[str, float | str | None]]
         | list[DailyCostState]
@@ -348,11 +360,10 @@ class PolicyEngine:
         self._root_conversation_id = root_conversation_id or conversation_id
         self._labels = dict(initial_labels)
         self._session_state: dict[str, Any] = dict(initial_session_state or {})
-        self._usage: dict[str, float] = dict(initial_usage or INITIAL_USAGE)
-        # Ensure cache-token keys exist even when seeded from old
-        # persisted usage that predates cache-token tracking.
-        self._usage.setdefault("cache_read_input_tokens", 0)
-        self._usage.setdefault("cache_creation_input_tokens", 0)
+        self._load_usage = load_usage
+        self._usage: dict[str, float] | None = (
+            None if load_usage is not None else _seed_usage(initial_usage)
+        )
         # Subtree-scoped usage seed (this conversation + its descendants
         # only, not the whole session tree). Seeded at build time ONLY when
         # a ``subagent_cost_budget`` policy is configured — ``None``
@@ -415,7 +426,17 @@ class PolicyEngine:
             ``cache_creation_input_tokens``, and
             ``total_cost_usd``.
         """
-        return dict(self._usage)
+        return dict(self._loaded_usage())
+
+    def _loaded_usage(self) -> dict[str, float]:
+        """
+        The live usage counters, reading a deferred seed first.
+
+        :returns: The engine's own counters dict, not a copy.
+        """
+        if self._usage is None:
+            self._usage = _seed_usage(self._load_usage() if self._load_usage else None)
+        return self._usage
 
     @property
     def model(self) -> str | None:
@@ -1083,11 +1104,12 @@ class PolicyEngine:
             ``2000``. Defaults to ``0`` for providers that don't
             report cache breakdowns.
         """
-        self._usage["input_tokens"] += input_tokens
-        self._usage["output_tokens"] += output_tokens
-        self._usage["total_tokens"] += total_tokens
-        self._usage["cache_read_input_tokens"] += cache_read_input_tokens
-        self._usage["cache_creation_input_tokens"] += cache_creation_input_tokens
+        usage = self._loaded_usage()
+        usage["input_tokens"] += input_tokens
+        usage["output_tokens"] += output_tokens
+        usage["total_tokens"] += total_tokens
+        usage["cache_read_input_tokens"] += cache_read_input_tokens
+        usage["cache_creation_input_tokens"] += cache_creation_input_tokens
         if self._token_pricing is not None:
             delta_usage = {
                 "input_tokens": input_tokens,
@@ -1096,7 +1118,7 @@ class PolicyEngine:
                 "cache_creation_input_tokens": cache_creation_input_tokens,
             }
             delta_cost = compute_llm_cost(delta_usage, self._token_pricing)
-            self._usage["total_cost_usd"] += delta_cost
+            usage["total_cost_usd"] += delta_cost
         else:
             delta_cost = 0.0
         if self._subtree_usage is not None:
@@ -1106,7 +1128,7 @@ class PolicyEngine:
             self._subtree_usage["cache_read_input_tokens"] += cache_read_input_tokens
             self._subtree_usage["cache_creation_input_tokens"] += cache_creation_input_tokens
             self._subtree_usage["total_cost_usd"] += delta_cost
-        self._store.set_session_usage(self._conversation_id, dict(self._usage))
+        self._store.set_session_usage(self._conversation_id, dict(usage))
 
     def _inject_usage(self, ctx: EvaluationContext) -> EvaluationContext:
         """
@@ -1120,8 +1142,11 @@ class PolicyEngine:
         :param ctx: Original :class:`EvaluationContext` from the
             caller.
         :returns: A new :class:`EvaluationContext` with ``usage``
-            set to a defensive copy of the cumulative counters.
+            set to a defensive copy of the cumulative counters, or *ctx*
+            unchanged while the seed is still deferred.
         """
+        if self._usage is None:
+            return ctx
         return replace(ctx, usage=dict(self._usage))
 
     def _inject_subtree_usage(self, ctx: EvaluationContext) -> EvaluationContext:
