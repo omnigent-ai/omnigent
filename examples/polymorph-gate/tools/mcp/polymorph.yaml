@@ -1,0 +1,14 @@
+# Polymorph stdio MCP server (auto-discovered from tools/mcp/*.yaml).
+# Exposes the bounded `drive` tool: edits target files, runs declared
+# verify_cmds, gets a second model's review, and reverts its own edits on fail.
+name: polymorph
+description: Bounded file-edit verification and rollback via Polymorph's drive tool.
+transport: stdio
+command: polymorph
+args:
+  - mcp
+# Polymorph's default drive timeout is 3600s; give Omnigent 3900s so findings return cleanly.
+timeout: 3900
+# Expose only `drive` by default (omit `tools:` to also expose experimental `synthesize_invariants`).
+tools:
+  - drive
