@@ -2339,7 +2339,7 @@ def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | No
     profile_host = _read_databrickscfg_host(launch.profile) if launch.profile is not None else None
     return fingerprint_of(
         "codex-native",
-        "isolated-picker-v5",
+        "isolated-picker-v6",
         _codex_config_identity(_codex_home_config_source_from_env()),
         (launch.profile, (profile_host or "").rstrip("/")) if launch.profile is not None else None,
         launch.model,
@@ -4527,8 +4527,8 @@ def _resolve_databricks_codex_model(host: str, profile: str, requested: str | No
 
     :param host: Workspace origin, e.g. ``"https://example.com"``.
     :param profile: Databricks CLI profile backing the launch.
-    :param requested: Explicit model id, or ``None`` to take the newest
-        servable one.
+    :param requested: Explicit model id, or ``None`` to take the listing's
+        launch default.
     :returns: The model id to pin on the codex launch.
     """
     from omnigent.models.databricks_model_discovery import select_servable_model
@@ -4634,15 +4634,25 @@ def _databricks_servable_codex_models(host: str, profile: str) -> DatabricksCode
 
 
 def _ordered_servable_codex_models(host: str, profile: str) -> DatabricksCodexModelListing:
-    """List the workspace live, then order its ids by Codex's catalog."""
-    from omnigent.models.databricks_model_discovery import order_by_codex_catalog
+    """List the workspace live, then order its ids the way an unpinned Codex launch picks.
+
+    The user's ``config.toml`` ``model`` leads when the workspace serves it; Codex's
+    catalog priority orders the rest.
+    """
+    from omnigent.models.databricks_model_discovery import (
+        order_by_codex_catalog,
+        select_servable_model,
+    )
 
     listing = _databricks_listed_codex_models(host, profile)
     if not listing.ids:
         return listing
-    return DatabricksCodexModelListing(
-        order_by_codex_catalog(listing.ids, _codex_catalog_models()), cached=listing.cached
-    )
+    ordered = order_by_codex_catalog(listing.ids, _codex_catalog_models())
+    configured = read_codex_home_config_model(_codex_home_config_source_from_env())
+    preferred = select_servable_model(configured, ordered) if configured else None
+    if preferred is not None:
+        ordered = (preferred, *(model_id for model_id in ordered if model_id != preferred))
+    return DatabricksCodexModelListing(ordered, cached=listing.cached)
 
 
 def _codex_catalog_models() -> list[object]:
