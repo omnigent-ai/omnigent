@@ -757,6 +757,136 @@ async def test_inherited_cap_cache_accepts_session_id_forms(
     assert statements == []
 
 
+async def _orchestration_create_from(client, db_uri, source_id):
+    import asyncio
+    from contextlib import suppress
+    from uuid import uuid4
+
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from tests.server.integration.test_session_orchestration import _answer_workspace_and_launch
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+    from tests.server.integration.test_sessions_permissions import _register_online_host
+
+    app = client._transport.app
+    host_id = uuid4().hex
+    _register_online_host(app, host_id, ALICE)
+    app.state.factory.conversation_store.set_host_id(source_id, host_id, workspace="/work/helper")
+    connection = app.state.host_registry.get(host_id)
+
+    async def answer_host_frames():
+        while True:
+            frame = await connection.outbound_queue.get()
+            _answer_workspace_and_launch(connection, frame.data)
+
+    host = asyncio.create_task(answer_host_frames())
+    try:
+        return await client.post(
+            "/v1/sessions",
+            headers={
+                **HEADERS,
+                **_bind_runner(db_uri, source_id),
+                ORCHESTRATION_SOURCE_HEADER: source_id,
+            },
+            json={"agent_id": IDENTITY_AGENT_ID},
+        )
+    finally:
+        host.cancel()
+        with suppress(asyncio.CancelledError):
+            await host
+
+
+async def test_cap_fallback_preserves_full_source_rows(client_for: Any, db_uri: str):  # noqa: F811
+    """The cap walk leaves the request's full-row cache unchanged."""
+    from omnigent.chrome_browser_desktop_binding import PROVENANCE_TRACKED_LABEL_KEY
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+    client = client_for("factory,factory_forwarded_turn_caps,chrome_browser")
+    app = client._transport.app
+    snapshots = []
+
+    class ObservedState(dict):
+        def __setitem__(self, key, value):
+            super().__setitem__(key, value)
+            if key == "orchestration_source_reads":
+                rows = value[0]
+                snapshots.append(
+                    (rows, dict(rows), {key: dict(row.labels) for key, row in rows.items()})
+                )
+
+    @app.middleware("http")
+    async def observe_source_rows(request, call_next):
+        request.scope["state"] = ObservedState(request.scope.get("state", {}))
+        return await call_next(request)
+
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    store = app.state.factory.conversation_store
+    ancestor = store.create_conversation(
+        agent_id=IDENTITY_AGENT_ID,
+        labels={TURN_LEVEL_CAP_LABEL: str(LEVEL_READ), "example.extra": "ancestor"},
+    )
+    # A rail anchor without side-chat labels is outside the ownership walk.
+    source = store.create_conversation(
+        agent_id=IDENTITY_AGENT_ID,
+        project_id=project_id,
+        side_chat_parent_id=ancestor.id,
+        labels={PROVENANCE_TRACKED_LABEL_KEY: "1", "example.extra": "source"},
+    )
+    app.state.permission_store.grant(ALICE, source.id, LEVEL_OWNER)
+    created = await _orchestration_create_from(client, db_uri, source.id)
+    assert created.status_code == 201, created.text
+    assert store.get_conversation(created.json()["id"]).labels[TURN_LEVEL_CAP_LABEL] == str(
+        LEVEL_READ
+    )
+    assert snapshots
+    for rows, before, labels in snapshots:
+        assert set(before) == {source.id}
+        assert ancestor.id not in before
+        assert rows.keys() == before.keys()
+        for key, row in before.items():
+            assert rows[key] is row
+            assert row.labels == labels[key] == store.get_conversation(key).labels
+            assert row.labels[PROVENANCE_TRACKED_LABEL_KEY] == "1"
+            assert row.labels["example.extra"] == "source"
+
+
+async def test_intermediate_foreign_input_reaches_launched_session(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+):
+    """A mark on an intermediate ancestor reaches the launched child."""
+    from omnigent.chrome_browser_desktop_binding import (
+        FOREIGN_INPUT_LABEL_KEY,
+        PROVENANCE_TRACKED_LABEL_KEY,
+    )
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+
+    client = client_for("factory,factory_forwarded_turn_caps,chrome_browser")
+    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
+    headers = await _older_child(client, db_uri, project_id, LEVEL_READ)
+    app = client._transport.app
+    store = app.state.factory.conversation_store
+    intermediate = store.get_conversation(headers[ORCHESTRATION_SOURCE_HEADER])
+    root = store.get_conversation(intermediate.root_conversation_id)
+    assert root.labels[PROVENANCE_TRACKED_LABEL_KEY] == "1"
+    assert FOREIGN_INPUT_LABEL_KEY not in root.labels
+    # The write routes mark the root too; retain an intermediate-only stored mark.
+    store.set_labels(intermediate.id, {FOREIGN_INPUT_LABEL_KEY: "1"})
+    source = store.create_conversation(
+        agent_id=IDENTITY_AGENT_ID,
+        parent_conversation_id=intermediate.id,
+        project_id=project_id,
+        kind="sub_agent",
+        sub_agent_name="helper",
+    )
+    created = await _orchestration_create_from(client, db_uri, source.id)
+    assert created.status_code == 201, created.text
+    labels = store.get_conversation(created.json()["id"]).labels
+    assert labels[PROVENANCE_TRACKED_LABEL_KEY] == "1"
+    assert labels[FOREIGN_INPUT_LABEL_KEY] == "1"
+    assert store.get_conversation(intermediate.id).labels[FOREIGN_INPUT_LABEL_KEY] == "1"
+    assert FOREIGN_INPUT_LABEL_KEY not in store.get_conversation(root.id).labels
+
+
 class _OwnerFreeSwitch(FeatureFlags):
     """Flags that answer the forwarded cap switch only when it's read with no user."""
 

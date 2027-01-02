@@ -219,7 +219,7 @@ class AgentSessionScope:
         """
         from omnigent.server.factory_turn_cap import effective_level_cap
 
-        cache = {} if cache is None else cache
+        cache = {} if cache is None else dict(cache)
         # Ownership reads can be keyed by a noncanonical parent ID.
         cache.update({normalize_uuid(key) or key: row for key, row in cache.items()})
         label_keys = (*SESSION_SCOPE_LABEL_KEYS, FORWARDED_INPUT_CAP_LABEL)
