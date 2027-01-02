@@ -719,16 +719,37 @@ _server_accepts_input_only_failures = False
 _INPUT_REPORTS_READY: dict[str, object] = {"type": "runner.input_reports_ready"}
 
 
-def _acknowledge_settings_rollback(response: Response) -> JSONResponse:
-    """Mark a refused Codex settings response as not kept by this runner."""
+def _json_object_body(response: Response) -> dict[str, Any]:
+    """Return *response*'s JSON object body, or ``{}`` when it has none."""
     try:
         content = json.loads(bytes(response.body))
     except ValueError:
-        content = None
-    if not isinstance(content, dict):
-        content = {}
+        return {}
+    return content if isinstance(content, dict) else {}
+
+
+def _acknowledge_settings_rollback(response: Response) -> JSONResponse:
+    """Mark a refused Codex settings response as not kept by this runner."""
     return JSONResponse(
-        status_code=response.status_code, content={**content, "rollback_on_refusal": True}
+        status_code=response.status_code,
+        content={**_json_object_body(response), "rollback_on_refusal": True},
+    )
+
+
+def _stop_acknowledgement(response: Response, discarded_pending_ids: list[str]) -> Response:
+    """
+    Name the queued web messages a ``stop_session`` discarded.
+
+    :param response: The stop's own reply, e.g. a bare ``204`` or a ``503``.
+    :param discarded_pending_ids: Pending ids dropped undelivered, oldest first.
+    :returns: *response* unchanged when nothing was discarded; else a ``200``
+        listing the ids, or a failed stop's reply with the ids added.
+    """
+    if not discarded_pending_ids:
+        return response
+    return JSONResponse(
+        status_code=200 if response.status_code < 300 else response.status_code,
+        content={**_json_object_body(response), "discarded_pending_ids": discarded_pending_ids},
     )
 
 
@@ -6518,18 +6539,29 @@ def create_runner_app(
             return bridge_dir
         return None
 
-    def _cancel_claude_prompt_waiter(session_id: str) -> None:
-        """Discard waiting input before explicit terminal interruption or teardown."""
+    def _cancel_claude_prompt_waiter(session_id: str) -> list[str]:
+        """
+        Discard waiting input before explicit terminal interruption or teardown.
+
+        :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        :returns: Pending ids of the discarded web messages, oldest first.
+        """
         _sign_in_holds.pop(session_id, None)
         # A refusal still streaming can no longer hold the cancelled turn's message.
         _turn_message_bodies.pop(session_id, None)
         waiter = _claude_prompt_waiters.pop(session_id, None)
+        discarded: list[dict[str, Any]] = []
         if waiter is not None or _session_harness_name(session_id) == "claude-native":
             # Cancel queued work even if the terminal control fails; restoring it
             # could restart work the user explicitly asked to stop.
-            _session_message_buffers.pop(session_id, None)
+            discarded = _session_message_buffers.pop(session_id, None) or []
         if waiter is not None:
             waiter.cancel()
+        return [
+            pending_id
+            for message_body in discarded
+            if isinstance(pending_id := message_body.get("pending_id"), str)
+        ]
 
     def _start_claude_prompt_waiter(session_id: str, bridge_dir: Path | None = None) -> None:
         """Resume the native FIFO after its prompt is answered, without a turn timeout."""
@@ -10836,7 +10868,7 @@ def create_runner_app(
                 await _cancel_session_compaction(conversation_id)
                 _recovery_blocked_sessions.add(conversation_id)
                 resource_registry.note_terminal_control_request(conversation_id, "stop_session")
-                _cancel_claude_prompt_waiter(conversation_id)
+                _discarded_pending_ids = _cancel_claude_prompt_waiter(conversation_id)
                 _harness = _session_harness_name(conversation_id)
                 _had_live_turn = _has_live_turn(conversation_id)
                 _interrupt_epoch = _turn_bind_epoch.get(conversation_id, 0)
@@ -10861,7 +10893,7 @@ def create_runner_app(
                         had_live_turn=_had_live_turn,
                         epoch=_interrupt_epoch,
                     )
-                return _stop_resp
+                return _stop_acknowledgement(_stop_resp, _discarded_pending_ids)
             if _harness == "antigravity-native" and (
                 not _had_live_turn or _turn_bind_epoch.get(conversation_id, 0) != _interrupt_epoch
             ):
@@ -10893,7 +10925,7 @@ def create_runner_app(
                 _settle_stop_without_turn(conversation_id)
             else:
                 await _settle_codex_native_stop(conversation_id)
-            return Response(status_code=204)
+            return _stop_acknowledgement(Response(status_code=204), _discarded_pending_ids)
 
         if body_type == "effort_change":
             harness = _session_harness_name(conversation_id)

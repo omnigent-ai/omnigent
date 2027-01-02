@@ -3861,6 +3861,7 @@ async def test_a_digest_wakes_the_same_lead_after_stop(
         EventActor,
     )
     from omnigent.server import session_wake
+    from omnigent.server.routes.sessions import _RunnerStopReceipt
     from omnigent.server.schemas import SessionEventInput
     from omnigent.server.startup_inputs import StartupInputContext, deliver_turn
 
@@ -3876,7 +3877,7 @@ async def test_a_digest_wakes_the_same_lead_after_stop(
     runner_id, host_id = uuid.uuid4().hex, uuid.uuid4().hex
     store.set_host_id(session_id, host_id, workspace="/work/p")
     store.set_runner_id(session_id, runner_id)
-    stop_runner = AsyncMock(return_value=True)
+    stop_runner = AsyncMock(return_value=_RunnerStopReceipt())
     stop_host_runner = AsyncMock(return_value=True)
     monkeypatch.setattr("omnigent.server.routes.sessions._stop_session_via_runner", stop_runner)
     monkeypatch.setattr(
