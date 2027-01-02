@@ -57,6 +57,7 @@ from omnigent.debug_logging import (
     debug_event,
     publish_origin_identity,
     runner_log_scope,
+    set_process_user_id,
 )
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.errors import (
@@ -1693,8 +1694,8 @@ class HostProcess:
         # A tunnel the server no longer authenticates; launches on it are refused.
         self._credentials_rejected_ws: websockets.asyncio.client.ClientConnection | None = None
         # This host's owning user, resolved once after the first accepted tunnel
-        # upgrade (GET /v1/me). Injected into every runner it spawns and published
-        # to OMNIGENT_USER_ID so host/runner debug-log rows carry it. None until
+        # upgrade (GET /v1/me). Injected into every runner it spawns and recorded
+        # for this process so host/runner debug-log rows carry it. None until
         # resolved, or on a single-user server / managed host where it is absent.
         self._owner_user_id: str | None = None
         # Background owner lookup; a launch waits for it so its runner is attributed.
@@ -7231,8 +7232,8 @@ class HostProcess:
         Best-effort ``GET /v1/me`` (the same call the CLI resume picker uses),
         run after the tunnel upgrade is accepted so credentials are known to
         work. On success, store it on the handler (injected into every runner
-        this host spawns) and in ``OMNIGENT_USER_ID`` (so the host's own
-        debug-log rows carry it). A single-user server / managed host answers no
+        this host spawns) and for this process (so the host's own debug-log
+        rows carry it). A single-user server / managed host answers no
         owner, and any failure is swallowed -- attribution must never disrupt the
         host, and those rows simply ship ``user_id = NULL``. The accepted
         tunnel's request headers may be supplied so this lookup reuses the
@@ -7259,7 +7260,7 @@ class HostProcess:
             return
         if owner:
             self._owner_user_id = owner
-            os.environ[USER_ID_ENV_VAR] = owner
+            set_process_user_id(owner)
 
     def _build_connect_headers(self) -> dict[str, str]:
         """Build the WebSocket upgrade headers for the tunnel connection.
