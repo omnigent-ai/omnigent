@@ -20,10 +20,15 @@ import {
   downloadWorkspaceFile,
   fetchWorkspaceVideoBlob,
   useFileContent,
+  usesDirectFileDownload,
+  workspaceFileDownloadUrl,
   workspaceFileMediaUrl,
 } from "@/hooks/useFileContent";
 import { showToast } from "@/components/ui/toast";
+import { withBasePath } from "@/lib/basePath";
+import { isHostRoutingEnabled } from "@/lib/host";
 import { followLinkWithPopupFallback } from "@/lib/openLinkInApp";
+import { projectFileContentUrl } from "@/projectHome/projectFileViewerScope";
 import { cn } from "@/lib/utils";
 import { formatVideoTime } from "@/lib/video";
 import { parseVideoChapters, type VideoChapter } from "@/lib/videoChapters";
@@ -56,11 +61,18 @@ function VideoPlayerContent(props: VideoPlayerProps) {
   const [requested, setRequested] = useState(false);
   const [blobSrc, setBlobSrc] = useState<string>();
   // Resolved once per Play so a later routing-key change can't swap the source mid-playback.
-  const directSrc = useMemo(
-    () =>
-      requested && conversationId && path ? workspaceFileMediaUrl(conversationId, path) : null,
-    [requested, conversationId, path],
-  );
+  const directSrc = useMemo(() => {
+    if (!requested || !conversationId || !path) return null;
+    const hostedUrl = workspaceFileMediaUrl(conversationId, path);
+    if (hostedUrl) return hostedUrl;
+    // Project/ticket files use the authenticated blob path (their content route has no Range streaming).
+    if (projectFileContentUrl(conversationId)) return null;
+    // Standalone browsers stream the download URL, which the server answers with byte ranges;
+    // routed hosts keep the authenticated fetch.
+    return usesDirectFileDownload() && !isHostRoutingEnabled()
+      ? withBasePath(workspaceFileDownloadUrl(conversationId, path))
+      : null;
+  }, [requested, conversationId, path]);
   const src = requested ? (remoteSrc ?? directSrc ?? blobSrc) : undefined;
   const [failed, setFailed] = useState(false);
   const [tooLarge, setTooLarge] = useState(false);
@@ -108,6 +120,7 @@ function VideoPlayerContent(props: VideoPlayerProps) {
   };
 
   // Recordings can be large. Fetch only on Play, and release bytes on close.
+  // Direct URLs stream through the browser (range requests handled natively), so no blob fetch.
   useEffect(() => {
     if (!requested || !conversationId || !path || directSrc) return;
     const controller = new AbortController();
