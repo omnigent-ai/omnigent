@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p2_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -6537,13 +6540,20 @@ class SqlAlchemyConversationStore(ConversationStore):
 
     def transcript_boundary_after_item(self, conversation_id: str, item_id: str) -> int | None:
         with self._conv_session("capture_transcript_boundary") as session:
-            position = session.scalar(
-                select(SqlConversationItem.position).where(
-                    SqlConversationItem.workspace_id == current_workspace_id(),
-                    SqlConversationItem.conversation_id == conversation_id,
-                    SqlConversationItem.id == item_id,
-                )
+            stmt = select(SqlConversationItem.position).where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id == conversation_id,
+                SqlConversationItem.id == item_id,
             )
+            if bounded_store_reads_p2_enabled():
+                stmt = (
+                    stmt.with_hint(
+                        SqlConversationItem, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+                    )
+                    .order_by(SqlConversationItem.created_at.asc())
+                    .limit(1)
+                )
+            position = session.scalar(stmt)
             return None if position is None else position + 1
 
     def list_items(

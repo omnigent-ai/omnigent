@@ -15648,3 +15648,107 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("use_d1", [False, True], ids=["sqlite", "cloudflare_d1"])
+def test_transcript_boundary_after_item_parity(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    use_d1: bool,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    store = split_db_conversation_store
+    engine = store._conv_engine
+    if use_d1:
+        from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+        # Keep SQLite as the local transport, but use D1's compiler and UUID bind processors.
+        monkeypatch.setattr(engine, "dialect", CloudflareD1Dialect(dbapi=engine.dialect.dbapi))
+
+    ws = current_workspace_id()
+    conv = store.create_conversation()
+    items = _make_5_items(store, conv.id)
+    other = store.create_conversation()
+    [foreign] = _append_n_messages(store, other.id, 1)
+    missing = uuid.uuid4().hex
+
+    def boundaries() -> dict[str, int | None]:
+        lookup = store.transcript_boundary_after_item
+        with workspace_scope(ws + 1):
+            cross_workspace = lookup(conv.id, items[2].id)
+        return {
+            "first": lookup(conv.id, items[0].id),
+            "middle": lookup(conv.id, items[2].id),
+            "missing": lookup(conv.id, missing),
+            "other conversation": lookup(conv.id, foreign.id),
+            "other workspace": cross_workspace,
+        }
+
+    with serving_features(set()) as active, _capture_sql_with_params(engine) as reads:
+        off = boundaries()
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        on = boundaries()
+    expected = {
+        "first": 1,
+        "middle": 3,
+        "missing": None,
+        "other conversation": None,
+        "other workspace": None,
+    }
+    assert off == on == expected
+
+    queries = [(sql, params) for sql, params in reads if not sql.startswith("PRAGMA")]
+    assert len(queries) == 2 * len(expected)
+    for index, (sql, params) in enumerate(queries):
+        assert "FROM conversation_items" in sql and "FORCE INDEX" not in sql
+        assert sql.count("?") == len(params) <= 100
+        if index < len(expected):
+            assert "ORDER BY" not in sql and "LIMIT" not in sql
+        else:
+            assert "ORDER BY conversation_items.created_at ASC LIMIT" in " ".join(sql.split())
+            assert _extract_sql_limits(sql, params) == [1]
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
+def test_transcript_boundary_after_item_sql_and_plan(
+    split_db_conversation_store: SqlAlchemyConversationStore, enabled: bool
+) -> None:
+    from omnigent.db import current_query_name
+
+    store = split_db_conversation_store
+    engine = store._conv_engine
+    conv = store.create_conversation()
+    item = _make_5_items(store, conv.id)[2]
+    captured = []
+
+    def capture(_conn, _cursor, sql, params, context, _many):
+        if not sql.startswith("PRAGMA"):
+            captured.append((current_query_name(), params, context.compiled.statement))
+
+    features = {Feature.BOUNDED_STORE_READS_P2} if enabled else set()
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with serving_features(features), recorded_statements(engines=[engine]) as statements:
+            assert store.transcript_boundary_after_item(conv.id, item.id) == 3
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    [sql] = [s for s in statements if not s.startswith("PRAGMA")]
+    [(name, params, stmt)] = captured
+    assert name == "omnigent.conversation_store.capture_transcript_boundary"
+    assert "SELECT conversation_items.position FROM conversation_items" in " ".join(sql.split())
+    assert "FORCE INDEX" not in sql
+    mysql_sql = str(stmt.compile(dialect=mysql.dialect()))
+    if enabled:
+        assert "ORDER BY conversation_items.created_at ASC LIMIT" in " ".join(sql.split())
+        assert _extract_sql_limits(sql, params) == [1]
+        assert "FORCE INDEX (PRIMARY)" in mysql_sql
+    else:
+        assert "ORDER BY" not in sql and "LIMIT" not in sql
+        assert "FORCE INDEX" not in mysql_sql
+
+    with engine.connect() as conn:
+        plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+    assert "SEARCH conversation_items" in plan, plan
+    assert "TEMP B-TREE" not in plan.upper(), plan
