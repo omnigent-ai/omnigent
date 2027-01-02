@@ -352,10 +352,14 @@ async def test_child_events_share_one_caller_read_window(caller, credential):
     async with _connect(caller, credentials, websocket=False) as wire:
         await _barrier(caller, wire)
         caller.clock[0] += 31
+        offset = len(wire.messages)
         with recorded_statements(caller.db_uri) as statements:
             for row in caller.rows:
                 _publish_child(caller, row, "Current child")
             await _barrier(caller, wire)
+        assert sum(
+            b"Current child" in message.get("body", b"") for message in wire.messages[offset:]
+        ) == len(caller.rows)
         assert _reads(statements) == (1, int(credential == "grant"))
         _refuse(caller, "grant" if refresh else "password", refresh)
         caller.clock[0] += 31
@@ -495,6 +499,8 @@ async def test_child_event_caller_read_error_ends_stream_without_caching(
 
 
 async def test_concurrent_caller_checks_share_one_read(caller):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
     from threading import Barrier, Event
 
     credentials, _ = _credentials(caller, "grant")
@@ -519,18 +525,24 @@ async def test_concurrent_caller_checks_share_one_read(caller):
             )
 
         sa.event.listen(engine, "before_cursor_execute", pause)
+        # All nine barrier participants need a worker, independent of the default pool.
+        executor = ThreadPoolExecutor(max_workers=9)
+        loop = asyncio.get_running_loop()
         try:
             with recorded_statements(caller.db_uri) as statements:
-                checks = [asyncio.create_task(asyncio.to_thread(check)) for _ in range(8)]
-                await asyncio.to_thread(start.wait, 8)
+                checks = [
+                    loop.run_in_executor(executor, copy_context().run, check) for _ in range(8)
+                ]
+                await loop.run_in_executor(executor, start.wait, 8)
                 try:
-                    assert await asyncio.to_thread(reached.wait, 2)
+                    assert await loop.run_in_executor(executor, reached.wait, 2)
                 finally:
                     release.set()
                     await asyncio.wait_for(asyncio.gather(*checks), 8)
             assert _reads(statements) == (1, 1)
         finally:
             release.set()
+            executor.shutdown(wait=True)
             sa.event.remove(engine, "before_cursor_execute", pause)
         wire.assert_identity()
         assert "verified_policy_source_id" not in wire.scope["state"]
