@@ -32,6 +32,7 @@ import { usePaneCycleHotkey } from "@/hooks/usePaneCycleHotkey";
 import { useQueries } from "@tanstack/react-query";
 import { sessionQueryOptions } from "@/hooks/useSession";
 import { useLoadedConversations } from "@/hooks/useSidebarData";
+import { resizeGutterStyle } from "@/hooks/useResizableInlinePanel";
 import { useSidebarToggleHotkeys } from "@/hooks/useSidebarToggleHotkeys";
 import { Link, useParams } from "@/lib/routing";
 import { SidebarOpenButton } from "@/shell/SidebarOpenButton";
@@ -279,6 +280,7 @@ export function RearrangeableGrid({
     handleProps: {
       tabIndex: 0,
       role: "separator",
+      style: resizeGutterStyle(),
       "aria-label": "Resize grid workspace",
       "aria-orientation": "vertical",
       "aria-valuenow": Math.round(width),

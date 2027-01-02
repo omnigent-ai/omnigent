@@ -20,6 +20,12 @@ const VELOCITY_WINDOW_MS = 100;
 const OWN_TOUCH_SELECTOR =
   'input, textarea, select, [contenteditable]:not([contenteditable="false"]), .xterm';
 
+/**
+ * Marks drawer content that owns its own leftward swipe (a session row with a
+ * swipe-left action); a touch that starts inside it never closes the drawer.
+ */
+export const OWNS_LEFT_SWIPE_ATTRIBUTE = "data-owns-left-swipe";
+
 /** Append a touch sample, keeping the newest one at or before the velocity window start. */
 export function recordTouchSample(samples: TouchSample[], x: number, time: number): void {
   samples.push({ x, time });
@@ -161,6 +167,7 @@ export function useSidebarSwipeToClose({
         touch.clientX <= bounds.right + adjacentEdgeHitPx;
       if (!onDrawer && !onScrim && !besideDrawer) return;
       if (onDrawer && startsInHorizontalScroller(target, drawer)) return;
+      if (onDrawer && target.closest(`[${OWNS_LEFT_SWIPE_ATTRIBUTE}]`)) return;
       // Dragging the docked sidebar's resize handle leftward narrows it rather than closing it.
       if (onDrawer && target.closest("[data-sidebar-resize-handle]")) return;
       if (besideDrawer && surface && ignoresSidebarSwipeTouch(target, surface)) return;
