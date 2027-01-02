@@ -1297,12 +1297,185 @@ def launch_sandbox_active(
     return resolve_sandbox(environment_spec, cwd).active
 
 
+# Runner-host switch for the ``.git`` cwd check in :func:`build_terminal_os_env_spec`: ``1``
+# allows a terminal cwd override inside ``.git`` again. Read from the runner's own environment.
+_ALLOW_GIT_DIR_CWD_ENV = "OMNIGENT_TERMINAL_ALLOW_GIT_DIR_CWD"
+
+
+def _allow_git_dir_cwd() -> bool:
+    return os.environ.get(_ALLOW_GIT_DIR_CWD_ENV) == "1"
+
+
+def _passes_through_git_dir(
+    cwd: str, trusted_root: str | None = None, *, allowed_root: str | None = None
+) -> bool:
+    """
+    Whether a terminal cwd passes through a ``.git`` directory.
+
+    Only the part of the resolved *cwd* below the session's trusted root is checked, so a
+    workspace that itself lives under a ``.git``-named directory (a linked worktree in
+    ``repo/.git/wt``) keeps working; outside the trusted root the whole path is checked.
+    Folded, because a case-insensitive filesystem resolves ``.GIT`` to the same directory.
+    """
+    resolved = Path(cwd).expanduser().resolve(strict=False)
+    root = (
+        Path(trusted_root).expanduser().resolve(strict=False)
+        if trusted_root is not None
+        else (
+            Path(allowed_root).expanduser().resolve(strict=False)
+            if allowed_root is not None
+            else None
+        )
+    )
+    try:
+        checked_parts = resolved.relative_to(root).parts if root is not None else resolved.parts
+    except ValueError:
+        checked_parts = resolved.parts
+    return any(part.casefold() == ".git" for part in checked_parts)
+
+
+def refuse_git_dir_cwd(
+    cwd: str | None, trusted_root: str | None = None, *, allowed_root: str | None = None
+) -> None:
+    """
+    Refuse a named-sandbox terminal cwd inside the repository's ``.git`` directory.
+
+    The sandbox masks the hidden entries of its cwd and anchors its grants there, so its cwd
+    stays in the working tree, outside the git metadata.
+
+    Call this only for a named sandbox. A ``sandbox: none`` terminal masks nothing, and an
+    unset sandbox leaves its shell unsandboxed; its file environment is anchored at the
+    trusted root instead (see :func:`_file_environment_spec`).
+
+    :param cwd: The terminal's effective cwd.
+    :param trusted_root: The session root the override was vetted against, when the caller
+        materialized it; ``allowed_root`` is used otherwise.
+    :param allowed_root: The cwd the override must stay inside, when no trusted root is given.
+    :raises ValueError: When the checked path passes through a ``.git`` directory and the
+        runner-host kill switch is off.
+    """
+    if cwd is None or not _passes_through_git_dir(cwd, trusted_root, allowed_root=allowed_root):
+        return
+    if not _allow_git_dir_cwd():
+        resolved = Path(cwd).expanduser().resolve(strict=False)
+        raise CwdOverrideRefused(
+            f"cwd {cwd!r} resolves to {resolved}, inside the repository's .git directory. "
+            "A named sandbox refuses git metadata as a cwd. Point the terminal at the working "
+            "tree, or use a sandbox: none terminal or override to browse it."
+        )
+
+
+def _linked_worktree_git_dirs(git_file: Path) -> list[Path]:
+    """
+    Return the git directories a linked worktree's ``.git`` file points to.
+
+    Git keeps a linked worktree's shared metadata in the directory its ``commondir`` names, so
+    both are returned. A file git would not read yields nothing.
+    """
+    try:
+        first_line = git_file.read_text(encoding="utf-8", errors="replace").strip().splitlines()[0]
+    except (OSError, IndexError):
+        return []
+    prefix = "gitdir:"
+    if not first_line.startswith(prefix):
+        return []
+    git_dir = (git_file.parent / first_line[len(prefix) :].strip()).resolve(strict=False)
+    try:
+        commondir = (git_dir / "commondir").read_text(encoding="utf-8").strip()
+    except OSError:
+        return [git_dir]
+    return [git_dir, (git_dir / commondir).resolve(strict=False)]
+
+
+def _trusted_root_git_paths(trusted_root: Path) -> list[Path]:
+    """
+    Return the git metadata git uses for a session root.
+
+    Git's own discovery stops at the first ``.git`` at or above the root, so only that one counts.
+    """
+    for directory in (trusted_root, *trusted_root.parents):
+        entry = directory / ".git"
+        if entry.is_dir():
+            return [entry]
+        if entry.is_file():
+            return [entry, *_linked_worktree_git_dirs(entry)]
+    return []
+
+
+def trusted_root_git_masks(cwd: str, trusted_root: str) -> list[str]:
+    """
+    Return the mask paths that hide the trusted root's git metadata under *cwd*.
+
+    A named sandbox masks hidden entries only at the top level of its cwd, so with a cwd above
+    the workspace ``<workspace>/.git`` sits below that level and needs its own mask. Only
+    metadata inside *cwd* is returned, since the sandbox grants nothing else. An entry nested
+    under another returned path is dropped, because the outer mask already hides it.
+
+    :param cwd: The sandbox's effective cwd.
+    :param trusted_root: The session root the override was vetted against.
+    :returns: Absolute paths to mask, possibly empty.
+    """
+    cwd_path = Path(cwd).expanduser().resolve(strict=False)
+    root = Path(trusted_root).expanduser().resolve(strict=False)
+    if cwd_path not in root.parents:
+        # At the root, the sandbox already masks the top-level ``.git`` entry by default.
+        return []
+    inside = [
+        path
+        for path in _trusted_root_git_paths(root)
+        if path == cwd_path or cwd_path in path.parents
+    ]
+    kept: list[Path] = []
+    for path in sorted(inside, key=lambda p: len(p.parts)):
+        if not any(path == other or other in path.parents for other in kept):
+            kept.append(path)
+    return [str(path) for path in kept]
+
+
+def mask_trusted_root_git(os_env_spec: OSEnvSpec, trusted_root: str | None) -> None:
+    """
+    Add the trusted root's git metadata to a named sandbox's ``mask_paths``.
+
+    Call it only for a cwd override. A ``none`` or unset sandbox is left alone: ``none`` masks
+    nothing, and an unset sandbox's file environment is anchored at the root instead (see
+    :func:`_file_environment_spec`). A ``.git`` or ``*`` entry in ``cwd_allow_hidden`` allows the
+    root's ``.git`` on purpose, so nothing is added. The runner-host kill switch turns this off.
+
+    :param os_env_spec: The effective spec, mutated in place; its sandbox must be a private copy.
+    :param trusted_root: The session root the override was vetted against, if any.
+    """
+    sandbox = os_env_spec.sandbox
+    if (
+        trusted_root is None
+        or os_env_spec.cwd is None
+        or sandbox is None
+        or sandbox.type in (None, "none")
+        or _allow_git_dir_cwd()
+    ):
+        return
+    allowed_hidden = sandbox.cwd_allow_hidden or []
+    if ".git" in allowed_hidden or "*" in allowed_hidden:
+        return
+    masks = trusted_root_git_masks(os_env_spec.cwd, trusted_root)
+    existing = list(sandbox.mask_paths or [])
+    added = [mask for mask in masks if mask not in existing]
+    if not added:
+        return
+    sandbox.mask_paths = existing + added
+    logger.info(
+        "SEC-38820: masking the trusted root's git metadata %s under cwd %s",
+        added,
+        os_env_spec.cwd,
+    )
+
+
 def build_terminal_os_env_spec(
     spec: TerminalEnvSpec,
     *,
     parent_os_env_spec: OSEnvSpec | None = None,
     cwd_override: str | None = None,
     sandbox_override: str | None = None,
+    cwd_trusted_root: str | None = None,
 ) -> OSEnvSpec:
     effective_os_env_spec: OSEnvSpec | None = None
     if spec.os_env == "inherit" or spec.os_env is None:
@@ -1319,6 +1492,7 @@ def build_terminal_os_env_spec(
             sandbox=OSEnvSandboxSpec(type="none"),
         )
 
+    mask_root: str | None = None
     if cwd_override is not None:
         if not spec.allow_cwd_override:
             raise CwdOverrideRefused("This terminal does not allow cwd overrides")
@@ -1336,9 +1510,24 @@ def build_terminal_os_env_spec(
         # supervisor was launched from. Both forms are fully resolved
         # (symlinks included) before the check, and a result that
         # still contains a link is refused.
-        effective_os_env_spec.cwd = resolve_cwd_override(
-            effective_os_env_spec.cwd or os.getcwd(), cwd_override, contain=True
+        named_root = effective_os_env_spec.cwd or os.getcwd()
+        resolved_cwd = resolve_cwd_override(named_root, cwd_override, contain=True)
+        # A named sandbox anchors its masks at its cwd, so keep that cwd out of .git; an unset
+        # or ``none`` sandbox is handled by :func:`_file_environment_spec` instead.
+        sandbox_type = (
+            sandbox_override
+            if sandbox_override is not None
+            else (
+                effective_os_env_spec.sandbox.type
+                if effective_os_env_spec.sandbox is not None
+                else None
+            )
         )
+        if sandbox_type not in (None, "none"):
+            refuse_git_dir_cwd(resolved_cwd, cwd_trusted_root, allowed_root=named_root)
+        # An override above the root masks the root's git metadata; see mask_trusted_root_git.
+        mask_root = cwd_trusted_root or named_root
+        effective_os_env_spec.cwd = resolved_cwd
 
     if sandbox_override is not None:
         if not spec.allow_sandbox_override:
@@ -1358,7 +1547,46 @@ def build_terminal_os_env_spec(
         sandbox.type = sandbox_override
         effective_os_env_spec.sandbox = sandbox
 
+    mask_trusted_root_git(effective_os_env_spec, mask_root)
     return effective_os_env_spec
+
+
+def _file_environment_spec(
+    spec: TerminalEnvSpec,
+    effective_os_env_spec: OSEnvSpec,
+    *,
+    parent_os_env_spec: OSEnvSpec | None,
+    cwd_override: str | None,
+    cwd_trusted_root: str | None,
+) -> OSEnvSpec:
+    """
+    Return the spec the terminal's file environment is built from.
+
+    The shell keeps the cwd it was launched in, but an unset sandbox leaves the shell
+    unsandboxed and its file environment gets the platform default sandbox. For a ``.git`` cwd
+    or a cwd above the root, the file environment is anchored at the trusted root instead,
+    where the default sandbox masks the ``.git`` entry.
+    """
+    if (
+        cwd_override is None
+        or effective_os_env_spec.sandbox is not None
+        or effective_os_env_spec.cwd is None
+        or _allow_git_dir_cwd()
+    ):
+        return effective_os_env_spec
+    root = cwd_trusted_root
+    if root is None:
+        root = (
+            build_terminal_os_env_spec(spec, parent_os_env_spec=parent_os_env_spec).cwd
+            or os.getcwd()
+        )
+    root_path = Path(root).expanduser().resolve(strict=False)
+    cwd_path = Path(effective_os_env_spec.cwd).expanduser().resolve(strict=False)
+    if not (
+        _passes_through_git_dir(effective_os_env_spec.cwd, root) or cwd_path in root_path.parents
+    ):
+        return effective_os_env_spec
+    return replace(effective_os_env_spec, cwd=str(root_path))
 
 
 @dataclass
@@ -3576,6 +3804,7 @@ def create_terminal_instance(
     parent_environment: OSEnvironment | None = None,
     cwd_override: str | None = None,
     sandbox_override: str | None = None,
+    cwd_trusted_root: str | None = None,
     conversation_link: str | None = None,
     model_access: ClaudeModelAccess | None = None,
 ) -> TerminalCreateResult:
@@ -3601,6 +3830,8 @@ def create_terminal_instance(
         spec's cwd.
     :param sandbox_override: Optional override for the sandbox type,
         one of ``"none"`` or ``"linux_bwrap"``.
+    :param cwd_trusted_root: The session root the ``.git`` cwd check measures
+        *cwd_override* against, when the caller materialized the spec cwd as the override.
     :param conversation_link: Optional web UI link for the owning
         conversation, e.g. ``"/c/conv_abc123"``.
     :param model_access: Parent-owned model authority used to validate the
@@ -3622,6 +3853,7 @@ def create_terminal_instance(
         parent_os_env_spec=parent_os_env_spec,
         cwd_override=cwd_override,
         sandbox_override=sandbox_override,
+        cwd_trusted_root=cwd_trusted_root,
     )
     source_cwd = Path(effective_os_env_spec.cwd or os.getcwd()).resolve()
     if (
@@ -3673,7 +3905,13 @@ def create_terminal_instance(
                 if inherited_policy is not None and parent_cwd is not None:
                     inherited_policy = with_additional_read_roots(inherited_policy, [parent_cwd])
             os_env = create_os_environment(
-                effective_os_env_spec,
+                _file_environment_spec(
+                    spec,
+                    effective_os_env_spec,
+                    parent_os_env_spec=parent_os_env_spec,
+                    cwd_override=cwd_override,
+                    cwd_trusted_root=cwd_trusted_root,
+                ),
                 sandbox_policy=inherited_policy,
                 copy_on_write_environment=(
                     parent_environment.copy_on_write_environment if parent_environment else None
