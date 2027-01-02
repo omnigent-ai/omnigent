@@ -7,7 +7,7 @@ export const DEFAULT_HEADING = "What should we build?";
 const EMPTY_BRANDING: Branding = {
   app_name: null,
   heading: null,
-  logos: { main: null, loading: null, favicon: null },
+  logos: { main: null, loading: null, favicon: null, sidebar: null },
   powered_by: true,
 };
 
@@ -28,8 +28,9 @@ export function useHeading(): string {
 }
 
 /** Logo URL for a variant, or null to fall back to the mascot; `loading` falls back to `main`. */
-export function useLogoUrl(variant: "main" | "loading"): string | null {
+export function useLogoUrl(variant: "main" | "loading" | "sidebar"): string | null {
   const { logos } = useBranding();
+  if (variant === "sidebar") return logos.sidebar;
   return variant === "loading" ? (logos.loading ?? logos.main) : logos.main;
 }
 

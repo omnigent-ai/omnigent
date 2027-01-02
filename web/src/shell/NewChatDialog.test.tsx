@@ -4707,7 +4707,7 @@ describe("NewChatLandingScreen", () => {
     const branding = {
       app_name: "Sample",
       heading: null,
-      logos: { main: null, loading: null, favicon: null },
+      logos: { main: null, loading: null, favicon: null, sidebar: null },
       powered_by: true,
     };
 
@@ -9153,7 +9153,7 @@ describe("NewChatLandingScreen", () => {
         branding: {
           app_name: null,
           heading,
-          logos: { main: null, loading: null, favicon: null },
+          logos: { main: null, loading: null, favicon: null, sidebar: null },
           powered_by: false,
         },
       });

@@ -37,7 +37,7 @@ describe("createBootServerInfo", () => {
       branding: {
         app_name: "Acme Agent",
         heading: "Build with Acme",
-        logos: { main: "/logo", loading: null, favicon: null },
+        logos: { main: "/logo", loading: null, favicon: null, sidebar: null },
         powered_by: true,
       },
     } satisfies ServerInfo;

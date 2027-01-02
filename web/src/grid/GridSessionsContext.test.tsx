@@ -308,7 +308,7 @@ it("distinguishes loading identity, unavailable identity and a missing saved gri
   branding = {
     app_name: "Acme Agent",
     heading: null,
-    logos: { main: null, loading: null, favicon: null },
+    logos: { main: null, loading: null, favicon: null, sidebar: null },
     powered_by: false,
   };
   view.rerender(grid());
