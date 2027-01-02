@@ -442,7 +442,7 @@ def test_version_probe_refreshes_an_unchanged_launcher(
     binary.write_text("#!/bin/sh\n", encoding="utf-8")
     spec = hi.harness_install_spec(OPENAI_FAMILY)
     assert spec is not None and spec.min_version is not None
-    monkeypatch.setattr(hi, "resolve_cli_binary", lambda _name: str(binary))
+    monkeypatch.setattr(hi, "resolve_cli_binary", lambda _name, **_kwargs: str(binary))
     monkeypatch.setattr(hi.shutil, "which", lambda _name: "/usr/bin/npm")
     monkeypatch.setenv("PATH", str(tmp_path))
     now = 100.0
@@ -487,7 +487,7 @@ def test_failed_version_probe_does_not_admit_or_cache_a_broken_cli(
     binary.write_text("#!/bin/sh\n", encoding="utf-8")
     spec = hi.harness_install_spec(OPENAI_FAMILY)
     assert spec is not None and spec.min_version is not None
-    monkeypatch.setattr(hi, "resolve_cli_binary", lambda _name: str(binary))
+    monkeypatch.setattr(hi, "resolve_cli_binary", lambda _name, **_kwargs: str(binary))
     runs = 0
     repaired = False
 
@@ -729,6 +729,19 @@ def test_missing_harness_cli_present_returns_none(monkeypatch: pytest.MonkeyPatc
     assert hi.missing_harness_cli("pi") is None
 
 
+def test_harness_cli_binary_honors_omnigent_codex_path(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The OpenAI family resolves the Codex override executable, even off PATH."""
+    codex_bin = tmp_path / "codex"
+    codex_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    codex_bin.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty-path"))
+    monkeypatch.setenv("OMNIGENT_CODEX_PATH", str(codex_bin))
+
+    assert hi.harness_cli_binary(OPENAI_FAMILY) == str(codex_bin)
+
+
 def test_missing_harness_cli_absent_returns_spec(monkeypatch: pytest.MonkeyPatch) -> None:
     """Binary absent from PATH → returns the spec so dispatch can fail loud.
 
@@ -908,7 +921,7 @@ def test_try_install_reports_an_upgrade_that_left_the_old_cli(
     """
     binary = tmp_path / "codex"
     binary.write_text("#!/bin/sh\n", encoding="utf-8")
-    monkeypatch.setattr(hi, "resolve_cli_binary", lambda _name: str(binary))
+    monkeypatch.setattr(hi, "resolve_cli_binary", lambda _name, **_kwargs: str(binary))
     monkeypatch.setattr(hi.shutil, "which", lambda _name: "/usr/bin/npm")
     monkeypatch.setenv("PATH", str(tmp_path))
 
@@ -1379,7 +1392,9 @@ def test_harness_login_runs_cli_login_then_verifies(
 def test_harness_login_resolves_agy_outside_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """Antigravity sign-in launches agy's resolved fallback install path."""
     monkeypatch.setattr(hi.shutil, "which", lambda name: None)
-    monkeypatch.setattr(hi, "resolve_cli_binary", lambda name: "/home/user/.local/bin/agy")
+    monkeypatch.setattr(
+        hi, "resolve_cli_binary", lambda name, **_kwargs: "/home/user/.local/bin/agy"
+    )
     monkeypatch.setattr(hi.sys.stdin, "isatty", lambda: True)
     state = {"logged_in": False}
     monkeypatch.setattr(
