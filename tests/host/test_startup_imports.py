@@ -68,6 +68,24 @@ def test_startup_modules_do_not_import_database(tmp_path: Path, module: str) -> 
     )
 
 
+@pytest.mark.parametrize(
+    "runner_step",
+    [
+        # Session init records the server's routing answer, which builds the default caps.
+        "from omnigent import runtime\n"
+        "runtime.set_remote_routing_available(True)\n"
+        "runtime.routing_stamp()\n",
+        # A routed claude-native launch pins Claude Code's aliases to the router's arms.
+        "from omnigent.server.smart_routing import task_v1_claude_arms\n"
+        "assert task_v1_claude_arms()\n",
+    ],
+    ids=["session_init_caps", "routed_claude_launch"],
+)
+def test_runner_routing_steps_do_not_import_database(tmp_path: Path, runner_step: str) -> None:
+    """A relaunched runner's routing steps must not load the server's database layer."""
+    _run_without_database_imports(tmp_path, "import omnigent.runner.app\n" + runner_step)
+
+
 def test_runner_health_without_database_imports(tmp_path: Path) -> None:
     """Wiring runner routes and serving health must not initialize server storage."""
     code = dedent("""\
