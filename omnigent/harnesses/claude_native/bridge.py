@@ -655,6 +655,15 @@ _AUTO_MODE_BILLING_NOTICE = re.compile(
 _AUTO_MODE_BILLING_CONSENT = re.compile(
     _AUTO_MODE_BILLING_BODY_PATTERN + re.escape("ytocontinue·ntocancel")
 )
+# Warning on a permission prompt that denies itself unless a person shows
+# presence first, such as auto mode's dangerous-``rm`` check (2.1.283).
+_AUTO_DENY_COUNTDOWN = re.compile(
+    re.escape("ClaudeCodewillautomaticallydenythisrequestin")
+    + r"(?:\d+:\d{2}|about\d+(?:minute|second)s?)"
+    + re.escape(",toavoidblockingprogressonanunattendedsession")
+)
+# Unbound and non-printable: Claude counts it as presence without answering.
+_AUTO_DENY_PRESENCE_KEY = "F12"
 # Footer rows the ctrl+r prompt-history search renders directly under the
 # input box's closing rule since Claude Code 2.1.212, where the search rides
 # the framed composer as its filter field instead of drawing its own overlay.
@@ -10355,36 +10364,85 @@ def auto_mode_billing_notice_visible(pane: str) -> bool:
 
 def _auto_mode_billing_prompt_matches(pane: str, pattern: re.Pattern[str]) -> bool:
     """Match only the live billing prompt, excluding transcript and composer text."""
+    body = _live_dialog_text(pane)
+    return body is not None and pattern.fullmatch(body) is not None
+
+
+def auto_deny_countdown_visible(pane: str) -> bool:
+    """Recognize a live permission prompt counting down to denying itself."""
+    body = _live_dialog_text(pane)
+    return body is not None and _AUTO_DENY_COUNTDOWN.search(body) is not None
+
+
+def _live_dialog_text(pane: str) -> str | None:
+    """Return the whitespace-free text below the last rule while no composer is live."""
     if _composer_row(pane) is not None:
-        return False
+        return None
     lines = pane.splitlines()
     rules = [index for index, line in enumerate(lines) if _is_box_rule(line)]
     if not rules:
-        return False
+        return None
     # Ignore transcript text above the dialog; tolerate terminal line wrapping,
     # including wraps within the gateway hostname and documentation URL.
-    body = "".join("".join(lines[rules[-1] + 1 :]).split())
-    return pattern.fullmatch(body) is not None
+    return "".join("".join(lines[rules[-1] + 1 :]).split())
 
 
-def _acknowledge_auto_mode_billing_notice(socket_path: str, tmux_target: str) -> bool:
-    """Confirm the notice on fresh frames before each bounded Enter attempt."""
+def _acknowledge_auto_mode_billing_notice(
+    socket_path: str, tmux_target: str, may_press: Callable[[], bool] | None = None
+) -> bool:
+    return _press_while_visible(
+        socket_path,
+        tmux_target,
+        auto_mode_billing_notice_visible,
+        "Enter",
+        "acknowledged auto-mode classifier-billing notice",
+        may_press,
+    )
+
+
+def _cancel_auto_deny_countdown(
+    socket_path: str, tmux_target: str, may_press: Callable[[], bool] | None = None
+) -> bool:
+    return _press_while_visible(
+        socket_path,
+        tmux_target,
+        auto_deny_countdown_visible,
+        _AUTO_DENY_PRESENCE_KEY,
+        "cancelled a permission prompt's auto-deny countdown",
+        may_press,
+    )
+
+
+def _press_while_visible(
+    socket_path: str,
+    tmux_target: str,
+    visible: Callable[[str], bool],
+    key: str,
+    action: str,
+    may_press: Callable[[], bool] | None = None,
+) -> bool:
+    """Confirm the surface on fresh frames before each bounded keypress.
+
+    :param may_press: Rechecked right before each key, e.g. that a hook still waits.
+    """
     deadline = time.monotonic() + _CONFIRM_DIALOG_ACCEPT_TIMEOUT_S
-    last_enter: float | None = None
+    last_press: float | None = None
     confirmed = False
     while time.monotonic() < deadline:
         pane = _capture_pane(socket_path, tmux_target)
-        if not auto_mode_billing_notice_visible(pane):
-            return last_enter is not None
+        if not visible(pane):
+            return last_press is not None
         now = time.monotonic()
         if not confirmed:
             confirmed = True
-        elif last_enter is None or now - last_enter >= _CONFIRM_DIALOG_RETRY_INTERVAL_S:
-            _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Enter")
-            _logger.info("claude-native: acknowledged auto-mode classifier-billing notice")
-            last_enter = now
+        elif last_press is None or now - last_press >= _CONFIRM_DIALOG_RETRY_INTERVAL_S:
+            if may_press is not None and not may_press():
+                return last_press is not None
+            _run_tmux(socket_path, "send-keys", "-t", tmux_target, key)
+            _logger.info("claude-native: %s", action)
+            last_press = now
         time.sleep(_CLAUDE_READY_POLL_INTERVAL_S)
-    return last_enter is not None
+    return last_press is not None
 
 
 def bridge_dir_from_launch_args(args: Sequence[str]) -> Path | None:
@@ -10409,10 +10467,48 @@ def acknowledge_auto_mode_billing_notice(
     expected_socket_path: str | None = None,
     expected_tmux_target: str | None = None,
 ) -> bool:
-    """Acknowledge a live notice without waiting for another pane writer's lock.
+    """Acknowledge a live notice unless a permission hook is waiting on the pane."""
+    return _watcher_keypress(
+        bridge_dir,
+        expected_socket_path,
+        expected_tmux_target,
+        approval_wait=False,
+        press=_acknowledge_auto_mode_billing_notice,
+    )
 
-    Called only by the runner's terminal watcher. A cached frame is insufficient:
-    re-read the pane under the same locks used by message and mode injections.
+
+def cancel_auto_deny_countdown(
+    bridge_dir: Path,
+    *,
+    expected_socket_path: str | None = None,
+    expected_tmux_target: str | None = None,
+) -> bool:
+    """Keep a prompt answerable while a parked permission hook routes it to a person.
+
+    Omnigent then owns the wait, including waking the parent agent of a
+    sub-agent left blocked on it.
+    """
+    return _watcher_keypress(
+        bridge_dir,
+        expected_socket_path,
+        expected_tmux_target,
+        approval_wait=True,
+        press=_cancel_auto_deny_countdown,
+    )
+
+
+def _watcher_keypress(
+    bridge_dir: Path,
+    expected_socket_path: str | None,
+    expected_tmux_target: str | None,
+    *,
+    approval_wait: bool,
+    press: Callable[[str, str, Callable[[], bool]], bool],
+) -> bool:
+    """Press a key for the runner's terminal watcher without waiting for another writer.
+
+    A cached frame is insufficient: ``press`` re-reads the pane under the same
+    locks used by message and mode injections.
     """
     lock = _bridge_injection_lock(bridge_dir)
     if not lock.acquire(blocking=False):
@@ -10430,9 +10526,13 @@ def acknowledge_auto_mode_billing_notice(
                     return False
                 if expected_tmux_target is not None and target != expected_tmux_target:
                     return False
-                if _has_approval_wait(bridge_dir):
+
+                def wait_unchanged() -> bool:
+                    return _has_approval_wait(bridge_dir) == approval_wait
+
+                if not wait_unchanged():
                     return False
-                return _acknowledge_auto_mode_billing_notice(socket_path, target)
+                return press(socket_path, target, wait_unchanged)
         except FileLockTimeout:
             return False
     finally:

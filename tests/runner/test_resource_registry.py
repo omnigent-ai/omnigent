@@ -4264,6 +4264,59 @@ async def test_claude_native_acknowledges_billing_notice_after_input_was_ready(
     assert pollers[0].ticks == 3
 
 
+_CLAUDE_RM_PERMISSION_PANE = """────────────────────────────────────────
+ Bash command
+   rm -rf $STALE_DIR/*stale*
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+ Esc to cancel · Tab to amend
+"""
+_AUTO_DENY_COUNTDOWN_PANE = _CLAUDE_RM_PERMISSION_PANE.replace(
+    " Do you want to proceed?",
+    " ⚠ Claude Code will automatically deny this request in 1:55, to avoid blocking\n"
+    " progress on an unattended session\n"
+    " Do you want to proceed?",
+)
+
+
+@pytest.mark.asyncio
+async def test_claude_native_cancels_auto_deny_countdown_while_a_hook_waits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import omnigent.harnesses.claude_native.bridge as claude_bridge
+
+    callbacks, _, _, registry = await _observe_native_with_fake_poller(tmp_path, "child")
+    instance = registry.terminal_registry.get("child", "claude", "main")
+    assert instance is not None
+    on_tick = callbacks["on_tick"]
+    assert callable(on_tick)
+    launch_bridge = tmp_path / "launch-bridge"
+    launch_bridge.mkdir()
+    instance.args = ["--settings", str(launch_bridge / "claude-settings.json")]
+    (launch_bridge / "bridge.json").write_text(json.dumps({"active_session_id": "child"}))
+    (launch_bridge / "tmux.json").write_text(
+        json.dumps({"socket_path": str(instance.socket_path), "tmux_target": instance.tmux_target})
+    )
+    marker = claude_bridge.approval_wait_marker_path("child", bridge_dir=launch_bridge)
+    marker.parent.mkdir()
+    claude_bridge.touch_approval_wait_marker(marker)
+    sends: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        claude_bridge,
+        "_capture_pane",
+        lambda *_args: _CLAUDE_RM_PERMISSION_PANE if sends else _AUTO_DENY_COUNTDOWN_PANE,
+    )
+    monkeypatch.setattr(claude_bridge, "_run_tmux", lambda *args: sends.append(args))
+    monkeypatch.setattr(claude_bridge, "_CLAUDE_READY_POLL_INTERVAL_S", 0.0)
+
+    instance._remember_pane_snapshot(_AUTO_DENY_COUNTDOWN_PANE)
+    on_tick()
+
+    assert sends == [(str(instance.socket_path), "send-keys", "-t", instance.tmux_target, "F12")]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("transfer", [False, True])
 @pytest.mark.parametrize("replace_during_tick", [False, True])
@@ -4379,7 +4432,7 @@ async def test_claude_native_billing_acknowledgement_error_preserves_watcher(
     assert pollers[0].ticks == 2
     acknowledge.assert_called_once()
     failure = next(
-        r for r in caplog.records if "billing notice acknowledgement failed" in r.message
+        r for r in caplog.records if "Claude terminal dialog keypress failed" in r.message
     )
     assert failure.session_id == "child"
     assert any(getattr(r, "event_name", None) == "native_input_ready" for r in caplog.records)

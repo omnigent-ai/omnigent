@@ -1,4 +1,4 @@
-"""Only Claude's informational classifier-billing notice may receive an auto-Enter."""
+"""The terminal watcher presses keys only on the live Claude dialogs meant for them."""
 
 from __future__ import annotations
 
@@ -32,6 +32,23 @@ _NOTICE = f"Earlier tool output\n{_RULE}\n{_BODY}"
 _CONSENT = _NOTICE.replace("Enter to continue · Esc to cancel", "y to continue · n to cancel")
 _COMPOSER = f"{_RULE}\n❯ draft message\n{_RULE}\n? for shortcuts\n"
 _PERMISSION = f"{_RULE}\nDo you want to run this command?\nEnter to select · Esc to cancel\n"
+_COUNTDOWN_WARNING = (
+    "⚠ Claude Code will automatically deny this request in 1:55, "
+    "to avoid blocking progress on an unattended session"
+)
+_COUNTDOWN = f"""\
+● Bash(rm -rf $STALE_DIR/*stale*)
+{_RULE}
+ Bash command
+   rm -rf $STALE_DIR/*stale*
+ │ Dangerous rm operation on possibly-empty variable path: $STALE_DIR/*stale*
+ {_COUNTDOWN_WARNING}
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+ Esc to cancel · Tab to amend
+"""
+_COUNTDOWN_CANCELLED = _COUNTDOWN.replace(f" {_COUNTDOWN_WARNING}\n", "")
 
 
 class _Clock:
@@ -44,6 +61,9 @@ class _Clock:
     def sleep(self, seconds: float) -> None:
         self.now += seconds
 
+    def time(self) -> float:
+        return time.time()
+
 
 @pytest.fixture
 def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
@@ -54,10 +74,20 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
 
 @pytest.fixture
 def bridge_dir(tmp_path: Path) -> Path:
-    (tmp_path / "tmux.json").write_text(
+    native = tmp_path / "bridge"
+    native.mkdir()
+    (native / "bridge.json").write_text(json.dumps({"active_session_id": "session-question"}))
+    (native / "tmux.json").write_text(
         json.dumps({"socket_path": "/tmp/test.sock", "tmux_target": "claude:0.0"})
     )
-    return tmp_path
+    return native
+
+
+def _park_hook(native: Path) -> Path:
+    marker = bridge.approval_wait_marker_path("session-question", bridge_dir=native)
+    marker.parent.mkdir(exist_ok=True)
+    bridge.touch_approval_wait_marker(marker)
+    return marker
 
 
 def _terminal(monkeypatch: pytest.MonkeyPatch, frames: list[str]) -> Mock:
@@ -203,7 +233,7 @@ def test_live_permission_hook_prevents_background_ack(
     monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, clock: _Clock
 ) -> None:
     sends = _terminal(monkeypatch, [_NOTICE])
-    monkeypatch.setattr(bridge, "_has_approval_wait", lambda _path: True)
+    _park_hook(bridge_dir)
     assert not bridge.acknowledge_auto_mode_billing_notice(bridge_dir)
     sends.assert_not_called()
 
@@ -225,6 +255,53 @@ def test_stale_bridge_cannot_acknowledge_another_terminal(
         expected_socket_path=expected_socket,
         expected_tmux_target=expected_target,
     )
+    sends.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "remaining", ["1:55", "about 2 minutes", "about 1 minute", "about 1 second"]
+)
+def test_auto_deny_countdown_matches_each_rendering(remaining: str) -> None:
+    warning = _COUNTDOWN_WARNING.replace("1:55", remaining)
+    pane = _COUNTDOWN.replace(_COUNTDOWN_WARNING, textwrap.fill(warning, width=40))
+    assert bridge.auto_deny_countdown_visible(pane)
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [_COUNTDOWN_CANCELLED, f"{_COUNTDOWN_WARNING}\n{_PERMISSION}"],
+)
+def test_auto_deny_countdown_ignores_other_surfaces(pane: str) -> None:
+    assert not bridge.auto_deny_countdown_visible(pane)
+
+
+@pytest.mark.parametrize("wait_ends_while_confirming", [False, True])
+def test_presence_key_cancels_countdown_only_while_the_hook_still_waits(
+    monkeypatch: pytest.MonkeyPatch,
+    bridge_dir: Path,
+    clock: _Clock,
+    wait_ends_while_confirming: bool,
+) -> None:
+    marker = _park_hook(bridge_dir)
+    sends: list[tuple[str, ...]] = []
+
+    def capture(*_args: object, **_kwargs: object) -> str:
+        if wait_ends_while_confirming:
+            bridge.clear_approval_wait_marker(marker)
+        return _COUNTDOWN_CANCELLED if sends else _COUNTDOWN
+
+    monkeypatch.setattr(bridge, "_capture_pane", capture)
+    monkeypatch.setattr(bridge, "_run_tmux", lambda *args: sends.append(args))
+    assert bridge.cancel_auto_deny_countdown(bridge_dir) is not wait_ends_while_confirming
+    expected = [] if wait_ends_while_confirming else ["F12"]
+    assert sends == [("/tmp/test.sock", "send-keys", "-t", "claude:0.0", key) for key in expected]
+
+
+def test_countdown_without_a_waiting_hook_keeps_claude_deadline(
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, clock: _Clock
+) -> None:
+    sends = _terminal(monkeypatch, [_COUNTDOWN])
+    assert not bridge.cancel_auto_deny_countdown(bridge_dir)
     sends.assert_not_called()
 
 
