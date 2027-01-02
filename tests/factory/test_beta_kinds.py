@@ -7,7 +7,13 @@ from collections.abc import Iterator
 import pytest
 
 from omnigent.factory.beta import kinds
+from omnigent.factory.beta.acceptance import (
+    DELIVERY_RETENTION_DAYS,
+    FORWARDED_ITEMS_PER_HOUR,
+    PROJECT_BACKLOG_LIMIT,
+)
 from omnigent.factory.beta.kinds import DocKind, EventStream, HeldBy, Scope
+from omnigent.factory.beta.slack_reply import REPLIES_PER_HOUR
 
 
 @pytest.fixture(autouse=True)
@@ -96,3 +102,15 @@ def test_duplicate_and_reserved_stream_codes_are_refused() -> None:
         with pytest.raises(ValueError, match=f"stream code {code} is reserved"):
             kinds.check_event_streams({"only": EventStream(code=code, ttl_days=30)})
     kinds.check_event_streams({"only": EventStream(code=950, ttl_days=30)})
+
+
+def test_receipt_and_reply_kinds_hold_the_most_their_hourly_limits_allow() -> None:
+    """A full hour after hour must reach the limit's refusal, not its kind's cap. A document
+    lives up to a day past its time to live, until the purge reaches it."""
+    receipts = kinds.DOC_KINDS["pending_delivery"]
+    terminal = FORWARDED_ITEMS_PER_HOUR * 24 * (DELIVERY_RETENTION_DAYS + 1)
+    assert receipts.cap >= terminal + PROJECT_BACKLOG_LIMIT
+    replies = kinds.DOC_KINDS["slack_msg"]
+    assert replies.ttl_days is not None
+    # Each reply keeps its record and one hourly marker.
+    assert replies.cap >= 2 * REPLIES_PER_HOUR * 24 * (replies.ttl_days + 1)

@@ -28,6 +28,7 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.engine import Connection, Engine, RowMapping
 from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.interfaces import ORMOption
 
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode, encode
@@ -422,13 +423,17 @@ def decode_config(raw: str | None) -> dict[str, Any]:
     return decoded if isinstance(decoded, dict) else {}
 
 
-def lock_project(session: Session, project_id: str) -> SqlProject | None:
-    """Serialize membership admission and deletion on the same parent row."""
+def lock_project(
+    session: Session, project_id: str, *, options: Sequence[ORMOption] = ()
+) -> SqlProject | None:
+    """Serialize membership admission and deletion on the same parent row, loading the
+    columns *options* name."""
     return session.get(
         SqlProject,
         (current_workspace_id(), project_id),
         with_for_update=True,
         populate_existing=True,
+        options=options,
     )
 
 
@@ -816,12 +821,23 @@ class SqlAlchemyProjectStore(ProjectStore):
             raise ValueError(f"at most {MAX_LEVELS_BATCH} project ids per call")
         if not project_ids:
             return {}
-        stmt = select(SqlProject).where(
-            SqlProject.workspace_id == current_workspace_id(),
-            SqlProject.id.in_(list(dict.fromkeys(project_ids))),
-        )
+        unique_ids = list(dict.fromkeys(project_ids))
+        batch_size = len(unique_ids)
+        if self._engine.dialect.name == "cloudflare_d1":
+            from omnigent.stores.conversation_store.sqlalchemy_store import (
+                _D1_MAX_BOUND_PARAMETERS,
+            )
+
+            batch_size = _D1_MAX_BOUND_PARAMETERS - 1
+        projects: dict[str, Project] = {}
         with self._session("select_projects_for_access") as session:
-            return {row.id: project_entity(row) for row in session.scalars(stmt)}
+            for start in range(0, len(unique_ids), batch_size):
+                stmt = select(SqlProject).where(
+                    SqlProject.workspace_id == current_workspace_id(),
+                    SqlProject.id.in_(unique_ids[start : start + batch_size]),
+                )
+                projects.update((row.id, project_entity(row)) for row in session.scalars(stmt))
+        return projects
 
     def _select_page(
         self,
@@ -944,7 +960,9 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         return run_write_transaction(self._session_immediate, "update_project", write)
 
-    def delete(self, project_id: str, *, user_id: str | None) -> bool:
+    def delete(
+        self, project_id: str, *, user_id: str | None, actor_user_id: str | None = None
+    ) -> bool:
         """Delete an owned project. Idempotent; returns ``False`` if not found."""
 
         def write(session: Session) -> bool | None:
@@ -984,13 +1002,24 @@ class SqlAlchemyProjectStore(ProjectStore):
                 # Grants may remain from before the registered provider changed.
                 if (
                     self.sql_grants_ready()
-                    and delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH
+                    and delete_project_shares_batch(
+                        session, project_id, preserve_user_id=actor_user_id
+                    )
+                    == SHARE_DELETE_BATCH
                 ):
                     return None
                 cleanup = getattr(self._access_provider, "cleanup_project_grants", None)
                 if cleanup is not None and not cleanup(project_entity(row), session=session):
                     # Commit this batch before asking the caller to retry deletion.
                     return None
+                if actor_user_id is not None and self.sql_grants_ready():
+                    # Remove the Manager's retained grant only when no cleanup can request a retry.
+                    if delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH:
+                        # Roll back so the Manager can still authorize a retry.
+                        raise OmnigentError(
+                            "Project share cleanup is incomplete; try deleting it again",
+                            code=ErrorCode.CONFLICT,
+                        )
                 session.execute(
                     delete(SqlPreference).where(
                         SqlPreference.workspace_id == current_workspace_id(),

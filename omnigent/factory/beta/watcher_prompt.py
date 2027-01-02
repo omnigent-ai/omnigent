@@ -10,7 +10,13 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from omnigent.factory.managed_tasks import ConnectionProvider, first_line_text, watcher_header
+from omnigent.factory.connection_ids import EVENT_IDS
+from omnigent.factory.managed_tasks import (
+    ConnectionProvider,
+    first_line_source,
+    first_line_text,
+    watcher_header,
+)
 
 #: Minutes between a watcher's polls; its first run searches this far back.
 WATCHER_INTERVAL_MINUTES = 60
@@ -100,8 +106,19 @@ def rule_watcher_configuration(
     text reads its stored *source_scope*. Its body doesn't open like a trigger template's, so the
     scheduler staggers it and its overlap mode applies."""
     name = provider.name
+    line_source = first_line_source(provider, source_scope)
+    if line_source is None:
+        raise ValueError(f"{name} first lines can't name this source")
     lines = " or ".join(
-        first_line_text(provider, source, "<number>", event, "<url>") for event in events
+        first_line_text(
+            provider,
+            line_source,
+            "<number>",
+            event,
+            "<url>",
+            "<id>" if EVENT_IDS[provider.source][event].token else None,
+        )
+        for event in events
     )
     account = f"{provider.account_instructions}\n\n" if provider.account_instructions else ""
     polls = "\n\n".join(

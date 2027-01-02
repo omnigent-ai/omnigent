@@ -70,6 +70,7 @@ function Panel({ position = 1, withAsk = false }: { position?: number; withAsk?:
         withAsk
           ? (pending, hasSignableApproval) => (
               <FactoryTicketDecision
+                projectId="project"
                 ask={{
                   reason: "risk-ok",
                   responders: ["pat@example.test"],

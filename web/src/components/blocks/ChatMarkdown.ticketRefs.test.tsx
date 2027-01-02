@@ -1,4 +1,4 @@
-// Guards Factory-only assistant links, summary recovery, and deferred navigation only for primary clicks.
+// Guards scoped chat references, summary recovery, and deferred navigation only for primary clicks.
 import { onlineManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, useLocation, useNavigate } from "react-router-dom";
@@ -9,6 +9,7 @@ import { conversationRegistry } from "@/store/conversationRegistry";
 import { useChatStore } from "@/store/chatStore";
 import { itemsToBlocks } from "@/lib/itemsToBlocks";
 import { BubbleView } from "@/components/chat/chatBubbleParts";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
@@ -166,13 +167,15 @@ function renderChat({
               (sideChat ? (
                 <SideChatPane childId="child-chat" fullSession readOnly />
               ) : userMessage ? (
-                <BubbleView
-                  bubble={{
-                    kind: "user",
-                    itemId: "prompt-a",
-                    content: [{ type: "input_text", text }],
-                  }}
-                />
+                <ConversationScopeContext.Provider value="chat-a">
+                  <BubbleView
+                    bubble={{
+                      kind: "user",
+                      itemId: "prompt-a",
+                      content: [{ type: "input_text", text }],
+                    }}
+                  />
+                </ConversationScopeContext.Provider>
               ) : (
                 <BlockRenderer
                   items={[
@@ -265,6 +268,60 @@ it.each([false, true])(
   },
 );
 
+it("links references in a person's message using cached project and PR data", async () => {
+  client.setQueryData(["github-info", "chat-a"], {
+    prs: [42, 43, 44, 45, 46].map((number) => ({
+      url: `https://github.com/acme/app/pull/${number}`,
+      host: "github.com",
+      repository: "acme/app",
+      number,
+      relationship: "attached",
+    })),
+  });
+  renderChat({
+    userMessage: true,
+    text: [
+      "**Check** T-5 and #42; keep `T-6 #43` alone.",
+      "```text\nT-7 #44\n```",
+      "[T-8 #45](https://example.com/notes) and https://example.com/T-9#46",
+    ].join("\n\n"),
+  });
+  expect(screen.getByRole("link", { name: "T-5" })).toHaveAttribute(
+    "href",
+    "/projects/project-a/T-5",
+  );
+  expect(screen.getByRole("link", { name: /#42/ })).toHaveAttribute(
+    "href",
+    "https://github.com/acme/app/pull/42",
+  );
+  expect(screen.getByText("Check")).toHaveAttribute("data-streamdown", "strong");
+  expect(screen.getByText("T-6 #43").tagName).toBe("CODE");
+  expect(screen.getByText("T-7 #44").closest("pre")).not.toBeNull();
+  expect(screen.getByRole("link", { name: "T-8 #45" })).toHaveAttribute(
+    "href",
+    "https://example.com/notes",
+  );
+  expect(screen.getByRole("link", { name: "https://example.com/T-9#46" })).toHaveAttribute(
+    "href",
+    "https://example.com/T-9#46",
+  );
+  expect(screen.getAllByRole("link")).toHaveLength(4);
+
+  await act(async () => {
+    client.setQueryData(["github-info", "chat-a"], { prs: [] });
+  });
+  expect(screen.queryByRole("link", { name: /#42/ })).toBeNull();
+  expect(screen.getByText("#42")).toBeVisible();
+  expect(screen.getByRole("link", { name: "T-5" })).toBeVisible();
+
+  await act(async () => {
+    client.setQueryData(["session", "chat-a"], { projectId: null });
+  });
+  await waitFor(() => expect(screen.queryByRole("link", { name: "T-5" })).toBeNull());
+  expect(screen.getByTestId("message-bubble")).toHaveTextContent("T-5 and #42");
+  expect(requests).toEqual([]);
+});
+
 it("uses the side chat's project instead of its parent's Factory scope", async () => {
   client.setQueryData(["session", "child-chat"], {
     id: "child-chat",
@@ -325,7 +382,9 @@ it.each([
   { enabled: false },
   { projectId: null },
   { factoryAvailable: false },
-  { userMessage: true },
+  { userMessage: true, enabled: false },
+  { userMessage: true, projectId: null },
+  { userMessage: true, factoryAvailable: false },
 ])("keeps ordinary chat DOM unchanged for %j", (options) => {
   const view = renderChat(options);
   const selector = options.userMessage ? ".message-markdown" : ".chat-markdown";

@@ -15,6 +15,7 @@ import {
   sessionFamilyGroups,
   type CollapsedSessionFamilies,
 } from "@/lib/sessionFamilies";
+import { isPlainPrimaryClick } from "@/lib/isPlainPrimaryClick";
 import { isSupersededWrite } from "@/lib/supersededWrite";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import {
@@ -1035,17 +1036,6 @@ function inboxBadgeLabel(count: number, incomplete: boolean, capped: boolean): s
 
 const BROWSER_DETACH_WAIT_MS = 2000;
 const replayedSidebarClicks = new WeakSet<Event>();
-
-function isPlainPrimaryClick(event: MouseEvent<HTMLElement>): boolean {
-  return (
-    !event.defaultPrevented &&
-    event.button === 0 &&
-    !event.metaKey &&
-    !event.ctrlKey &&
-    !event.shiftKey &&
-    !event.altKey
-  );
-}
 
 function SidebarImpl({
   open,
