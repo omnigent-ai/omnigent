@@ -740,6 +740,7 @@ describe("WorkspaceTabsPanel diff links", () => {
       end_index: 4,
       anchor_content: "code",
       text: "code",
+      madeAt: 0,
     };
     await waitFor(() => expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeDefined());
     await act(async () => placeViews.latest.get("changes:")!.onCommentOnFile!(request));
@@ -765,6 +766,7 @@ describe("WorkspaceTabsPanel diff links", () => {
       end_index: 4,
       anchor_content: "code",
       text: "code",
+      madeAt: 0,
     };
     await waitFor(() => expect(placeViews.latest.get("changes:")?.onCommentOnFile).toBeDefined());
     await act(async () => placeViews.latest.get("changes:")!.onCommentOnFile!(request));

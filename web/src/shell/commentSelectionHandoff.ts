@@ -19,6 +19,8 @@ export interface CommentSelectionRequest {
   anchor_content: string;
   /** The file's text the offsets were taken in. */
   text: string;
+  /** When the reader asked to comment, as `Date.now()`: a read that ended earlier may predate `text`. */
+  madeAt: number;
 }
 
 export type CommentSelectionOutcome =
@@ -69,22 +71,47 @@ export const FINISH_COMMENT_FIRST = "Post or clear the comment you're writing fi
 // Taken requests, so a view that remounts, or the next one to show the file, never reapplies one.
 const takenRequests = new WeakSet<CommentSelectionRequest>();
 
-/** Applies `request` once to `path`'s view, when `content`, its settled text, is known. */
+/** A file as its view has it, for {@link useCommentSelectionRequest}. */
+export interface CommentSelectionFile {
+  /** Its settled text, or null while it loads or can't take the selection yet. */
+  content: string | null;
+  /** When that text was read, as its query's `dataUpdatedAt`. */
+  readAt: number;
+  /** Reads the file again. */
+  reread: () => void;
+}
+
+/**
+ * Applies `request` once to `path`'s view, when the file's settled text is known. A copy that
+ * differs from the request's text and was read before the request was made, such as a prefetch
+ * or a hidden tab's, is read again first; a failed read leaves the request for the next one.
+ */
 export function useCommentSelectionRequest(
   request: CommentSelectionRequest | undefined,
   path: string,
-  content: string | null,
+  { content, readAt, reread }: CommentSelectionFile,
   apply: (selection: ActiveSelection) => void,
 ): void {
   const applyRef = useRef(apply);
+  const rereadRef = useRef(reread);
   useEffect(() => {
     applyRef.current = apply;
+    rereadRef.current = reread;
   });
+  // The request this view has reread the file for, so it rereads at most once per request.
+  const rereadFor = useRef<CommentSelectionRequest | null>(null);
   useEffect(() => {
     if (!request || request.path !== path || content === null || takenRequests.has(request)) return;
+    if (content !== request.text && readAt < request.madeAt) {
+      if (rereadFor.current !== request) {
+        rereadFor.current = request;
+        rereadRef.current();
+      }
+      return;
+    }
     takenRequests.add(request);
     const outcome = resolveCommentSelection(request, content);
     if (outcome.kind === "moved") toast.error(COMMENT_SELECTION_MOVED);
     else applyRef.current(outcome.selection);
-  }, [request, path, content]);
+  }, [request, path, content, readAt]);
 }

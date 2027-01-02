@@ -18,6 +18,7 @@ function request(overrides: Partial<CommentSelectionRequest> = {}): CommentSelec
     end_index: 16,
     anchor_content: "beta gamma",
     text: TEXT,
+    madeAt: 0,
     ...overrides,
   };
 }

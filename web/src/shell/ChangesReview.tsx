@@ -744,7 +744,7 @@ function ChangesReviewAt({
         ? actionsOnlyCommentContext({
             canCommentOn: () => true,
             onAddComment: (path, selection, text) =>
-              onCommentOnFile({ id: randomUUID(), path, ...selection, text }),
+              onCommentOnFile({ id: randomUUID(), path, ...selection, text, madeAt: Date.now() }),
             ...(sessionPath && { sessionPath }),
           })
         : undefined,

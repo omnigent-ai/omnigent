@@ -132,6 +132,8 @@ export function FilesPageViewer({
     </TooltipProvider>
   );
   const file = useFileContent(conversationId, path, { visible: active });
+  // Joins a read already under way, as when the tab is shown again, instead of restarting it.
+  const rereadFile = () => void file.refetch({ cancelRefetch: false });
   const sandbox = useSandboxResume(conversationId);
   const contentType = file.data?.content_type;
   const chartsEnabled = isFeatureEnabled(useServerInfo(), "vega_lite_charts");
@@ -226,6 +228,8 @@ export function FilesPageViewer({
           content={text}
           truncated={file.data.truncated === true}
           settled={!file.isFetching}
+          readAt={file.dataUpdatedAt}
+          onReread={rereadFile}
           position={position}
           commentSelection={commentSelection}
           active={active}
@@ -346,6 +350,8 @@ function TextFile({
   content,
   truncated,
   settled,
+  readAt,
+  onReread,
   position,
   commentSelection,
   active,
@@ -365,6 +371,9 @@ function TextFile({
   content: string;
   truncated: boolean;
   settled: boolean;
+  /** When `content` was read; `onReread` reads the file again. */
+  readAt: number;
+  onReread: () => void;
   position?: FilePosition;
   commentSelection?: CommentSelectionRequest;
   /** The tab is selected and the sidebar is open. */
@@ -436,7 +445,11 @@ function TextFile({
   useCommentSelectionRequest(
     commentSelection,
     path,
-    settled && !dirty && canComment && fileComments.settled ? content : null,
+    {
+      content: settled && !dirty && canComment && fileComments.settled ? content : null,
+      readAt,
+      reread: onReread,
+    },
     selectText,
   );
   // Once shown, the comments stay mounted while hidden, so a comment being written survives.
@@ -451,7 +464,10 @@ function TextFile({
   // since changing it would clear the text typed there.
   const shownSelection = useMemo(() => {
     if (!selection) return null;
-    const outcome = resolveCommentSelection({ id: "", path, ...selection, text: "" }, content);
+    const outcome = resolveCommentSelection(
+      { id: "", path, ...selection, text: "", madeAt: 0 },
+      content,
+    );
     return outcome.kind === "apply" ? outcome.selection : null;
   }, [selection, path, content]);
   const commentOptions = useMemo(

@@ -1648,9 +1648,15 @@ function FileViewerBody({
   useCommentSelectionRequest(
     commentSelection,
     path,
-    fileQuery.data && !fileQuery.isFetching && !commentsQuery.isPending && !isEditorDirty
-      ? fileContent
-      : null,
+    {
+      content:
+        fileQuery.data && !fileQuery.isFetching && !commentsQuery.isPending && !isEditorDirty
+          ? fileContent
+          : null,
+      readAt: fileQuery.dataUpdatedAt,
+      // Joins a read already under way, as when the viewer is shown again, instead of restarting it.
+      reread: () => void fileQuery.refetch({ cancelRefetch: false }),
+    },
     (selection) => {
       commentsInitializedRef.current = true;
       setCommentsOpen(true);

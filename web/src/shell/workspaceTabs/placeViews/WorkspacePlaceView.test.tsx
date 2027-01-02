@@ -339,6 +339,7 @@ describe("Files tab", () => {
       end_index: 4,
       anchor_content: "code",
       text: "code",
+      madeAt: 0,
     };
     renderView(
       { kind: "files", path: "a.ts", line: { start: 3 }, comment: "c1" },
