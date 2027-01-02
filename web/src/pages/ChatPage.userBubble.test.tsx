@@ -471,8 +471,7 @@ describe("UserBubble entrance motion", () => {
 describe("UserBubble awaiting-agent marker", () => {
   const content: MessageContentBlock[] = [{ type: "input_text", text: "steer" }];
   const hoverReveal = [
-    "md:opacity-0",
-    "md:group-hover:opacity-100",
+    "md:opacity-[var(--message-actions-opacity,0)]",
     "md:group-focus-within:opacity-100",
   ];
 
@@ -509,6 +508,9 @@ describe("UserBubble awaiting-agent marker", () => {
       expect(explanation.querySelector("svg")).toBeNull();
       expect(screen.getByTestId("user-message-body")).toHaveClass("opacity-70");
       expect(screen.getByTestId("message-bubble")).not.toHaveClass("opacity-70");
+      expect(screen.getByTestId("message-bubble")).toHaveClass(
+        "md:hover:[--message-actions-opacity:1]",
+      );
       if (mobile) {
         fireEvent.click(screen.getByTestId("user-message-content"));
         expect(actions).toHaveClass("invisible", "opacity-0");
