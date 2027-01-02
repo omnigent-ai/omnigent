@@ -15648,3 +15648,234 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["off", "on"])
+@pytest.mark.parametrize("child_count", [0, 499, 500, 501, 1050])
+def test_duplicate_child_title_pages_and_sql_budget(
+    split_db_conversation_store: SqlAlchemyConversationStore, bounded: bool, child_count: int
+) -> None:
+    """A match stops the scan, while a full last page needs an empty continuation."""
+    from omnigent.db.db_models import SqlConversation, workspace_scope
+    from omnigent.db.query_context import current_query_name
+    from omnigent.stores.conversation_store import NameAlreadyExistsError
+
+    store = split_db_conversation_store
+    engines = [store._engine, store._conv_engine]
+    probes: list[tuple[str, Any, str]] = []
+
+    def capture(conn, cursor, sql, params, context, many):
+        if current_query_name() == "omnigent.conversation_store.select_duplicate_child_title":
+            statement = context.compiled.statement
+            mysql_sql = str(statement.compile(dialect=mysql.dialect(paramstyle="qmark")))
+            probes.append((" ".join(sql.split()), params, " ".join(mysql_sql.split())))
+            assert len(probes) <= 3, "the sibling cursor failed to advance"
+
+    with (
+        workspace_scope(17),
+        serving_features({Feature.BOUNDED_STORE_READS_P1} if bounded else set()),
+    ):
+        parent = store.create_conversation()
+        # Triples tie across both cuts (499-501 and 1000-1002). IDs restart
+        # below the previous triple's last ID, so an ID-only cursor loses rows.
+        siblings = [
+            {
+                "id": f"{(i - 1) % 3 * 10000 + i:032x}",
+                "created_at": 1_700_000_000 + (i - 1) // 3,
+                "updated_at": 1_700_000_000,
+                "parent_conversation_id": parent.id,
+                "root_conversation_id": parent.id,
+                "title": f"worker:{i}",
+            }
+            for i in range(1, child_count + 1)
+        ]
+        if siblings:
+            with store._conv_engine.begin() as conn:
+                conn.execute(SqlConversation.__table__.insert(), siblings[::-1])
+
+        def attempt(title: str, *, duplicate: bool, pages: int) -> None:
+            probes.clear()
+            with recorded_statements(engines=engines) as statements:
+                if duplicate:
+                    with pytest.raises(NameAlreadyExistsError) as error:
+                        store.create_conversation(
+                            kind="sub_agent", parent_conversation_id=parent.id, title=title
+                        )
+                    assert parent.id in str(error.value) and title in str(error.value)
+                else:
+                    child = store.create_conversation(
+                        kind="sub_agent", parent_conversation_id=parent.id, title=title
+                    )
+            if duplicate:
+                assert not any(map(is_write_statement, statements))
+            else:
+                saved = store.get_conversation(child.id)
+                assert saved is not None
+                assert (saved.parent_conversation_id, saved.title) == (parent.id, title)
+
+            if not bounded:
+                # Include both databases, session PRAGMAs and BEGIN IMMEDIATE.
+                assert len(statements) == (11 if duplicate else 18), statements
+                assert all("FORCE INDEX" not in sql for sql in statements)
+                [(sql, params, mysql_sql)] = probes
+                assert "conversations.title = ? LIMIT ? OFFSET ?" in sql
+                assert params[-3:] == (title, 1, 0)
+                assert "FORCE INDEX" not in mysql_sql
+                assert "same_title" not in mysql_sql
+                return
+
+            assert len(probes) == pages
+            with store._conv_engine.connect() as conn:
+                for page, (sql, params, mysql_sql) in enumerate(probes):
+                    assert "FORCE INDEX (idx_conversations_parent)" in mysql_sql
+                    assert "conversations.title = ? AS same_title" in mysql_sql
+                    assert "ORDER BY conversations.created_at ASC, conversations.id ASC" in sql
+                    assert params[0] == title
+                    assert params[-2:] == (500, 0)
+                    if page:
+                        last = siblings[page * 500 - 1]
+                        assert "(conversations.created_at, conversations.id) > (?, ?)" in sql
+                        assert params[-4:-2] == (last["created_at"], bytes.fromhex(last["id"]))
+                    plan = "\n".join(
+                        row[-1]
+                        for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)
+                    )
+                    assert "SEARCH conversations USING INDEX idx_conversations_parent" in plan
+                    assert "TEMP B-TREE" not in plan.upper()
+
+        event.listen(store._conv_engine, "before_cursor_execute", capture)
+        try:
+            for position in sorted({1, 500, 501, 1000, 1001, child_count}):
+                if 1 <= position <= child_count:
+                    attempt(f"worker:{position}", duplicate=True, pages=(position + 499) // 500)
+            attempt("worker:new", duplicate=False, pages=child_count // 500 + 1)
+        finally:
+            event.remove(store._conv_engine, "before_cursor_execute", capture)
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["off", "on"])
+def test_duplicate_child_title_scope(
+    conversation_store: SqlAlchemyConversationStore, bounded: bool
+) -> None:
+    """Only siblings in the current workspace share a title namespace."""
+    from omnigent.db.db_models import workspace_scope
+
+    store = conversation_store
+    ws = 17
+    title = "worker:shared"
+    with (
+        serving_features({Feature.BOUNDED_STORE_READS_P1} if bounded else set()),
+        workspace_scope(ws),
+    ):
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            first = store.create_conversation(parent_conversation_id=None, title=title)
+            second = store.create_conversation(parent_conversation_id=None, title=title)
+        assert first.id != second.id
+        assert not any("SELECT" in sql.upper() for sql in statements)
+        for parent in (first, second):
+            child = store.create_conversation(
+                kind="sub_agent", parent_conversation_id=parent.id, title=title
+            )
+            assert store.get_conversation(child.id).parent_conversation_id == parent.id
+
+        with workspace_scope(ws + 1):
+            store.create_conversation(conversation_id=first.id)
+            other = store.create_conversation(
+                kind="sub_agent", parent_conversation_id=first.id, title=title
+            )
+            saved = store.get_conversation(other.id)
+            assert saved is not None
+            assert (saved.parent_conversation_id, saved.title) == (first.id, title)
+        assert store.get_conversation(other.id) is None
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["off", "on"])
+def test_duplicate_child_title_d1(monkeypatch: pytest.MonkeyPatch, bounded: bool) -> None:
+    """Exercise D1's binary cursor and boolean result codecs across same-second pages."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+    )
+    from omnigent.db.query_context import current_query_name
+    from omnigent.stores.conversation_store import NameAlreadyExistsError
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    probes: list[str] = []
+
+    def serve_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, sql
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if current_query_name() == "omnigent.conversation_store.select_duplicate_child_title":
+            probes.append(sql)
+            assert len(probes) <= 3
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with contextlib.ExitStack() as stack:
+        backing = stack.enter_context(
+            contextlib.closing(sqlite3.connect(":memory:", isolation_level=None))
+        )
+        router = stack.enter_context(respx.mock())
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=serve_raw)
+        uri = "cloudflare_d1://acct:token@db"
+        engine = create_engine(uri)
+        stack.callback(engine.dispose)
+        assert isinstance(engine.dialect, CloudflareD1Dialect)
+        for model in (SqlConversation, SqlConversationLabel, SqlConversationMetadata):
+            model.__table__.create(engine)
+        monkeypatch.setitem(utils._engine_cache, uri, engine)
+        store = SqlAlchemyConversationStore(uri)
+        stack.enter_context(
+            serving_features({Feature.BOUNDED_STORE_READS_P1} if bounded else set())
+        )
+        parent = store.create_conversation()
+        with engine.begin() as conn:
+            for start in range(0, 1050, 10):
+                rows = [
+                    {
+                        "id": f"{i:032x}",
+                        "title": f"worker:{i}",
+                        "created_at": 1_700_000_000,
+                        "updated_at": 1_700_000_000,
+                        "parent_conversation_id": parent.id,
+                        "root_conversation_id": parent.id,
+                    }
+                    for i in range(start, start + 10)
+                ]
+                conn.execute(SqlConversation.__table__.insert().values(rows))
+
+        # D1 orders base64 text differently from the decoded UUID bytes.
+        titles = backing.execute(
+            "SELECT title FROM conversations WHERE parent_conversation_id IS NOT NULL "
+            "ORDER BY created_at, id"
+        ).fetchall()
+        for offset in (499, 500, 1000, 1049):
+            probes.clear()
+            with pytest.raises(NameAlreadyExistsError):
+                store.create_conversation(
+                    kind="sub_agent", parent_conversation_id=parent.id, title=titles[offset][0]
+                )
+            assert len(probes) == (offset // 500 + 1 if bounded else 1)
+
+        probes.clear()
+        child = store.create_conversation(
+            kind="sub_agent", parent_conversation_id=parent.id, title="worker:new"
+        )
+        assert len(probes) == (3 if bounded else 1)
+        saved = store.get_conversation(child.id)
+        assert saved is not None
+        assert (saved.parent_conversation_id, saved.title) == (parent.id, "worker:new")
