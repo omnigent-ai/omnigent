@@ -1,4 +1,5 @@
 import type { Conversation } from "@/hooks/useConversations";
+import { automationOfRun } from "@/lib/automationSessions";
 import { canFlagUnread } from "@/lib/sessionMute";
 import { sessionFamilyGroups } from "@/lib/sessionFamilies";
 import {
@@ -21,6 +22,8 @@ export interface KanbanCard {
   attentionMembers: Conversation[];
   /** The family head's title on a nested session's own card; absent otherwise. */
   familyHeadLabel?: string;
+  /** Overview only: how many automation runs this card rolls up; absent otherwise. */
+  runCount?: number;
 }
 
 /**
@@ -87,10 +90,10 @@ export function projectBoardRows(
  * except that a nested failure older than the family's latest activity doesn't count.
  * With `nestedCards`, every session gets its own card in its own column instead.
  */
-export function kanbanColumns(
+function groupKanbanCards(
   rows: readonly Conversation[],
   columnOf: (row: Conversation) => StatusBucket,
-  { nestedCards = false }: { nestedCards?: boolean } = {},
+  nestedCards: boolean,
 ): Map<StatusBucket, KanbanCard[]> {
   const columns = new Map<StatusBucket, KanbanCard[]>(KANBAN_COLUMNS.map((column) => [column, []]));
   const families = sessionFamilyGroups(rows);
@@ -135,6 +138,64 @@ export function kanbanColumns(
     columns.get(column)!.push({ conversation: head, members, column, attentionMembers });
   }
   return columns;
+}
+
+/**
+ * The board's cards by lane, keeping the rows' order. With `overview`, for a board across projects,
+ * lanes run newest first, an automation's runs share a card in Unread and Done (unless `groupRuns`
+ * is false), and Needs attention leads with the longest wait.
+ */
+export function kanbanColumns(
+  rows: readonly Conversation[],
+  columnOf: (row: Conversation) => StatusBucket,
+  {
+    nestedCards = false,
+    overview = false,
+    groupRuns = overview,
+  }: { nestedCards?: boolean; overview?: boolean; groupRuns?: boolean } = {},
+): Map<StatusBucket, KanbanCard[]> {
+  const ordered = overview ? [...rows].sort((a, b) => b.updated_at - a.updated_at) : rows;
+  const columns = groupKanbanCards(ordered, columnOf, nestedCards);
+  if (!overview) return columns;
+  if (groupRuns) {
+    for (const column of ["Unread", "Done"] as const) {
+      columns.set(column, rollUpAutomationRuns(columns.get(column)!));
+    }
+  }
+  columns.get("Needs attention")!.sort(compareAttentionCards);
+  return columns;
+}
+
+/** One card for each automation's runs in a newest-first lane, headed by the newest run. */
+function rollUpAutomationRuns(cards: readonly KanbanCard[]): KanbanCard[] {
+  const groups = new Map<string, KanbanCard[]>();
+  for (const card of cards) {
+    const automation = automationOfRun(card.conversation);
+    const key = automation === null ? card.conversation.id : `automation:${automation}`;
+    groups.set(key, [...(groups.get(key) ?? []), card]);
+  }
+  return [...groups.values()].map((runs) =>
+    runs.length === 1
+      ? runs[0]
+      : { ...runs[0], members: runs.flatMap((run) => run.members), runCount: runs.length },
+  );
+}
+
+/** When the card's longest wait for an answer began, or null when nothing on it waits. */
+function waitingSince(card: KanbanCard): number | null {
+  // A session waiting on a prompt has no later activity, so its last one began the wait.
+  const waits = card.members
+    .filter((member) => (member.pending_elicitations_count ?? 0) > 0)
+    .map((member) => member.updated_at);
+  return waits.length > 0 ? Math.min(...waits) : null;
+}
+
+/** Cards with a waiting prompt first, longest wait first; then the rest, newest first. */
+function compareAttentionCards(a: KanbanCard, b: KanbanCard): number {
+  const [waitA, waitB] = [waitingSince(a), waitingSince(b)];
+  if (waitA !== null && waitB !== null) return waitA - waitB;
+  if (waitA !== null || waitB !== null) return waitA !== null ? -1 : 1;
+  return b.conversation.updated_at - a.conversation.updated_at;
 }
 
 /** The card's note, beside "N nested", on nested sessions that put it in Needs attention. */

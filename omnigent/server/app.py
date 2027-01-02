@@ -806,6 +806,7 @@ _WEB_UI_ROUTE_PREFIXES = frozenset(
         "inbox",
         "login",
         "members",
+        "overview",
         "policies",
         "register",
         "settings",

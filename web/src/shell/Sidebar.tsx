@@ -127,6 +127,7 @@ import {
   ListFilterIcon,
   LaptopIcon,
   LayoutDashboardIcon,
+  LayoutGridIcon,
   LinkIcon,
   Loader2Icon,
   MailIcon,
@@ -787,6 +788,7 @@ interface SidebarProps {
 function useActiveNavItem(): {
   isNewChatPage: boolean;
   isInboxPage: boolean;
+  isOverviewPage: boolean;
   isCanvasPage: boolean;
   isTasksPage: boolean;
   isWorkflowsPage: boolean;
@@ -808,6 +810,7 @@ function useActiveNavItem(): {
   const leaf = segments.at(-1);
   const isExtensionRoute = extensionPathParts(location.pathname) !== null;
   const isInboxPage = !isExtensionRoute && leaf === "inbox";
+  const isOverviewPage = location.pathname.replace(/\/$/, "") === rebasePath("/overview");
   const isCanvasPage =
     !isExtensionRoute && isCanvasPathname(location.pathname, rebasePath("/canvas"));
   // True for both /tasks (list) and /tasks/:taskId (detail). Basename-agnostic:
@@ -834,6 +837,7 @@ function useActiveNavItem(): {
     projectHomeName == null &&
     (gridId == null || !isFeatureEnabled(serverInfo, "grid_sessions_display_ui")) &&
     !isInboxPage &&
+    !isOverviewPage &&
     !isCanvasPage &&
     !isTasksPage &&
     !isWorkflowsPage &&
@@ -853,6 +857,7 @@ function useActiveNavItem(): {
   return {
     isNewChatPage,
     isInboxPage,
+    isOverviewPage,
     isCanvasPage,
     isTasksPage,
     isWorkflowsPage,
@@ -1055,6 +1060,7 @@ function SidebarImpl({
   const usagePageEnabled = navDestinations.usage.enabled;
   const workflowsPageEnabled = isFeatureEnabled(serverInfo, "workflows");
   const canvasEnabled = navDestinations.canvas.enabled;
+  const overviewEnabled = navDestinations.overview.enabled;
   const [selectionMode, setSelectionMode] = useState(false);
   // Which rows the current selection targets: the flat "Sessions" list, or the
   // sessions nested inside project folders. Set when selection mode is entered
@@ -1306,6 +1312,7 @@ function SidebarImpl({
   const {
     isNewChatPage: isNewChatRoute,
     isInboxPage,
+    isOverviewPage,
     isCanvasPage,
     isTasksPage,
     isWorkflowsPage,
@@ -1433,6 +1440,16 @@ function SidebarImpl({
       to: "/inbox",
       badge: inboxBadge(false),
     },
+    ...(overviewEnabled
+      ? [
+          {
+            id: "overview",
+            label: "Overview",
+            icon: LayoutGridIcon,
+            to: navDestinations.overview.to,
+          },
+        ]
+      : []),
     ...(spacesEnabled
       ? [{ id: "spaces", label: "Spaces", icon: SPACES_ICON, to: SPACES_PATH }]
       : []),
@@ -2164,6 +2181,18 @@ function SidebarImpl({
                       </Link>
                     </Button>
                   </PromotedNavItemMenu>
+                )}
+                {overviewEnabled && isNavItemShown("overview") && (
+                  <PrimaryNavLink
+                    navItemId="overview"
+                    to={navDestinations.overview.to}
+                    label="Overview"
+                    icon={LayoutGridIcon}
+                    active={isOverviewPage}
+                    onClick={onNavClick}
+                    componentId="sidebar.overview"
+                    testId="overview-nav"
+                  />
                 )}
                 <SpaceSidebarNav
                   active={isSpacePage}

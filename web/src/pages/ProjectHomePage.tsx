@@ -5,35 +5,23 @@ import { ProjectFileViewerHost } from "@/projectHome/ProjectFileViewer";
 import { useCallback, useEffect, useMemo, type KeyboardEvent, type ReactNode } from "react";
 import { PageScroll } from "@/components/PageScroll";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { useResizablePanel } from "@/hooks/useResizablePanel";
-import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
-import {
-  useLocation,
-  useNavigate,
-  useParams,
-  useReplaceSearchParams,
-  useSearchParams,
-} from "@/lib/routing";
+import { useLocation, useNavigate, useParams, useSearchParams } from "@/lib/routing";
 import {
   useProjectBoardSearchStore,
   useProjectComposerStore,
   useProjectHomeConfig,
 } from "@/projectHome/ProjectHomeHeader";
 import {
-  PROJECT_PANEL_SESSION_PARAM,
   PROJECT_ID_PARAM,
   projectSessionPanelSearch,
   projectHomePath,
 } from "@/projectHome/projectHomeNavigation";
+import { BoardQuickView, useBoardQuickView } from "@/projectHome/BoardQuickView";
 import { FactoryProjectGate } from "@/projectHome/FactoryTicketBoard";
 import { FACTORY_BOARD_EXTRA_TOP } from "@/projectHome/FactoryProjectToolsRail";
 import { useFactoryProject } from "@/projectHome/useFactoryProject";
 import { ProjectKanbanBoard } from "@/projectHome/ProjectKanbanBoard";
-import { ProjectSessionPanel } from "@/projectHome/ProjectSessionPanel";
 import { NewChatLandingScreen } from "@/shell/NewChatDialog";
-
-const SESSION_PANEL_DEFAULT_WIDTH_VW = 40;
-const SESSION_PANEL_MIN_WIDTH_PX = 360;
 
 /**
  * A project's home: its sessions board, with the header's composer floating over
@@ -169,31 +157,7 @@ function ProjectSessionsHome({
   overlayClearance?: string;
 }) {
   useDocumentTitle(joinTitle(projectName, "Board"));
-  // Phones have no room beside the board; their cards open the full session.
-  const [searchParams] = useSearchParams();
-  const panelSessionId = isMobile ? null : searchParams.get(PROJECT_PANEL_SESSION_PARAM);
-  const replaceSearchParams = useReplaceSearchParams();
-  const closePanel = useCallback(() => {
-    const next = new URLSearchParams(searchParams);
-    next.delete(PROJECT_PANEL_SESSION_PARAM);
-    replaceSearchParams(next);
-  }, [searchParams, replaceSearchParams]);
-  const { panelWidth, handleProps } = useResizablePanel(
-    panelSessionId !== null,
-    SESSION_PANEL_DEFAULT_WIDTH_VW,
-    SESSION_PANEL_MIN_WIDTH_PX,
-    "projectSessionPanelWidthPx",
-  );
-  useEffect(() => {
-    if (panelSessionId === null) return;
-    function closeOnEscape(event: globalThis.KeyboardEvent) {
-      if (event.key === "Escape" && !event.defaultPrevented && !isKeyOwningOverlayOpen()) {
-        closePanel();
-      }
-    }
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [panelSessionId, closePanel]);
+  const { panelSessionId, closePanel } = useBoardQuickView(isMobile);
 
   return (
     <>
@@ -209,22 +173,7 @@ function ProjectSessionsHome({
         {composer}
       </div>
       {panelSessionId !== null && (
-        <aside
-          aria-label="Session quick view"
-          // It closes on Escape, so page-wide Escape shortcuts leave keys inside it alone.
-          data-escape-owner=""
-          className="relative flex shrink-0 flex-col pt-1 pr-4 pb-4"
-          style={{ width: panelWidth }}
-        >
-          <div
-            {...handleProps}
-            aria-label="Resize session panel"
-            className="group/resize absolute inset-y-0 -left-2 z-10 flex w-2 cursor-col-resize items-center justify-center outline-none"
-          >
-            <span className="h-9 w-0.5 rounded-full bg-muted-foreground/30 opacity-0 group-hover/resize:opacity-100 group-focus-visible/resize:opacity-100" />
-          </div>
-          <ProjectSessionPanel sessionId={panelSessionId} onClose={closePanel} />
-        </aside>
+        <BoardQuickView sessionId={panelSessionId} onClose={closePanel} />
       )}
     </>
   );

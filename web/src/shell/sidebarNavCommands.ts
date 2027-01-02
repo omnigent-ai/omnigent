@@ -1,8 +1,8 @@
-// The sidebar's optional destinations, Canvas and Usage: one place decides
+// The sidebar's optional destinations, Overview, Canvas and Usage: one place decides
 // when each is offered and where it goes, for the sidebar's nav links and ⌘K alike.
 
 import { useMemo } from "react";
-import { LayoutDashboardIcon, WalletIcon } from "lucide-react";
+import { LayoutDashboardIcon, LayoutGridIcon, WalletIcon } from "lucide-react";
 
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -14,6 +14,7 @@ import type { PaletteCommand } from "@/store/paletteCommands";
 import { useQuickPickPaletteCommands } from "./screenCommands/useQuickPickPaletteCommands";
 
 export interface SidebarNavDestinations {
+  overview: { enabled: boolean; to: string };
   canvas: { enabled: boolean; to: string };
   usage: { enabled: boolean; to: string };
 }
@@ -22,15 +23,17 @@ export function useSidebarNavDestinations(): SidebarNavDestinations {
   const serverInfo = useServerInfo();
   const [searchParams] = useSearchParams();
   const canvasId = searchParams.get(CANVAS_QUERY_PARAM) ?? MAIN_CANVAS_ID;
+  const overviewEnabled = isFeatureEnabled(serverInfo, "overview_page");
   const canvasEnabled = isFeatureEnabled(serverInfo, "canvas");
   const usageEnabled = isFeatureEnabled(serverInfo, "usage_page");
   return useMemo(() => {
     const canvas = canvasLocation(canvasId);
     return {
+      overview: { enabled: overviewEnabled, to: "/overview" },
       canvas: { enabled: canvasEnabled, to: canvas.pathname + canvas.search },
       usage: { enabled: usageEnabled, to: "/usage" },
     };
-  }, [canvasId, canvasEnabled, usageEnabled]);
+  }, [canvasId, overviewEnabled, canvasEnabled, usageEnabled]);
 }
 
 /** "Go to Canvas" and "Go to Usage", while the sidebar offers them. */
@@ -39,6 +42,15 @@ export function sidebarNavCommands(
   navigate: (to: string) => void,
 ): PaletteCommand[] {
   const commands: PaletteCommand[] = [];
+  if (destinations.overview.enabled) {
+    commands.push({
+      id: "go-overview",
+      label: "Go to Overview",
+      icon: LayoutGridIcon,
+      keywords: ["overview", "all projects", "waiting", "catch up", "brief", "board"],
+      run: () => navigate(destinations.overview.to),
+    });
+  }
   if (destinations.canvas.enabled) {
     commands.push({
       id: "go-canvas",

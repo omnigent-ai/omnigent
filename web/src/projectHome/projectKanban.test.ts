@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import {
   DEFAULT_AUTOMATION_PROJECT,
+  SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
   SCHEDULED_TASK_LAUNCH_LABEL_KEY,
+  SCHEDULED_TASK_ORIGIN_LABEL_KEY,
 } from "@/lib/automationSessions";
 import { MUTED_LABEL_KEY } from "@/lib/sessionMute";
 import { statusBucket, type StatusBucket } from "@/shell/sidebarNav";
@@ -305,5 +307,65 @@ describe("project kanban", () => {
     expect(takeArrivals(rows, known, 1000)).toEqual(["new"]);
     expect(known).toEqual(new Set(["seen", "new", "paged_in"]));
     expect(takeArrivals(rows, known, 1000)).toEqual([]);
+  });
+});
+
+describe("a board across projects", () => {
+  const session = (id: string, updated_at: number, fields: Partial<Conversation> = {}) =>
+    ({ id, updated_at, created_at: 1, ...fields }) as Conversation;
+  const origin = { [SCHEDULED_TASK_ORIGIN_LABEL_KEY]: "task" };
+  const run = (id: string, updated_at: number) =>
+    session(id, updated_at, {
+      labels: { ...origin, [SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY]: id },
+    });
+  const idsIn = (rows: Conversation[], column: StatusBucket, overview: boolean) =>
+    kanbanColumns(rows, () => column, { overview })
+      .get(column)!
+      .map((card) => card.conversation.id);
+
+  it("leads Needs attention with the longest wait, counting nested sessions' waits", () => {
+    const rows = [
+      session("failed old", 100),
+      session("waits", 700, { pending_elicitations_count: 1 }),
+      session("failed new", 900),
+      { ...session("parent", 800), family },
+      { ...session("nested", 300, { pending_elicitations_count: 1 }), family },
+    ];
+
+    expect(idsIn(rows, "Needs attention", true)).toEqual([
+      "parent",
+      "waits",
+      "failed new",
+      "failed old",
+    ]);
+    expect(idsIn(rows, "Needs attention", false)).toEqual([
+      "failed old",
+      "waits",
+      "failed new",
+      "parent",
+    ]);
+  });
+
+  it("gives an automation's runs one card in Unread and Done, headed by the newest", () => {
+    const rows = [run("old", 100), run("new", 300), session("by hand", 200)];
+
+    for (const column of ["Unread", "Done"] as const) {
+      const [card] = kanbanColumns(rows, () => column, { overview: true }).get(column)!;
+      expect(card.members.map((member) => member.id)).toEqual(["new", "old"]);
+      expect(card.runCount).toBe(2);
+      expect(idsIn(rows, column, true)).toEqual(["new", "by hand"]);
+    }
+    expect(idsIn(rows, "Working", true)).toEqual(["new", "by hand", "old"]);
+    expect(idsIn(rows, "Done", false)).toEqual(["old", "new", "by hand"]);
+  });
+
+  it("keeps a run's forks and the sessions it launched on their own cards", () => {
+    const rows = [
+      run("run", 300),
+      session("fork", 200, { labels: origin }),
+      session("launched", 100, { labels: { [SCHEDULED_TASK_LAUNCH_LABEL_KEY]: "task" } }),
+    ];
+
+    expect(idsIn(rows, "Done", true)).toEqual(["run", "fork", "launched"]);
   });
 });

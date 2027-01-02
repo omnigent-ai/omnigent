@@ -46,6 +46,7 @@ vi.mock("@/pages/InboxPage", () => ({
 }));
 vi.mock("@/pages/NotFoundPage", () => ({ NotFoundPage: () => <div>not found</div> }));
 vi.mock("@/pages/UsagePage", () => ({ UsagePage: () => <div>usage page</div> }));
+vi.mock("@/pages/OverviewPage", () => ({ OverviewPage: () => <div>overview page</div> }));
 const floatingPage = vi.hoisted(() => ({ suspend: false }));
 vi.mock("@/shell/floatingComposer/FloatingComposerPage", () => ({
   FloatingComposerPage: () => {
@@ -347,6 +348,13 @@ describe("Shell page loading", () => {
     expect(await screen.findByRole("status", { name: "Loading" })).toBeInTheDocument();
     expect(screen.queryByText("chat page")).toBeNull();
     expect(screen.getByText("app shell")).toBeInTheDocument();
+  });
+});
+
+describe("Overview route", () => {
+  it.each([false, true])("only opens /overview when enabled (%s)", async (enabled) => {
+    renderRoute("/overview", enabled ? { overview_page: true } : {});
+    expect(await screen.findByText(enabled ? "overview page" : "not found")).toBeInTheDocument();
   });
 });
 

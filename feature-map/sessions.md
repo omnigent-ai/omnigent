@@ -44,6 +44,16 @@ the header menu), and each place is a separate entry point.
   **Remove from nest** target is also available without shifting rows.
   Ordinary forks remain standalone and may reuse the source host.
 
+- `overview`: with `overview_page` (off by default), **Overview** after Inbox in the
+  sidebar, or Go to Overview in ⌘K, opens `/overview`: the project board over the
+  viewer's own sessions from every project and unfiled. Each card names its project.
+  Needs attention leads with the longest wait, counting nested sessions, and a waiting
+  card shows what is asked instead of the last reply. In Unread and Done, an
+  automation's runs share one card, except while filtering. It asks for 200 sessions,
+  then offers **Load more sessions**. Phones open on Needs attention. **Brief me** puts
+  an editable request for a summary in the Main session's composer beside the board,
+  or in New session without one or on a phone.
+
 - `main-session`: with `main_session` (off by default), the sidebar's logo opens
   `/main` instead of New session; visiting `/main` directly does the same. That page reads the viewer's Main session
   (`GET /v1/main-session`) and opens it, or, before they have one, shows setup:
@@ -1974,6 +1984,11 @@ composer is read-only (for example a Read grant) gets neither **Reply** nor
 **Desktop browser:** choose **+ → Browser** in the Workspace panel or press
 ⌘/Ctrl+T. Agent browser requests and chat links with in-app opening enabled
 create or select a closable Browser soft tab automatically.
+
+**Overview:** turn on **Overview page** under ⌘K → **Override UI feature flag…**, or
+run the server with `OMNIGENT_FEATURES=overview_page`, then choose **Overview** in the
+sidebar. `web/src/pages/OverviewPage.test.tsx` and
+`web/src/projectHome/projectKanban.test.ts` cover the page and its lanes.
 
 **Main session:** with `OMNIGENT_FEATURES=main_session` on the server, click the
 sidebar's logo. Before there is a Main session it opens setup; after, the Main

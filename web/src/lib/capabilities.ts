@@ -85,6 +85,7 @@ export type FeatureKey =
   | "workflows"
   | "session_overview"
   | "side_chat_anchors"
+  | "overview_page"
   | "project_kanban"
   | "default_system_prompt"
   | "vega_lite_charts"

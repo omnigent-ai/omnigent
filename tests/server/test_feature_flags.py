@@ -73,6 +73,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "session_overview": False,
         "side_chat_anchors": False,
         "project_kanban": True,
+        "overview_page": False,
         "vega_lite_charts": False,
         "project_repository_creation": True,
         "quick_pick_palette": False,

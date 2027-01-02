@@ -56,6 +56,11 @@ export const OVERRIDABLE_UI_FEATURES: readonly OverridableUiFeature[] = [
       "Open a project's home page, with its sessions in status columns. An older server may not support it.",
   },
   {
+    feature: "overview_page",
+    label: "Overview page",
+    description: "A board of every project's sessions, with what is waiting on you first.",
+  },
+  {
     feature: "project_repository_creation",
     label: "Projects from a repository",
     description:
