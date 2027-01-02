@@ -86,3 +86,24 @@ settings:
   socket_mode_enabled: true
   org_deploy_enabled: false
   token_rotation_enabled: false
+
+# Slack code channels (OMNIGENT_SLACK_CODE_CHANNELS=true) also need, merged into
+# the sections above:
+#
+# features:
+#   code_channels:
+#     enabled: true              # Socket Mode: no slash_command_url
+# oauth_config:
+#   scopes:
+#     bot:
+#       - assistant:write        # declares the app as an agent
+#       - code_channels:manage
+#       - channels:read          # conversations.info, to recognise a code channel
+#       - groups:read
+#       - channels:history
+#       - groups:history
+# settings:
+#   event_subscriptions:
+#     bot_events:
+#       - message.session        # messages in code channels
+#       - agent_session_stopped  # the Stop button

@@ -496,6 +496,14 @@ class OmnigentClient:
         await _raise_for_status(response)
         self._logger.debug("Submitted Omnigent message session_id=%s", session_id)
 
+    async def interrupt_session(self, session_id: str) -> None:
+        """Stop the session's running turn, as the web UI's stop button does."""
+        self._logger.info("Interrupting Omnigent session session_id=%s", session_id)
+        response = await self._request(
+            "POST", f"/v1/sessions/{session_id}/events", json={"type": "interrupt"}
+        )
+        await _raise_for_status(response)
+
     async def resolve_elicitation(
         self,
         session_id: str,
