@@ -120,10 +120,12 @@ def _open_review(
         f"0 / {len(files)} viewed", timeout=60_000
     )
     if reveal is not None:
+        # Until files load there is nothing to scroll, and the next click drops the pick.
+        first_file = review.locator("diffs-container").first
+        expect(first_file.locator("[data-line]").first).to_be_visible(timeout=60_000)
         choose_in_tree(page, sidebar, reveal)
-    hide = sidebar.get_by_role("button", name="Hide changed files")
-    if hide.count():
-        hide.click()
+    # The tree docks once the review has measured its full-screen width.
+    sidebar.get_by_role("button", name="Hide changed files").click()
     expect(sidebar.get_by_role("button", name="Show changed files")).to_be_visible()
     page.evaluate(_MARK_REVIEW_SCROLLER)
     return review

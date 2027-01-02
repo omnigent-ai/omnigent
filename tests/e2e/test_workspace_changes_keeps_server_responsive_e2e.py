@@ -34,7 +34,6 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
@@ -43,10 +42,11 @@ import yaml
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from tests._helpers.loop_responsiveness import (
-    GC_BOOTSTRAP,
+    SERVER_LOOP_TIMINGS_BOOTSTRAP,
     GCRecorder,
     ProbeWindow,
     assert_responsive,
+    format_stall_diagnostics,
     out_of_process_probe,
 )
 from tests._helpers.server_runner import server_runner
@@ -63,60 +63,6 @@ _MAX_LOOP_HOLD_CPU_S = 0.05
 # Catches a loop blocked without using CPU. Machine pauses have reached 0.15 s here.
 _MAX_PROBE_LATENCY_S = 0.5
 _MIN_PROBE_CALLS = 5
-
-_SERVER_BOOTSTRAP = (
-    GC_BOOTSTRAP
-    + """
-import asyncio
-import json
-import os
-import uvicorn
-
-main_loop = uvicorn.Server.main_loop
-
-
-async def monitored_loop(server):
-    loop = asyncio.get_running_loop()
-    recorder = GCRecorder()
-    lag = []
-    loop_holds = []
-    previous_thread_cpu = time.thread_time()
-    previous_process_cpu = time.process_time()
-
-    def tick(due):
-        nonlocal timer, previous_thread_cpu, previous_process_cpu
-        now = time.monotonic()
-        thread_cpu = time.thread_time()
-        process_cpu = time.process_time()
-        if now - due >= 0.001:
-            # High thread CPU means a busy loop; high process CPU alone points to other threads.
-            # Low CPU in both suggests the process was descheduled.
-            name = (
-                f"loop lag thread-cpu {(thread_cpu - previous_thread_cpu) * 1000:.1f} ms "
-                f"process-cpu {(process_cpu - previous_process_cpu) * 1000:.1f} ms"
-            )
-            lag.append((name, due, now))
-            loop_holds.append((process_cpu - previous_process_cpu, due, now))
-        previous_thread_cpu = thread_cpu
-        previous_process_cpu = process_cpu
-        timer = loop.call_later(0.005, tick, now + 0.005)
-
-    timer = loop.call_soon(tick, time.monotonic())
-    gc.callbacks.append(recorder)
-    try:
-        await main_loop(server)
-    finally:
-        timer.cancel()
-        gc.callbacks.remove(recorder)
-        with open(os.environ["E2E_SERVER_TIMINGS"], "w") as output:
-            json.dump({"events": lag + recorder.pauses, "loop_holds": loop_holds}, output)
-
-
-uvicorn.Server.main_loop = monitored_loop
-from omnigent.cli import main
-main()
-"""
-)
 
 
 def _create_runner_session(client: httpx.Client, runner_id: str) -> str:
@@ -189,7 +135,7 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
             server_runner(
                 tmp_path / "stack",
                 server_cwd=_REPO,
-                server_bootstrap=_SERVER_BOOTSTRAP,
+                server_bootstrap=SERVER_LOOP_TIMINGS_BOOTSTRAP,
                 server_env={"E2E_SERVER_TIMINGS": str(server_timings)},
             ) as stack,
             httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as client,
@@ -290,44 +236,14 @@ def test_listing_a_large_set_of_workspace_changes_keeps_other_requests_fast(
                 f"(limit {_MAX_LOOP_HOLD_CPU_S * 1000:.0f} ms)"
             )
     if problems:
-        origin = datetime.fromtimestamp(started_wall, UTC).isoformat(timespec="microseconds")
-
-        def offset(at: float | None) -> str:
-            return "-" if at is None else f"{(at - started) * 1000:.3f}"
-
-        diagnostics = [f"Stall diagnostics (ms from {origin})"]
-        if window.samples:
-            slow = max(window.samples, key=lambda sample: sample.latency_s)
-            index = independent_samples.index(slow)
-            diagnostics.append("  probe start sent headers body total CPU GC-count (* slowest)")
-            for sample in independent_samples[max(0, index - 10) : index + 11]:
-                cpu = "-" if sample.cpu_s is None else f"{sample.cpu_s * 1000:.3f}"
-                diagnostics.append(
-                    f"  {'*' if sample is slow else ' '} {offset(sample.started)} "
-                    f"{offset(sample.sent)} {offset(sample.headers)} {offset(sample.body)} "
-                    f"{sample.latency_s * 1000:.3f} {cpu} {len(sample.gc_pauses)}"
-                )
-
-            def overlaps(source: str, events: list[tuple[str, float, float]]) -> None:
-                matches = [
-                    f"  {source} {name} {offset(start)}..{offset(end)} "
-                    f"({(end - start) * 1000:.3f} ms)"
-                    for name, start, end in sorted(events, key=lambda event: event[1])
-                    if start <= slow.finished and end >= slow.started
-                ]
-                diagnostics.extend(matches[:50] or [f"  {source} none overlapping slowest"])
-                if len(matches) > 50:
-                    diagnostics.append(f"  {source} {len(matches) - 50} more events")
-
-            overlaps("probe", list(slow.gc_pauses))
-            if timings is not None:
-                overlaps("server (loop lag >=1 ms or GC)", timings["events"])
-
-        diagnostics.extend(
-            f"  pytest {name} {offset(start)}..{offset(end)}"
-            for name, start, end in record_gc.pauses
-            if end - start >= 0.005
+        problems.append(
+            format_stall_diagnostics(
+                window,
+                independent_samples,
+                started_wall=started_wall,
+                server_events=timings["events"] if timings is not None else None,
+                pytest_gc_pauses=record_gc.pauses,
+                milestones=listing_events,
+            )
         )
-        diagnostics.extend(f"  {event} {offset(at)}" for at, event in sorted(listing_events))
-        problems.append("\n".join(diagnostics[:160]))
     assert not problems, "\n\n".join(problems)
