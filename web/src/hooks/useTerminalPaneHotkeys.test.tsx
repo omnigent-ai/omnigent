@@ -1,3 +1,5 @@
+// Guards pane shortcuts, focus ownership, and the layouts their actions change.
+
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -5,6 +7,7 @@ import { writeSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import type { TerminalSplitState } from "@/lib/paneSplitLayout";
 import { TERMINAL_SURFACE_ATTRIBUTE } from "@/lib/paneSurfaces";
 import { paneShortcutChords } from "@/shell/paneShortcuts";
+import { insertSplitPane } from "@/shell/splitTargetActions";
 import type { PaneCommands } from "@/shell/terminalPaneActions";
 import { toggleZoomedPane, zoomedPaneKey } from "@/shell/terminalPaneZoom";
 import type { SplitTarget } from "@/shell/terminalSplitTarget";
@@ -129,6 +132,127 @@ describe("useTerminalPaneHotkeys", () => {
     const { byTestId, actions } = setup();
     expect(press(byTestId("terminal-b"), SPLIT_RIGHT).claimed).toBe(true);
     expect(actions.splitPane).toHaveBeenCalledExactlyOnceWith("b", "columns");
+  });
+
+  it.each([
+    { removed: false, pointer: "none", overlay: false, destination: "main" },
+    { removed: true, pointer: "none", overlay: false, destination: "sidebar" },
+    { removed: true, pointer: "chat", overlay: false, destination: "main" },
+    { removed: true, pointer: "sidebar", overlay: false, destination: "sidebar" },
+    { removed: true, pointer: "none", overlay: true, destination: "neither" },
+  ] as const)(
+    "routes body-focus split keys (input removed: $removed, pointer: $pointer, overlay: $overlay)",
+    async ({ removed, pointer, overlay, destination }) => {
+      let main: ReturnType<typeof setup>;
+      let sidebar: ReturnType<typeof setup>;
+      const actionsFor = (view: () => ReturnType<typeof setup>, newKey: string): PaneCommands => ({
+        canSplit: true,
+        splitting: false,
+        closingSplit: false,
+        canClosePane: () => false,
+        closePane: () => {},
+        splitPane: (sourceKey, axis) => {
+          insertSplitPane(view().target, {
+            sourceKey,
+            newKey,
+            axis,
+            unsplitKey: "a",
+            takeFocus: true,
+          });
+        },
+      });
+      // Register the main listener first so it gets the first chance to claim body focus.
+      main = setup({
+        lone: true,
+        chatPane: { key: "a", sessionId: "session-a" },
+        actions: actionsFor(() => main, "main-new"),
+      });
+      sidebar = setup({
+        lone: true,
+        defaultForPalette: false,
+        actions: actionsFor(() => sidebar, "sidebar-new"),
+      });
+      act(() => {
+        // Match the stores to the hooks' lone-pane state.
+        main.target.update(() => undefined);
+        sidebar.target.update(() => undefined);
+        sidebar.byTestId("terminal-a").focus();
+      });
+      // A reattach replaces the input without focusing its replacement.
+      await act(async () => {
+        const input = sidebar.byTestId("terminal-a");
+        if (removed) input.replaceWith(input.cloneNode(true));
+        else input.blur();
+      });
+      expect(document.activeElement).toBe(document.body);
+      if (pointer !== "none") {
+        const text = document.createElement("span");
+        text.textContent = "Chat text";
+        main.byTestId("composer").parentElement!.appendChild(text);
+        act(() => {
+          const target = pointer === "chat" ? text : sidebar.panes;
+          target.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+        });
+        expect(document.activeElement).toBe(document.body);
+      }
+      if (overlay) {
+        // The model-cycle preview is key-owning but leaves the keyboard on body.
+        const preview = document.createElement("div");
+        preview.setAttribute("data-cycle-preview", "");
+        document.body.appendChild(preview);
+        expect(document.activeElement).toBe(document.body);
+      }
+      act(() => {
+        document.body.dispatchEvent(
+          new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...SPLIT_RIGHT }),
+        );
+      });
+      const expected = (key: string) => ({
+        layout: { axis: "columns", ratio: 0.5, children: ["a", key] },
+        focusedKey: key,
+      });
+      expect(main.read()).toEqual(destination === "main" ? expected("main-new") : undefined);
+      expect(sidebar.read()).toEqual(
+        destination === "sidebar" ? expected("sidebar-new") : undefined,
+      );
+    },
+  );
+
+  it("splits the surviving lone chat when the remembered pane leaves the layout during reconnect", async () => {
+    const view = setup({
+      chatPane: { key: "a", sessionId: "session-a" },
+      actions: {
+        canSplit: true,
+        splitting: false,
+        closingSplit: false,
+        canClosePane: () => false,
+        closePane: () => {},
+        splitPane: (sourceKey, axis) => {
+          insertSplitPane(view.target, {
+            sourceKey,
+            newKey: "new",
+            axis,
+            unsplitKey: "a",
+            takeFocus: true,
+          });
+        },
+      },
+    });
+    act(() => view.byTestId("terminal-b").focus());
+    await act(async () => view.byTestId("terminal-b").remove());
+    act(() => {
+      // Reconnecting a has no input to receive focus when b closes.
+      view.byTestId("terminal-a").remove();
+      view.panes.querySelector('[data-terminal-pane="b"]')!.remove();
+      view.target.update(() => undefined);
+    });
+    view.hook.rerender({ split: undefined });
+    expect(document.activeElement).toBe(document.body);
+    press(document.body, SPLIT_RIGHT);
+    expect(view.read()).toEqual({
+      layout: { axis: "columns", ratio: 0.5, children: ["a", "new"] },
+      focusedKey: "new",
+    });
   });
 
   it("leaves the chord to fields, editors and everything outside the panes", () => {

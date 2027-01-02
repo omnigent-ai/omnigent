@@ -1,3 +1,5 @@
+// Guards pane ownership across focus changes, removed inputs, and outside pointer presses.
+
 import { act, cleanup, render } from "@testing-library/react";
 import { useRef } from "react";
 import { afterEach, describe, expect, it } from "vitest";
@@ -50,6 +52,27 @@ describe("usePaneKeyboardOwner", () => {
       act(() => input("a").focus());
       act(() => outside.focus());
       expect(read()).toBeNull();
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it("keeps ownership when an outside press prevents the mouse default and leaves focus inside", () => {
+    const outside = document.body.appendChild(document.createElement("button"));
+    outside.addEventListener("mousedown", (event) => event.preventDefault());
+    try {
+      const view = render(<Host panes={["a"]} />);
+      act(() => input("a").focus());
+      act(() => {
+        outside.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+        const mouseDown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+        expect(outside.dispatchEvent(mouseDown)).toBe(false);
+      });
+      expect(document.activeElement).toBe(input("a"));
+      expect(read()).toBe("a");
+      view.rerender(<Host panes={[]} />);
+      expect(document.activeElement).toBe(document.body);
+      expect(read()).toBe("a");
     } finally {
       outside.remove();
     }
