@@ -3360,6 +3360,7 @@ def _parse_inline_mcp_servers(
                 env=env,
                 databricks_profile=databricks_profile,
                 tools=_parse_mcp_tool_allowlist(name, val, "inline MCP server"),
+                credentials_removed=val.get("credentials_removed") is True,
                 cwd=str(raw_cwd) if transport == "stdio" and (raw_cwd := val.get("cwd")) else None,
             )
         )
@@ -3560,6 +3561,7 @@ def _parse_http_mcp_server(
             else None
         ),
         retry=_parse_retry(raw["retry"]) if "retry" in raw else None,
+        credentials_removed=raw.get("credentials_removed") is True,
     )
 
 
@@ -3668,6 +3670,7 @@ def _parse_stdio_mcp_server(
             else None
         ),
         retry=_parse_retry(raw["retry"]) if "retry" in raw else None,
+        credentials_removed=raw.get("credentials_removed") is True,
     )
 
 

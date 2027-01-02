@@ -325,6 +325,20 @@ def _retry_payload(retry: RetryPolicy | None) -> object:
     return payload
 
 
+def _connection_failure(config: MCPServerConfig, error: str) -> str:
+    """The failure to report for a server that did not connect.
+
+    A copy of another user's agent that lost its headers or env cannot authenticate with the
+    owner's, so its failure names the credentials the adopter needs instead of a bare 401.
+    """
+    if not config.credentials_removed:
+        return error
+    return (
+        f"needs your credentials: this copy of another user's agent had its headers and env "
+        f"removed, so {config.name} did not connect with them. Error: {error}"
+    )
+
+
 def compute_server_hash(
     config: MCPServerConfig, cwd: Path | None = None, *, isolated: bool = False
 ) -> str:
@@ -664,7 +678,7 @@ class RunnerMcpManager:
             for ref in refs:
                 server = ref.entry
                 if server.error is not None:
-                    failures[ref.config.name] = server.error
+                    failures[ref.config.name] = _connection_failure(ref.config, server.error)
                     continue
                 allowed = self._allowed_tools(ref)
                 for td in server.tools:

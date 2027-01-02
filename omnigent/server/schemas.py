@@ -112,6 +112,8 @@ class MCPServerSummary(BaseModel):
     :param args: Command-line arguments for ``transport="stdio"``
         servers, e.g. ``["mcp-server-github"]``. Empty list
         when unset.
+    :param credentials_removed: Whether this server lost its headers or env when
+        it was copied from another user's agent, so it needs the caller's own.
     """
 
     name: str
@@ -121,6 +123,9 @@ class MCPServerSummary(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     command: str | None = None
     args: list[str] = Field(default_factory=list)
+    # Shown in the MCP panel so the adopter knows to add theirs; left out of the
+    # response when false, as no other server has it.
+    credentials_removed: bool = Field(default=False, exclude_if=lambda value: value is False)
 
 
 if TYPE_CHECKING:
@@ -189,6 +194,7 @@ def mcp_server_summary(server: MCPServerConfig, *, reveal_endpoint: bool) -> MCP
         headers=dict.fromkeys(server.headers, "[REDACTED]") if server.headers else {},
         command=server.command,
         args=list(server.args or []) if reveal_endpoint else [],
+        credentials_removed=server.credentials_removed,
     )
 
 
