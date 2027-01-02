@@ -15,6 +15,7 @@
 //    routing cards, messages to other sessions, task markers, the newest
 //    notices and assistant messages stay visible; opt-in `foldNarration`
 //    folds narration too (Codex commentary, else all but the last message).
+//    A message that points back to earlier output opens the run before it.
 
 import type { ReactNode, RefObject } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -45,7 +46,12 @@ import { ActivityNotice } from "./TaskActivityMessage";
 import { TerminalCommandCard } from "./TerminalCommandCard";
 import { ErrorBanner, PolicyDeniedBanner, RetryIndicator } from "./StatusBlocks";
 import { runItemKey, ToolCard, ToolGroupSummary } from "./ToolCard";
-import { foldNoticeRuns, type TaskMarkerItem, type TurnSegment } from "./turnSegments";
+import {
+  backReferencedWork,
+  foldNoticeRuns,
+  type TaskMarkerItem,
+  type TurnSegment,
+} from "./turnSegments";
 
 // Re-exported for the existing import sites; it lives in ./ChatMarkdown so
 // surfaces rendered *by* this module can use it without an import cycle.
@@ -359,6 +365,7 @@ export function BlockRenderer({
   if (showFold) {
     const rendered: ReactNode[] = [];
     const durations = workRunDurations(partition.segments, workedForS);
+    const referenced = backReferencedWork(partition.segments);
     for (const segment of partition.segments) {
       if (segment.kind === "text") {
         rendered.push(
@@ -377,17 +384,19 @@ export function BlockRenderer({
         );
         continue;
       }
+      const pointedTo = referenced.has(segment);
       rendered.push(
         <TurnWorkedFold
           key={`worked:${segment.startIndex}`}
           workedForS={durations.get(segment)}
           animateCollapse={animateCollapse}
-          defaultOpen={defaultExpanded}
+          defaultOpen={defaultExpanded || pointedTo}
         >
           {renderSequence(segment.items, {
             liveEdge: false,
             indexBase: segment.startIndex,
             onRetryError,
+            openTool: pointedTo ? latestOutputTool(segment.items) : undefined,
           })}
         </TurnWorkedFold>,
       );
@@ -428,6 +437,7 @@ function renderSequence(
     indexBase = 0,
     onRetryError,
     answerReveal,
+    openTool,
   }: TurnSequenceOptions,
 ): ReactNode[] {
   const rendered: ReactNode[] = [];
@@ -456,6 +466,7 @@ function renderSequence(
           key={`tool-run:${runItemKey(item, indexBase + start)}`}
           tools={tools}
           live={liveEdge && (i === lastIdx || tools.some(isInProgressTool))}
+          openTool={openTool !== undefined && tools.includes(openTool) ? openTool : undefined}
         />,
       );
       previousRenderedItemWasText = false;
@@ -493,6 +504,8 @@ interface TurnSequenceOptions {
   suppressReasoningDuration?: boolean;
   indexBase?: number;
   onRetryError?: BlockRendererProps["onRetryError"];
+  /** A tool call whose run and card start open. */
+  openTool?: RenderItem;
 }
 
 interface TurnPartition {
@@ -508,6 +521,13 @@ const TRAILING_WRAPUP_TOOLS = new Set(["turn_diff"]);
 function isTrailingWrapup(item: RenderItem): boolean {
   if (item.kind === "reasoning") return true;
   return item.kind === "tool" && TRAILING_WRAPUP_TOOLS.has(item.execution.name);
+}
+
+/** The run's latest call that printed output, which "the output above" most likely means. */
+function latestOutputTool(items: RenderItem[]): RenderItem | undefined {
+  return items.findLast(
+    (item) => item.kind === "tool" && !isTrailingWrapup(item) && Boolean(item.output?.trim()),
+  );
 }
 
 /** A task's start or end, or a plan change, that the chat shows (sub-agent notices aren't). */

@@ -119,11 +119,13 @@ export function formatToolDuration(seconds: number): string {
 // Skip Radix's hidden content and style reads until first open; keep it mounted
 // afterward. Radix suppresses the enter animation of a body that mounts open, so
 // the owner's layout effect (after Radix's) clears that suppression before paint.
-function useMountOnFirstOpen() {
-  const [bodyMounted, setBodyMounted] = useState(false);
+// A body that starts open keeps the suppression, like any open content on mount.
+function useMountOnFirstOpen(defaultOpen = false) {
+  const [bodyMounted, setBodyMounted] = useState(defaultOpen);
+  const startedOpenRef = useRef(defaultOpen);
   const bodyRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (!bodyMounted) return;
+    if (!bodyMounted || startedOpenRef.current) return;
     const node = bodyRef.current;
     if (node) {
       node.style.animationName = "";
@@ -151,6 +153,8 @@ interface ToolCardProps {
   startedAt?: number | null;
   /** Completed runtime in seconds. Undefined when historical data lacks timing. */
   duration?: number;
+  /** Mount with the body open. */
+  defaultOpen?: boolean;
 }
 
 export function ToolCard({
@@ -162,6 +166,7 @@ export function ToolCard({
   explicitlyCancelled = false,
   startedAt,
   duration,
+  defaultOpen = false,
 }: ToolCardProps) {
   const view = toolViewFor(name);
   const call = useMemo<ToolCall>(
@@ -191,11 +196,11 @@ export function ToolCard({
       : (resolveChatFilePath(title.filePath, root, home)?.path ?? null);
   const onBodyClick = openFile && linkPath ? () => openFile(linkPath) : undefined;
 
-  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
+  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen(defaultOpen);
   const outputPathMenu = useOutputFilePathMenu();
   return (
     <Collapsible
-      defaultOpen={false}
+      defaultOpen={defaultOpen}
       onOpenChange={handleOpenChange}
       className="group not-prose w-full"
       onContextMenu={outputPathMenu.onContextMenu}
@@ -470,7 +475,7 @@ export function runItemKey(item: RenderItem, index: number): string {
   return item.kind === "tool" ? `tool:${item.execution.callId}` : `native:${item.itemId ?? index}`;
 }
 
-function RunToolRow({ item }: { item: RenderItem }) {
+function RunToolRow({ item, defaultOpen }: { item: RenderItem; defaultOpen: boolean }) {
   if (item.kind === "tool") {
     return (
       <ToolCard
@@ -481,6 +486,7 @@ function RunToolRow({ item }: { item: RenderItem }) {
         explicitlyCancelled={item.explicitlyCancelled}
         startedAt={item.startedAt}
         duration={item.duration}
+        defaultOpen={defaultOpen}
       />
     );
   }
@@ -498,8 +504,19 @@ function RunToolRow({ item }: { item: RenderItem }) {
   return null;
 }
 
-/** One disclosure per tool run; rows mount when the reader opens the heading. */
-export function ToolGroupSummary({ tools, live = false }: { tools: RenderItem[]; live?: boolean }) {
+/**
+ * One disclosure per tool run; rows mount when the reader opens the heading.
+ * `openTool` starts the run open with that call's card open.
+ */
+export function ToolGroupSummary({
+  tools,
+  live = false,
+  openTool,
+}: {
+  tools: RenderItem[];
+  live?: boolean;
+  openTool?: RenderItem;
+}) {
   const cancelled = tools.filter((item) => item.kind === "tool" && item.explicitlyCancelled).length;
   const completed = tools.filter(
     (item) =>
@@ -516,11 +533,11 @@ export function ToolGroupSummary({ tools, live = false }: { tools: RenderItem[];
   const label = outcomes
     ? outcomes.charAt(0).toUpperCase() + outcomes.slice(1)
     : formatToolRunLabel(tools.map(toolRunCall), "running");
-  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen();
+  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen(openTool !== undefined);
   return (
     // The named group rotates only the summary chevron when the history opens.
     <Collapsible
-      defaultOpen={false}
+      defaultOpen={openTool !== undefined}
       onOpenChange={handleOpenChange}
       className="group/tool-summary not-prose w-full"
     >
@@ -540,7 +557,7 @@ export function ToolGroupSummary({ tools, live = false }: { tools: RenderItem[];
           )}
         >
           {tools.map((item, index) => (
-            <RunToolRow key={runItemKey(item, index)} item={item} />
+            <RunToolRow key={runItemKey(item, index)} item={item} defaultOpen={item === openTool} />
           ))}
         </CollapsibleContent>
       )}

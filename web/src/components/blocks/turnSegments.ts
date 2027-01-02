@@ -62,3 +62,41 @@ export function foldNoticeRuns(segments: TurnSegment[]): TurnSegment[] {
   }
   return folded;
 }
+
+const BACKWARD_REFERENCE = new RegExp(
+  [
+    // "above" ending a clause: "See above.", "in my update above."
+    String.raw`\babove(?=\s*(?:[.,;:!?)]|$))`,
+    String.raw`\b(?:shown|printed|displayed|listed|posted|noted|mentioned|described|see)\s+above\b`,
+    // A noun then a verb, so comparisons like "results above the baseline" don't match.
+    String.raw`\b(?:output|report|results?|logs?|summary|update|message)\s+above\s+(?:shows?|has|have|lists?|contains?|confirms?|is|are|was|were)\b`,
+    // `[^\S\n]` keeps long blank runs linear; `\s` would rescan them from each newline.
+    String.raw`(?:^|[.!?]\s+|\n[^\S\n]*)above(?:\s+(?:is|are)\b|\s*:)`,
+    String.raw`\bscroll(?:ing)?\s+up\b`,
+  ].join("|"),
+  "i",
+);
+
+/** Whether a message sends the reader back to earlier output ("printed above", "scroll up"). */
+export function pointsBackward(text: string): boolean {
+  return BACKWARD_REFERENCE.test(text);
+}
+
+/**
+ * Work runs that a later visible, finished message points back to: the nearest
+ * run before it, past cards and task markers but not past other messages.
+ */
+export function backReferencedWork(segments: TurnSegment[]): Set<TurnSegment> {
+  const referenced = new Set<TurnSegment>();
+  segments.forEach((segment, index) => {
+    const pointsBack =
+      segment.kind === "text" &&
+      segment.items.some((item) => item.kind === "text" && item.final && pointsBackward(item.text));
+    if (!pointsBack) return;
+    const target = segments
+      .slice(0, index)
+      .findLast((earlier) => earlier.kind === "work" || earlier.kind === "text");
+    if (target?.kind === "work") referenced.add(target);
+  });
+  return referenced;
+}

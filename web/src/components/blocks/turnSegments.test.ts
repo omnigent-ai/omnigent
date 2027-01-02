@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import type { RenderItem } from "@/lib/renderItems";
-import { foldNoticeRuns, type TaskMarkerItem, type TurnSegment } from "./turnSegments";
+import {
+  backReferencedWork,
+  foldNoticeRuns,
+  pointsBackward,
+  type TaskMarkerItem,
+  type TurnSegment,
+} from "./turnSegments";
 
 function notice(itemId: string): TaskMarkerItem {
   return { kind: "subagent_activity", itemId, data: {} };
@@ -256,5 +262,89 @@ describe("foldNoticeRuns", () => {
       ...Array.from({ length: count }, (_, index) => `notice-${count - index - 1}`),
       ...Array.from({ length: count }, (_, index) => `work-${index}`),
     ]);
+  });
+});
+
+describe("pointsBackward", () => {
+  it.each([
+    "Done. The full report is printed above; scroll up to read it.",
+    "Done. The service summary is in my update above.",
+    "Scroll up for the full report.",
+    "See above.",
+    "The full report is shown above.",
+    "Above is the full report.",
+    "The output is above.",
+    "The log shown above the summary has the details.",
+    "The test output above shows the failure.",
+    "All set. The summary is above.",
+    "As noted above, billing is degraded.",
+    "Here you go\n\nAbove is the full log.",
+  ])("matches a pointer back to earlier output: %s", (message) => {
+    expect(pointsBackward(message)).toBe(true);
+  });
+
+  it.each([
+    "All checks passed.",
+    "CPU usage stayed above 90% during the run.",
+    "Latency is above the threshold.",
+    "Latency was above-average today.",
+    "Above all, the build is green.",
+    "Error logs above 1GB were rotated.",
+    "Results above the baseline were flagged.",
+    "The results are above expectations.",
+    "Results above average were flagged.",
+    "The table above lists each step.",
+  ])("ignores a comparison or a pointer within the message: %s", (message) => {
+    expect(pointsBackward(message)).toBe(false);
+  });
+
+  it("checks long blank runs in linear time", () => {
+    const blankRun = "\n".repeat(100_000);
+    const start = performance.now();
+    expect(pointsBackward(`Report:${blankRun}x`)).toBe(false);
+    expect(pointsBackward(`Report.${" \n".repeat(50_000)}x`)).toBe(false);
+    expect(pointsBackward(`Report:${blankRun}Above is the full log.`)).toBe(true);
+    expect(performance.now() - start).toBeLessThan(1000);
+  });
+});
+
+describe("backReferencedWork", () => {
+  const pointer = (itemId: string, final = true): RenderItem => ({
+    kind: "text",
+    itemId,
+    text: "The output is above.",
+    final,
+  });
+
+  it("finds the nearest earlier work past cards and task markers", () => {
+    const earlier = run("work", 0, work("first"));
+    const nearest = run("work", 2, work("second"));
+    const segments: TurnSegment[] = [
+      earlier,
+      run("text", 1, text("progress")),
+      nearest,
+      { kind: "exempt", item: work("card"), index: 3 },
+      marker(4),
+      run("text", 5, pointer("answer")),
+    ];
+    expect([...backReferencedWork(segments)]).toEqual([nearest]);
+  });
+
+  it("stops at a visible message between the work and the pointer", () => {
+    const segments: TurnSegment[] = [
+      run("work", 0, work("first")),
+      run("text", 1, text("summary")),
+      { kind: "exempt", item: work("card"), index: 2 },
+      run("text", 3, pointer("answer")),
+    ];
+    expect(backReferencedWork(segments).size).toBe(0);
+  });
+
+  it("ignores messages that are unfinished or don't point back", () => {
+    const segments: TurnSegment[] = [
+      run("work", 0, work("first")),
+      run("text", 1, text("progress"), pointer("streaming", false)),
+    ];
+    expect(backReferencedWork(segments).size).toBe(0);
   });
 });
