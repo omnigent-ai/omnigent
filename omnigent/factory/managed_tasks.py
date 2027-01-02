@@ -7,6 +7,7 @@ import logging
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from importlib import resources
 from typing import Any, Literal
 
 from omnigent.factory.connectors.jira import browse_url
@@ -101,18 +102,10 @@ def _rule(source: str, name: str, source_name: str, **details: Any) -> Connectio
     )
 
 
-#: triggerTemplates.ts's GITHUB_ACCOUNT_INSTRUCTIONS, which personal GitHub automations follow.
-GITHUB_ACCOUNT_INSTRUCTIONS = (
-    "Before using GitHub.com, verify which authenticated account can access the target "
-    "repository. Prefer your GitHub tools when they have the required access. With the GitHub "
-    "CLI, inspect gh auth status --hostname github.com and use a read-only repository lookup "
-    "to verify access. If the active account is wrong, choose an already authenticated "
-    "account authorized for that repository and scope its token to each gh command with "
-    "GH_TOKEN, obtained from gh auth token --hostname github.com --user <account> without "
-    "printing or recording it. Do not use gh auth switch: changing shared CLI state can "
-    "disrupt other sessions. Keep the verified account for reads and writes; do not treat an "
-    "access failure as no matches. If no configured account has access, report the blocker "
-    "without attempting to grant access."
+#: The read text rule watchers share with the web's trigger templates, which import it from
+#: the copy scripts/gen_connection_reads.py writes. Each provider maps fragment names to text.
+_READS: Mapping[str, Mapping[str, str]] = json.loads(
+    resources.files("omnigent.factory").joinpath("connection_reads.json").read_text("utf-8")
 )
 _GITHUB = FirstLine(
     "#",
@@ -148,14 +141,7 @@ PROVIDERS = {
             "Jira",
             "project",
             first_line=_JIRA,
-            poll_instructions={
-                "issue_created": (
-                    "List the issues created in Jira project {source} since your check time, "
-                    "oldest first, reading every result page. In JQL, give that time as a "
-                    'minute offset such as created >= "-95m", rounded up, never as days, '
-                    "hours or a date."
-                )
-            },
+            poll_instructions={"issue_created": _READS["jira"]["rule_issue_created"]},
         ),
         _rule("linear", "Linear", "team"),
         _rule(
@@ -163,7 +149,7 @@ PROVIDERS = {
             "GitHub",
             "repository",
             first_line=_GITHUB,
-            account_instructions=GITHUB_ACCOUNT_INSTRUCTIONS,
+            account_instructions=_READS["github"]["account_instructions"],
             poll_instructions={
                 "issue_opened": (
                     "Read the repository only by its id, {repository_id}: its name {source} is "

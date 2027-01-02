@@ -687,9 +687,13 @@ describe("WorkspacePanel surface presentation", () => {
       spaceRailTabs.state = rail(true);
       rerender({});
       expect(mounted).toBe(1);
+      // Showing the chat keeps the drawer's space running, still once.
       spaceRailTabs.state = rail(false);
       rerender({});
-      expect(mounted).toBe(0);
+      expect(mounted).toBe(1);
+      spaceRailTabs.state = rail(true);
+      rerender({});
+      expect(mounted).toBe(1);
 
       // Back on a desktop, the selected space shows in the rail again.
       isMobileMock.mockReturnValue(false);

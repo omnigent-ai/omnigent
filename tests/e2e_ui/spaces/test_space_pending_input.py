@@ -29,6 +29,7 @@ from playwright.sync_api import FrameLocator, Page, expect
 from tests._helpers.polling import poll_until
 from tests._helpers.session import post_session_bundle
 from tests.e2e_ui.conftest import _build_hello_world_bundle
+from tests.e2e_ui.spaces.space_setup import wait_until_sessions_access_prompt_arms
 
 _APPROVAL_CARD = '[data-testid="approval-card"]'
 _FORM = '[data-testid="ask-user-question-form"]'
@@ -234,6 +235,7 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
 
     # Live status asks once whether the space may see the viewer's sessions.
     frame.get_by_role("button", name="Show live status").click()
+    wait_until_sessions_access_prompt_arms(page)
     page.get_by_role("button", name="Allow", exact=True).click()
     expect(frame.get_by_role("button", name="Live status on")).to_be_visible(timeout=_UI_MS)
 
@@ -350,6 +352,7 @@ def test_task_row_answers_a_waiting_session_without_a_why_note(
     expect(frame.get_by_text(_TASK_TITLE).first).to_be_visible(timeout=_UI_MS)
 
     frame.get_by_role("button", name="Show live status").click()
+    wait_until_sessions_access_prompt_arms(page)
     page.get_by_role("button", name="Allow", exact=True).click()
     expect(frame.get_by_role("button", name="Live status on")).to_be_visible(timeout=_UI_MS)
 
@@ -395,6 +398,7 @@ def test_space_card_follows_a_question_asked_again_within_one_tick(
     expect(frame.get_by_text(_QUESTION_TITLE).first).to_be_visible(timeout=_UI_MS)
 
     frame.get_by_role("button", name="Show live status").click()
+    wait_until_sessions_access_prompt_arms(page)
     page.get_by_role("button", name="Allow", exact=True).click()
     expect(frame.get_by_role("button", name="Live status on")).to_be_visible(timeout=_UI_MS)
 
