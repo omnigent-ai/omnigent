@@ -87,19 +87,26 @@ export function previewIsUnsupported(query: {
   return !query.isError && query.data?.status === "unsupported";
 }
 
-/** Preview the future host's configuration without provisioning a sandbox. */
+/**
+ * Preview the future host's configuration without provisioning a sandbox.
+ * With `poll` false, it refetches only while the preview is failing.
+ */
 export function useSandboxModelOptions(
   provider: string | null,
   harness: string | null,
   agentId: string | null,
   user: string | null,
   enabled: boolean,
+  poll = true,
 ) {
   const active = enabled && provider !== null && harness !== null;
   return useQuery({
     ...sandboxModelOptionsQuery(provider ?? "", harness ?? "", agentId, user),
     enabled: active,
-    refetchInterval: active ? SELECTED_PREVIEW_POLL_MS : false,
+    refetchInterval: ({ state }) =>
+      active && (poll || state.status === "error" || state.data?.status === "unavailable")
+        ? SELECTED_PREVIEW_POLL_MS
+        : false,
   });
 }
 

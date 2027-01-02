@@ -127,13 +127,18 @@ export function useProjectAgentModelChoices(
     agent?.id ?? null,
     viewer,
     sandboxSelected && harness !== null,
+    poll,
   );
-  const unavailable =
-    preview.unsupported || Boolean(preview.boundCatalogError || preview.defaultCatalogError);
+  const catalogFailed = Boolean(preview.boundCatalogError || preview.defaultCatalogError);
+  // A failed refresh keeps the models already loaded, so a picked one stays valid.
+  const { data: loaded, isError } = preview.preview;
+  const lastModels =
+    catalogFailed && isError && loaded?.status === "ready" ? loaded.models : undefined;
+  const unavailable = preview.unsupported || (catalogFailed && lastModels === undefined);
   const sandboxModels = sandboxSelected
     ? newSandboxModelOptions(
         harness,
-        preview.pending || unavailable ? undefined : preview.catalog,
+        preview.pending || unavailable ? undefined : (lastModels ?? preview.catalog),
         preview.pending || unavailable,
       )
     : undefined;

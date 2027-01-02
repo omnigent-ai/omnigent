@@ -380,7 +380,9 @@ export function ProjectSettingsDialog({
     // is unknowable — keep the stored model (already in the spread) so an
     // unrelated save during that window can't silently delete a valid default.
     const agentUnresolved = agentId != null && selectedAgent === null;
-    if (supportsModelDefault && model !== NONE) config.model = model;
+    // New chats match the exact catalog id, so a changed target saves its own spelling.
+    if (supportsModelDefault && model !== NONE)
+      config.model = preserveMissingModel ? model : (choices.resolveModelId(model) ?? model);
     else if (!agentUnresolved) delete config.model;
     if (supportsEffortDefault && effortValue !== NONE) config.effort = effortValue;
     else if (!agentUnresolved) delete config.effort;

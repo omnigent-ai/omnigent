@@ -430,6 +430,37 @@ describe("Factory project shared agent defaults", () => {
     );
   });
 
+  it("saves the chosen host's spelling of a Codex model picked on another host", async () => {
+    const created = vi.fn();
+    const fallback = factoryRequests(created);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (!url.endsWith("/model-options")) return fallback(input, init);
+        const id = url.includes("host_1") ? "example-1.2" : "example-1-2";
+        return Response.json({ models: [{ id, displayName: `Example ${id}` }] });
+      }),
+    );
+    openProject(true, true, { managed_sandboxes_enabled: true });
+    chooseHost("Laptop");
+    await chooseAgent("codex");
+    await waitFor(() => expect(screen.getByTestId("new-project-model")).toBeEnabled());
+    chooseDefault("model", "Example example-1.2");
+    chooseHost("Desktop");
+    await waitFor(() =>
+      expect(screen.getByTestId("new-project-model")).toHaveTextContent("Example example-1-2"),
+    );
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() =>
+      expect(created).toHaveBeenCalledWith(
+        expect.objectContaining({
+          config: expect.objectContaining({ host_id: "host_2", model: "example-1-2" }),
+        }),
+      ),
+    );
+  });
+
   it.each([
     ["codex", true, true, true],
     ["cursor", true, false, true],

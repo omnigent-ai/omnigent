@@ -1820,7 +1820,11 @@ describe("ProjectSettingsDialog", () => {
     expect(screen.getByTestId("project-settings-model")).toHaveTextContent("Equivalent");
     fireEvent.click(save);
     await waitFor(() =>
-      expect(projectPatch).toHaveBeenCalledWith("p_1", { ...config, host_id: "h2" }),
+      expect(projectPatch).toHaveBeenCalledWith("p_1", {
+        ...config,
+        host_id: "h2",
+        model: alias.id,
+      }),
     );
   });
 
