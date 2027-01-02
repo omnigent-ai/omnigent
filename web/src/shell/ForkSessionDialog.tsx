@@ -77,6 +77,8 @@ import {
   claudePermissionModeFromSession,
 } from "@/lib/claudePermissionMode";
 import {
+  ACP_DEFAULT_PERMISSION_MODE,
+  acpPermissionOptions,
   AGY_NATIVE_DEFAULT_SKIP_MODE,
   AGY_NATIVE_SKIP_MODES,
   AGY_NATIVE_SKIP_VALUE,
@@ -269,6 +271,11 @@ export interface ForkRunConfigValue {
    * always dropped, so a fork is never silently armed.
    */
   codexBypassSandbox?: boolean;
+  /**
+   * The ACP session mode, e.g. ``"acceptEdits"``. Sent whenever the row is shown, Ask
+   * included, as New Chat sends it: the source's mode is always dropped on a fork.
+   */
+  permissionMode?: string;
 }
 
 export interface ForkRunConfigProps {
@@ -295,6 +302,8 @@ export interface ForkRunConfigProps {
   onChange: (value: ForkRunConfigValue) => void;
   /** Reports whether the model to send still waits on the destination's catalog. */
   onModelPendingChange?: (pending: boolean) => void;
+  /** The ACP harness whose session mode the fork picks, e.g. ``"antigravity-acp"``. */
+  acpPermissionHarness?: string | null;
 }
 
 /**
@@ -314,6 +323,7 @@ export function useForkRunConfig({
   remembered,
   onChange,
   onModelPendingChange,
+  acpPermissionHarness = null,
 }: ForkRunConfigProps) {
   const reportAll = remembered !== undefined;
   const hasPermission = nativeAgentHasCapability(targetAgent, "permissionMode");
@@ -459,6 +469,10 @@ export function useForkRunConfig({
     : EFFORT_SELECT_NONE;
   const [permission, setPermission] = useState(seededPermission);
   const [mode, setMode] = useState(seededModeValue);
+  // A fork never keeps the source's ACP mode, so the row starts on Ask, as New Chat does.
+  const acpOptions = acpPermissionOptions(acpPermissionHarness);
+  const hasAcpPermission = acpOptions.length > 0;
+  const [acpMode, setAcpMode] = useState(ACP_DEFAULT_PERMISSION_MODE);
 
   // Which controls the user has chosen (a model pick also settles effort).
   // An UNTOUCHED control omits its field, so the fork request never carries it
@@ -627,6 +641,7 @@ export function useForkRunConfig({
     } else if (hasAgySkip && (touched.mode || reportAll)) {
       value.terminalLaunchArgs = AGY_NATIVE_SKIP_MODES.find((m) => m.value === mode)?.args ?? [];
     }
+    if (hasAcpPermission) value.permissionMode = acpMode;
     onChange(value);
   }, [
     showModel,
@@ -644,11 +659,13 @@ export function useForkRunConfig({
     touched,
     reportAll,
     onChange,
+    hasAcpPermission,
+    acpMode,
   ]);
 
   return {
     /** Whether the target has any of these settings. */
-    shown: showModel || hasPermission || hasApproval || hasCursor || hasAgySkip,
+    shown: showModel || hasPermission || hasApproval || hasCursor || hasAgySkip || hasAcpPermission,
     showModel,
     showEffort,
     hasPermission,
@@ -673,6 +690,10 @@ export function useForkRunConfig({
     approvalOptions: isCodex
       ? [...CODEX_NATIVE_APPROVAL_MODES, CODEX_NATIVE_BYPASS_APPROVAL_OPTION]
       : CODEX_NATIVE_APPROVAL_MODES,
+    hasAcpPermission,
+    acpOptions,
+    acpMode,
+    changeAcpMode: setAcpMode,
   };
 }
 
@@ -743,9 +764,13 @@ export function ForkRunConfig(props: ForkRunConfigProps) {
     mode,
     changeMode,
     approvalOptions,
+    hasAcpPermission,
+    acpOptions,
+    acpMode,
+    changeAcpMode,
   } = useForkRunConfig(props);
 
-  if (targetHarness === null || !shown) return null;
+  if ((targetHarness === null && !hasAcpPermission) || !shown) return null;
 
   return (
     <div className="flex flex-col gap-4" data-testid="fork-session-run-config">
@@ -894,6 +919,21 @@ export function ForkRunConfig(props: ForkRunConfigProps) {
             </div>
           )}
         </>
+      )}
+
+      {hasAcpPermission && (
+        <ForkConfigRow label="Permissions">
+          <DescribedSelect
+            value={acpMode}
+            onValueChange={changeAcpMode}
+            options={acpOptions}
+            testId="fork-session-config-acp-permission"
+            ariaLabel="Permissions"
+            triggerClassName="text-sm"
+            contentClassName={FORK_SELECT_ITEM_SM}
+            componentId="fork_session.config.permission"
+          />
+        </ForkConfigRow>
       )}
     </div>
   );
@@ -1312,6 +1352,19 @@ function SupportedForkSessionForm({
   const targetFamily = harnessFamily(targetHarness);
   const sameFamilyAsSource = !switching || (sourceFamily !== null && sourceFamily === targetFamily);
   const sameAgentAsSource = !switching;
+  // A same-agent fork keeps the source's harness override, so its effective harness decides.
+  // A named sub-agent's fork binds the agent's root spec, so the agent's harness decides there.
+  // An older server rejects the fork's mode, so the row shows only where it is accepted.
+  const acpHarnessCandidate =
+    switching || sourceSession?.subAgentName
+      ? targetAgent?.harness
+      : (sourceSession?.harness ?? targetAgent?.harness);
+  const acpPermissionHarness =
+    info !== "loading" &&
+    info.session_fork_permission_mode === true &&
+    acpPermissionOptions(acpHarnessCandidate).length > 0
+      ? (acpHarnessCandidate ?? null)
+      : null;
 
   // Default destination: a clone reproduces its source, so a sandbox source
   // gets a fresh sandbox from its own provider and any other source its own
@@ -2270,6 +2323,7 @@ function SupportedForkSessionForm({
             selectedHostId={isCodingSource ? selectedHostId : (sourceHostId ?? null)}
             modelCatalog={sandboxModelCatalog}
             modelCatalogKey={modelCatalogSource}
+            acpPermissionHarness={acpPermissionHarness}
             onChange={setRunConfig}
             onModelPendingChange={setRunConfigModelPending}
           />

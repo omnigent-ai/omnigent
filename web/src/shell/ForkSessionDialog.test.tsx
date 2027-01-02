@@ -1082,6 +1082,48 @@ describe("ForkSessionDialog", () => {
     });
   });
 
+  it.each([
+    { accepted: true, pick: null, subAgent: false, config: { permissionMode: "default" } },
+    {
+      accepted: true,
+      pick: "Accept edits",
+      subAgent: false,
+      config: { permissionMode: "acceptEdits" },
+    },
+    // An older server rejects the field, so it gets no row and no mode.
+    { accepted: false, pick: null, subAgent: false, config: {} },
+    // A named sub-agent's fork binds its agent's root spec, here not an ACP harness.
+    { accepted: true, pick: null, subAgent: true, config: {} },
+  ])(
+    "sends an ACP fork's shown mode, starting on Ask (accepted $accepted, pick $pick, sub-agent $subAgent)",
+    async ({ accepted, pick, subAgent, config }) => {
+      forkSessionMock.mockResolvedValue({
+        id: "conv_fork",
+      } as unknown as Awaited<ReturnType<typeof forkSession>>);
+      setAgents(AVAILABLE_AGENTS, subAgent ? "claude-sdk" : "antigravity-acp");
+      if (subAgent) {
+        useSessionMock.mockReturnValue({
+          session: { harness: "antigravity-acp", subAgentName: "researcher" },
+          isLoading: false,
+          error: null,
+        } as ReturnType<typeof useSession>);
+      }
+      renderDialog({ sourceTitle: "My session", info: { session_fork_permission_mode: accepted } });
+
+      const row = screen.queryByTestId("fork-session-config-acp-permission");
+      if (accepted && !subAgent) expect(row).toHaveTextContent("Ask every time");
+      else expect(row).not.toBeInTheDocument();
+      if (pick !== null) {
+        fireEvent.click(row!);
+        fireEvent.click(screen.getByRole("option", { name: new RegExp(pick) }));
+      }
+      fireEvent.click(screen.getByTestId("fork-session-submit"));
+
+      await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+      expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual(config);
+    },
+  );
+
   describe("Codex run settings", () => {
     const models = [
       {
