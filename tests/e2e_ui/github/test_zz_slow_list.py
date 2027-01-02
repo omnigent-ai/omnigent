@@ -37,8 +37,8 @@ _SCRIPT = """((delays) => {
   let last = '';
   const look = () => {
     const shown = [...document.querySelectorAll('aside button, [role=complementary] button')]
-      .filter((b) => (b.getAttribute('aria-label') ?? b.textContent) === 'Link a PR')
-      .map((b) => (b.textContent ? 'LIST' : 'HEADER'));
+      .filter((b) => (b.getAttribute('aria-label') ?? b.textContent).startsWith('Link a PR'))
+      .map((b) => (b.textContent ? 'LIST' : `HEADER[${b.getAttribute('aria-label')}]`));
     const rows = document.querySelectorAll('[data-pull-request-row]').length;
     const dialog = document.querySelector('[role=dialog]') ? ' DIALOG' : '';
     const now = `${shown.join('+') || 'none'} rows=${rows}${dialog}`;
@@ -50,9 +50,7 @@ _SCRIPT = """((delays) => {
 })"""
 
 
-@pytest.mark.parametrize(
-    "delays", [[0], [0, 1500], [1500, 0], [0, 0, 1500], [0, 0, 0, 1500], [300, 900, 1500]]
-)
+@pytest.mark.parametrize("delays", [[3000, 0], [6000, 0], [0, 6000], [6000, 6000]])
 def test_order(
     page: Page,
     unlinked_pull_request_session: PullRequestSession,  # noqa: F811
@@ -64,6 +62,6 @@ def test_order(
     sidebar = _open_pull_request_list(page, session)
     page.evaluate("window.__log.push([Math.round(performance.now()), 'TEST CLICKS NOW'])")
     sidebar.get_by_role("button", name="Link a PR", exact=True).last.click()
-    page.wait_for_timeout(5000)
+    page.wait_for_timeout(8000)
     lines = "\n".join(f"{at} {text}" for at, text in page.evaluate("window.__log"))
     raise AssertionError(f"ORDER {delays}\n{lines}\nEND")
