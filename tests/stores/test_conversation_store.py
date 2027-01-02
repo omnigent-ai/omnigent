@@ -15648,3 +15648,253 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("row_count", [0, 1, 499, 500, 501, 1050])
+def test_list_daily_costs_mixed_page_parity(
+    conversation_store: SqlAlchemyConversationStore, row_count: int
+) -> None:
+    """A full page of rollups must advance the cursor even when it emits no days."""
+    from datetime import date, timedelta
+
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlUserDailyCost, current_workspace_id, workspace_scope
+
+    store = conversation_store
+    ws = current_workspace_id()
+    start = date(2026, 1, 1) - timedelta(days=496)
+    since = start.isoformat()
+    daily = [((start + timedelta(days=day)).isoformat(), day + 0.25) for day in range(496)]
+    rollups = ["2026", "2026-01", "2026-Q1", "2026-W01"]
+    if row_count == 1050:
+        rollups.extend(
+            f"{year}-W{week:02d}" for year in range(2027, 2037) for week in range(1, 51)
+        )
+    later = [
+        ((date(2037, 1, 1) + timedelta(days=day)).isoformat(), day + 0.5) for day in range(50)
+    ]
+    rows = (daily + [(key, 999.0) for key in rollups] + later)[:row_count]
+    expected = [(day, amount) for day, amount in rows if day not in rollups]
+
+    def cost(workspace: int, user: str, day: str, amount: float) -> dict[str, Any]:
+        return {
+            "workspace_id": workspace,
+            "user_id": user,
+            "day_utc": day,
+            "cost_usd": amount,
+            "updated_at": 1,
+        }
+
+    if rows:
+        with store._engine.begin() as connection:
+            connection.execute(
+                insert(SqlUserDailyCost),
+                [cost(ws, "alice", day, amount) for day, amount in reversed(rows)]
+                + [
+                    cost(ws, "alice", (start - timedelta(days=1)).isoformat(), 111.0),
+                    cost(ws, "bob", since, 222.0),
+                    cost(ws + 1, "alice", since, 333.0),
+                    cost(ws, "bob", "2038-01-01", 444.0),
+                    cost(ws + 1, "alice", "2038-01-01", 555.0),
+                ],
+            )
+
+    with serving_features(set()) as flags:
+        legacy = store.list_daily_costs("alice", since)
+        flags.add(Feature.BOUNDED_STORE_READS_P2)
+        with _capture_sql_with_params(store._engine) as captured:
+            bounded = store.list_daily_costs("alice", since)
+        assert bounded == legacy == expected
+        pages = [(sql, params) for sql, params in captured if "FROM user_daily_cost" in sql]
+        assert len(pages) == row_count // 500 + 1
+        for sql, params in pages:
+            assert _extract_sql_limits(sql, params) == [500]
+            assert "length(" not in sql.lower()
+
+        if rows:
+            for workspace, user, first, last in [
+                (ws, "bob", 222.0, 444.0),
+                (ws + 1, "alice", 333.0, 555.0),
+            ]:
+                with workspace_scope(workspace):
+                    flags.clear()
+                    legacy = store.list_daily_costs(user, since)
+                    flags.add(Feature.BOUNDED_STORE_READS_P2)
+                    bounded = store.list_daily_costs(user, since)
+                    assert bounded == legacy == [(since, first), ("2038-01-01", last)]
+
+
+def test_list_daily_costs_sql_budget_and_index_plans(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Check the actual first and continuation queries without training SQLite statistics."""
+    from datetime import date, timedelta
+
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlUserDailyCost
+
+    store = split_db_conversation_store
+    days = [(date(2025, 1, 1) + timedelta(days=offset)).isoformat() for offset in range(501)]
+    with store._engine.begin() as connection:
+        connection.execute(
+            insert(SqlUserDailyCost),
+            [
+                {"user_id": "alice", "day_utc": day, "cost_usd": 1.5, "updated_at": 1}
+                for day in days
+            ],
+        )
+
+    mysql_sql: list[str] = []
+
+    def compile_mysql(_conn, statement, _multiparams, _params, _options):
+        if statement.is_select:
+            compiled = statement.compile(
+                dialect=mysql.dialect(), compile_kwargs={"literal_binds": True}
+            )
+            mysql_sql.append(str(compiled))
+
+    event.listen(store._engine, "before_execute", compile_mysql)
+    try:
+        with serving_features(set()) as flags:
+            with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+                legacy = store.list_daily_costs("alice", days[0])
+            assert len(statements) == 3, statements
+            (off_sql,) = [sql for sql in statements if not sql.startswith("PRAGMA")]
+            assert "length(user_daily_cost.day_utc) = ?" in off_sql.lower()
+            assert "LIMIT" not in off_sql and "FORCE INDEX" not in off_sql
+            assert len(mysql_sql) == 1
+            assert "length(user_daily_cost.day_utc) = 10" in mysql_sql[0].lower()
+            assert "FORCE INDEX" not in mysql_sql[0] and "LIMIT" not in mysql_sql[0]
+
+            flags.add(Feature.BOUNDED_STORE_READS_P2)
+            with _capture_sql_with_params(store._engine) as captured:
+                assert store.list_daily_costs("alice", days[0]) == legacy
+    finally:
+        event.remove(store._engine, "before_execute", compile_mysql)
+
+    pages = [(sql, params) for sql, params in captured if not sql.startswith("PRAGMA")]
+    assert len(pages) == 2 and len(mysql_sql) == 3
+    assert f"day_utc >= '{days[0]}'" in mysql_sql[1]
+    assert (
+        f"day_utc) > ('{days[499]}'" in mysql_sql[2] or f"day_utc > '{days[499]}'" in mysql_sql[2]
+    )
+    for compiled in mysql_sql[1:]:
+        assert "FORCE INDEX (PRIMARY)" in compiled
+        assert "length(" not in compiled.lower()
+        assert "LIMIT 500" in compiled
+    with store._engine.connect() as connection:
+        for sql, params in pages:
+            assert "FORCE INDEX" not in sql and "length(" not in sql.lower()
+            plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
+            assert "SEARCH user_daily_cost" in str(plan), plan
+            assert "TEMP B-TREE" not in str(plan).upper(), plan
+
+
+def test_list_daily_costs_warmed_single_connection_pool(db_uri: str) -> None:
+    from datetime import date, timedelta
+
+    from sqlalchemy import insert
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db.db_models import SqlUserDailyCost
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.stores.conversation_store import sqlalchemy_store
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        assert isinstance(engine.pool, QueuePool)
+        with patch.object(sqlalchemy_store, "get_or_create_engine", return_value=engine):
+            store = SqlAlchemyConversationStore(db_uri)
+        days = [(date(2025, 1, 1) + timedelta(days=offset)).isoformat() for offset in range(1050)]
+        with engine.begin() as connection:
+            connection.execute(
+                insert(SqlUserDailyCost),
+                [
+                    {"user_id": "alice", "day_utc": day, "cost_usd": 2.5, "updated_at": 1}
+                    for day in days
+                ],
+            )
+        with serving_features(set()) as flags, shared_read_scope():
+            legacy = store.list_daily_costs("alice", days[0])
+            assert engine.pool.checkedout() == 1
+            flags.add(Feature.BOUNDED_STORE_READS_P2)
+            checkouts, detach = _count_checkouts(engine)
+            try:
+                bounded = store.list_daily_costs("alice", days[0])
+                assert bounded == legacy == [(day, 2.5) for day in days]
+                assert checkouts == [3]
+                assert engine.pool.checkedout() == 0
+            finally:
+                detach()
+            assert store.get_daily_cost("alice", days[-1]) == 2.5
+            assert engine.pool.checkedout() == 1
+        assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_list_daily_costs_d1_multipage_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+    from datetime import date, timedelta
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+
+    from omnigent.db.db_models import SqlUserDailyCost, current_workspace_id
+    from omnigent.stores.conversation_store import sqlalchemy_store
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    pytest.importorskip("sqlalchemy_cloudflare_d1")
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    reads: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params") or []
+        assert len(params) <= 100, sql
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if "FROM user_daily_cost" in sql:
+            reads.append(sql)
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle)
+        uri = "cloudflare_d1://acct:token@db"
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            with patch.object(sqlalchemy_store, "get_or_create_engine", return_value=engine):
+                store = SqlAlchemyConversationStore(uri)
+            SqlUserDailyCost.__table__.create(engine)
+            start = date(2025, 1, 1)
+            expected = [
+                ((start + timedelta(days=day)).isoformat(), day + 0.25) for day in range(1001)
+            ]
+            rows = [*expected, ("2026-01", 101.0), ("2026-W01", 102.0)]
+            backing.executemany(
+                "INSERT INTO user_daily_cost "
+                "(workspace_id, user_id, day_utc, cost_usd, updated_at) "
+                "VALUES (?, 'alice', ?, ?, 1)",
+                [(current_workspace_id(), day, amount) for day, amount in rows],
+            )
+            with serving_features(set()) as flags:
+                legacy = store.list_daily_costs("alice", start.isoformat())
+                assert len(reads) == 1 and "length(" in reads[0].lower()
+                flags.add(Feature.BOUNDED_STORE_READS_P2)
+                assert store.list_daily_costs("alice", start.isoformat()) == legacy == expected
+                assert len(reads) == 4
+                assert all("LIMIT" in sql and "length(" not in sql.lower() for sql in reads[1:])
+        finally:
+            engine.dispose()
