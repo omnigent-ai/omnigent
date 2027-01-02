@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p2_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -6021,6 +6024,177 @@ class SqlAlchemyConversationStore(ConversationStore):
             return []
         if len(session_ids) > 200:
             raise ValueError("at most 200 session ids are allowed")
+        if bounded_store_reads_p2_enabled():
+            workspace_id = current_workspace_id()
+            conv_dialect = self._conv_engine.dialect.name
+            wrap_branches = conv_dialect in {"sqlite", "cloudflare_d1"}
+            pending_statuses = {
+                encode_item_status("in_progress"),
+                encode_item_status("incomplete"),
+            }
+            seen_bytes: set[bytes] = set()
+            canonical_ids: list[str] = []
+            passthrough_ids: list[str] = []
+            for sid in dict.fromkeys(session_ids):
+                try:
+                    decoded = uuid_to_bytes(sid)
+                except ValueError:
+                    passthrough_ids.append(sid)
+                    continue
+                if decoded in seen_bytes:
+                    continue
+                seen_bytes.add(decoded)
+                if len(decoded) == 16:
+                    canonical_ids.append(decoded.hex())
+                else:
+                    passthrough_ids.append(sid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            # Each UNION ALL branch binds (workspace_id, conversation_id, response_id, limit) = 4
+            # binds -> <=20 branches = 80 <= 100 D1 binds; page_size=500 -> <=10,000 rows/stmt.
+            branch_batch_size = 20
+            page_size = 500
+            batches = list(batched(query_ids, branch_batch_size))
+            multi_stmt = len(batches) > 1
+            if multi_stmt:
+                release_shared_read_session(self._conv_engine)
+            conv_maker = self._conv_unshared_session if multi_stmt else self._conv_session
+            found: set[str] = set()
+            for batch in batches:
+                branches = []
+                for idx, sid in enumerate(batch):
+                    branch = (
+                        select(
+                            SqlConversationItem.conversation_id,
+                            SqlConversationItem.id,
+                            SqlConversationItem.status,
+                        )
+                        .with_hint(
+                            SqlConversationItem,
+                            "FORCE INDEX (ix_conversation_items_response_id)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            SqlConversationItem.workspace_id == workspace_id,
+                            SqlConversationItem.conversation_id == sid,
+                            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                        )
+                        .order_by(SqlConversationItem.id.asc())
+                        .limit(page_size)
+                    )
+                    if wrap_branches and len(batch) > 1:
+                        branches.append(select(branch.subquery(f"pending_branch_{idx}")))
+                    else:
+                        branches.append(branch)
+                stmt = branches[0] if len(branches) == 1 else union_all(*branches)
+                with conv_maker("sessions_with_pending_inputs") as session:
+                    batch_rows = list(session.execute(stmt).all())
+                counts: dict[str, int] = {}
+                last_id_by_session: dict[str, str] = {}
+                for cid, item_id, status in batch_rows:
+                    counts[cid] = counts.get(cid, 0) + 1
+                    last_id_by_session[cid] = item_id
+                    if status in pending_statuses:
+                        found.add(cid)
+                # Continue any session that filled its 500-row slice without finding a match yet,
+                # draining repeated-ID boundary ties via PRIMARY and capping total examined rows.
+                overflow_ids = [
+                    cid for cid, count in counts.items() if count >= page_size and cid not in found
+                ]
+                if overflow_ids and not multi_stmt:
+                    release_shared_read_session(self._conv_engine)
+                    conv_maker = self._conv_unshared_session
+                    multi_stmt = True
+                max_examined = 10_000
+                for cid in overflow_ids:
+                    examined = counts[cid]
+                    after_id: str = last_id_by_session[cid]
+                    while cid not in found:
+                        # Check any sibling rows sharing ``after_id`` at different ``created_at``
+                        # timestamps via PRIMARY before advancing strictly past ``after_id``.
+                        tie_after_ts: int | None = None
+                        while cid not in found:
+                            tie_stmt = (
+                                select(
+                                    SqlConversationItem.created_at,
+                                    SqlConversationItem.response_id,
+                                    SqlConversationItem.status,
+                                )
+                                .with_hint(
+                                    SqlConversationItem,
+                                    "FORCE INDEX (PRIMARY)",
+                                    dialect_name="mysql",
+                                )
+                                .where(
+                                    SqlConversationItem.workspace_id == workspace_id,
+                                    SqlConversationItem.conversation_id == cid,
+                                    SqlConversationItem.id == after_id,
+                                )
+                                .order_by(SqlConversationItem.created_at.asc())
+                                .limit(200)
+                            )
+                            if tie_after_ts is not None:
+                                tie_stmt = tie_stmt.where(
+                                    keyset_after(
+                                        conv_dialect,
+                                        (SqlConversationItem.created_at,),
+                                        (tie_after_ts,),
+                                    )
+                                )
+                            with conv_maker("sessions_with_pending_inputs") as session:
+                                tie_rows = list(session.execute(tie_stmt).all())
+                            for _ts, resp_id, status in tie_rows:
+                                if (
+                                    resp_id == PENDING_INPUT_RESPONSE_ID
+                                    and status in pending_statuses
+                                ):
+                                    found.add(cid)
+                                    break
+                            if len(tie_rows) < 200:
+                                break
+                            tie_after_ts = tie_rows[-1][0]
+                        if cid in found:
+                            break
+                        if examined >= max_examined:
+                            raise OmnigentError(
+                                "Too many pending input rows to inspect",
+                                code=ErrorCode.CONFLICT,
+                            )
+                        cont_limit = min(page_size, max_examined - examined + 1)
+                        cont_stmt = (
+                            select(SqlConversationItem.id, SqlConversationItem.status)
+                            .with_hint(
+                                SqlConversationItem,
+                                "FORCE INDEX (ix_conversation_items_response_id)",
+                                dialect_name="mysql",
+                            )
+                            .where(
+                                SqlConversationItem.workspace_id == workspace_id,
+                                SqlConversationItem.conversation_id == cid,
+                                SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                                keyset_after(conv_dialect, (SqlConversationItem.id,), (after_id,)),
+                            )
+                            .order_by(SqlConversationItem.id.asc())
+                            .limit(cont_limit)
+                        )
+                        with conv_maker("sessions_with_pending_inputs") as session:
+                            cont_rows = list(session.execute(cont_stmt).all())
+                        for _item_id, status in cont_rows:
+                            if status in pending_statuses:
+                                found.add(cid)
+                                break
+                        if cid in found:
+                            break
+                        examined += len(cont_rows)
+                        if examined > max_examined:
+                            raise OmnigentError(
+                                "Too many pending input rows to inspect",
+                                code=ErrorCode.CONFLICT,
+                            )
+                        if len(cont_rows) < cont_limit:
+                            break
+                        after_id = cont_rows[-1][0]
+            return sorted(found)
+
         query = (
             select(SqlConversationItem.conversation_id)
             .where(
