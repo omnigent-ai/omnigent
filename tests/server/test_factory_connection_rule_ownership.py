@@ -40,6 +40,7 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     held_claim,
 )
+from omnigent.factory.beta.watcher_ownership import watcher_owned
 from omnigent.factory.beta.workers import run_sweep
 from omnigent.factory.managed_tasks import (
     MAX_MANAGED_LOOKUPS,
@@ -777,7 +778,15 @@ def test_deleting_a_project_stops_its_rule_watchers(
             .where(SqlScheduledTask.id == task.id)
             .values(owner_team=owner_team)
         )
+    task = tasks.get(task.id)
     rule = beta.get_doc_after_gate(project, "connection_rule", expected["connection_id"])
+    # Automations and Connections both find it the connection's watcher, a team's as a person's.
+    for action in ("edit", "delete", "run") if watcher == "retiring" else ("edit", "delete"):
+        with pytest.raises(OmnigentError) as refused:
+            manager_mutation_guard(request, task, action)
+        assert refused.value.message == managed_task_message("jira")
+        assert watcher_owned(PROVIDERS["jira"], rule.payload, task)
+    assert request_managed_tasks(request, [task]) == {task.id: expected}
     created = {**rule.payload, "created_by": "creator@example.test"}
     assert beta.put_doc(project, "connection_rule", rule.key, created)
     if overflow:

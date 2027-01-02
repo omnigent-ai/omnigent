@@ -574,9 +574,22 @@ class GrantOperations:
         actor: AuthenticatedGrantActor,
         command: GrantCommand,
         *,
-        recovery: TrustedRevokeEvidence | _VerifiedRevokeEvidence | None = None,
+        recovery: TrustedRevokeEvidence | None = None,
     ) -> GrantReceipt:
         """Request, approve, deny or revoke; acknowledgements require host evidence."""
+        _require(
+            recovery is None or isinstance(recovery, TrustedRevokeEvidence), "unverified_recovery"
+        )
+        return self._execute(actor, command, recovery=recovery)
+
+    def _execute(
+        self,
+        actor: AuthenticatedGrantActor,
+        command: GrantCommand,
+        *,
+        recovery: TrustedRevokeEvidence | _VerifiedRevokeEvidence | None = None,
+    ) -> GrantReceipt:
+        """Portable recovery evidence is supplied only by the authenticated verifier."""
         _require(
             command.action in ("request", "approve", "deny", "revoke", "recover_revoke"),
             "invalid_action",
@@ -941,6 +954,22 @@ class GrantOperations:
         expected_project_clock_bound_us: int | None = None,
     ) -> GrantReceipt:
         record = found.record
+        _require(
+            reply.intent.key == found.key and reply.intent.operation_id == operation_id,
+            "unrelated_confirmation",
+        )
+        if record is not None and record.status == "approved":
+            _require(assess_access(_policy_context(found), None).authorized, "authority_lost")
+        if found.receipt is not None:
+            saved = found.receipt.command
+            _require(
+                saved.action == "ack"
+                and saved.actor == actor.actor.key
+                and saved.confirmed_intent == reply.intent
+                and saved.confirmed_reply == reply,
+                "conflicting_operation_id",
+            )
+            return found.receipt
         if expected_record is not None:
             _require(
                 expected_record.pending_operation == operation_id and record == expected_record,
@@ -953,20 +982,6 @@ class GrantOperations:
                 found.project_clock_bound_us == expected_project_clock_bound_us,
                 "project_clock_bound_unavailable",
             )
-        _require(
-            reply.intent.key == found.key and reply.intent.operation_id == operation_id,
-            "unrelated_confirmation",
-        )
-        if found.receipt is not None:
-            saved = found.receipt.command
-            _require(
-                saved.action == "ack"
-                and saved.actor == actor.actor.key
-                and saved.confirmed_intent == reply.intent
-                and saved.confirmed_reply == reply,
-                "conflicting_operation_id",
-            )
-            return found.receipt
         _require(
             record is not None
             and record.intent == reply.intent
@@ -986,8 +1001,6 @@ class GrantOperations:
             "stale_confirmation_version",
         )
         _require(not record.requires_withdrawal, "withdrawal_required")
-        if record.status == "approved":
-            _require(assess_access(_policy_context(found), None).authorized, "authority_lost")
         compared = _expiry_comparison(found, reply)
         expected_state = "removed" if reply.intent.expires_at is None else "enforced"
         refusal = compared.refusal or (
@@ -1082,6 +1095,8 @@ class GrantOperations:
                 and saved.confirmed_intent.operation_id == operation_id,
                 "conflicting_operation_id",
             )
+            if found.record is not None and found.record.status == "approved":
+                _require(assess_access(_policy_context(found), None).authorized, "authority_lost")
             return found
         record, receipt = found.record, found.pending_receipt
         _require(record is not None and receipt is not None, "uncommitted_intent")
@@ -1175,7 +1190,6 @@ class GrantOperations:
             reply = _local_confirmation(fresh, binding, observation)
             if reply is None:
                 return None
-            _require(fresh.record == record, "conditional_conflict")
             return self._confirm_found(
                 actor, fresh, operation_id, ack_operation_id, reply, expected_record=record
             )
