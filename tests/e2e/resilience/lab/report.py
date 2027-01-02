@@ -115,6 +115,9 @@ class ScenarioReport:
             lines.append(f"{stamp} {fields}")
         if not publications:
             lines.append("No status publications were available in the retained window.")
+        with contextlib.suppress(Exception):
+            if steps := lab.codex_steps():
+                lines += ["", "Codex input steps (last 40):", *steps]
         self.timeline += "\n" + "\n".join(lines)
         return publications
 

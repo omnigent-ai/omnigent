@@ -22,9 +22,11 @@ from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import (
+    TEAM_UNREAD,
     FactoryAccess,
     FactoryCaller,
     available_factory,
+    creator_controls_and_team,
     factory_for,
     gated_project,
     not_found,
@@ -33,9 +35,12 @@ from omnigent.factory.access import (
 from omnigent.factory.helper_limit import MAX_CONCURRENT_HELPERS_SETTING, max_concurrent_helpers
 from omnigent.factory.managed_tasks import RULE_PROVIDERS, SLACK
 from omnigent.factory.project_settings import (
+    CREATOR_EXCLUDED_KEYS,
     HOME_SPACE_SETTING,
     HOME_SPACE_SUGGESTION_DISMISSED_SETTING,
     HOME_SPACE_SUGGESTION_SETTING,
+    NON_OWNER_SETTINGS,
+    WORK_RULES_SETTING,
     FactorySettingsSnapshot,
     factory_turned_on,
     home_space_id_or_none,
@@ -50,6 +55,7 @@ from omnigent.factory.stages import (
     review_stage,
     stage_settings_fingerprint,
 )
+from omnigent.factory.team import FactoryTeam, factory_team
 from omnigent.factory.work_rules import (
     MAX_APPROVALS,
     OWNER_CONFIRMATION_KEY,
@@ -131,10 +137,12 @@ def settings_view(
     *,
     beta_available: bool,
     owner_handoffs_available: bool,
+    creator: bool,
 ) -> dict[str, Any]:
-    """A project's Factory settings as *caller* sees them; only its owner sees the
-    owner-only board readers. *filter_groups* names the ticket filters this database
-    compares exactly."""
+    """A project's Factory settings as *caller* sees them; only a *creator*, the owner or a
+    verified team's Manager in person, sees the owner-only parts such as board readers, and
+    only the owner sees the Home space's. *filter_groups* names the ticket filters this
+    database compares exactly."""
     settings = snapshot.settings
     mandate = settings.get("mandate")
     stages = project_stages(settings)
@@ -157,7 +165,7 @@ def settings_view(
         "ticket_action_filters": {"needs": ["you", "input"], "unknown_counts": True},
         "ticket_filter_groups": list(filter_groups()),
     }
-    if caller.is_owner and isinstance(rules, WorkRules):
+    if creator and isinstance(rules, WorkRules):
         view["approval_limits"] = {
             "ordinary": MAX_APPROVALS,
             "confirmation_id": OWNER_CONFIRMATION_KEY,
@@ -171,8 +179,9 @@ def settings_view(
         view["kind_limit_reached"] = len(rules.kinds) >= WORK_RULES_MAX_KINDS
         view["kind_slots_available"] = WORK_RULES_MAX_KINDS - len(rules.kinds)
         view["work_rules_fingerprint"] = work_rules_fingerprint(settings)
-    if caller.is_owner:
+    if creator:
         view["board_readers"] = list(settings.get("board_readers") or [])
+    if caller.is_owner:
         home_space_id = settings.get(HOME_SPACE_SETTING)
         view["home_space_id"] = home_space_id if isinstance(home_space_id, str) else None
         view[HOME_SPACE_SUGGESTION_SETTING] = home_space_id_or_none(
@@ -220,37 +229,42 @@ def _connection_rows(
 
 
 def _settings_response(
-    factory: FactoryRuntime, project: Project, caller: FactoryCaller, app_state: Any
+    factory: FactoryRuntime,
+    project: Project,
+    caller: FactoryCaller,
+    app_state: Any,
+    team: FactoryTeam | None = TEAM_UNREAD,
 ) -> dict[str, Any]:
-    """The settings response for *project*. Opening its seal may call the key service,
-    so routes run this in a thread rather than on the event loop."""
+    """The settings response for *project*, reusing *team* if the request already read it.
+    Opening its seal may call the key service, so routes run this in a thread rather than
+    on the event loop."""
     from omnigent.factory.beta.slack_link import new_link_allowed
-    from omnigent.factory.team import factory_team
 
+    beta_available = factory.beta_ready()
+    # Whether a new Slack link on the project passes its team or sharing-pilot check, and
+    # whether this person has the creator's controls, from one team read.
+    slack_available = in_person = False
+    if beta_available:
+        try:
+            team = factory_team(factory, project) if team is TEAM_UNREAD else team
+        except Exception:
+            # Settings still load, without a non-owner's creator parts; a write reports it.
+            _logger.warning("Couldn't read project %s's Factory team", project.id, exc_info=True)
+        else:
+            slack_available = new_link_allowed(app_state, project.user_id, team=team)
+            in_person = caller.source_session_id is None and caller.has_creator_controls(team)
+    # The owner's verified agents keep the owner's parts, as before.
+    creator = caller.is_owner or in_person
     view = settings_view(
         factory.settings.snapshot(project),
         caller,
         factory.tickets.filter_groups,
-        beta_available=factory.beta_ready(),
+        beta_available=beta_available,
         owner_handoffs_available=factory.owner_handoffs_enabled(),
+        creator=creator,
     )
-    # Whether a new Slack link on the project passes its team or sharing-pilot check, and
-    # whether this person has the creator's controls.
-    view["slack_connection_available"] = view["creator_controls"] = False
-    if view["beta_available"]:
-        try:
-            team = factory_team(factory, project)
-        except Exception:
-            # Settings still load; a link attempt reports the failure itself.
-            _logger.warning("Couldn't read project %s's Factory team", project.id, exc_info=True)
-        else:
-            view["slack_connection_available"] = new_link_allowed(
-                app_state, project.user_id, team=team
-            )
-            view["creator_controls"] = caller.source_session_id is None and (
-                caller.has_creator_controls(team)
-            )
-    if caller.is_owner:
+    view["slack_connection_available"], view["creator_controls"] = slack_available, in_person
+    if creator:
         view["approval_delegation"] = factory.uses_sql_sharing()
         view["approval_label_filters"] = True
     return view
@@ -284,8 +298,8 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
     router = APIRouter(include_in_schema=False)
     reader = Annotated[FactoryCaller, Depends(gate(access))]
     person = Annotated[FactoryCaller, Depends(gate(access, human_only=True))]
-    owner = Annotated[
-        FactoryCaller, Depends(gate(access, owner_only=True, human_only=True, active=False))
+    person_any_state = Annotated[
+        FactoryCaller, Depends(gate(access, human_only=True, active=False))
     ]
     editor = Annotated[FactoryCaller, Depends(gate(access, min_level=LEVEL_EDIT))]
     manager = Annotated[
@@ -338,19 +352,29 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         }
 
     @router.put("/projects/{project_id}/factory")
-    async def set_factory(request: Request, body: FactoryOptIn, caller: owner) -> dict[str, Any]:
-        """Turn Factory on or off for the project; the owner only, in person.
+    async def set_factory(
+        request: Request, body: FactoryOptIn, caller: person_any_state
+    ) -> dict[str, Any]:
+        """Turn Factory on or off for the project, in person. Its owner may do either; on a
+        verified team's project a Manager may turn it off, but with the bundled share
+        provider only the owner can turn it back on, since a non-owner has no level while
+        Factory is off.
 
-        Turning it on creates the project's Lead. Turning it off keeps the data.
+        Turning it on creates the project's Lead under the owner's account. Turning it off
+        keeps the data.
         """
+        from omnigent.factory.beta.routes import require_creator
+
         factory = factory_for(request, caller.project.user_id)
+        # The owner's check reads no team, so the response reads it.
+        team = TEAM_UNREAD if caller.is_owner else await require_creator(factory, caller)
         had_lead = body.enabled and await asyncio.to_thread(
             factory.settings.lead_exists, caller.project.id
         )
         if body.enabled:
             await validate_factory_project_runtime_config(
                 caller.project.config,
-                user_id=caller.user_id,
+                user_id=caller.project.user_id,
                 host_store=getattr(request.app.state, "host_store", None),
             )
 
@@ -360,6 +384,9 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
                 actor_user_id=caller.user_id,
                 changes={"enabled": body.enabled},
                 expected_config=caller.project.config if body.enabled else None,
+                actor_level=caller.level,
+                # The caller passed the creator's check above.
+                creator_controls=True,
             )
             if updated is not None:
                 # Open panels recheck access once: turning Factory off removes their
@@ -373,16 +400,18 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
             raise not_found()
         if body.enabled and not had_lead:
             # The Lead is a role like the rest, so a fresh one gets its own agent.
-            await asyncio.to_thread(mint_lead_agent, factory, project, caller.user_id)
+            await asyncio.to_thread(mint_lead_agent, factory, project, project.user_id)
         return await asyncio.to_thread(
-            _settings_response, factory, project, caller, request.app.state
+            _settings_response, factory, project, caller, request.app.state, team
         )
 
     @router.patch("/projects/{project_id}/factory/settings")
     async def update_factory_settings(
         request: Request, body: FactorySettingsChange, caller: person
     ) -> dict[str, Any]:
-        """Managers may edit kinds, the mandate and helper limit. Approval edits are owner-only."""
+        """Managers may edit kinds, the mandate and helper limit. Approval edits and the
+        owner-only keys need the creator's controls, though :data:`CREATOR_EXCLUDED_KEYS`
+        stay the owner's even with them."""
         changes = body.model_dump(exclude_unset=True)
         require_no_home_space = changes.pop("require_no_home_space", None) is True
         expected_home_space_id = changes.pop("expected_home_space_id", None)
@@ -424,11 +453,21 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
                     ) < LEVEL_READ:
                         raise not_found()
 
+        # Read the team before the transaction, and only when a non-owner Manager names an
+        # owner-only key the creator's controls open, or replaces the work rules; a kind edit
+        # never does, nor an excluded key, which is refused. The response reuses the read.
+        needed = bool(changes.keys() - NON_OWNER_SETTINGS.keys() - set(CREATOR_EXCLUDED_KEYS)) or (
+            WORK_RULES_SETTING in changes and not isinstance(changes[WORK_RULES_SETTING], KindEdit)
+        )
+        creator, team = await asyncio.to_thread(
+            creator_controls_and_team, factory, caller, needed=needed
+        )
         project = await asyncio.to_thread(
             factory.settings.update,
             caller.project.id,
             actor_user_id=caller.user_id,
             actor_level=caller.level,
+            creator_controls=creator,
             changes=changes,
             expected_config=request.headers.get("if-match"),
             expected_home_space_id=expected_home_space_id,
@@ -440,7 +479,7 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         if "mandate" in changes:
             refresh_after_project_text_edit(request.app, project)
         return await asyncio.to_thread(
-            _settings_response, factory, project, caller, request.app.state
+            _settings_response, factory, project, caller, request.app.state, team
         )
 
     @router.put("/projects/{project_id}/factory/stages")

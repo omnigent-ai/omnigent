@@ -19,7 +19,12 @@ from contextvars import ContextVar
 from typing import Any
 
 from omnigent.entities import NON_CONTENT_ITEM_TYPES, Conversation, ScheduledTask
-from omnigent.factory.managed_tasks import WatcherTarget, watcher_target
+from omnigent.factory.managed_tasks import (
+    ConnectionProvider,
+    WatcherTarget,
+    target_provider,
+    watcher_target,
+)
 from omnigent.factory.slack_trigger import (
     MANAGER_FORWARD_NOTE,
     MANAGER_SENDER_FACTS_NOTE,
@@ -86,7 +91,7 @@ def run_prompt_text(task: ScheduledTask) -> str:
         return text
     checkpoint = MANAGER_CHECKPOINT.get()
     if checkpoint is not None:
-        text = f"{text.rstrip()}\n\n{_checkpoint_note(checkpoint)}"
+        text = f"{text.rstrip()}\n\n{_checkpoint_note(target_provider(target), checkpoint)}"
     recovery = MANAGER_RECOVERY.get()
     if recovery is not None:
         text = f"{text.rstrip()}\n\n{recovery}"
@@ -96,12 +101,15 @@ def run_prompt_text(task: ScheduledTask) -> str:
     return f"{text.rstrip()}\n\n{sender}\n\n{MANAGER_FORWARD_NOTE}"
 
 
-def _checkpoint_note(checkpoint: str) -> str:
+def _checkpoint_note(provider: ConnectionProvider, checkpoint: str) -> str:
+    tag = f"omnigent-{provider.source}-checkpoint"
+    # A Slack manager forwards messages; a rule's watcher forwards the items it lists.
+    forwarded = "messages" if provider.kind == "slack_binding" else "items"
     return (
-        "<omnigent-slack-checkpoint>\n"
-        f"The manager this one replaces checked Slack through CHECKED_THROUGH: {checkpoint}. "
-        "Do not forward messages at or before it, unless your own record is later.\n"
-        "</omnigent-slack-checkpoint>"
+        f"<{tag}>\n"
+        f"The manager this one replaces checked {provider.name} through CHECKED_THROUGH: "
+        f"{checkpoint}. Do not forward {forwarded} at or before it, unless your own record is "
+        f"later.\n</{tag}>"
     )
 
 

@@ -150,7 +150,7 @@ async def check_private_manager_host(
         raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
     project = await asyncio.to_thread(factory.project, project_id, refresh_gate=False)
     if project is None or scheduled_task_owner_id(
-        connection_owner(project)
+        connection_owner(project).id
     ) != scheduled_task_owner_id(owner):
         raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
     lead = await asyncio.to_thread(factory.live_router_session, project)

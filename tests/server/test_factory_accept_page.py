@@ -21,6 +21,7 @@ from sqlalchemy.exc import OperationalError, StatementError
 from omnigent.db.account_authority import account_generation, current_account_user
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import SqlProject, SqlUser, current_workspace_id, workspace_scope
+from omnigent.factory.beta import store as store_module
 from omnigent.factory.beta.acceptance import (
     AUTHORITY_FIELDS,
     CONNECTION_BACKLOG_LIMIT,
@@ -28,7 +29,6 @@ from omnigent.factory.beta.acceptance import (
     OVERLAP_SECONDS,
     PAGE_OCCURRENCE_LIMIT,
     PROJECT_BACKLOG_LIMIT,
-    PROJECT_WAKES_PER_HOUR,
     AcceptForwardedResult,
     DeliveryBacklog,
     DeliveryReason,
@@ -257,9 +257,11 @@ def test_a_receipt_pending_under_another_authority_is_not_returned(ready: Any) -
 
 
 def test_forwards_wake_a_project_at_most_hourly_limit_times(
-    ready: Any, request: pytest.FixtureRequest, db_uri: str
+    ready: Any, request: pytest.FixtureRequest, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Every rule's forwards share their project's hourly count; retries and pages add none."""
+    limit = 2
+    monkeypatch.setenv("OMNIGENT_FACTORY_FORWARDED_ITEMS_PER_HOUR", str(limit))
     _, rules, rule = ready
     tasks = request.getfixturevalue("connections")[3]
     other = replace(
@@ -269,23 +271,23 @@ def test_forwards_wake_a_project_at_most_hourly_limit_times(
     hour = int(time.time()) // 3600
     clock = [float(hour * 3600 + 60)]
     beta = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: True, clock=lambda: clock[0])
-    for index in range(PROJECT_WAKES_PER_HOUR):
+    for index in range(limit):
         source = rule if index % 2 else other
         item = occurrence(str(index))
         assert beta.accept_forwarded(source, source.manager_task_id, item).receipt is not None
     refused = beta.accept_forwarded(rule, rule.manager_task_id, occurrence("over"))
     assert refused == AcceptForwardedResult(retry_after=3540)
-    assert len(receipts(beta, rule)) == PROJECT_WAKES_PER_HOUR
+    assert len(receipts(beta, rule)) == limit
     assert beta.accept_forwarded(rule, rule.manager_task_id, occurrence("1")).receipt is not None
     paged = beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("paged"),)))
     assert paged.accepted == 1
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
-    assert (backlog["wake_hour"], backlog["wakes"]) == (hour, PROJECT_WAKES_PER_HOUR)
+    assert (backlog["wake_hour"], backlog["wakes"]) == (hour, limit)
     clock[0] += 3600
     assert beta.accept_forwarded(rule, rule.manager_task_id, occurrence("over")).receipt
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
     assert (backlog["wake_hour"], backlog["wakes"]) == (hour + 1, 1)
-    for index in range(PROJECT_WAKES_PER_HOUR - 1):
+    for index in range(limit - 1):
         later = occurrence(f"later {index}")
         assert beta.accept_forwarded(rule, rule.manager_task_id, later).receipt is not None
     # A request whose clock is still in the earlier hour counts in the newer, full one.
@@ -293,7 +295,7 @@ def test_forwards_wake_a_project_at_most_hourly_limit_times(
     late = beta.accept_forwarded(rule, rule.manager_task_id, occurrence("late"))
     assert late.retry_after is not None and late.receipt is None
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
-    assert (backlog["wake_hour"], backlog["wakes"]) == (hour + 1, PROJECT_WAKES_PER_HOUR)
+    assert (backlog["wake_hour"], backlog["wakes"]) == (hour + 1, limit)
     assert_backlog_matches_receipts(beta, rule)
 
 
@@ -775,8 +777,7 @@ def test_counter_invariant_after_accept_replay_stale_and_full(ready: Any) -> Non
         == 1
     )
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
-    result = beta.recount_delivery_backlog(rule.project_id)
-    assert result.recounted and not result.incomplete
+    assert beta.recount_delivery_backlog(rule.project_id).recounted
     assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload == backlog.payload
     assert_backlog_matches_receipts(beta, rule)
 
@@ -918,7 +919,6 @@ def test_unknown_payload_keys_survive_all_writes(ready: Any) -> None:
 
 def test_receipt_cap_refuses_whole_page(ready: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     beta, rules, rule = ready
-    assert DOC_KINDS["pending_delivery"].cap == 10_000
     monkeypatch.setitem(
         DOC_KINDS, "pending_delivery", replace(DOC_KINDS["pending_delivery"], cap=3)
     )
@@ -1052,30 +1052,28 @@ def test_invalid_transition_graph_writes_nothing(ready: Any, source: Any, target
     assert_backlog_matches_receipts(beta, rule)
 
 
-def test_recount_uses_receipt_cap_with_overflow_probe(
-    ready: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_recount_reads_every_page(ready: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     beta, _, rule = ready
-    page = PageResult((occurrence("one"), occurrence("two")))
+    page = PageResult((occurrence("one"), occurrence("two"), occurrence("three")))
     beta.accept_page(rule, rule.manager_task_id, page)
-    for item in page.occurrences:
-        beta.transition_delivery(
-            rule.project_id, delivery_key(rule, item), "pending", "delivered", None
-        )
+    beta.transition_delivery(
+        rule.project_id, delivery_key(rule, occurrence("one")), "pending", "delivered"
+    )
     beta.put_doc(
         rule.project_id,
         "delivery_backlog",
         "backlog",
         {"v": 1, "open": 7, "by_connection": {rule.id: 7}},
     )
-    spec = DOC_KINDS["pending_delivery"]
-    monkeypatch.setitem(DOC_KINDS, "pending_delivery", replace(spec, cap=1))
-    before = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
-    assert beta.recount_delivery_backlog(rule.project_id).incomplete
-    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == before
-    monkeypatch.setitem(DOC_KINDS, "pending_delivery", replace(spec, cap=2))
-    result = beta.recount_delivery_backlog(rule.project_id)
-    assert result.recounted and not result.incomplete
+    monkeypatch.setattr("omnigent.factory.beta.store.PAGE_MAX", 1)
+    assert beta.recount_delivery_backlog(rule.project_id).recounted
+    assert_backlog_matches_receipts(beta, rule)
+    # Past the pages its cap allows, recount stops and changes nothing.
+    monkeypatch.setitem(
+        DOC_KINDS, "pending_delivery", replace(DOC_KINDS["pending_delivery"], cap=2)
+    )
+    with pytest.raises(BetaStoreError, match="exceed their cap"):
+        beta.recount_delivery_backlog(rule.project_id)
     assert_backlog_matches_receipts(beta, rule)
 
 
@@ -1110,7 +1108,6 @@ def receipt_count(beta: Any, rule: Any) -> int:
 def test_recount_actual_receipt_cap_within_time_budget(ready: Any) -> None:
     beta, _, rule = ready
     cap = DOC_KINDS["pending_delivery"].cap
-    assert cap == 10_000
     seed_started = perf_counter()
     beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("first"),)))
     base = receipts(beta, rule)[0].payload
@@ -1145,7 +1142,7 @@ def test_recount_actual_receipt_cap_within_time_budget(ready: Any) -> None:
         f"delivery backlog benchmark: receipts={cap}, "
         f"seed_seconds={seed_seconds:.6f}, recount_seconds={recount_seconds:.6f}"
     )
-    assert result.recounted and not result.incomplete
+    assert result.recounted
     assert len(receipts(beta, rule)) == cap
     assert_backlog_matches_receipts(beta, rule)
     # Wall time is a latency budget: checked only in the latency lane, on SQLite.
@@ -1266,7 +1263,6 @@ def test_real_receipt_cap_refuses_page_and_changes_nothing(ready: Any) -> None:
     beta.transition_delivery(rule.project_id, old_key, "pending", "delivered", None)
     base = beta.get_doc(rule.project_id, "pending_delivery", old_key).payload
     cap = DOC_KINDS["pending_delivery"].cap
-    assert cap == 10_000
     today = day_of(beta.now())
     rows = []
     for index in range(cap - 1):
@@ -1359,6 +1355,12 @@ def test_disconnect_last_connection_keeps_dedupe_history_for_reconnect(ready: An
             rule.project_id, delivery_key(rule, item), "pending", "delivered", None
         )
     keys = {doc.key for doc in receipts(beta, rule)}
+    before = receipts(beta, rule)
+    refused = beta.disconnect_connection_deliveries(rule.project_id, rule.id)
+    assert refused.rule_present and not refused.disconnected
+    assert receipts(beta, rule) == before
+    # Remove the rule, then connect a new one for the same source and destination.
+    assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
     result = beta.disconnect_connection_deliveries(rule.project_id, rule.id)
     assert result.disconnected and result.invalidated == 1
     kept = receipts(beta, rule)
@@ -1371,8 +1373,6 @@ def test_disconnect_last_connection_keeps_dedupe_history_for_reconnect(ready: An
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
     assert backlog["project_by_connection"] == {}
     assert backlog["open"] == 0 and backlog["by_connection"] == {}
-    # Remove the rule, then connect a new one for the same source and destination.
-    assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
     again = replace(rule, id=uuid.uuid4().hex)
     assert rules.put(again)
     replay = beta.accept_page(again, again.manager_task_id, page)
@@ -1419,25 +1419,116 @@ def test_recount_removes_deleted_rule_from_registry(ready: Any) -> None:
     assert backlog["project_by_connection"] == {rule.id: rule.project_id}
 
 
-def test_disconnect_capped_scan_and_gate_write_nothing(
+def test_disconnect_pages_and_gate_write_nothing(
     ready: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    beta, _, rule = ready
-    beta.accept_page(
-        rule, rule.manager_task_id, PageResult((occurrence("one"), occurrence("two")))
-    )
-    before = receipts(beta, rule)
-    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
-    monkeypatch.setitem(
-        DOC_KINDS, "pending_delivery", replace(DOC_KINDS["pending_delivery"], cap=1)
-    )
-    assert beta.disconnect_connection_deliveries(rule.project_id, rule.id).incomplete
-    assert receipts(beta, rule) == before
-    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
+    beta, rules, rule = ready
+    other = replace(rule, id=uuid.uuid4().hex)
+    assert rules.put(other)
+    beta.accept_page(other, other.manager_task_id, PageResult((occurrence("other"),)))
+    # A rule this disconnect can't see keeps its entry: only this connection leaves it.
+    assert beta.delete_doc(other.project_id, "connection_rule", other.id)
+    page = PageResult((occurrence("one"), occurrence("two"), occurrence("three")))
+    beta.accept_page(rule, rule.manager_task_id, page)
+    assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
+    monkeypatch.setattr("omnigent.factory.beta.store.PAGE_MAX", 1)
+    result = beta.disconnect_connection_deliveries(rule.project_id, rule.id)
+    assert result.disconnected and result.invalidated == len(page.occurrences)
+    assert_backlog_matches_receipts(beta, rule)
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
+    assert backlog["project_by_connection"] == {other.id: other.project_id}
     closed = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: False)
     with recorded_statements(engines=[beta._engine]) as statements:
         assert closed.disconnect_connection_deliveries(rule.project_id, rule.id).gated
     assert not statements
+
+
+def test_disconnect_rechecks_a_rule_recreated_before_its_receipt_lock(
+    ready: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PostgreSQL can't lock a missing rule, so the rule may be recreated and accept a receipt
+    after disconnect's check. The patched check stands in for one that ran before that."""
+    beta, rules, rule = ready
+    assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
+    assert rules.put(rule)
+    beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("new"),)))
+    checked = store_module._locked_rule
+    calls = []
+
+    def check_before_recreation(*args: Any, **kwargs: Any) -> Any:
+        calls.append(kwargs)
+        return None if len(calls) == 1 else checked(*args, **kwargs)
+
+    monkeypatch.setattr(store_module, "_locked_rule", check_before_recreation)
+    result = beta.disconnect_connection_deliveries(rule.project_id, rule.id)
+    assert result.rule_present and not result.disconnected
+    assert [doc.payload["state"] for doc in receipts(beta, rule)] == ["pending"]
+    assert_backlog_matches_receipts(beta, rule)
+
+
+@pytest.mark.parametrize("stop", ["rule-recreated", "gate-closed", "rule-recreated-and-deleted"])
+def test_disconnect_stopped_between_pages_keeps_counts_and_its_progress(
+    ready: Any, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    """A disconnect that stops after a committed page leaves counts that match the receipts
+    and returns what it cancelled, so the cancelled receipts free their capacity."""
+    beta, rules, rule = ready
+    # Receipt keys are hashes: the late receipt is the one whose key sorts first.
+    late, *items = sorted(
+        map(occurrence, ("one", "two", "three", "four")), key=lambda item: delivery_key(rule, item)
+    )
+    page = PageResult(tuple(items))
+    beta.accept_page(rule, rule.manager_task_id, page)
+    assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
+    monkeypatch.setattr("omnigent.factory.beta.store.PAGE_MAX", 1)
+    write_page, gate = beta._write_delivery, beta._gate
+    after_first_page: list[int] = []
+
+    def stop_after_first_page(*args: Any) -> Any:
+        result = write_page(*args)
+        if not after_first_page:
+            after_first_page.append(len(statements))
+            if stop == "gate-closed":
+                monkeypatch.setattr(beta, "_gate", lambda _: False)
+                return result
+            assert rules.put(rule)
+            if stop == "rule-recreated-and-deleted":
+                assert beta.accept_page(rule, rule.manager_task_id, PageResult((late,))).accepted
+                assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
+        return result
+
+    monkeypatch.setattr(beta, "_write_delivery", stop_after_first_page)
+    with recorded_statements(engines=[beta._engine]) as statements:
+        result = beta.disconnect_connection_deliveries(rule.project_id, rule.id)
+    monkeypatch.setattr(beta, "_gate", gate)
+    if stop == "rule-recreated-and-deleted":
+        # The scan passed the late receipt's key before it arrived, so its count stays.
+        assert result.incomplete and not result.disconnected
+        assert result.invalidated == len(page.occurrences)
+        late_key = delivery_key(rule, late)
+        late_state = beta.get_doc(rule.project_id, "pending_delivery", late_key).payload["state"]
+        assert late_state == "pending"
+        assert_backlog_matches_receipts(beta, rule)
+        backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
+        assert backlog["project_by_connection"] == {rule.id: rule.project_id}
+        again = beta.disconnect_connection_deliveries(rule.project_id, rule.id)
+        assert again.disconnected and again.invalidated == 1
+        cancelled = beta.get_doc(rule.project_id, "pending_delivery", late_key).payload
+        assert cancelled["state"] == "invalidated"
+        backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
+        assert backlog["project_by_connection"] == {} and backlog["by_connection"] == {}
+        return
+    assert result.invalidated == 1 and not result.disconnected
+    states = sorted(doc.payload["state"] for doc in receipts(beta, rule))
+    assert states == ["invalidated", "pending", "pending"]
+    assert_backlog_matches_receipts(beta, rule)
+    if stop == "gate-closed":
+        assert result.gated and len(statements) == after_first_page[0]
+        return
+    assert result.rule_present
+    monkeypatch.setattr(store_module, "CONNECTION_BACKLOG_LIMIT", len(page.occurrences))
+    new = beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("new"),)))
+    assert new.accepted == 1
 
 
 @pytest.mark.parametrize("target", ["held", "delivered"])

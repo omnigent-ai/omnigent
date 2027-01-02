@@ -76,12 +76,12 @@ const stageToken = customAlphabet("abcdefghijklmnopqrstuvwxyz0123456789", 12);
 
 export function FactoryStagesDialog({
   projectId,
-  owner = false,
+  creatorControls = false,
   onClose,
 }: {
   projectId: string;
-  /** Only the owner chooses the review stage; the server refuses anyone else. */
-  owner?: boolean;
+  /** The server decides who may choose the review stage. */
+  creatorControls?: boolean;
   onClose: () => void;
 }) {
   // Edit only what the server says now: a cached copy could undo another editor's change.
@@ -154,7 +154,7 @@ export function FactoryStagesDialog({
           failed: summary.isError && !summary.isFetching,
           retry: () => void summary.refetch(),
         }}
-        reviewStage={owner ? (settings.data?.review_stage ?? null) : undefined}
+        reviewStage={creatorControls ? (settings.data?.review_stage ?? null) : undefined}
         initialReviewStage={unsavedReview}
         pending={save.isPending}
         error={save.isError ? save.error : null}
@@ -247,7 +247,7 @@ function StageEditor({
 }: {
   stages: FactoryStage[];
   occupancy: Occupancy;
-  /** The current review stage, for the owner; undefined hides the choice. */
+  /** The current review stage, for callers with creator controls; undefined hides the choice. */
   reviewStage?: string | null;
   /** A choice to start from instead, such as one a failed save didn't set. */
   initialReviewStage?: string | null;
