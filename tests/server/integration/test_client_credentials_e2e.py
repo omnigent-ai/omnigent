@@ -28,6 +28,7 @@ Network-free: accounts mode needs no IdP discovery.
 
 from __future__ import annotations
 
+import asyncio
 import secrets
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -296,6 +297,29 @@ async def test_login_grant_keeps_full_authority_beside_the_machine_grant(
     # The admin surface: reachable only by the full-authority login grant.
     assert (await env.client.get("/auth/users", headers=machine_auth)).status_code in (401, 403)
     assert (await env.client.get("/auth/users", headers=login_auth)).status_code == 200
+
+
+async def test_host_credential_probe_accepts_a_machine_token(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host on a valid machine token keeps its tunnel; a refused token is still caught."""
+    from omnigent.host.connect import HostProcess
+    from omnigent.host.identity import HOST_TOKEN_ENV_VAR, HostIdentity
+
+    monkeypatch.delenv(HOST_TOKEN_ENV_VAR, raising=False)
+    token = await _mint_token(env.client)
+    loop = asyncio.get_running_loop()
+
+    def _get_from_app(url: str, *, headers: dict[str, str], **_: object) -> httpx.Response:
+        request = env.client.get(httpx.URL(url).path, headers=headers)
+        return asyncio.run_coroutine_threadsafe(request, loop).result(timeout=10)
+
+    monkeypatch.setattr(httpx, "get", _get_from_app)
+    host = HostProcess(HostIdentity(host_id="host_machine", name="machine"), "http://test")
+    host._auth_token_factory_resolved = True
+    for bearer, rejected in ((token, False), ("not-a-token", True)):
+        host._auth_token_factory = lambda bearer=bearer: bearer
+        assert await asyncio.to_thread(host._server_rejects_credentials) is rejected
 
 
 async def test_bad_client_is_rejected(env: SimpleNamespace) -> None:
