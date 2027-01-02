@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -3359,9 +3362,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             return self._child_conversation_ids_by_parent(ap_sess, parent_conversation_ids)
 
     def _child_conversation_ids_by_parent(
-        self, ap_sess: Session, parent_conversation_ids: list[str]
+        self,
+        ap_sess: Session,
+        parent_conversation_ids: list[str],
+        *,
+        force_bounded: bool = False,
     ) -> dict[str, list[str]]:
-        if bounded_store_reads_enabled():
+        if force_bounded or bounded_store_reads_enabled():
             return self._child_conversation_ids_by_parent_paged(
                 lambda: nullcontext(ap_sess), parent_conversation_ids
             )
@@ -12227,8 +12234,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             subtree_ids = [conversation_id]
             seen_ids = {conversation_id}
             level_ids = [conversation_id]
+            bounded_p1 = bounded_store_reads_p1_enabled()
             while level_ids:
-                children_by_parent = self._child_conversation_ids_by_parent(ap_sess, level_ids)
+                children_by_parent = self._child_conversation_ids_by_parent(
+                    ap_sess, level_ids, force_bounded=bounded_p1
+                )
                 level_ids = [
                     child_id
                     for child_ids in children_by_parent.values()
@@ -12240,6 +12250,172 @@ class SqlAlchemyConversationStore(ConversationStore):
             # Keep origin capture in the same snapshot as the existing subtree deletion.
             deleted_labels: dict[str, dict[str, str]] = {}
             retained_tasks: dict[str, str] = {}
+            if bounded_p1:
+                workspace_id = current_workspace_id()
+                conv_dialect = self._conv_engine.dialect.name
+                sorted_subtree_ids = sorted(subtree_ids)
+                # Capture origin/identity labels in bounded PK chunks.
+                if notify_deleted:
+                    label_batch = (
+                        97 if conv_dialect == "cloudflare_d1" else _DELETE_LABEL_BATCH_SIZE
+                    )
+                    for label_ids in batched(sorted_subtree_ids, label_batch):
+                        label_rows = ap_sess.execute(
+                            select(
+                                SqlConversationLabel.conversation_id,
+                                SqlConversationLabel.key,
+                                SqlConversationLabel.value,
+                            )
+                            .with_hint(
+                                SqlConversationLabel,
+                                "FORCE INDEX (PRIMARY)",
+                                dialect_name="mysql",
+                            )
+                            .where(
+                                SqlConversationLabel.workspace_id == workspace_id,
+                                SqlConversationLabel.conversation_id.in_(label_ids),
+                                SqlConversationLabel.key.in_(
+                                    (SCHEDULED_TASK_ORIGIN_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY)
+                                ),
+                            )
+                        )
+                        for deleted_id, key, value in label_rows:
+                            if value is not None:
+                                if key == PROJECT_IDENTITY_LABEL_KEY:
+                                    deleted_labels.setdefault(deleted_id, {})[key] = value
+                                if key == SCHEDULED_TASK_ORIGIN_LABEL_KEY:
+                                    retained_tasks[
+                                        continued_sandbox_host_id(value, workspace_id)
+                                    ] = value
+                else:
+                    origin_batch = 98 if conv_dialect == "cloudflare_d1" else 200
+                    for label_ids in batched(sorted_subtree_ids, origin_batch):
+                        origin_task_ids = ap_sess.scalars(
+                            select(SqlConversationLabel.value)
+                            .with_hint(
+                                SqlConversationLabel,
+                                "FORCE INDEX (PRIMARY)",
+                                dialect_name="mysql",
+                            )
+                            .where(
+                                SqlConversationLabel.workspace_id == workspace_id,
+                                SqlConversationLabel.conversation_id.in_(label_ids),
+                                SqlConversationLabel.key == SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+                            )
+                        ).all()
+                        for task_id in origin_task_ids:
+                            if task_id is not None:
+                                retained_tasks[
+                                    continued_sandbox_host_id(task_id, workspace_id)
+                                ] = task_id
+
+                # Keep existing FTS delete on non-D1 (conversation_id is UNINDEXED in FTS5,
+                # so repeated chunks would repeat full FTS scans); only chunk on D1 for bind cap.
+                if conv_dialect == "cloudflare_d1":
+                    for fts_ids in batched(sorted_subtree_ids, 99):
+                        delete_fts_by_conversation_ids(ap_sess, list(fts_ids))
+                else:
+                    delete_fts_by_conversation_ids(ap_sess, sorted_subtree_ids)
+
+                # Drain conversation_items by exact primary key in bounded batches using
+                # current locking reads (FOR UPDATE) so MySQL REPEATABLE READ never loops
+                # on a concurrently deleted snapshot row.
+                # D1: workspace_id + conv_id + 48*(id, created_at) = 98 <= 100 binds.
+                item_batch = 48 if conv_dialect == "cloudflare_d1" else 200
+                for cid in sorted_subtree_ids:
+                    while True:
+                        item_keys = list(
+                            ap_sess.execute(
+                                select(SqlConversationItem.id, SqlConversationItem.created_at)
+                                .with_hint(
+                                    SqlConversationItem,
+                                    "FORCE INDEX (PRIMARY)",
+                                    dialect_name="mysql",
+                                )
+                                .where(
+                                    SqlConversationItem.workspace_id == workspace_id,
+                                    SqlConversationItem.conversation_id == cid,
+                                )
+                                .order_by(
+                                    SqlConversationItem.id.asc(),
+                                    SqlConversationItem.created_at.asc(),
+                                )
+                                .limit(item_batch)
+                                .with_for_update()
+                            ).all()
+                        )
+                        if not item_keys:
+                            break
+                        key_pairs = [(item_id, created_at) for item_id, created_at in item_keys]
+                        ap_sess.execute(
+                            delete(SqlConversationItem)
+                            .prefix_with(
+                                "/*+ INDEX(conversation_items PRIMARY) */", dialect="mysql"
+                            )
+                            .where(
+                                SqlConversationItem.workspace_id == workspace_id,
+                                SqlConversationItem.conversation_id == cid,
+                                tuple_(SqlConversationItem.id, SqlConversationItem.created_at).in_(
+                                    key_pairs
+                                ),
+                            )
+                        )
+
+                # Delete non-root conversation rows sorted by PK in bounded batches, then root.
+                conv_chunk = 99 if conv_dialect == "cloudflare_d1" else 200
+                non_root_ids = [cid for cid in sorted_subtree_ids if cid != conversation_id]
+                for conv_ids in batched(non_root_ids, conv_chunk):
+                    ap_sess.execute(
+                        delete(SqlConversation)
+                        .prefix_with("/*+ INDEX(conversations PRIMARY) */", dialect="mysql")
+                        .where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.id.in_(conv_ids),
+                        )
+                    )
+                ap_sess.delete(row)
+                # Failure writers lock the conversation before its labels. Delete
+                # and flush every conversation first so a waiting writer finds none.
+                ap_sess.flush()
+
+                # Drain conversation_labels by exact primary key using current locking reads
+                # (FOR UPDATE) so failure labels committed while waiting on the parent lock
+                # are visible and never orphaned on MySQL REPEATABLE READ.
+                label_del_batch = 98 if conv_dialect == "cloudflare_d1" else 200
+                for cid in sorted_subtree_ids:
+                    while True:
+                        label_keys = list(
+                            ap_sess.scalars(
+                                select(SqlConversationLabel.key)
+                                .with_hint(
+                                    SqlConversationLabel,
+                                    "FORCE INDEX (PRIMARY)",
+                                    dialect_name="mysql",
+                                )
+                                .where(
+                                    SqlConversationLabel.workspace_id == workspace_id,
+                                    SqlConversationLabel.conversation_id == cid,
+                                )
+                                .order_by(SqlConversationLabel.key.asc())
+                                .limit(label_del_batch)
+                                .with_for_update()
+                            ).all()
+                        )
+                        if not label_keys:
+                            break
+                        ap_sess.execute(
+                            delete(SqlConversationLabel)
+                            .prefix_with(
+                                "/*+ INDEX(conversation_labels PRIMARY) */", dialect="mysql"
+                            )
+                            .where(
+                                SqlConversationLabel.workspace_id == workspace_id,
+                                SqlConversationLabel.conversation_id == cid,
+                                SqlConversationLabel.key.in_(label_keys),
+                            )
+                        )
+                return subtree_ids, retained_tasks, deleted_labels
+
             if notify_deleted:
                 for label_ids in batched(subtree_ids, _DELETE_LABEL_BATCH_SIZE):
                     label_rows = ap_sess.execute(
