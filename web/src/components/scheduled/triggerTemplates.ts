@@ -11,6 +11,14 @@ import {
   SlackIcon,
 } from "@/components/icons/IntegrationIcons";
 import {
+  GITHUB_ACCOUNT_INSTRUCTIONS,
+  jiraCreatedSearch,
+  linearCreatedList,
+  linearPaging,
+  pagerdutyIncidentList,
+  pagerdutyPaging,
+} from "@/gen/factory/connectionReads";
+import {
   opensWithSavedWorkflowRun,
   parseSavedWorkflowRun,
   savedWorkflowRunOpening,
@@ -1781,17 +1789,6 @@ export const FOLLOWED_SLACK_THREAD_HOURS = 24;
 const SLACK_HISTORY_ANALYSIS_PROMPT =
   '"Output one JSON object per line for every message, oldest first, with exactly these keys: ts, thread_ts, user, bot_id, subtype, text (verbatim). Use null for a missing key. End with one line giving has_more (true or false) and next_cursor. Output nothing else."';
 
-const GITHUB_ACCOUNT_INSTRUCTIONS =
-  "Before using GitHub.com, verify which authenticated account can access the target repository. " +
-  "Prefer your GitHub tools when they have the required access. With the GitHub CLI, inspect " +
-  "gh auth status --hostname github.com and use a read-only repository lookup to verify access. " +
-  "If the active account is wrong, choose an already authenticated account authorized for that " +
-  "repository and scope its token to each gh command with GH_TOKEN, obtained from " +
-  "gh auth token --hostname github.com --user <account> without printing or recording it. " +
-  "Do not use gh auth switch: changing shared CLI state can disrupt other sessions. " +
-  "Keep the verified account for reads and writes; do not treat an access failure as no matches. " +
-  "If no configured account has access, report the blocker without attempting to grant access.";
-
 const GITHUB_ITEMS: Record<string, string> = {
   issue: "issue",
   pr: "pull request",
@@ -1890,8 +1887,7 @@ function sourceText(source: TriggerSource, fields: TriggerFields, shared: boolea
   if (source === "jira") {
     return {
       watch: () => `Watch: new Jira tickets matching this JQL:\n${compileJiraJql(fields)}`,
-      search: () =>
-        `Use your Jira tools to search for (${compileJiraJql(fields)}) AND created >= <that time> ORDER BY created ASC. A relative time such as "-90m" avoids time zone mistakes.`,
+      search: () => jiraCreatedSearch({ jql: compileJiraJql(fields) }),
       readOrder: READ_OLDEST_FIRST,
       createdAt: "created",
       item: "ticket",
@@ -1975,11 +1971,14 @@ function sourceText(source: TriggerSource, fields: TriggerFields, shared: boolea
     return {
       watch: () => `Watch: new Linear issues in ${where}${filter !== "" ? ` ${filter}` : ""}`,
       search: () =>
-        `Use your Linear tools to list the issues created in ${where} since that time, for example list_issues with team set to ${teams.length === 1 ? "that team" : "each team in turn"}, createdAt set to that time in ISO 8601 and orderBy "createdAt".` +
+        linearCreatedList({
+          where,
+          team: teams.length === 1 ? "that team" : "each team in turn",
+        }) +
         (filter !== ""
           ? ` Only issues ${filter} count. Pass the conditions the tool can filter on and check the rest against each issue yourself; in the tool, "me" is the account your Linear tools use and an assignee of "null" means unassigned.`
           : " Every issue counts."),
-      readOrder: `The tool lists newest first: follow the cursor while hasNextPage is true until you have read every page, then work through the results oldest first. If you can't read every page, ${startNone} in this run and keep the previous check time.`,
+      readOrder: linearPaging({ stop: startNone }),
       createdAt: "created",
       item: "issue",
       fence: "linear-issue",
@@ -2006,12 +2005,15 @@ function sourceText(source: TriggerSource, fields: TriggerFields, shared: boolea
     return {
       watch: () => `Watch: new PagerDuty incidents on ${where}${filter !== "" ? ` ${filter}` : ""}`,
       search: () =>
-        `${findServices} Then list the incidents created on ${one ? "it" : "them"} since that time, in any status and not only the ones assigned to you, for example GET /incidents with service_ids[] set to ${one ? "its ID" : "their IDs"}, since set to that time in ISO 8601 and sort_by "created_at:asc".` +
+        `${findServices} ${pagerdutyIncidentList({
+          services: one ? "it" : "them",
+          ids: one ? "its ID" : "their IDs",
+        })}` +
         (filter !== ""
           ? ` Only incidents ${filter} count. Pass the conditions the tool can filter on and check the rest against each incident yourself.`
           : " Every incident counts."),
       // A tool may not sort by creation, so a partial read can't checkpoint by its last result.
-      readOrder: `Read every page of results, following the offset while more is true, then work through them oldest first. If you can't read every page, ${startNone} in this run and keep the previous check time.`,
+      readOrder: pagerdutyPaging({ stop: startNone }),
       createdAt: "created",
       item: "incident",
       fence: "pagerduty-incident",
