@@ -83,7 +83,8 @@ def ensure_ca_bundle(
         if b"-----BEGIN CERTIFICATE-----" not in data:
             logger.warning("Extra CA cert is not PEM, skipping: %s", p)
             continue
-        parts.append(data)
+        certificates = x509.load_pem_x509_certificates(data)
+        parts.extend(cert.public_bytes(serialization.Encoding.PEM) for cert in certificates)
         logger.info("Including extra CA cert: %s", p)
 
     parts.append(ca_cert_path.read_bytes())

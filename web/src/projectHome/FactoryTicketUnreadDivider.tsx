@@ -100,14 +100,17 @@ export function useInitialUnreadPosition(
 export function FactoryTicketUnreadDivider({
   firstUnreadPosition: boundaryPosition,
   eventPosition,
+  unreadAbove = false,
 }: {
   firstUnreadPosition: number | null;
   eventPosition: number;
+  /** A newest-first timeline lists unread activity above the divider. */
+  unreadAbove?: boolean;
 }) {
   if (boundaryPosition !== eventPosition) return null;
   return (
     <li
-      aria-label="Unread activity begins"
+      aria-label={unreadAbove ? "Unread activity above" : "Unread activity begins"}
       className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-2 text-xs font-medium text-muted-foreground"
       data-testid="factory-ticket-unread-divider"
     >
