@@ -13369,6 +13369,7 @@ async def _authorize_bundled_parent_and_inherit_runner(
     conversation_store: ConversationStore,
     runner_router: RunnerRouter | None,
     reuse_authorized_parent: bool = False,
+    ancestry: dict[str, Conversation | None] | None = None,
 ) -> tuple[Conversation | None, str | None]:
     """
     Authorize a bundled create's parent link and resolve runner affinity.
@@ -13390,6 +13391,7 @@ async def _authorize_bundled_parent_and_inherit_runner(
     :param runner_router: Router for the runner-ownership check;
         ``None`` skips it.
     :param reuse_authorized_parent: Reuse the row read for this access check.
+    :param ancestry: Collect full authorization rows for the caller's cap walk.
     :returns: The authorized parent and inherited runner id. The runner id
         is ``None`` when absent or ownership disallows inheritance.
     :raises OmnigentError: 403/404 when the caller may not access the
@@ -13402,6 +13404,7 @@ async def _authorize_bundled_parent_and_inherit_runner(
         permission_store,
         conversation_store,
         read_conversation=reuse_authorized_parent,
+        ancestry=ancestry,
     )
     if parent_conv is None:
         parent_conv = await asyncio.to_thread(

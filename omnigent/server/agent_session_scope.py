@@ -13,7 +13,7 @@ from _thread import LockType
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
-from itertools import batched
+from itertools import batched, islice
 from threading import Lock
 from time import monotonic
 from typing import Any, Literal
@@ -171,27 +171,79 @@ class AgentSessionScope:
             scope[CONNECTION_IDENTITY_KEY] = entry.identity
         return view
 
-    def _get(self, session_id: str | None, cache: dict[str, Any]) -> Any | None:
+    def _get(
+        self,
+        session_id: str | None,
+        cache: dict[str, Any],
+        *,
+        label_keys: tuple[str, ...] = SESSION_SCOPE_LABEL_KEYS,
+    ) -> Any | None:
         normalized = normalize_uuid(session_id) if session_id else None
         if not normalized:
             return None
         if normalized not in cache:
             cache[normalized] = self._conversations.get_conversation(
-                normalized, label_keys=SESSION_SCOPE_LABEL_KEYS
+                normalized, label_keys=label_keys
             )
         return cache[normalized]
 
-    def _lineage(self, conversation: Any, cache: dict[str, Any]) -> list[Any] | None:
+    def _lineage(
+        self,
+        conversation: Any,
+        cache: dict[str, Any],
+        *,
+        label_keys: tuple[str, ...] = SESSION_SCOPE_LABEL_KEYS,
+    ) -> list[Any] | None:
         """Return at most 32 ancestors, or None if the root cannot be reached."""
         chain = [conversation]
         while parent_id := lineage_parent_id(chain[-1]):
             if len(chain) >= _MAX_LINEAGE:
                 return None
-            parent = self._get(parent_id, cache)
+            parent = self._get(parent_id, cache, label_keys=label_keys)
             if parent is None or any(parent.id == seen.id for seen in chain):
                 return None
             chain.append(parent)
         return chain
+
+    def inherited_level_cap(
+        self,
+        session_id: str,
+        *,
+        loaded: Conversation | None = None,
+        cache: dict[str, Any] | None = None,
+        loaded_rows: dict[str, Any] | None = None,
+    ) -> int | None:
+        """Keep the lowest ancestry cap; unresolved ancestry permits only Viewer access.
+
+        Call only while forwarded caps are enabled. Reuse a source already read with
+        both immutable and forwarded cap labels. Cached rows need those labels too.
+        Copy reusable lineage rows into *loaded_rows* without changing the input cache.
+        """
+        from omnigent.server.factory_turn_cap import effective_level_cap
+
+        # The cap walk reads at most 32 sessions, including its source.
+        cache = {} if cache is None else dict(islice(cache.items(), _MAX_LINEAGE))
+        # Ownership reads can be keyed by a noncanonical parent ID.
+        cache.update({normalize_uuid(key) or key: row for key, row in cache.items()})
+        label_keys = (*SESSION_SCOPE_LABEL_KEYS, FORWARDED_INPUT_CAP_LABEL)
+        source = (
+            loaded if loaded is not None else self._get(session_id, cache, label_keys=label_keys)
+        )
+        if loaded is not None:
+            cache[normalize_uuid(loaded.id) or loaded.id] = loaded
+        lineage = (
+            self._lineage(source, cache, label_keys=label_keys) if source is not None else None
+        )
+        if loaded_rows is not None:
+            loaded_rows.update(cache)
+        if lineage is None:
+            return LEVEL_READ
+        caps = [
+            cap
+            for session in lineage
+            if (cap := effective_level_cap(session.labels, forwarded=True)) is not None
+        ]
+        return min(caps) if caps else None
 
     def filed_project(
         self, session_id: str, *, loaded: Any = None, cache: dict[str, Any] | None = None
@@ -328,10 +380,13 @@ class AgentSessionScope:
         self, connection: HTTPConnection, cache: dict[str, Any], *, fresh: bool = False
     ) -> AgentSource:
         sessions = self._calling_sessions(connection, cache, fresh=fresh)
+        label_keys = SESSION_SCOPE_LABEL_KEYS
+        if getattr(connection.state, "_creation_cap_ancestry", None) is cache:
+            label_keys = (*label_keys, FORWARDED_INPUT_CAP_LABEL)
         filed: list[tuple[str, str | None]] = []
         for session in sessions:
             cache.setdefault(session.id, session)
-            lineage = self._lineage(session, cache)
+            lineage = self._lineage(session, cache, label_keys=label_keys)
             if lineage is None:
                 return AgentSource((), unresolved=True)
             filed.append(
@@ -913,6 +968,14 @@ class AgentSessionScope:
                 ):
                     return project_id
         else:
+            from omnigent.server.factory_turn_cap import enabled
+
+            if ORCHESTRATION_SOURCE_HEADER in connection.headers and enabled(
+                connection.app, self._owner(connection)
+            ):
+                # Only /fork seeds the scope cache, so creation starts empty; reused rows
+                # must carry cap labels, except the source supplied by ownership.
+                connection.state._creation_cap_ancestry = cache
             source = self.source(connection, cache)
             if source is None:
                 return project_id

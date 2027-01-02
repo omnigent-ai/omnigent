@@ -2879,12 +2879,23 @@ def register_core_routes(
         factory = getattr(request.app.state, "factory", None)
         if source is not None and factory is not None and factory.enabled_for(user_id):
             from omnigent.server.factory_turn_cap import effective_level_cap, enabled
-            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 
-            forwarded = FORWARDED_INPUT_CAP_LABEL in source.labels and enabled(
-                request.app, user_id
-            )
-            source_level_cap = effective_level_cap(source.labels, forwarded=forwarded)
+            if enabled(request.app, user_id):
+                source_reads = getattr(request.state, "orchestration_source_reads", None)
+                # Ownership rows win on the same id within the 32-row copy; beyond it,
+                # cap-ready creation rows or fresh reads give the same cap.
+                cap_rows = {
+                    **getattr(request.state, "_creation_cap_ancestry", {}),
+                    **(source_reads[0] if source_reads is not None else {}),
+                }
+                source_level_cap = await asyncio.to_thread(
+                    request.app.state.agent_session_scope.inherited_level_cap,
+                    source.id,
+                    loaded=source,
+                    cache=cap_rows,
+                )
+            else:
+                source_level_cap = effective_level_cap(source.labels, forwarded=False)
         create = _create_validated_session(
             request,
             user_id,
@@ -3492,6 +3503,11 @@ def register_core_routes(
         factory = getattr(request.app.state, "factory", None)
         if parsed_metadata.parent_session_id is not None:
             from omnigent.factory.runtime import capture_parent_project
+            from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+
+            parent_ancestry: dict[str, Conversation | None] | None = (
+                {} if enabled(request.app, user_id) else None
+            )
 
             with capture_parent_project(request):
                 (
@@ -3504,7 +3520,23 @@ def register_core_routes(
                     conversation_store=conversation_store,
                     runner_router=runner_router,
                     reuse_authorized_parent=factory is not None and factory.may_be_enabled(),
+                    ancestry=parent_ancestry,
                 )
+
+            from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+            if parent_ancestry is not None:
+                parent_cap = await asyncio.to_thread(
+                    request.app.state.agent_session_scope.inherited_level_cap,
+                    parsed_metadata.parent_session_id,
+                    loaded=parent_conv,
+                    cache=parent_ancestry,
+                )
+                if parent_cap is not None:
+                    local_cap = effective_level_cap(parsed_metadata.labels, forwarded=True)
+                    parsed_metadata.labels[TURN_LEVEL_CAP_LABEL] = str(
+                        min(local_cap, parent_cap) if local_cap is not None else parent_cap
+                    )
 
         sandbox_profile = await prepare_profile(
             request,
