@@ -95,6 +95,7 @@ async def manager_fire_preflight(
         return None, ("Factory is disabled; this run was skipped.", "factory_disabled")
     from omnigent.factory.beta.connection_rules import connection_owner
     from omnigent.factory.beta.watcher_ownership import watcher_owned
+    from omnigent.factory.team import project_team
 
     factory, provider = app_state.factory, target_provider(target)
     project = await asyncio.to_thread(factory.project, target.project_id, refresh_gate=False)
@@ -109,7 +110,8 @@ async def manager_fire_preflight(
         or not factory.enabled_for(project.user_id)
     ):
         return None, refusal
-    project_owned = owns_scheduled_task(task, connection_owner(project))
+    team = await asyncio.to_thread(project_team, factory, project)
+    project_owned = owns_scheduled_task(task, connection_owner(project, team))
     preflight = factory.slack_manager_preflight
     if preflight is None:
         return None, (

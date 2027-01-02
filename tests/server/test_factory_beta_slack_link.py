@@ -45,6 +45,7 @@ from tests._helpers.factory_team import team_hook
 from tests._helpers.home_space import share_project
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.debug_log_helpers import capture_debug_rows
+from tests.factory._beta_helpers import record_project_team
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta import make as _beta_make
 
@@ -772,6 +773,7 @@ async def test_a_team_projects_link_offers_no_sender_and_keeps_posting_as_omni(
         return FactoryTeam("team-1", "principal-1", "host-1") if found.id == project else None
 
     factory.factory_team = team_of
+    record_project_team(db_uri, project, "team-1")
     factory.slack_bot_in_channel = lambda _project, _channel: True
 
     async def once(sent: Any) -> httpx.Response:
@@ -862,6 +864,7 @@ async def test_team_projects_link_without_the_owner_sharing_pilot(
 
     # Settings read an unreadable team as unavailable; a new link fails without a claim.
     team_hook(app.state.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
+    record_project_team(db_uri, project, "team-a")
     assert await available() is False
     assert (await _link(client, project)).status_code == 503
     assert _claim(app) is None
@@ -905,6 +908,7 @@ async def _team_project(
     factory.conversation_store.set_host_id(lead.id, team_host, workspace="/home/owner")
     factory.factory_team = lambda _project: FactoryTeam("team-a", principal, team_host)
     factory.slack_bot_in_channel = lambda _project, _channel: True
+    record_project_team(db_uri, project, "team-a")
     return app, client, project
 
 
@@ -919,6 +923,7 @@ SLACK_REFUSALS = {
     "non_member": (None, "team", 404),
     "personal_manager": (LEVEL_MANAGE, "personal", 404),
     "unreadable_team": (LEVEL_MANAGE, "unreadable", 503),
+    "unreadable_viewer": (LEVEL_READ, "unreadable", 403),
     # A Manager's agent session works for someone else, so it never has their controls.
     "managers_session": (LEVEL_MANAGE, "team", 403),
 }
@@ -939,6 +944,7 @@ async def test_slack_controls_refuse_callers_without_the_creators_controls(
         share_project(db_uri, project, BOB, level)
     if team == "personal":
         app.state.factory.factory_team = None
+        record_project_team(db_uri, project, None)
     elif team != "team":
         team_hook(app.state.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
     headers = _from_agent(db_uri, BOB) if who == "managers_session" else BOB_HEADERS
@@ -974,7 +980,18 @@ async def test_a_team_managers_link_needs_the_bot_in_its_channel(
         settings = await client.get(f"/v1/projects/{project}/factory", headers=headers)
         return settings.json()["creator_controls"]
 
+    async def changed_controls() -> bool:
+        """A Manager's settings change answers with the same view a read gives."""
+        changed = await client.patch(
+            f"/v1/projects/{project}/factory/settings",
+            json={"max_concurrent_helpers": 4},
+            headers=BOB_HEADERS,
+        )
+        assert changed.status_code == 200, changed.text
+        return changed.json()["creator_controls"]
+
     assert [await creator_controls(), await creator_controls(BOB_HEADERS)] == [True, True]
+    assert await changed_controls() is True
     assert await creator_controls({"X-Forwarded-Email": CAROL}) is False
     assert await creator_controls(_from_agent(db_uri, ALICE)) is False
     assert await creator_controls(_from_agent(db_uri, BOB)) is False
@@ -1025,10 +1042,13 @@ async def test_a_team_managers_link_needs_the_bot_in_its_channel(
     assert _stored(app, project) == before
     audit = (await client.get(f"/v1/projects/{project}/slack/audit")).json()["data"]
     assert ("linked", BOB) in {(event["action"], event["actor"]) for event in audit}
-    factory.factory_team = None
-    assert [await creator_controls(), await creator_controls(BOB_HEADERS)] == [True, False]
+    # A personal row asks no hook, so even a failing one leaves it the owner's alone.
     team_hook(factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
-    assert await creator_controls() is False
+    record_project_team(db_uri, project, None)
+    assert [await creator_controls(), await creator_controls(BOB_HEADERS)] == [True, False]
+    assert await changed_controls() is False
+    record_project_team(db_uri, project, "team-a")
+    assert [await creator_controls(), await changed_controls()] == [False, False]
 
 
 @pytest.mark.asyncio
@@ -2428,7 +2448,7 @@ async def test_repair_refuses_a_watcher_another_owner_holds(make: Any, connectio
 
 
 @pytest.mark.asyncio
-async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
+async def test_settings_owns_the_watcher_lifecycle(make: Any, db_uri: str) -> None:
     """Settings owns state and canonical rebuilding, while Automations exposes only reads."""
     from omnigent.factory.beta.slack_manager import manager_configuration
 
@@ -2444,10 +2464,12 @@ async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
 
         before = saved()
         team_hook(app.state.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
+        record_project_team(db_uri, project, "team-a")
         try:
             assert (await client.post(f"{path}/{action}")).status_code == 503
         finally:
             app.state.factory.factory_team = None
+            record_project_team(db_uri, project, None)
         assert saved() == before
 
     await refused("pause", original.id)
@@ -2911,13 +2933,14 @@ async def test_ticket_thread_labels_validate_both_writes_against_live_links(
 
 @pytest.mark.asyncio
 async def test_a_failing_team_hook_fails_link_reads_rather_than_read_as_personal(
-    make: Any,
+    make: Any, db_uri: str
 ) -> None:
     """None from the team hook means personal, so a read that needs the team fails with it."""
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     assert (await _link(client, project)).is_success
 
     team_hook(app.state.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
+    record_project_team(db_uri, project, "team-a")
     assert (await client.get(_links(project))).status_code == 503
     # The summary counts links by state, and no rule provider posts as the bot, so neither
     # reads the team.
@@ -2932,6 +2955,8 @@ async def test_a_failing_team_hook_fails_link_writes_before_they_write(
     """A new link or a pause whose team can't be read fails before it writes anything."""
     app, client, project, binding, _ = await _manager(make)
     fresh = await _project(client, db_uri)
+    for team_project in (project, fresh):
+        record_project_team(db_uri, team_project, "team-a")
 
     team_hook(app.state.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
     with recorded_statements(engines=[sa.Engine], own_work_only=True) as statements:

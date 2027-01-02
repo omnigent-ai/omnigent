@@ -40,16 +40,38 @@ def factory_team(runtime: FactoryRuntime, project: Project) -> FactoryTeam | Non
     return hook(project) if hook is not None else None
 
 
+def _team_unreadable() -> OmnigentError:
+    return OmnigentError(
+        "This project's team can't be read now; try again", code=ErrorCode.STORAGE_UNAVAILABLE
+    )
+
+
 def require_factory_team(runtime: FactoryRuntime, project: Project) -> FactoryTeam | None:
     """:func:`factory_team` for a request, where a hook that fails is a retryable 503."""
     try:
         return factory_team(runtime, project)
     except Exception as error:
         _logger.warning("Couldn't read project %s's Factory team", project.id, exc_info=True)
-        raise OmnigentError(
-            "This project's team can't be read now; try again",
-            code=ErrorCode.STORAGE_UNAVAILABLE,
-        ) from error
+        raise _team_unreadable() from error
+
+
+def project_team(runtime: FactoryRuntime, project: Project) -> FactoryTeam | None:
+    """*project*'s verified team, or None for a personal project, which calls no hook.
+
+    The project's row says whether to read the team, and the hook's team must be the row's,
+    or this refuses as :func:`require_factory_team` does; a team project never reads as
+    personal, nor does a read that left the row's team out. Blocking.
+    """
+    if not project.team_read:
+        _logger.warning("Project %s was read without its team", project.id)
+        raise _team_unreadable()
+    if project.owner_team is None:
+        return None
+    team = require_factory_team(runtime, project)
+    if team is None or team.owner_team != project.owner_team:
+        _logger.warning("Project %s's verified team isn't its row's", project.id)
+        raise _team_unreadable()
+    return team
 
 
 def is_team_host(team: FactoryTeam, host_id: str, host_user_id: str | None) -> bool:

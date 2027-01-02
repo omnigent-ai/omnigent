@@ -179,10 +179,12 @@ def _shared_project(
     if factory is None or not factory.may_be_enabled():
         return None
     for project, level in factory.shared_projects(user_id, [project_id]):
-        creator = (
-            level >= LEVEL_MANAGE
-            and not request_from_agent(request)
-            and sees_owner_settings(factory, FactoryCaller(user_id, project, level))
+        manager = level >= LEVEL_MANAGE and not request_from_agent(request)
+        # The shared read leaves the team out, so with a team hook a Manager reads the row.
+        manager = manager and factory.factory_team is not None
+        row = factory.project(project_id, refresh_gate=False) if manager else None
+        creator = row is not None and sees_owner_settings(
+            factory, FactoryCaller(user_id, row, level)
         )
         return shared_project_response(project, level, creator=creator)
     return None

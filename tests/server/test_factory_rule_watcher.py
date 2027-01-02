@@ -44,6 +44,7 @@ from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
 from tests._helpers.factory_team import team_hook
 from tests._helpers.home_space import share_project
 from tests._helpers.statements import recorded_statements
+from tests.factory._beta_helpers import record_project_team
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta_slack_link import (
     BOUND_CONNECTED_POLL_STATEMENTS,
@@ -545,6 +546,7 @@ async def test_rule_controls_refuse_callers_without_the_creators_controls(
         share_project(db_uri, project, BOB, level)
     if team == "personal":
         app.state.factory.factory_team = None
+        record_project_team(db_uri, project, None)
     elif team != "team":
         team_hook(app.state.factory, None, error=RuntimeError("teams unavailable"))
     rules, tasks = ConnectionRuleStore(app.state.factory.beta), app.state.scheduled_task_store
@@ -573,16 +575,11 @@ async def test_rule_controls_refuse_callers_without_the_creators_controls(
         assert stored() == before, (method, path)
 
 
-@pytest.mark.asyncio
-async def test_each_rule_request_reads_the_team_once(make: Any) -> None:
-    """A write and the view it answers with share one team read; a page reads it once, and
-    an empty page not at all."""
-    app, client, project, rule, _ = await saved_rule(make)
-    calls: list[str] = []
-    app.state.factory.factory_team = lambda found: calls.append(found.id)
-    url = _rules(project, rule.id)
+def _rule_requests(project: str, rule_id: str) -> list[tuple[str, str, Any]]:
+    """A page, a rule, each write on it, then an empty page."""
+    url = _rules(project, rule_id)
     other = _body("save-2", source_scope={"repository_id": 1, "repository": "example/other"})
-    for method, path, body in (
+    return [
         ("GET", _rules(project), None),
         ("GET", url, None),
         ("POST", _rules(project), other),
@@ -592,11 +589,47 @@ async def test_each_rule_request_reads_the_team_once(make: Any) -> None:
         ("PUT", url + "/reply-settings", {"allow_lead_reply": False, "ask_ticket_link": False}),
         ("DELETE", url, None),
         ("GET", _rules(project) + "?provider=jira", None),
-    ):
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team", [False, True], ids=["personal", "team"])
+async def test_each_rule_request_reads_a_team_rows_team_once(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, team: bool
+) -> None:
+    """A personal project's row has no team, so no rule request asks the team hook. A team
+    project's request reads its team once, and an empty page not at all; a save or Repair
+    reads it once more, to prepare the watcher's session on the team's host."""
+    app, client, project, rule, _ = await (
+        team_rule(make, db_uri, monkeypatch) if team else saved_rule(make)
+    )
+    hook, calls = app.state.factory.factory_team or (lambda _found: None), []
+    app.state.factory.factory_team = lambda found: calls.append(found.id) or hook(found)
+    for method, path, body in _rule_requests(project, rule.id):
         calls.clear()
         response = await client.request(method, path, json=body)
         assert response.is_success, (method, path, response.text)
-        assert calls == ([] if "provider=jira" in path else [project]), (method, path)
+        prepares = method == "POST" and not path.endswith(("/pause", "/resume"))
+        reads = 0 if not team or "provider=jira" in path else 2 if prepares else 1
+        assert calls == [project] * reads, (method, path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_team", [None, "team-a"], ids=["personal", "team"])
+async def test_a_watchers_fire_reads_a_team_rows_team_once(
+    make: Any, db_uri: str, owner_team: str | None
+) -> None:
+    """A watcher's fire reads its project's team once for a team's row, in its preflight,
+    and asks no team hook for a personal row."""
+    from omnigent.factory.team import FactoryTeam
+
+    app, _client, project, _rule, task = await saved_rule(make)
+    calls = team_hook(
+        app.state.factory, FactoryTeam("team-a", "principal@example.test", "team-host")
+    )
+    record_project_team(db_uri, project, owner_team)
+    await _fire(app, task)
+    assert calls == ([project] if owner_team else [])
 
 
 @pytest.mark.asyncio

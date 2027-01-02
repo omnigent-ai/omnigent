@@ -79,7 +79,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.sharing_policy import require_factory_sharing_allowed
 from omnigent.factory.slack_manager_routing import MANAGER_SETUP_REPLAY_HEADER
 from omnigent.factory.slack_trigger import ManagerPlacement
-from omnigent.factory.team import FactoryTeam, require_factory_team
+from omnigent.factory.team import FactoryTeam, project_team
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.auth import LEVEL_READ
 from omnigent.server.routes.scheduled_task_permissions import (
@@ -827,7 +827,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     ) -> dict[str, Any]:
         """One page of the Slack channels the project is linked to, in link id order."""
         factory = request.app.state.factory
-        team = await asyncio.to_thread(require_factory_team, factory, caller.project)
+        team = await asyncio.to_thread(project_team, factory, caller.project)
         page = await asyncio.to_thread(
             _link_page, factory, caller.project.id, team=team, after=after, limit=limit
         )

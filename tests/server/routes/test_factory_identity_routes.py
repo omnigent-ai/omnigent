@@ -76,6 +76,7 @@ from tests._helpers.factory_team import team_hook
 from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import is_write_statement, recorded_statements
+from tests.factory._beta_helpers import record_project_team
 from tests.server.helpers import create_test_agent
 from tests.server.routes.test_factory_identity_sessions import _agent_in
 from tests.server.routes.test_factory_routes import (
@@ -1951,6 +1952,7 @@ async def test_a_team_projects_manager_in_person_reads_owner_only_settings_for_o
         None if who == "personal_manager" else TEAM,
         error=RuntimeError("teams unavailable") if who == "unreadable" else None,
     )
+    record_project_team(db_uri, project_id, None if who == "personal_manager" else "team-a")
     single = await client.get(_url(project_id, f"/{roles[0]}"), headers=headers)
     got = len(calls)
     listed = await client.get(_url(project_id), headers=headers)
@@ -1962,8 +1964,7 @@ async def test_a_team_projects_manager_in_person_reads_owner_only_settings_for_o
     for view in views:
         assert view["session_overrides"] == (overrides if shown else {"model": "m1"})
         assert view.get("agent_id") == (agent_id if shown else None)
-    # Team reads by the get, then by the list. A personal project's Manager reads the team
-    # too, to learn that the project is personal.
+    # Team reads by the get, then by the list. A personal project's row answers without one.
     assert (
         reads
         == {
@@ -1973,7 +1974,7 @@ async def test_a_team_projects_manager_in_person_reads_owner_only_settings_for_o
             "manager_agent": (0, 0),
             "capped": (0, 0),
             "editor": (0, 0),
-            "personal_manager": (1, 1),
+            "personal_manager": (0, 0),
             "unreadable": (1, 1),
         }[who]
     )
@@ -1989,6 +1990,7 @@ async def test_a_team_projects_manager_in_person_sets_and_clears_a_launch_overri
     client, app, project_id = board
     _share(db_uri, project_id, LEVEL_MANAGE)
     calls = team_hook(app.state.factory, TEAM)
+    record_project_team(db_uri, project_id, "team-a")
     key, (value, other) = "host_id", LAUNCH_OVERRIDES["host_id"]
     agent_id = _server_agent(db_uri, tmp_path)
     created = await client.post(
@@ -2062,6 +2064,7 @@ async def test_a_team_projects_manager_chooses_a_project_or_server_agent_not_the
     client, app, project_id = board
     _share(db_uri, project_id, LEVEL_MANAGE)
     calls = team_hook(app.state.factory, TEAM)
+    record_project_team(db_uri, project_id, "team-a")
     executor = {
         "type": "omnigent",
         "config": {"harness": "claude-native", "permission_mode": "default"},
