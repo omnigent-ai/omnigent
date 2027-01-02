@@ -60,6 +60,11 @@ export interface Host {
    */
   long_session_messages_supported?: boolean;
   /**
+   * Whether this host can show its VNC desktop in a session's Desktop view. Sent only
+   * while `desktop_viewer` is on; false when the server can't confirm it.
+   */
+  desktop_viewer_supported?: boolean;
+  /**
    * Whether each harness family's launch on this host resolves an
    * AI-Gateway-backed inference config, e.g. `{"claude-native": true,
    * "codex": false}`. Smart Routing's apply layer only works on gateway-backed

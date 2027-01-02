@@ -269,6 +269,43 @@ def origin_allowed(
     return not extra_allowed
 
 
+def origin_trusted_for_host_request(
+    origin: str | None,
+    *,
+    request_hosts: Iterable[str],
+    local_mode: bool,
+    extra_allowed: frozenset[str],
+) -> bool:
+    """Stricter than :func:`origin_allowed`, for sockets that expose a whole host.
+
+    An ``Origin`` is required. It passes when it is the first-party sentinel, is
+    allowlisted, is loopback in local mode, or names one of *request_hosts*.
+
+    :param origin: The handshake's ``Origin``, e.g. ``"https://omni.example.com"``.
+    :param request_hosts: ``host[:port]`` values the request was addressed to,
+        from ``Host`` and ``X-Forwarded-Host``.
+    :param local_mode: Whether this is the single-user local server.
+    :param extra_allowed: Allowlisted origins from :func:`parse_allowed_origins`.
+    :returns: ``True`` when the socket may proceed.
+    """
+    if not origin:
+        return False
+    if origin == OMNIGENT_INTERNAL_WS_ORIGIN:
+        return True
+    if ("*" not in origin and origin in extra_allowed) or any(
+        _origin_matches_wildcard_entry(origin, entry) for entry in extra_allowed
+    ):
+        return True
+    if local_mode and origin_hostname_is_loopback(origin):
+        return True
+    try:
+        netloc = urlsplit(origin).netloc.lower()
+    except ValueError:
+        return False
+    hosts = {host.strip().lower() for value in request_hosts for host in value.split(",")}
+    return bool(netloc) and netloc in hosts
+
+
 def _origin_from_scope(scope: Scope) -> str | None:
     """Extract the ``Origin`` header from an ASGI connection scope.
 

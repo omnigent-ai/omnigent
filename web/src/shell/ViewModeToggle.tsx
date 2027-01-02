@@ -1,4 +1,10 @@
-import { CheckIcon, Loader2Icon, MessagesSquareIcon, TerminalIcon } from "lucide-react";
+import {
+  CheckIcon,
+  Loader2Icon,
+  MessagesSquareIcon,
+  MonitorIcon,
+  TerminalIcon,
+} from "lucide-react";
 import { ARIA_MOD_KEY, VIEW_MODE_TOGGLE_KEYS } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
@@ -6,7 +12,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useViewModeToggleHotkey } from "@/hooks/useViewModeToggleHotkey";
 import { cn } from "@/lib/utils";
-import { useTerminalFirst } from "./TerminalFirstContext";
+import { availableViewModes, useTerminalFirst } from "./TerminalFirstContext";
 
 const ignoreViewChange = () => {};
 
@@ -41,12 +47,15 @@ export function ViewModeToggle({
 } = {}) {
   const ctx = useTerminalFirst();
   const isMobile = useIsMobileViewport();
+  const views = ctx ? availableViewModes(ctx) : [];
+  const switchable = Boolean(ctx && views.length > 1 && !ctx.isShellView);
   useViewModeToggleHotkey({
-    enabled: Boolean(hotkeyEnabled && ctx?.isTerminalFirst && !ctx.isShellView),
+    enabled: Boolean(hotkeyEnabled && switchable),
     view: ctx?.view ?? "chat",
+    views,
     setView: ctx?.setView ?? ignoreViewChange,
   });
-  if (!ctx || !ctx.isTerminalFirst || ctx.isShellView) return null;
+  if (!ctx || !switchable) return null;
   // Mobile folds the switch into the header kebab (ViewModeMenuItems).
   if (isMobile && !alwaysVisible) return null;
 
@@ -56,7 +65,11 @@ export function ViewModeToggle({
   return (
     <div
       role="group"
-      aria-label="Switch between chat and terminal"
+      aria-label={
+        views.includes("desktop")
+          ? "Switch between chat, terminal and desktop"
+          : "Switch between chat and terminal"
+      }
       data-testid="view-mode-toggle"
       // Two 36×24 segments separated by 2px make a flush 74×24 track.
       // Narrow layouts fold the switch into the header kebab.
@@ -64,7 +77,9 @@ export function ViewModeToggle({
       className={
         variant === "pane"
           ? "view-mode-track flex shrink-0 items-center gap-0.5"
-          : "flex h-6 w-[74px] mobile-app:h-auto mobile-app:w-auto shrink-0 items-center gap-0.5 rounded-[6px] bg-muted p-0 dark:bg-[var(--segmented-trough-bg)]"
+          : views.length > 2
+            ? "flex h-6 w-[112px] mobile-app:h-auto mobile-app:w-auto shrink-0 items-center gap-0.5 rounded-[6px] bg-muted p-0 dark:bg-[var(--segmented-trough-bg)]"
+            : "flex h-6 w-[74px] mobile-app:h-auto mobile-app:w-auto shrink-0 items-center gap-0.5 rounded-[6px] bg-muted p-0 dark:bg-[var(--segmented-trough-bg)]"
       }
     >
       <ViewModeSegment
@@ -77,20 +92,34 @@ export function ViewModeToggle({
       >
         <MessagesSquareIcon className="size-4" />
       </ViewModeSegment>
-      <ViewModeSegment
-        label={terminalLabel}
-        active={view === "terminal"}
-        onClick={() => setView("terminal")}
-        testId="view-mode-terminal"
-        variant={variant}
-        componentId="chat.header.view_terminal"
-      >
-        {terminalStartingUp ? (
-          <Loader2Icon className="size-4 animate-spin" aria-hidden />
-        ) : (
-          <TerminalIcon className="size-4" />
-        )}
-      </ViewModeSegment>
+      {views.includes("terminal") && (
+        <ViewModeSegment
+          label={terminalLabel}
+          active={view === "terminal"}
+          onClick={() => setView("terminal")}
+          testId="view-mode-terminal"
+          variant={variant}
+          componentId="chat.header.view_terminal"
+        >
+          {terminalStartingUp ? (
+            <Loader2Icon className="size-4 animate-spin" aria-hidden />
+          ) : (
+            <TerminalIcon className="size-4" />
+          )}
+        </ViewModeSegment>
+      )}
+      {views.includes("desktop") && (
+        <ViewModeSegment
+          label="Desktop view"
+          active={view === "desktop"}
+          onClick={() => setView("desktop")}
+          testId="view-mode-desktop"
+          variant={variant}
+          componentId="chat.header.view_desktop"
+        >
+          <MonitorIcon className="size-4" />
+        </ViewModeSegment>
+      )}
     </div>
   );
 }
@@ -170,7 +199,8 @@ function ViewModeSegment({
  */
 export function ViewModeMenuItems() {
   const ctx = useTerminalFirst();
-  if (!ctx || !ctx.isTerminalFirst || ctx.isShellView) return null;
+  const views = ctx ? availableViewModes(ctx) : [];
+  if (!ctx || views.length < 2 || ctx.isShellView) return null;
 
   const { view, setView, terminalStartingUp } = ctx;
   const terminalLabel = terminalStartingUp ? "Terminal (starting up…)" : "Terminal";
@@ -186,19 +216,32 @@ export function ViewModeMenuItems() {
         Chat
         {view === "chat" && <CheckIcon className="ml-auto size-4" />}
       </DropdownMenuItem>
-      <DropdownMenuItem
-        className="mobile-touch-target gap-2.5 px-2.5 py-2 text-ui"
-        onSelect={() => setView("terminal")}
-        data-testid="view-mode-menu-terminal"
-      >
-        {terminalStartingUp ? (
-          <Loader2Icon className="size-4 animate-spin" aria-hidden />
-        ) : (
-          <TerminalIcon className="size-4" />
-        )}
-        {terminalLabel}
-        {view === "terminal" && <CheckIcon className="ml-auto size-4" />}
-      </DropdownMenuItem>
+      {views.includes("terminal") && (
+        <DropdownMenuItem
+          className="mobile-touch-target gap-2.5 px-2.5 py-2 text-ui"
+          onSelect={() => setView("terminal")}
+          data-testid="view-mode-menu-terminal"
+        >
+          {terminalStartingUp ? (
+            <Loader2Icon className="size-4 animate-spin" aria-hidden />
+          ) : (
+            <TerminalIcon className="size-4" />
+          )}
+          {terminalLabel}
+          {view === "terminal" && <CheckIcon className="ml-auto size-4" />}
+        </DropdownMenuItem>
+      )}
+      {views.includes("desktop") && (
+        <DropdownMenuItem
+          className="mobile-touch-target gap-2.5 px-2.5 py-2 text-ui"
+          onSelect={() => setView("desktop")}
+          data-testid="view-mode-menu-desktop"
+        >
+          <MonitorIcon className="size-4" />
+          Desktop
+          {view === "desktop" && <CheckIcon className="ml-auto size-4" />}
+        </DropdownMenuItem>
+      )}
       <DropdownMenuSeparator />
     </>
   );
