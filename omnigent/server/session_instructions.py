@@ -3,7 +3,8 @@
 Native harnesses read their instructions only at launch. A feature that has text
 for a session registers a :class:`SessionInstructionsProvider`. The server joins
 the providers' text and adds it to the session-init message it sends the runner,
-and the runner adds it to the session's own instructions when it launches.
+and the runner adds it to the session's own instructions when it launches, or to
+each turn's composed instructions for an in-process harness if the provider opts in.
 
 With no provider registered, nothing here reads anything, and the init message is
 exactly what it was before. A provider may also offer a cheap ``applies`` check,
@@ -143,7 +144,7 @@ class SessionInstructionsProvider(Protocol):
     Successful initialization runs that writer and broadcasts the saved items.
 
     A provider that sets ``for_sdk_harnesses = True`` also has its text sent as the
-    init's ``sdk_session_instructions``, which claude-sdk adds to its instructions.
+    init's ``sdk_session_instructions``, which in-process harnesses add to their instructions.
     Other providers' text reaches native launches only.
     """
 
@@ -246,7 +247,7 @@ def _applying(conversation: Conversation) -> list[SessionInstructionsProvider]:
 
 
 class _ProviderTexts(NamedTuple):
-    """The providers' joined text and the part claude-sdk adds, each ``None`` when empty.
+    """The providers' joined text and the part in-process harnesses add, each ``None`` when empty.
 
     :param failed: Whether any provider failed.
     :param skills: Their skills, or ``None`` when one couldn't list them.

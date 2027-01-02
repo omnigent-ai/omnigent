@@ -23,7 +23,7 @@ from pathlib import Path
 
 import cachetools
 
-from omnigent.harness_aliases import canonicalize_harness
+from omnigent.harness_aliases import is_native_harness
 from omnigent.runtime.project_instructions_notice import (
     compose_project_instructions_update,
     deliver_claude_instructions_update,
@@ -58,7 +58,7 @@ def remember_session_instructions(
 def remember_sdk_session_instructions(
     session_id: str, text: str | None, *, session_instructions: str | None
 ) -> None:
-    """Save the part of the init's *session_instructions* that claude-sdk adds.
+    """Save the part of the init's *session_instructions* that in-process harnesses add.
 
     It changes only with the whole text: an envelope without *session_instructions*
     keeps it, and one with them but without *text*, as from an older server, clears it.
@@ -106,12 +106,12 @@ def latest_session_update_instructions(session_id: str) -> str | None:
     return _latest_update.get(session_id) or None
 
 
-def claude_sdk_session_instructions(harness: str | None, session_id: str) -> tuple[str, ...]:
-    """The saved text a claude-sdk session adds to its instructions, read as its client starts.
+def turn_session_instructions(harness: str | None, session_id: str) -> tuple[str, ...]:
+    """The SDK subset of the saved text for an in-process turn.
 
-    Other harnesses get none here; native launches add the whole saved text themselves.
+    Native launches add the whole saved text themselves.
     """
-    if canonicalize_harness(harness) != "claude-sdk":
+    if not harness or is_native_harness(harness):
         return ()
     text = _latest_sdk.get(session_id)
     return (text,) if text else ()

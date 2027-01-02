@@ -338,7 +338,7 @@ async def test_the_server_registers_the_provider_for_its_lifetime(
         parsed.sdk_session_instructions,
         session_instructions=parsed.session_instructions,
     )
-    sdk_launch = runner_instructions.claude_sdk_session_instructions("claude-sdk", conversation.id)
+    sdk_launch = runner_instructions.turn_session_instructions("claude-sdk", conversation.id)
     assert sdk_launch == ((expected,) if enabled else ())
 
 

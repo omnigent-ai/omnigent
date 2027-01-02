@@ -3,10 +3,11 @@ identity's role and saved working state.
 
 :class:`FactoryInstructionsProvider` is a session-instructions provider (see
 :mod:`omnigent.server.session_instructions`). The server adds its text to each
-session-init message it sends a runner, and every native launch of the session
-carries the text from the latest one. So an edit reaches a session at its next
-launch, never mid-run. With no text for a session, the message clears the runner's
-copy, so once Factory is off for its project, launches after the next init drop it.
+session-init message it sends a runner, and every native launch of the session, or
+turn of an in-process harness, carries the text from the latest one. So an edit
+reaches a session at its next launch, never mid-run. With no text for a session, the
+message clears the runner's copy, so once Factory is off for its project, launches
+after the next init drop it.
 
 The server registers it whenever it has Factory's runtime, and it does nothing unless
 Factory is on for the session's project: on for the project's owner, and turned on by
