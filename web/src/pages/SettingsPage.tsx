@@ -181,6 +181,7 @@ import { Switch } from "@/components/ui/switch";
 import { BrowserAgentToolsSettingsGroup } from "@/components/BrowserPane/agentTools/BrowserAgentToolsSettingsGroup";
 import { TrustedRemoteHostsSettingsGroup } from "@/components/BrowserPane/agentTools/TrustedRemoteHostsSettingsGroup";
 import { ManagedMemorySettingsGroup } from "@/pages/settings/ManagedMemorySettingsGroup";
+import { CodingAgentModeControl } from "@/components/CodingAgentModeControl";
 import {
   Select,
   SelectContent,
@@ -2604,6 +2605,7 @@ function ProactiveAgentGroup() {
 function GeneralSection() {
   const info = useServerInfo();
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
+  const codingAgentMode = info !== "loading" && info.coding_agent_mode === true;
   const chromeBrowserOffered = isFeatureEnabled(info, "chrome_browser");
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
@@ -2628,6 +2630,7 @@ function GeneralSection() {
         )}
         <SettingsGroup title="Sessions" testId="settings-group-sessions">
           <BackgroundSessionTitlesControl />
+          {codingAgentMode && <CodingAgentModeControl />}
           {titleInstructions && (
             <div className="mt-4 border-t border-border pt-4">
               <SessionTitleInstructionsControl />

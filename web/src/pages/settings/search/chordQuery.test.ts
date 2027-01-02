@@ -353,6 +353,7 @@ const SHOWN: SettingsAvailability = {
   integrationProviders: { github: true, databricks: true },
   projectKanban: true,
   sessionTitleInstructions: true,
+  codingAgentMode: true,
   defaultSystemPrompt: true,
   proactiveAgent: true,
   memory: true,

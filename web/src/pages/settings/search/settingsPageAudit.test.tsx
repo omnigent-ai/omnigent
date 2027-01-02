@@ -64,6 +64,7 @@ const SERVER_INFO: ServerInfo = {
   sibling_sessions: true,
   enabled_connections: ["mcp"],
   session_title_instructions: true,
+  coding_agent_mode: true,
   agent_install: true,
   agent_detail: true,
   features: { custom_agents_settings_ui: true },
@@ -171,6 +172,7 @@ const ROUTES: readonly SettingsRoute[] = [
     },
   },
   { url: "/v1/settings/session-title-instructions", body: { instructions: null, max_chars: 500 } },
+  { url: "/v1/settings/coding-agent-mode", body: { mode: "terminal" } },
   {
     url: "/v1/mcp-registry/services",
     body: {
@@ -910,6 +912,16 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     states: { "session-title-instructions": ["loaded"], "default-system-prompt": [state] },
     routes: [{ url: "/v1/settings/default-system-prompt", ...response }],
   })),
+  {
+    section: "general",
+    scenario: "web › coding agent mode failed to load",
+    ready: [TITLES_LOADED, "Couldn't load this setting."],
+    hides: GENERAL_WEB_HIDES,
+    states: { "session-title-instructions": ["loaded"], "coding-agent-mode": ["load failed"] },
+    routes: [
+      { url: "/v1/settings/coding-agent-mode", body: { detail: "Unavailable" }, status: 503 },
+    ],
+  },
   {
     section: "general",
     scenario: "web › title instructions failed to load",
