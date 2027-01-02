@@ -79,6 +79,7 @@ async def verify_session_stopped(
     host_id: str | None,
     *,
     timeout_s: float = _STOP_STATUS_TIMEOUT_S,
+    user_id: str | None = None,
 ) -> None:
     """Raise a coded refusal unless this exact session's runner process has exited.
 
@@ -91,7 +92,7 @@ async def verify_session_stopped(
         raise SessionStopVerificationError("missing_runner_binding")
     if not host_id:
         raise SessionStopVerificationError("missing_host_binding")
-    if await asyncio.to_thread(host_store.get_host, host_id) is None:
+    if await asyncio.to_thread(host_store.get_host, host_id, user_id=user_id) is None:
         raise SessionStopVerificationError("host_deleted")
     status = await query_session_stop_status(
         registry, host_id, session_id, runner_id, timeout_s=timeout_s
