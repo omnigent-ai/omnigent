@@ -244,8 +244,8 @@ async def _drive(rig: ManagedReplicas) -> None:
                             await release_delete.wait()
                         await route.continue_()
 
-                    delete_url = f"**/v1/sessions/{source_id}*"
-                    await page.route(delete_url, delay_delete)
+                    # Stays routed: unrouting would race the held request's own continue_().
+                    await page.route(f"**/v1/sessions/{source_id}*", delay_delete)
                     await (
                         page.get_by_role("dialog")
                         .get_by_role("button", name="Delete", exact=True)
@@ -266,7 +266,6 @@ async def _drive(rig: ManagedReplicas) -> None:
                         await page.screenshot(path=str(evidence / "family-delete-pending.png"))
                     finally:
                         release_delete.set()
-                        await page.unroute(delete_url, delay_delete)
                     promoted = await _poll(
                         client,
                         f"{rig.a}/v1/sessions/{sibling_id}",
