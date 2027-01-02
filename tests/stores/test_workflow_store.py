@@ -512,3 +512,273 @@ def test_workflow_limits_count_the_encrypted_envelope(
     with pytest.raises(InvalidWorkflowError, match=rf"{field}:.*limit is {limit}"):
         bloated.update(saved.id, user_id=ALICE, description="A new description.", steps=STEPS)
     assert sealed.get(saved.id, user_id=ALICE) == saved
+
+
+def test_get_many_empty_and_invalid_ids_issue_no_sql(store: WorkflowStore) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+        with serving_features(features), recorded_statements(store.storage_location) as sql:
+            assert store.get_many([]) == {}
+            assert store.get_many(["", "not-a-uuid", "g" * 32, "a" * 31, "bad_" + "a" * 32]) == {}
+        assert sql == []
+
+
+def test_get_many_preserves_plans_and_bounds_distinct_ids(store: WorkflowStore) -> None:
+    import json
+    from uuid import UUID
+
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = get_or_create_engine(store.storage_location)
+    ws = current_workspace_id()
+    ids = [f"a{index:031x}" for index in range(450)]
+    rows = []
+    plans = {}
+    for index, workflow_id in enumerate(ids):
+        plan = {
+            "steps": [*STEPS, {"id": "ship", "name": f"Ship {index}", "depends_on": ["test"]}],
+            "description_source": f"b{index:031x}",
+        }
+        plans[workflow_id] = plan
+        rows.append(
+            {
+                "workspace_id": ws,
+                "id": workflow_id,
+                "user_id": ALICE if index % 2 else BOB,
+                "name": f"release {index}",
+                "description": compression.encode(f"Résumé {index}"),
+                "plan": compression.encode(json.dumps(plan)),
+                "created_at": index,
+                "updated_at": index + 1,
+            }
+        )
+    with engine.begin() as conn:
+        conn.execute(insert(SqlWorkflow), rows)
+        conn.execute(insert(SqlWorkflow), dict(rows[-1], workspace_id=ws + 1, name="other"))
+
+    def check(requested: list[str], expected_ids: list[str], chunks: list[int]) -> None:
+        with serving_features(set()), recorded_statements(store.storage_location) as sql:
+            off = store.get_many(requested)
+        setup = ("PRAGMA foreign_keys", "PRAGMA busy_timeout")
+        statements = [statement for statement in sql if not statement.startswith(setup)]
+        assert len(statements) == 1 and statements[0].startswith("SELECT"), sql
+        assert "workflows.plan" in statements[0]
+        if engine.dialect.name != "mysql":
+            assert "FORCE INDEX" not in statements[0]
+        assert set(off) == set(expected_ids)
+        for workflow_id, workflow in off.items():
+            assert workflow.steps == plans[workflow_id]["steps"]
+            assert workflow.description_source == plans[workflow_id]["description_source"]
+        if ids[-1] in off:
+            assert off[ids[-1]].name == (
+                "release 449" if current_workspace_id() == ws else "other"
+            )
+
+        sizes = []
+        bound_ids = []
+
+        def capture(_conn, _cursor, statement, params, _context, _many):
+            if statement.startswith(setup):
+                return
+            assert "workflows.plan" in statement and "workflows.id IN (" in statement
+            sizes.append(len(params) - 1)  # One bind belongs to the workspace.
+            if engine.dialect.name == "sqlite":
+                assert params[0] == current_workspace_id()
+                bound_ids.extend(bytes(value).hex() for value in params[1:])
+
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            with serving_features({Feature.BOUNDED_STORE_READS_P2}):
+                on = store.get_many(requested)
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+        assert sizes == chunks
+        if engine.dialect.name == "sqlite":
+            assert bound_ids == sorted(set(bound_ids))
+        assert on == off
+
+    for count, chunks in [
+        (1, [1]),
+        (199, [199]),
+        (200, [200]),
+        (201, [200, 1]),
+        (450, [200, 200, 50]),
+    ]:
+        check(ids[:count], ids[:count], chunks)
+
+    # Only the aliases name the first two rows. Other spellings straddle chunk boundaries.
+    mixed = [ids[0].upper(), str(UUID(ids[1])), *reversed(ids[2:]), ids[2], str(UUID(ids[-1]))]
+    check([*mixed, "not-a-uuid", "z" * 32], ids, [200, 200, 50])
+    check([*mixed, "f" * 32], ids, [200, 200, 51])
+    with workspace_scope(ws + 1):
+        check(mixed, ids[-1:], [200, 200, 50])
+
+
+def test_get_many_releases_a_warmed_single_connection_between_chunks(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import utils
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setitem(utils._engine_cache, db_uri, engine)
+            store = _AllocatingWorkflows(db_uri)
+            saved = _save(store, "warm")
+            ids = [f"{index:032x}" for index in range(1, 402)]
+            with serving_features(set()):
+                off = store.get_many(ids)
+            assert off == {saved.id: saved}
+
+            events = []
+            event.listen(engine, "checkout", lambda *_: events.append("out"))
+            event.listen(engine, "checkin", lambda *_: events.append("in"))
+            with serving_features({Feature.BOUNDED_STORE_READS_P2}), shared_read_scope():
+                assert store.get(saved.id, user_id=ALICE) == saved
+                assert events == ["out"]
+                assert store.get_many(ids) == off
+                assert events == ["out", "in"] * 4
+                assert store.get(saved.id, user_id=ALICE) == saved
+            assert events == ["out", "in"] * 5
+    finally:
+        engine.dispose()
+
+
+def test_get_many_d1_counts_every_raw_bind(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, insert
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils
+    from omnigent.db.db_models import current_workspace_id
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    uri = "cloudflare_d1://acct:token@db"
+    base = "http://d1.test/db"
+    monkeypatch.setenv("CF_D1_BASE_URL", base)
+    ids = [f"{index:032x}" for index in range(105)]
+    binds = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        params = body.get("params", [])
+        assert len(params) <= 100
+        cursor = backing.execute(body["sql"], params)
+        columns = [column[0] for column in cursor.description or []]
+        if body["sql"].startswith("SELECT"):
+            assert "workflows.plan" in body["sql"]
+            assert params[0] == current_workspace_id()
+            binds.append(params)
+        results = {"columns": columns, "rows": cursor.fetchall()}
+        result = {"results": results, "meta": {}, "success": True}
+        return httpx.Response(200, json={"success": True, "result": [result]})
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{base}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            monkeypatch.setitem(utils._engine_cache, uri, engine)
+            SqlWorkflow.__table__.create(engine)
+            with engine.begin() as conn:
+                conn.execute(
+                    insert(SqlWorkflow),
+                    [
+                        {
+                            "id": workflow_id,
+                            "user_id": ALICE,
+                            "name": workflow_id,
+                            "description": compression.encode("Release"),
+                            "plan": compression.encode(json.dumps({"steps": STEPS})),
+                            "created_at": 1,
+                            "updated_at": 1,
+                        }
+                        for workflow_id in ids
+                    ],
+                )
+            store = WorkflowStore(uri)
+            # Split the reference read so it also respects D1's hard limit.
+            with serving_features(set()):
+                off = store.get_many(ids[:60]) | store.get_many(ids[60:])
+            assert set(off) == set(ids)
+            binds.clear()
+            with serving_features({Feature.BOUNDED_STORE_READS_P2}):
+                assert store.get_many(ids) == off
+            assert [len(params) for params in binds] == [100, 7]
+            chunks = [[base64.b64decode(value).hex() for value in params[1:]] for params in binds]
+            assert [len(chunk) for chunk in chunks] == [99, 6]
+            assert chunks[0] + chunks[1] == ids
+        finally:
+            engine.dispose()
+
+
+def test_get_many_uses_the_workspace_primary_key(store: WorkflowStore) -> None:
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = get_or_create_engine(store.storage_location)
+    ids = [f"{index:032x}" for index in range(201)]
+    queries = []
+
+    def capture(_conn, _cursor, statement, params, context, _many):
+        if statement.startswith("SELECT"):
+            mysql_sql = str(context.compiled.statement.compile(dialect=mysql.dialect()))
+            queries.append((statement, params, mysql_sql))
+
+    for features, count in [(set(), 1), ({Feature.BOUNDED_STORE_READS_P2}, 2)]:
+        queries.clear()
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            with serving_features(features):
+                assert store.get_many(ids) == {}
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+        assert len(queries) == count
+        for sql, params, mysql_sql in queries:
+            assert "FROM workflows FORCE INDEX (PRIMARY)" in mysql_sql
+            if engine.dialect.name == "sqlite":
+                assert "FORCE INDEX" not in sql
+                with engine.connect() as conn:
+                    plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
+                assert any(
+                    "SEARCH workflows" in row[3] and "workspace_id=? AND id=?" in row[3]
+                    for row in plan
+                ), plan
+                assert all("SCAN workflows" not in row[3] for row in plan), plan
+
+
+def test_get_many_malformed_hex_whitespace_parity(store: WorkflowStore) -> None:
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.server.feature_flags import Feature
+    from omnigent.util.uuid import InvalidUuidError
+    from tests._helpers.import_host_harness import serving_features
+
+    # bytes.fromhex ignores spaces, so a 32-character input can yield a short UUID.
+    saved = _save(store, "valid")
+    for ids in [[" " * 32], [saved.id, " " * 30 + "ab"]]:
+        for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+            with serving_features(features), pytest.raises(StatementError) as error:
+                store.get_many(ids)
+            assert isinstance(error.value.orig, InvalidUuidError)

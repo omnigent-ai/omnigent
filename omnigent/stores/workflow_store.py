@@ -34,6 +34,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
 )
 from omnigent.entities.workflow import (
@@ -43,6 +44,7 @@ from omnigent.entities.workflow import (
     normalize_workflow,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
@@ -108,12 +110,15 @@ class WorkflowStore:
             ``workflows``, e.g. ``"sqlite:///omnigent.db"``.
         """
         self.storage_location = storage_location
-        engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
-            engine, query_name_prefix="omnigent.workflows"
+            self._engine, query_name_prefix="omnigent.workflows"
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine, query_name_prefix="omnigent.workflows", reuse_shared_reads=False
         )
         self._session_immediate = make_named_managed_session_maker(
-            engine, query_name_prefix="omnigent.workflows", immediate=True
+            self._engine, query_name_prefix="omnigent.workflows", immediate=True
         )
 
     def _encode_texts(self, texts: Sequence[str]) -> list[bytes]:
@@ -300,6 +305,33 @@ class WorkflowStore:
                 continue
         if not wanted:
             return {}
+        if bounded_store_reads_p2_enabled():
+            workspace_id = current_workspace_id()
+            query_ids = sorted(set(wanted))
+            chunk_size = 99 if self._engine.dialect.name == "cloudflare_d1" else 200
+            multi_chunk = len(query_ids) > chunk_size
+            if multi_chunk:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_chunk else self._session
+            result: dict[str, Workflow] = {}
+            for start in range(0, len(query_ids), chunk_size):
+                chunk = query_ids[start : start + chunk_size]
+                with session_maker("get_workflows_by_id") as session:
+                    chunk_rows = session.scalars(
+                        _using(
+                            select(SqlWorkflow)
+                            .where(
+                                SqlWorkflow.workspace_id == workspace_id,
+                                SqlWorkflow.id.in_(chunk),
+                            )
+                            .options(undefer(SqlWorkflow.plan)),
+                            "PRIMARY",
+                        )
+                    ).all()
+                    for workflow in self._workflows(chunk_rows):
+                        result[workflow.id] = workflow
+            return result
+
         with self._session("get_workflows_by_id") as session:
             rows = session.scalars(
                 _using(
