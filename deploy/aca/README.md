@@ -68,6 +68,14 @@ Owner role, and `DefaultAzureCredential` then uses your `az login`. Leave
 
 ## Server config
 
+The provider is behind the `aca_sandboxes` release feature, which is off by
+default. Turn it on with `OMNIGENT_FEATURES=aca_sandboxes` on the server (see
+[release feature flags](../../designs/FEATURE_FLAGS.md)). The server reads it
+before each launch, resume, command and keepalive. While it is off, the server
+makes no new Azure calls for ACA: launches and resumes are refused with a message
+naming the flag, and keepalive refreshes stop. Stopping, inspecting and deleting
+sandboxes still work, so archived and deleted sessions are cleaned up.
+
 ```yaml
 sandbox:
   provider: aca
@@ -110,7 +118,10 @@ different scopes. Change it only if token requests are refused.
 
 On the first launch the server imports `image` into the sandbox group and labels
 the disk image with a hash of the reference; later launches reuse it. The import
-runs once and can take several minutes. To import ahead of time, or to pick up a
+runs once and can take several minutes. The server remembers the image it
+resolved, so a later launch reads that one image instead of listing the group.
+The search reads at most 5 pages (500 images); past that the launch fails and
+asks for `disk_image_id`. To import ahead of time, or to pick up a
 newer build of a moving tag such as `:latest`, delete the old disk image or set
 `disk_image_id` to one you imported yourself. For a private registry, set
 `image_pull_identity` to `system` or a user-assigned identity's client id that
@@ -120,7 +131,8 @@ can pull from it.
 
 ACA counts executions and inbound traffic as activity, but not the host's
 outbound tunnel. While an agent is working, the server runs a trivial command in
-the sandbox on every keepalive tick (every 600 s by default), and
+the sandbox on every keepalive tick (every 600 s by default): one
+`executeShellCommand` call per live sandbox per tick, with a cached token.
 `auto_suspend_s` must be at least twice that interval; the launch fails
 otherwise. After the session goes idle the sandbox suspends, and the next
 message resumes it. The resumed sandbox's old host is stopped and a new one

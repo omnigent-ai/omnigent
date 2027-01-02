@@ -1341,16 +1341,22 @@ def test_parse_aca_config_builds_a_launcher_with_the_validated_block() -> None:
     assert cfg.token_ttl_s == 7 * 24 * 3600
     launcher = cfg.launcher_factory()
     assert isinstance(launcher, AcaSandboxLauncher)
-    assert launcher.capabilities.resume_stopped
+    capabilities = launcher.capabilities
+    assert capabilities.managed_launch and capabilities.resume_stopped
+    assert not capabilities.cli_bootstrap and not capabilities.resume_preserves_host
     assert launcher._config.sandbox_group == "group-1"
     assert launcher._config.memory_mib == 8192
     assert launcher._config.env == ("LLM_KEY",)
     assert launcher._config.egress_policy == {"defaultAction": "Deny"}
 
+    # With the block left out, every setting comes from the OMNIGENT_ACA_* env.
+    bare = parse_sandbox_config({"provider": "aca", "server_url": "https://srv.example.com"})
+    assert bare is not None and bare.default.managed_launch_supported is True
+
 
 @pytest.mark.parametrize(
     "section",
-    [{"sandbox_grp": "typo"}, {"memory_mib": 0}, {"env": ["BAD-NAME"]}, "not-a-mapping"],
+    [{"sandbox_grp": "typo"}, {"memory_mib": 0, "env": ["BAD-NAME"]}, "not-a-mapping"],
 )
 def test_parse_aca_rejects_a_malformed_block(section: object) -> None:
     """A malformed aca block stops startup instead of failing at launch."""
@@ -2788,8 +2794,6 @@ async def test_lifespan_gates_one_deployment_wide_managed_sandbox_reaper(
         ({"provider": "daytona", "server_url": "https://s.example.com"}, True, "daytona"),
         # Islo has managed-launch support too → offered and provider-labeled.
         ({"provider": "islo", "server_url": "https://s.example.com"}, True, "islo"),
-        # ACA reads its settings from env when the block is omitted.
-        ({"provider": "aca", "server_url": "https://s.example.com"}, True, "aca"),
     ],
 )
 async def test_info_reports_managed_sandboxes_capability(

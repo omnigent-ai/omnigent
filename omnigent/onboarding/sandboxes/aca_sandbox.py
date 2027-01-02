@@ -27,11 +27,15 @@ Platform notes that shape this launcher:
   holding a stale token. :meth:`start_host` stops it before starting a new one.
 - **Environment is readable.** A sandbox's create-time environment can be read
   back, so the launch token travels only in the exec that starts the host.
+- **Default-off gate.** New Azure work (launch, resume, exec, keepalive) runs only
+  while the ``aca_sandboxes`` release feature is on, read live on each call.
+  Stopping, inspecting and deleting sandboxes work either way.
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import os
 import re
@@ -56,6 +60,7 @@ from omnigent.onboarding.sandboxes.base import (
     resolve_managed_keepalive_interval_s,
 )
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities
+from omnigent.server.feature_flags import Feature, aca_sandboxes_enabled
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -109,6 +114,9 @@ _POLL_MAX_S = 10.0
 _RETRY_STATUSES = frozenset({429, 502, 503, 504})
 _MAX_RETRIES = 3
 _ERROR_SNIPPET_CHARS = 1024
+# Bounds the disk-image search a launch may do before asking for disk_image_id.
+_MAX_DISK_IMAGE_PAGES = 5
+_MAX_DISK_IMAGES_SCANNED = 500
 
 _RUNNING_STATES = frozenset({"running"})
 # Idle is the auto-suspended state; Stopped is an explicit stop.
@@ -133,6 +141,14 @@ _INSTALL_HINT = (
 
 # Serializes find-or-import so concurrent first launches import an image once.
 _disk_image_lock = threading.Lock()
+# (endpoint, sandbox-group path, image ref) -> disk image id found or imported.
+_resolved_disk_images: dict[tuple[str, str, str], str] = {}
+
+# Process-wide credentials and connection pools, reused by every launcher the
+# server builds; they live as long as the process.
+_shared_lock = threading.Lock()
+_shared_credentials: dict[str | None, Any] = {}
+_shared_http_clients: dict[str, httpx.Client] = {}
 
 _EnvName = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 
@@ -211,30 +227,50 @@ def _load_credential(client_id: str | None) -> Any:
     return DefaultAzureCredential()
 
 
+def _shared_credential(client_id: str | None) -> Any:
+    """One credential per identity, so its token cache survives new launchers."""
+    with _shared_lock:
+        credential = _shared_credentials.get(client_id)
+        if credential is None:
+            credential = _shared_credentials[client_id] = _load_credential(client_id)
+        return credential
+
+
+def _shared_http_client(base_url: str) -> httpx.Client:
+    """One connection pool per data-plane endpoint, owned by this module."""
+    with _shared_lock:
+        client = _shared_http_clients.get(base_url)
+        if client is None:
+            client = _shared_http_clients[base_url] = httpx.Client(
+                base_url=base_url, timeout=_REQUEST_TIMEOUT_S
+            )
+        return client
+
+
+def _require_workload(action: str) -> None:
+    """Refuse new Azure work while the ``aca_sandboxes`` feature is off."""
+    if not aca_sandboxes_enabled():
+        raise click.ClickException(
+            f"Cannot {action}: ACA sandboxes are turned off. Add "
+            f"'{Feature.ACA_SANDBOXES.value}' to OMNIGENT_FEATURES to turn them on."
+        )
+
+
 class _AcaClient:
     """Synchronous client for one sandbox group's data plane."""
 
     def __init__(
         self,
         *,
-        base_url: str,
+        http: httpx.Client,
         prefix: str,
         credential: Any,
         scope: str = TOKEN_SCOPE,
-        transport: httpx.BaseTransport | None = None,
     ) -> None:
         self.prefix = prefix
+        self._http = http
         self._credential = credential
         self._scope = scope
-        self._http = httpx.Client(
-            base_url=base_url.rstrip("/"),
-            timeout=_REQUEST_TIMEOUT_S,
-            transport=transport,
-        )
-
-    def close(self) -> None:
-        """Close the HTTP connection pool."""
-        self._http.close()
 
     def request(
         self,
@@ -246,6 +282,7 @@ class _AcaClient:
         params: Mapping[str, str] | None = None,
         timeout: float | None = None,
         retry: bool = True,
+        redact: Sequence[str] = (),
     ) -> Any:
         """
         Send one data-plane request and return its decoded JSON body.
@@ -258,6 +295,7 @@ class _AcaClient:
         :param timeout: Read timeout override in seconds.
         :param retry: Retry throttling and gateway errors; leave off for calls
             that are not safe to repeat.
+        :param redact: Values the request sent that an error must not echo.
         :returns: The decoded body, or ``None`` when empty.
         :raises _AcaNotFoundError: On HTTP 404.
         :raises _AcaAPIError: On any other failure.
@@ -290,7 +328,7 @@ class _AcaClient:
                 time.sleep(_retry_after_s(response, delay))
                 delay = min(delay * 2, _POLL_MAX_S)
                 continue
-            return _decode(method, path, response)
+            return _decode(method, path, response, redact)
         raise AssertionError("unreachable")
 
     def _token(self) -> str:
@@ -311,9 +349,33 @@ def _retry_after_s(response: httpx.Response, fallback: float) -> float:
         return fallback
 
 
-def _decode(method: str, path: str, response: httpx.Response) -> Any:
+def _error_detail(response: httpx.Response, redact: Sequence[str]) -> str:
+    """
+    The safe part of an error body: ACA's ``error.code`` and ``error.message``
+    when it sends them, else the text. Redacted in full before it is shortened,
+    so a cut cannot leave part of a secret behind.
+    """
+    text = response.text.strip()
+    try:
+        body = json.loads(text) if text else None
+    except ValueError:
+        body = None
+    error = body.get("error") if isinstance(body, dict) else None
+    if isinstance(error, dict):
+        text = ": ".join(
+            str(error[key]) for key in ("code", "message") if error.get(key) is not None
+        )
+    for value in redact:
+        if value:
+            # Also the JSON-escaped form, as a raw body would carry it.
+            for form in {value, json.dumps(value)[1:-1]}:
+                text = text.replace(form, "[redacted]")
+    return text[:_ERROR_SNIPPET_CHARS]
+
+
+def _decode(method: str, path: str, response: httpx.Response, redact: Sequence[str]) -> Any:
     if response.status_code >= 400:
-        snippet = response.text.strip()[:_ERROR_SNIPPET_CHARS]
+        snippet = _error_detail(response, redact)
         detail = f": {snippet}" if snippet else ""
         message = f"aca {method} {path} failed with HTTP {response.status_code}{detail}"
         if response.status_code in {401, 403}:
@@ -468,22 +530,28 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
             if endpoint is None:
                 region = self._required(self._config.region, REGION_ENV_VAR, "region")
                 endpoint = f"https://management.{region}.azuredevcompute.io"
+            endpoint = endpoint.rstrip("/")
             credential = self._credential
             if credential is None:
-                credential = _load_credential(
+                credential = _shared_credential(
                     _env_or(self._config.identity_client_id, IDENTITY_CLIENT_ID_ENV_VAR)
                 )
+            if self._transport is not None:
+                http = httpx.Client(
+                    base_url=endpoint, timeout=_REQUEST_TIMEOUT_S, transport=self._transport
+                )
+            else:
+                http = _shared_http_client(endpoint)
             prefix = (
                 f"/subscriptions/{quote(subscription, safe='')}"
                 f"/resourceGroups/{quote(resource_group, safe='')}"
                 f"/sandboxGroups/{quote(group, safe='')}"
             )
             self._client = _AcaClient(
-                base_url=endpoint,
+                http=http,
                 prefix=prefix,
                 credential=credential,
                 scope=_env_or(self._config.token_scope, TOKEN_SCOPE_ENV_VAR) or TOKEN_SCOPE,
-                transport=self._transport,
             )
         return self._client
 
@@ -494,8 +562,10 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
         Validate config and credentials and resolve the disk image to boot from.
 
         :raises click.ClickException: When config is missing or invalid, the
-            extra is not installed, or the disk image cannot be made ready.
+            extra is not installed, the ``aca_sandboxes`` feature is off, or the
+            disk image cannot be made ready.
         """
+        _require_workload("launch an ACA sandbox")
         floor = math.ceil(2 * resolve_managed_keepalive_interval_s(PROVIDER))
         if self._auto_suspend_s() < floor:
             raise click.ClickException(
@@ -511,13 +581,25 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
         configured = _env_or(self._config.disk_image_id, DISK_IMAGE_ID_ENV_VAR)
         if configured:
             return configured
+        client = self._aca()
+        image_ref = self._image_ref()
+        key = (str(client._http.base_url), client.prefix, image_ref)
         with _disk_image_lock:
-            return self._find_or_import_disk_image(self._aca(), self._image_ref())
+            cached = _resolved_disk_images.get(key)
+            if cached is not None:
+                try:
+                    return self._wait_for_disk_image(client, cached, image_ref)
+                except click.ClickException:
+                    # Deleted (ACA expires imported images) or failed: look again.
+                    _resolved_disk_images.pop(key, None)
+            image_id = self._find_or_import_disk_image(client, image_ref)
+            _resolved_disk_images[key] = image_id
+            return image_id
 
     def _find_or_import_disk_image(self, client: _AcaClient, image_ref: str) -> str:
         label = _image_label(image_ref)
         try:
-            for image in self._list_disk_images(client):
+            for image in self._list_disk_images(client, image_ref):
                 labels = image.get("labels") or {}
                 if labels.get(_IMAGE_LABEL) != label:
                     continue
@@ -544,16 +626,26 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
             raise click.ClickException("ACA disk image import returned no id")
         return self._wait_for_disk_image(client, str(created["id"]), image_ref)
 
-    def _list_disk_images(self, client: _AcaClient) -> Iterator[dict[str, Any]]:
+    def _list_disk_images(self, client: _AcaClient, image_ref: str) -> Iterator[dict[str, Any]]:
+        """Yield the group's disk images, up to a fixed budget of pages and images."""
         page = client.request("GET", "/diskimages")
+        pages = scanned = 0
         while True:
+            pages += 1
             items = page if isinstance(page, list) else (page or {}).get("value", [])
             for item in items:
+                scanned += 1
                 if isinstance(item, dict) and item.get("id"):
                     yield item
             next_link = page.get("nextLink") if isinstance(page, dict) else None
             if not next_link:
                 return
+            if pages >= _MAX_DISK_IMAGE_PAGES or scanned >= _MAX_DISK_IMAGES_SCANNED:
+                raise click.ClickException(
+                    f"Searched {scanned} ACA disk images without finding one for "
+                    f"{image_ref}; set sandbox.aca.disk_image_id (or "
+                    f"{DISK_IMAGE_ID_ENV_VAR}) to the disk image to boot from."
+                )
             # nextLink is absolute; only its query (the continuation) is reused.
             next_url = httpx.URL(next_link)
             page = client.request(
@@ -593,8 +685,10 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
 
         :param name: Label for the sandbox, e.g. ``"managed-a1b2c3d4"``.
         :returns: The ACA sandbox id.
-        :raises click.ClickException: When creation fails or times out.
+        :raises click.ClickException: When creation fails or times out, or the
+            ``aca_sandboxes`` feature is off.
         """
+        _require_workload("create an ACA sandbox")
         if self._disk_image_id is None:
             self._disk_image_id = self._resolve_disk_image()
         cpu = self._config.cpu_millicores or _DEFAULT_CPU_MILLICORES
@@ -621,11 +715,11 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
             body["vnetConnectionName"] = self._config.vnet_connection
         click.echo(f"▸ Creating ACA sandbox for '{name}'")
         try:
-            created = self._aca().request("POST", "/sandboxes", json=body, retry=False)
+            created = self._aca().request(
+                "POST", "/sandboxes", json=body, retry=False, redact=tuple(env.values())
+            )
         except _AcaAPIError as exc:
-            raise click.ClickException(
-                f"ACA sandbox creation failed: {_redact(str(exc), env)}"
-            ) from exc
+            raise click.ClickException(f"ACA sandbox creation failed: {exc}") from exc
         sandbox_id = created.get("id") if isinstance(created, dict) else None
         if not isinstance(sandbox_id, str) or not sandbox_id:
             raise click.ClickException("ACA sandbox creation returned no sandbox id")
@@ -699,6 +793,7 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
 
     def resume(self, sandbox_id: str) -> None:
         """Resume a stopped or suspended sandbox under the same id."""
+        _require_workload("resume an ACA sandbox")
         click.echo(f"▸ Resuming ACA sandbox '{sandbox_id}'")
         quoted = quote(sandbox_id, safe="")
         deadline = time.monotonic() + _RESUME_TIMEOUT_S
@@ -751,10 +846,13 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
         Count as activity so ACA does not suspend a sandbox whose host is busy.
 
         ACA ignores the outbound tunnel when it measures idleness; an exec is
-        inbound activity. Soft-fails with a warning.
+        inbound activity. Soft-fails with a warning. While the ``aca_sandboxes``
+        feature is off it makes no call at all.
 
         :returns: ``True`` when the exec succeeded, else ``False``.
         """
+        if not aca_sandboxes_enabled():
+            return False
         try:
             result = self.run(sandbox_id, "true", check=False)
         except click.ClickException as exc:
@@ -766,6 +864,7 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
 
     def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
         """Run *command* under ``bash -lc`` in the sandbox and capture its output."""
+        _require_workload("run a command in an ACA sandbox")
         try:
             result = self._aca().request(
                 "POST",
@@ -794,6 +893,7 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
 
     def put(self, sandbox_id: str, local_path: Path, remote_path: str) -> None:
         """Write a local file to *remote_path*, creating parent directories."""
+        _require_workload("upload to an ACA sandbox")
         try:
             written = self._aca().request(
                 "POST",
@@ -827,6 +927,7 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
         on_stage: Callable[[str], None] | None = None,
     ) -> str:
         """Stop a host a memory-preserving resume kept alive, then start a fresh one."""
+        _require_workload("start a host in an ACA sandbox")
         try:
             self.run(
                 sandbox_id,
@@ -847,11 +948,3 @@ class AcaSandboxLauncher(ExecModelHostLauncher):
             host_config=host_config,
             on_stage=on_stage,
         )
-
-
-def _redact(message: str, env: Mapping[str, str]) -> str:
-    """Drop passthrough values a provider error may echo back."""
-    for value in env.values():
-        if value:
-            message = message.replace(value, "[redacted]")
-    return message

@@ -37,6 +37,7 @@ class Feature(StrEnum):
 
     SANDBOX_PROFILES = "sandbox_profiles"
     DAYTONA_SNAPSHOT_REACTIVATION = "daytona_snapshot_reactivation"
+    ACA_SANDBOXES = "aca_sandboxes"
     SESSION_ORCHESTRATION = "session_orchestration"
     SCRIPTED_SESSIONS = "scripted_sessions"
     SIBLING_SESSIONS = "sibling_sessions"
@@ -156,6 +157,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Check and reactivate registered Daytona snapshots before sandbox creation",
         owner="server",
         review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.ACA_SANDBOXES,
+        description=(
+            "Let the aca sandbox provider create, resume, run in and keep alive Azure "
+            "Container Apps sandboxes; teardown works either way"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
         default_enabled=False,
     ),
@@ -1038,6 +1050,16 @@ def import_skip_known_enabled() -> bool:
     the host skip the ones the store still has. Read before any probe, so off costs no reads.
     """
     return _serving_feature_enabled(Feature.IMPORT_SKIP_KNOWN)
+
+
+def aca_sandboxes_enabled() -> bool:
+    """
+    Whether the ``aca`` provider may start new Azure work, right now.
+
+    Read before each launch, resume, exec and keepalive, so turning it off stops the
+    next keepalive refresh. Off outside a server or when the flag provider fails.
+    """
+    return _serving_feature_enabled(Feature.ACA_SANDBOXES)
 
 
 def deployment_gate_enabled(gate: DeploymentGate, name: str) -> bool:

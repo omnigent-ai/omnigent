@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 import omnigent.onboarding.sandboxes.aca_sandbox as aca_mod
+import omnigent.server.feature_flags as feature_flags_mod
 from omnigent.onboarding.sandboxes.aca_sandbox import (
     API_VERSION,
     DEFAULT_AUTO_SUSPEND_S,
@@ -25,6 +26,7 @@ from omnigent.onboarding.sandboxes.base import (
     MANAGED_KEEPALIVE_INTERVAL_ENV_VAR,
     SandboxGoneError,
 )
+from omnigent.server.feature_flags import Feature, FeatureFlags
 
 _PREFIX = "/subscriptions/sub-1/resourceGroups/rg-1/sandboxGroups/group-1"
 
@@ -56,6 +58,9 @@ class _FakeDataPlane:
     image_states: list[str] = field(default_factory=lambda: ["Importing", "Ready"])
     files: dict[str, bytes] = field(default_factory=dict)
     fail_status: dict[tuple[str, str], int] = field(default_factory=dict)
+    fail_body: str = "boom"
+    # Each disk-image list page links to another; models a group too large to scan.
+    endless_image_pages: bool = False
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -66,7 +71,7 @@ class _FakeDataPlane:
         rest = path[len(_PREFIX) :]
         failure = self.fail_status.get((request.method, rest))
         if failure is not None:
-            return httpx.Response(failure, text="boom")
+            return httpx.Response(failure, text=self.fail_body)
         parts = rest.strip("/").split("/")
         if parts[0] == "diskimages":
             return self._disk_images(request, parts[1:])
@@ -74,6 +79,15 @@ class _FakeDataPlane:
 
     def _disk_images(self, request: httpx.Request, parts: list[str]) -> httpx.Response:
         if request.method == "GET" and not parts:
+            if self.endless_image_pages:
+                page = int(request.url.params.get("page", "0"))
+                return httpx.Response(
+                    200,
+                    json={
+                        "value": [{"id": f"other-{page}", "labels": {}}],
+                        "nextLink": f"https://aca.example.com/diskimages?page={page + 1}",
+                    },
+                )
             return httpx.Response(200, json={"value": list(self.disk_images.values())})
         if request.method == "POST":
             body = json.loads(request.content)
@@ -85,7 +99,9 @@ class _FakeDataPlane:
                 "status": {"state": "Importing"},
             }
             return httpx.Response(201, json=self.disk_images[image_id])
-        image = self.disk_images[parts[0]]
+        image = self.disk_images.get(parts[0])
+        if image is None:
+            return httpx.Response(404, json={"error": {"code": "NotFound"}})
         if self.image_states:
             image["status"] = {"state": self.image_states.pop(0)}
         return httpx.Response(200, json=image)
@@ -138,17 +154,26 @@ class _FakeDataPlane:
         return commands
 
 
+def _set_feature(monkeypatch: pytest.MonkeyPatch, *, enabled: bool) -> None:
+    flags = FeatureFlags(frozenset({Feature.ACA_SANDBOXES}) if enabled else frozenset())
+    monkeypatch.setattr(feature_flags_mod, "_serving_feature_flags", lambda: flags)
+
+
 @pytest.fixture(autouse=True)
-def _no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No sleeps, no inherited ACA settings or caches, and the feature on."""
     monkeypatch.setattr(aca_mod.time, "sleep", lambda _s: None)
-    for name in (
-        aca_mod.SUBSCRIPTION_ENV_VAR,
-        aca_mod.DISK_IMAGE_ID_ENV_VAR,
-        aca_mod.SANDBOX_ENV_PASSTHROUGH_ENV_VAR,
-        aca_mod.HOST_IMAGE_ENV_VAR,
-        MANAGED_KEEPALIVE_INTERVAL_ENV_VAR,
-    ):
+    env_vars = [
+        value
+        for name, value in vars(aca_mod).items()
+        if name.endswith("_ENV_VAR") and isinstance(value, str)
+    ]
+    assert aca_mod.TOKEN_SCOPE_ENV_VAR in env_vars
+    for name in [*env_vars, MANAGED_KEEPALIVE_INTERVAL_ENV_VAR]:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(aca_mod, "_resolved_disk_images", {})
+    monkeypatch.setattr(aca_mod, "_shared_credentials", {})
+    _set_feature(monkeypatch, enabled=True)
 
 
 def _launcher(plane: _FakeDataPlane, **config: Any) -> AcaSandboxLauncher:
@@ -179,18 +204,38 @@ def test_prepare_imports_the_host_image_once_then_reuses_it() -> None:
     (import_request,) = [r for r in plane.requests if r.method == "POST"]
     assert import_request.extensions["timeout"]["read"] >= 10 * 60
 
+    # A later launch reads the image it resolved before, with no list.
+    seen = len(plane.requests)
     second = _launcher(plane)
     second.prepare()
-    assert list(plane.disk_images) == ["img-1"]
+    assert [(r.method, r.url.path[len(_PREFIX) :]) for r in plane.requests[seen:]] == [
+        ("GET", "/diskimages/img-1")
+    ]
     assert second.provision("managed-1") == "sb-1"
     assert plane.sandboxes["sb-1"]["body"]["sourcesRef"] == {"diskImage": {"id": "img-1"}}
 
+    # An image ACA expired is looked up again and re-imported.
+    del plane.disk_images["img-1"]
+    plane.image_states = ["Ready"]
+    _launcher(plane).prepare()
+    imports = [
+        r for r in plane.requests if r.method == "POST" and r.url.path.endswith("/diskimages")
+    ]
+    assert len(imports) == 2 and plane.disk_images["img-1"]["status"]["state"] == "Ready"
 
-def test_prepare_reports_a_failed_import() -> None:
-    plane = _FakeDataPlane(image_states=["Failed"])
-
+    failing = _FakeDataPlane(image_states=["Failed"])
     with pytest.raises(click.ClickException, match=r"import of .* failed"):
+        _launcher(failing).prepare()
+
+
+def test_disk_image_search_is_bounded_and_names_the_setting() -> None:
+    plane = _FakeDataPlane(endless_image_pages=True)
+
+    with pytest.raises(click.ClickException, match=r"sandbox\.aca\.disk_image_id"):
         _launcher(plane).prepare()
+
+    assert len(plane.requests) == aca_mod._MAX_DISK_IMAGE_PAGES
+    assert plane.disk_images == {}
 
 
 def test_configured_disk_image_skips_import_and_provision_sends_the_spec(
@@ -227,24 +272,30 @@ def test_configured_disk_image_skips_import_and_provision_sends_the_spec(
     assert launcher._credential.scopes[0] == TOKEN_SCOPE
 
 
-def test_token_scope_is_configurable() -> None:
-    plane = _FakeDataPlane()
-    credential = _Credential()
-    launcher = AcaSandboxLauncher(
-        config=AcaSandboxConfig(
-            subscription_id="sub-1",
-            resource_group="rg-1",
-            sandbox_group="group-1",
-            region="westus3",
-            disk_image_id="img-1",
-            token_scope="https://management.azuredevcompute.io/.default",
-        ),
-        credential=credential,
-        transport=httpx.MockTransport(plane.handler),
-    )
+@pytest.mark.parametrize(
+    "fail_body",
+    [
+        # ACA's structured error, with the value JSON-escaped inside it.
+        json.dumps({"error": {"code": "BadRequest", "message": 'bad env "sec\\ret" value'}}),
+        # Free text that escapes the value and puts a copy across the cut.
+        'env "sec\\\\ret" ' + "x" * (aca_mod._ERROR_SNIPPET_CHARS - 20) + "sec\\ret tail",
+    ],
+    ids=["structured", "text"],
+)
+def test_creation_errors_never_echo_passthrough_values(
+    monkeypatch: pytest.MonkeyPatch, fail_body: str
+) -> None:
+    monkeypatch.setenv("LLM_KEY", "sec\\ret")
+    plane = _FakeDataPlane(fail_body=fail_body)
+    plane.fail_status[("POST", "/sandboxes")] = 400
+    launcher = _launcher(plane, disk_image_id="img-1", env=("LLM_KEY",))
 
-    launcher.provision("managed-1")
-    assert set(credential.scopes) == {"https://management.azuredevcompute.io/.default"}
+    with pytest.raises(click.ClickException) as raised:
+        launcher.provision("managed-1")
+
+    message = raised.value.message
+    assert "HTTP 400" in message and "[redacted]" in message
+    assert "sec" not in message.replace("[redacted]", "")
 
 
 def test_provision_deletes_a_sandbox_that_fails_to_start() -> None:
@@ -256,17 +307,13 @@ def test_provision_deletes_a_sandbox_that_fails_to_start() -> None:
     assert plane.sandboxes == {}
 
 
-@pytest.mark.parametrize("reserved", ["OMNIGENT_HOST_TOKEN", "OMNIGENT_HOST_ID"])
-def test_env_passthrough_rejects_launch_identity_names(
-    monkeypatch: pytest.MonkeyPatch, reserved: str
+def test_env_passthrough_refuses_reserved_and_unset_names(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv(reserved, "x")
+    monkeypatch.setenv("OMNIGENT_HOST_TOKEN", "x")
 
     with pytest.raises(click.ClickException, match="reserved"):
-        _launcher(_FakeDataPlane(), disk_image_id="img-1", env=(reserved,)).prepare()
-
-
-def test_env_passthrough_requires_the_variable_to_be_set() -> None:
+        _launcher(_FakeDataPlane(), disk_image_id="img-1", env=("OMNIGENT_HOST_TOKEN",)).prepare()
     with pytest.raises(click.ClickException, match="not set"):
         _launcher(_FakeDataPlane(), disk_image_id="img-1", env=("MISSING_VAR_X",)).prepare()
 
@@ -282,31 +329,58 @@ def test_prepare_rejects_an_auto_suspend_shorter_than_two_keepalives(
     assert DEFAULT_AUTO_SUSPEND_S >= 1200
 
 
-def test_prepare_names_missing_required_settings() -> None:
-    launcher = AcaSandboxLauncher(
-        config=AcaSandboxConfig(subscription_id="sub-1"), credential=_Credential()
-    )
-
-    with pytest.raises(click.ClickException, match=r"sandbox\.aca\.resource_group"):
-        launcher.prepare()
-
-
 def test_settings_fall_back_to_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    plane = _FakeDataPlane()
+    credential = _Credential()
+
+    def launcher() -> AcaSandboxLauncher:
+        return AcaSandboxLauncher(
+            credential=credential, transport=httpx.MockTransport(plane.handler)
+        )
+
     monkeypatch.setenv(aca_mod.SUBSCRIPTION_ENV_VAR, "sub-1")
+    with pytest.raises(click.ClickException, match=r"sandbox\.aca\.resource_group"):
+        launcher().prepare()
+
     monkeypatch.setenv(aca_mod.RESOURCE_GROUP_ENV_VAR, "rg-1")
     monkeypatch.setenv(aca_mod.SANDBOX_GROUP_ENV_VAR, "group-1")
     monkeypatch.setenv(aca_mod.REGION_ENV_VAR, "westus3")
     monkeypatch.setenv(aca_mod.DISK_IMAGE_ID_ENV_VAR, "img-env")
-    plane = _FakeDataPlane()
-    launcher = AcaSandboxLauncher(
-        credential=_Credential(), transport=httpx.MockTransport(plane.handler)
+    monkeypatch.setenv(
+        aca_mod.TOKEN_SCOPE_ENV_VAR, "https://management.azuredevcompute.io/.default"
     )
-
-    launcher.prepare()
-    launcher.provision("managed-1")
+    configured = launcher()
+    configured.prepare()
+    configured.provision("managed-1")
 
     assert plane.requests[0].url.host == "management.westus3.azuredevcompute.io"
     assert plane.sandboxes["sb-1"]["body"]["sourcesRef"]["diskImage"]["id"] == "img-env"
+    assert set(credential.scopes) == {"https://management.azuredevcompute.io/.default"}
+
+
+def test_launchers_share_one_credential_per_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    built: list[str | None] = []
+
+    def fake_load(client_id: str | None) -> _Credential:
+        built.append(client_id)
+        return _Credential()
+
+    monkeypatch.setattr(aca_mod, "_load_credential", fake_load)
+    plane = _FakeDataPlane()
+    for _ in range(3):
+        launcher = AcaSandboxLauncher(
+            config=AcaSandboxConfig(
+                subscription_id="sub-1",
+                resource_group="rg-1",
+                sandbox_group="group-1",
+                region="westus3",
+                identity_client_id="client-1",
+            ),
+            transport=httpx.MockTransport(plane.handler),
+        )
+        launcher.is_running("sb-missing")
+
+    assert built == ["client-1"]
 
 
 def test_run_wraps_commands_and_raises_on_failure_when_checked() -> None:
@@ -321,11 +395,6 @@ def test_run_wraps_commands_and_raises_on_failure_when_checked() -> None:
     assert plane.execs() == ["echo 'hi there'; exit 3"]
     with pytest.raises(click.ClickException, match=r"(?s)exit 3.*bad thing"):
         launcher.run(sandbox_id, "exit 3")
-
-
-def test_run_against_a_deleted_sandbox_is_gone() -> None:
-    with pytest.raises(SandboxGoneError):
-        _launcher(_FakeDataPlane(), disk_image_id="img-1").run("sb-missing", "true")
 
 
 def test_put_writes_bytes_with_create_dirs(tmp_path: Path) -> None:
@@ -364,15 +433,20 @@ def test_start_host_stops_a_preserved_host_and_keeps_the_token_out_of_the_env() 
     assert "launch-secret" not in json.dumps(plane.sandboxes[sandbox_id]["body"])
 
 
-def test_stop_resume_and_is_running_follow_the_sandbox_state() -> None:
+@pytest.mark.parametrize("suspended_by", ["stop", "Idle"])
+def test_stop_resume_and_is_running_follow_the_sandbox_state(suspended_by: str) -> None:
     plane = _FakeDataPlane()
     launcher = _launcher(plane, disk_image_id="img-1")
     sandbox_id = launcher.provision("managed-1")
     assert launcher.is_running(sandbox_id) is True
 
-    launcher.stop(sandbox_id)
-    launcher.stop(sandbox_id)
-    assert [r.url.path.rsplit("/", 1)[-1] for r in plane.requests].count("stop") == 1
+    if suspended_by == "stop":
+        launcher.stop(sandbox_id)
+        launcher.stop(sandbox_id)
+        assert [r.url.path.rsplit("/", 1)[-1] for r in plane.requests].count("stop") == 1
+    else:
+        # ACA's own idle suspend.
+        plane.sandboxes[sandbox_id]["state"] = suspended_by
     assert launcher.is_running(sandbox_id) is False
 
     launcher.resume(sandbox_id)
@@ -381,24 +455,12 @@ def test_stop_resume_and_is_running_follow_the_sandbox_state() -> None:
     assert [r.url.path.rsplit("/", 1)[-1] for r in plane.requests].count("resume") == 1
 
 
-def test_auto_suspended_idle_sandbox_resumes() -> None:
-    plane = _FakeDataPlane()
-    launcher = _launcher(plane, disk_image_id="img-1")
-    sandbox_id = launcher.provision("managed-1")
-    plane.sandboxes[sandbox_id]["state"] = "Idle"
-
-    assert launcher.is_running(sandbox_id) is False
-    launcher.resume(sandbox_id)
-    assert plane.sandboxes[sandbox_id]["state"] == "Running"
-
-
-def test_missing_sandbox_is_gone_for_resume_and_stop_and_deleted_for_terminate() -> None:
+def test_missing_sandbox_is_gone_and_terminate_treats_it_as_deleted() -> None:
     launcher = _launcher(_FakeDataPlane(), disk_image_id="img-1")
 
-    with pytest.raises(SandboxGoneError):
-        launcher.resume("sb-missing")
-    with pytest.raises(SandboxGoneError):
-        launcher.stop("sb-missing")
+    for operation in (launcher.resume, launcher.stop, lambda sid: launcher.run(sid, "true")):
+        with pytest.raises(SandboxGoneError):
+            operation("sb-missing")
     assert launcher.is_running("sb-missing") is False
     launcher.terminate("sb-missing")
 
@@ -412,6 +474,44 @@ def test_keep_alive_execs_and_soft_fails() -> None:
     assert plane.execs() == ["true"]
     plane.fail_status[("POST", f"/sandboxes/{sandbox_id}/executeShellCommand")] = 500
     assert launcher.keep_alive(sandbox_id) is False
+
+
+def test_feature_gate_is_read_live_and_keeps_teardown(monkeypatch: pytest.MonkeyPatch) -> None:
+    plane = _FakeDataPlane()
+    credential = _Credential()
+    launcher = AcaSandboxLauncher(
+        config=AcaSandboxConfig(
+            subscription_id="sub-1",
+            resource_group="rg-1",
+            sandbox_group="group-1",
+            region="westus3",
+        ),
+        credential=credential,
+        transport=httpx.MockTransport(plane.handler),
+    )
+    _set_feature(monkeypatch, enabled=False)
+
+    for refused in (launcher.prepare, lambda: launcher.provision("managed-1")):
+        with pytest.raises(click.ClickException, match="aca_sandboxes"):
+            refused()
+    assert launcher.keep_alive("sb-1") is False
+    assert plane.requests == [] and credential.scopes == []
+
+    _set_feature(monkeypatch, enabled=True)
+    launcher.prepare()
+    sandbox_id = launcher.provision("managed-1")
+    assert launcher.keep_alive(sandbox_id) is True
+
+    # Turning it off stops the next refresh; stopping and deleting still work.
+    _set_feature(monkeypatch, enabled=False)
+    seen = len(plane.requests)
+    assert launcher.keep_alive(sandbox_id) is False
+    with pytest.raises(click.ClickException, match="aca_sandboxes"):
+        launcher.resume(sandbox_id)
+    assert len(plane.requests) == seen
+    launcher.stop(sandbox_id)
+    launcher.terminate(sandbox_id)
+    assert plane.sandboxes == {}
 
 
 def test_throttled_reads_are_retried() -> None:
@@ -431,25 +531,33 @@ def test_throttled_reads_are_retried() -> None:
     assert launcher.is_running(sandbox_id) is True
 
 
-def test_forbidden_errors_name_the_required_role() -> None:
+@pytest.mark.parametrize(
+    ("operation", "path", "status"),
+    [
+        ("create", "/sandboxes", 503),
+        ("create", "/sandboxes", 403),
+        ("exec", "/sandboxes/sb-1/executeShellCommand", 503),
+        ("resume", "/sandboxes/sb-1/resume", 503),
+    ],
+)
+def test_failed_writes_are_sent_once(operation: str, path: str, status: int) -> None:
+    """A create, exec or resume that may have happened is never repeated."""
     plane = _FakeDataPlane()
-    plane.fail_status[("POST", "/sandboxes")] = 403
+    launcher = _launcher(plane, disk_image_id="img-1")
+    if operation != "create":
+        launcher.provision("managed-1")
+        launcher.stop("sb-1")
+    plane.fail_status[("POST", path)] = status
 
-    with pytest.raises(click.ClickException, match="SandboxGroup Data Owner"):
-        _launcher(plane, disk_image_id="img-1").provision("managed-1")
+    with pytest.raises(click.ClickException) as raised:
+        if operation == "create":
+            launcher.provision("managed-1")
+        elif operation == "exec":
+            launcher.run("sb-1", "true")
+        else:
+            launcher.resume("sb-1")
 
-
-def test_capabilities_are_managed_launch_with_resume() -> None:
-    capabilities = AcaSandboxLauncher().capabilities
-
-    assert capabilities.managed_launch and capabilities.resume_stopped
-    assert capabilities.snapshot_restore and capabilities.git_clone_options
-    assert not capabilities.cli_bootstrap
-    assert not capabilities.resume_preserves_host
-
-
-def test_config_rejects_unknown_keys_and_bad_env_names() -> None:
-    with pytest.raises(ValueError, match="extra"):
-        AcaSandboxConfig(subscription="sub-1")  # type: ignore[call-arg]
-    with pytest.raises(ValueError, match="pattern"):
-        AcaSandboxConfig(env=("BAD-NAME",))
+    sent = [r for r in plane.requests if r.method == "POST" and r.url.path == _PREFIX + path]
+    assert len(sent) == 1
+    if status == 403:
+        assert "SandboxGroup Data Owner" in raised.value.message

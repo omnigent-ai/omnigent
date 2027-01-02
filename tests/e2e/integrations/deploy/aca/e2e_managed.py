@@ -3,7 +3,8 @@
 End-to-end happy path for the ``aca`` (Azure Container Apps Sandboxes) provider.
 
 Runs against an EXISTING omnigent server configured with ``sandbox.provider:
-aca`` and a sandbox group (see ``deploy/aca/README.md``). The driver also reads
+aca``, ``OMNIGENT_FEATURES=aca_sandboxes`` and a sandbox group (see
+``deploy/aca/README.md``). The driver also reads
 the sandbox group directly, with the same ``OMNIGENT_ACA_*`` settings and an
 identity holding the Data Owner role, to prove what the server's API cannot:
 
@@ -31,18 +32,15 @@ from __future__ import annotations
 import argparse
 import sys
 import time
-from collections.abc import Callable
 
 import httpx
 
 from omnigent.onboarding.sandboxes.aca_sandbox import AcaSandboxLauncher
+from tests._helpers.polling import poll_until
 from tests.e2e.integrations.deploy.lambda_microvm import e2e_managed as shared
 
 PROVIDER = "aca"
-
-
-def log(msg: str) -> None:
-    print(msg, flush=True)
+log = shared.log
 
 
 def check_server(base: str) -> None:
@@ -88,16 +86,6 @@ def identify_sandbox(launcher: AcaSandboxLauncher, before: set[str], timeout_s: 
     raise SystemExit(f"no new sandbox appeared within {timeout_s:.0f}s")
 
 
-def wait_until(check: Callable[[], bool], what: str, timeout_s: float) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if check():
-            log(f"      ✓ {what}")
-            return
-        time.sleep(3.0)
-    raise SystemExit(f"timed out waiting for: {what}")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", required=True, help="Omnigent server base URL")
@@ -122,9 +110,12 @@ def main() -> int:
         log("[5/6] suspend and resume: stop the sandbox, then send a follow-up turn")
         marker = shared.create_workspace_marker(base, host_id)
         launcher.stop(sandbox_id)
-        wait_until(
-            lambda: launcher.is_running(sandbox_id) is False, "sandbox stopped", args.timeout
+        poll_until(
+            lambda: launcher.is_running(sandbox_id) is False,
+            timeout_s=args.timeout,
+            interval_s=3.0,
         )
+        log("      ✓ sandbox stopped")
         shared.followup_turn_reuses_host(base, conv_id, host_id, args.timeout)
         if launcher.is_running(sandbox_id) is not True:
             raise SystemExit(f"sandbox {sandbox_id} is not Running after the follow-up turn")
@@ -144,11 +135,12 @@ def main() -> int:
                     f"session delete failed: HTTP {response.status_code}: {response.text[:600]}"
                 )
             if sandbox_id is not None:
-                wait_until(
+                poll_until(
                     lambda: sandbox_id not in live_sandbox_ids(launcher),
-                    f"sandbox {sandbox_id} deleted",
-                    args.timeout,
+                    timeout_s=args.timeout,
+                    interval_s=3.0,
                 )
+                log(f"      ✓ sandbox {sandbox_id} deleted")
     log("PASS")
     return 0
 
