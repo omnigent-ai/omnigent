@@ -61,6 +61,7 @@ if TYPE_CHECKING:
     from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
     from omnigent.inner.sandbox import SandboxPolicy
     from omnigent.inner.terminal import TerminalInstance
+    from omnigent.runner.launch_failure import FailureDiagnosis
     from omnigent.runner.subagent_routing import SubagentRouter
     from omnigent.runner.turn_routing import TurnRouter
     from omnigent.spec.types import MCPServerConfig
@@ -6997,7 +6998,7 @@ async def _auto_create_codex_terminal(
         terminal_view = launched.view
         terminal_instance = launched.terminal_instance
         thread_start_timeout_seconds = launched.thread_start_timeout_seconds
-    except BaseException:
+    except BaseException as exc:
         with contextlib.suppress(Exception):
             await event_client.close()
         with contextlib.suppress(Exception):
@@ -7005,6 +7006,20 @@ async def _auto_create_codex_terminal(
         _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
         await _shutdown_session_router_async(session_id, _codex_router)
         await _shutdown_session_turn_router_async(session_id, _codex_turn_router)
+        from omnigent.terminals.registry import TerminalExitedDuringLaunch
+
+        if launch_config.external_session_id is None and isinstance(
+            exc, TerminalExitedDuringLaunch
+        ):
+            # A waiting turn reads why Codex didn't start from the bridge, not from this launch.
+            with contextlib.suppress(Exception):
+                _record_codex_startup_failure(
+                    bridge_dir,
+                    _terminal_exit_summary(exc.instance, "Codex", before_thread=False),
+                    routing_summary=_codex_launch.summary,
+                    diagnosis=_diagnose_startup_exit(exc.instance, "codex"),
+                    terminal_output=_startup_terminal_output(exc.instance),
+                )
         raise
 
     # Known-thread resumes publish bridge state before the terminal starts;
@@ -7131,6 +7146,45 @@ def _startup_terminal_output(instance: TerminalInstance) -> str | None:
     if not harness_stderr_capture_enabled():
         return None
     return trim_terminal_output(sanitize_diagnostic_text(instance.last_exit_text() or ""))
+
+
+def _diagnose_startup_exit(instance: TerminalInstance, command: str) -> FailureDiagnosis | None:
+    """Name a known cause, such as the host's process limit, for a pane that died at startup."""
+    from omnigent.inner.terminal import process_start_refused_recently
+    from omnigent.runner.launch_failure import classify_terminal_failure
+
+    return classify_terminal_failure(
+        command=command,
+        exit_status=instance.last_exit_status(),
+        output=_startup_terminal_output(instance),
+        exit_signal=instance.last_exit_signal(),
+        process_start_refused=process_start_refused_recently(),
+    )
+
+
+def _record_codex_startup_failure(
+    bridge_dir: Path,
+    summary: str,
+    *,
+    routing_summary: str,
+    diagnosis: FailureDiagnosis | None,
+    terminal_output: str | None,
+) -> None:
+    """Leave the executor the cause of a Codex start that never reached a thread."""
+    from omnigent.harnesses.codex_native.bridge import write_bridge_startup_error
+
+    specific = diagnosis if diagnosis and diagnosis.error_code else None
+    if specific is not None:
+        summary = f"{specific.title}: {specific.cause} {summary}"
+    write_bridge_startup_error(
+        bridge_dir,
+        f"{summary} Launch routing: {routing_summary}. "
+        "(The runner log has the same near 'native-codex routing'.)"
+        + (f"\nCodex startup terminal output:\n{terminal_output}" if terminal_output else ""),
+        code=specific.error_code if specific else "codex_thread_not_started",
+        title=specific.title if specific else None,
+        remediation=specific.remediation if specific else None,
+    )
 
 
 class _CodexTerminalExited(RuntimeError):
@@ -7706,23 +7760,14 @@ async def _codex_discover_thread_and_forward(
                     )
                 if app_server is None or _AUTO_CODEX_APP_SERVERS.get(session_id) is app_server:
                     terminal_output = diagnostics.get("terminal_last_output")
-                    specific = (
-                        exit_diagnosis if exit_diagnosis and exit_diagnosis.error_code else None
-                    )
-                    if specific is not None:
-                        summary = f"{specific.title}: {specific.cause} {summary}"
-                    write_bridge_startup_error(
+                    _record_codex_startup_failure(
                         bridge_dir,
-                        f"{summary} Launch routing: {routing_summary}. "
-                        "(The runner log has the same near 'native-codex routing'.)"
-                        + (
-                            f"\nCodex startup terminal output:\n{terminal_output}"
-                            if terminal_output
-                            else ""
+                        summary,
+                        routing_summary=routing_summary,
+                        diagnosis=exit_diagnosis,
+                        terminal_output=(
+                            terminal_output if isinstance(terminal_output, str) else None
                         ),
-                        code=specific.error_code if specific else "codex_thread_not_started",
-                        title=specific.title if specific else None,
-                        remediation=specific.remediation if specific else None,
                     )
                 return
 
@@ -10228,17 +10273,8 @@ def _native_terminal_start_error_payload(
         output: str | None = None
         diagnosis = None
         with contextlib.suppress(Exception):
-            from omnigent.inner.terminal import process_start_refused_recently
-            from omnigent.runner.launch_failure import classify_terminal_failure
-
             output = _startup_terminal_output(exc.instance)
-            diagnosis = classify_terminal_failure(
-                command=exc.instance.command,
-                exit_status=exc.instance.last_exit_status(),
-                output=output,
-                exit_signal=exc.instance.last_exit_signal(),
-                process_start_refused=process_start_refused_recently(),
-            )
+            diagnosis = _diagnose_startup_exit(exc.instance, exc.instance.command)
         if diagnosis is not None:
             message = f"{diagnosis.title}: {diagnosis.cause}"
             if diagnosis.remediation:
