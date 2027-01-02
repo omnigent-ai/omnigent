@@ -12,7 +12,9 @@ import logging
 import os
 import re
 import shlex
+import stat
 import threading
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -38,6 +40,17 @@ _failed_providers_lock = threading.Lock()
 _lookup_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="pr-observer")
 _pending_lookups: set[tuple[str, str]] = set()
 _pending_lookups_lock = threading.Lock()
+_background_calls: OrderedDict[tuple[str, str], tuple[str, str, dict[str, object], str | None]] = (
+    OrderedDict()
+)
+_background_calls_lock = threading.Lock()
+_MAX_BACKGROUND_CALLS = 256
+_BACKGROUND_OUTPUT_TAIL_BYTES = 1 << 20
+_NOTIFICATION_FIELD = re.compile(r"<(task-id|tool-use-id|output-file|status)>([^<\n]*)</\1>")
+_LITERAL_ASSIGNMENT = re.compile(
+    r"(?:^|[;&|\n(])[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)="
+    r"(\"[^\"$`\\]*\"|'[^']*'|[^\s;&|<>$`'\"()\\]+)(?=\s*(?:[;&|\n)]|$))"
+)
 
 
 def _failed(result: object) -> bool:
@@ -862,6 +875,21 @@ class _CheckoutWalker:
         return directories, directories
 
 
+def _with_literal_variables(command: str) -> str:
+    """Return *command* with each ``$NAME`` replaced by the one literal value it is assigned."""
+    if "=" not in command or "$" not in command:
+        return command
+    values: dict[str, set[str]] = {}
+    for name, value in _LITERAL_ASSIGNMENT.findall(command):
+        values.setdefault(name, set()).add(value.strip("\"'") if value[:1] in "\"'" else value)
+    for name, found in values.items():
+        if len(found) == 1:
+            word = shlex.quote(next(iter(found)))
+            reference = rf'"\$\{{{name}\}}"|"\${name}"|\$\{{{name}\}}|\${name}\b'
+            command = re.sub(reference, lambda _match, word=word: word, command)
+    return command
+
+
 def _checkout_steps(command: str) -> list[ShellSegment | str]:
     """Return the steps the checkout walker runs for *command*."""
     steps = None if _has_unmodeled_shell(command) else _shell_steps(command, or_lists=True)
@@ -891,7 +919,7 @@ def _git_checkouts(
         reported = result.get("cwd") if isinstance(result, dict) else None
         runs_git = any(os.path.basename(s.invocation_tokens[0]) == "git" for s in segments)
         return [reported] if runs_git and isinstance(reported, str) and reported else []
-    steps = _checkout_steps(command)
+    steps = _checkout_steps(_with_literal_variables(command))
     workdir = arguments.get("workdir")
     start = _resolve_directory(cwd, workdir) if isinstance(workdir, str) and workdir else cwd
     walker = _CheckoutWalker(steps)
@@ -985,12 +1013,81 @@ def observe_hook(session_id: str, payload: dict[str, object]) -> None:
     if not isinstance(name, str) or not isinstance(arguments, dict):
         return
     call_id, cwd = payload.get("tool_use_id"), payload.get("cwd")
+    result = payload.get("tool_response", payload.get("tool_output"))
+    cwd = cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None
+    task_id = result.get("backgroundTaskId") if isinstance(result, dict) else None
+    if (
+        name in SHELL_TOOLS
+        and isinstance(task_id, str)
+        and task_id
+        and isinstance(call_id, str)
+        and call_id
+    ):
+        with _background_calls_lock:
+            _background_calls[(session_id, call_id)] = (task_id, name, arguments, cwd)
+            while len(_background_calls) > _MAX_BACKGROUND_CALLS:
+                _background_calls.popitem(last=False)
     observe_tool_completion(
         session_id,
         tool_name=name,
         arguments=arguments,
-        result=payload.get("tool_response", payload.get("tool_output")),
+        result=result,
         call_id=call_id if isinstance(call_id, str) else "",
         source="native_hook",
-        cwd=cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None,
+        cwd=cwd,
+    )
+
+
+def observe_task_notification(session_id: str, text: str) -> None:
+    """Observe a background shell call once Claude's ``<task-notification>`` says it exited 0."""
+    fields = dict(_NOTIFICATION_FIELD.findall(text))
+    tool_use_id = fields.get("tool-use-id", "")
+    with _background_calls_lock:
+        call = _background_calls.pop((session_id, tool_use_id), None)
+    if call is None:
+        return
+    task_id, tool_name, arguments, cwd = call
+    path = fields.get("output-file", "")
+    if (
+        fields.get("task-id") != task_id
+        or fields.get("status") != "completed"
+        or not re.search(r"\(exit code 0\)", text)
+        or os.path.basename(path) != f"{task_id}.output"
+    ):
+        return
+    _lookup_pool.submit(
+        _observe_background_output, session_id, tool_use_id, tool_name, arguments, cwd, path
+    )
+
+
+def _observe_background_output(
+    session_id: str,
+    tool_use_id: str,
+    tool_name: str,
+    arguments: dict[str, object],
+    cwd: str | None,
+    path: str,
+) -> None:
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except (OSError, ValueError):
+        return
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return
+        os.lseek(descriptor, max(0, info.st_size - _BACKGROUND_OUTPUT_TAIL_BYTES), os.SEEK_SET)
+        output = os.read(descriptor, _BACKGROUND_OUTPUT_TAIL_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return
+    finally:
+        os.close(descriptor)
+    observe_tool_completion(
+        session_id,
+        tool_name=tool_name,
+        arguments=arguments,
+        result={"stdout": output, "stderr": "", "interrupted": False},
+        call_id=f"{tool_use_id}:completed",
+        source="native_hook",
+        cwd=cwd,
     )
