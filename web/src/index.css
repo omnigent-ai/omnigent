@@ -2251,7 +2251,7 @@ body {
 
 /* Reserve the 1.5rem fullscreen button plus Streamdown's 0.5rem action gap.
  * The fullscreen overlay sits outside the Mermaid block's 1px border. */
-.chat-mermaid [data-streamdown="mermaid-block-actions"] {
+.chat-mermaid[data-has-diagram] [data-streamdown="mermaid-block-actions"] {
   margin-right: calc(2rem - 1px);
 }
 

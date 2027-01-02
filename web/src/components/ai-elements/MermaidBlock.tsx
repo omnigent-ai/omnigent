@@ -10,6 +10,9 @@ import { preloadMermaid } from "./mermaidPlugin";
 // Streamdown portals fullscreen to document.body, outside the embed's scoped CSS.
 export const MERMAID_NO_FULLSCREEN = { fullscreen: false } as const;
 
+// Mermaid's own rendered <svg id="mermaid-…">, not a toolbar or zoom-control icon.
+const DIAGRAM_SVG = 'svg[id^="mermaid-"]';
+
 // Reproduced from Streamdown 2.5's own "View fullscreen" / "Exit fullscreen"
 // glyphs so our button matches the download/copy icons in the same mermaid bar.
 export const FullscreenIcon = (props: ComponentProps<"svg">) => (
@@ -31,15 +34,20 @@ export function isMermaidPre(children: ReactNode): boolean {
 }
 
 // Reuse the sanitized inline SVG without rerunning Mermaid or copying toolbar icons.
-function MermaidFullscreen({ blockRef }: { blockRef: RefObject<HTMLDivElement | null> }) {
+// The open view is a snapshot, so it stays open while the trigger hides during a redraw.
+function MermaidFullscreen({
+  blockRef,
+  hasDiagram,
+}: {
+  blockRef: RefObject<HTMLDivElement | null>;
+  hasDiagram: boolean;
+}) {
   const [svgMarkup, setSvgMarkup] = useState<string | null>(null);
   const close = useCallback(() => setSvgMarkup(null), []);
   useMarkFullscreenOverlayOpen(svgMarkup != null);
 
   const openFullscreen = useCallback(() => {
-    // The rendered diagram is Mermaid's own <svg id="mermaid-…"> — scope to it so
-    // we don't clone a toolbar/zoom-control icon (all 16×16 <svg>s in the block).
-    const svg = blockRef.current?.querySelector('svg[id^="mermaid-"]');
+    const svg = blockRef.current?.querySelector(DIAGRAM_SVG);
     setSvgMarkup(svg ? svg.outerHTML : null);
   }, [blockRef]);
 
@@ -93,24 +101,43 @@ function MermaidFullscreen({ blockRef }: { blockRef: RefObject<HTMLDivElement | 
 
   return (
     <>
-      <Button
-        aria-label="View fullscreen"
-        className="size-6 bg-sidebar/80 text-muted-foreground hover:bg-sidebar/80 hover:text-foreground dark:hover:bg-sidebar/80 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur"
-        onClick={openFullscreen}
-        size="icon-sm"
-        title="View fullscreen"
-        type="button"
-        variant="ghost"
-      >
-        <FullscreenIcon />
-      </Button>
+      {hasDiagram && (
+        <div className="absolute top-2 right-2 z-20 flex items-center rounded-md border border-sidebar bg-sidebar/80 px-1.5 py-1 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur">
+          <Button
+            aria-label="View fullscreen"
+            className="size-6 bg-sidebar/80 text-muted-foreground hover:bg-sidebar/80 hover:text-foreground dark:hover:bg-sidebar/80 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur"
+            onClick={openFullscreen}
+            size="icon-sm"
+            title="View fullscreen"
+            type="button"
+            variant="ghost"
+          >
+            <FullscreenIcon />
+          </Button>
+        </div>
+      )}
       {overlay}
     </>
   );
 }
 
 // Mermaid's own <svg id="mermaid-…">, or the card that explains why it couldn't draw.
-const DRAWN_DIAGRAM = 'svg[id^="mermaid-"], [data-testid="mermaid-error"]';
+const DRAWN_DIAGRAM = `${DIAGRAM_SVG}, [data-testid="mermaid-error"]`;
+
+/** Whether `ref` holds a diagram to enlarge, rather than its loading state or error card. */
+function useHasDiagram(ref: RefObject<HTMLElement | null>): boolean {
+  const [hasDiagram, setHasDiagram] = useState(false);
+  useEffect(() => {
+    const root = ref.current;
+    if (!root) return;
+    const check = () => setHasDiagram(root.querySelector(DIAGRAM_SVG) !== null);
+    check();
+    const observer = new MutationObserver(check);
+    observer.observe(root, { childList: true, subtree: true });
+    return () => observer.disconnect();
+  }, [ref]);
+  return hasDiagram;
+}
 
 /** Calls `onDrawn` once `ref` holds a drawn diagram or its error card. */
 export function useMermaidDrawn(
@@ -144,15 +171,18 @@ export function MermaidBlock({
 }) {
   const blockRef = useRef<HTMLDivElement>(null);
   useMermaidDrawn(blockRef, onDrawn);
+  const hasDiagram = useHasDiagram(blockRef);
   useEffect(() => {
     void preloadMermaid();
   }, []);
   return (
-    <div ref={blockRef} className={cn("chat-mermaid relative", className)}>
+    <div
+      ref={blockRef}
+      className={cn("chat-mermaid relative", className)}
+      data-has-diagram={hasDiagram || undefined}
+    >
       {block}
-      <div className="absolute top-2 right-2 z-20 flex items-center rounded-md border border-sidebar bg-sidebar/80 px-1.5 py-1 supports-[backdrop-filter]:bg-sidebar/70 supports-[backdrop-filter]:backdrop-blur">
-        <MermaidFullscreen blockRef={blockRef} />
-      </div>
+      <MermaidFullscreen blockRef={blockRef} hasDiagram={hasDiagram} />
     </div>
   );
 }
