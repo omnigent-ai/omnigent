@@ -28,6 +28,7 @@ from omnigent.runner.mcp_manager import (  # noqa: F401 — McpSchemasResult re-
 from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.tools.base import is_valid_tool_name
 from omnigent.tools.mcp import McpServerConnection
+from omnigent.tools.mcp_oauth import McpOAuthError
 
 _logger = logging.getLogger(__name__)
 
@@ -133,8 +134,14 @@ class ServerMcpPool:
         await pool.shutdown_all()
     """
 
-    def __init__(self) -> None:
-        """Initialize an empty pool."""
+    def __init__(self, *, allow_oauth: bool = False) -> None:
+        """Initialize an empty pool.
+
+        :param allow_oauth: Whether servers with ``auth: {type: oauth}`` may
+            connect. OAuth tokens are stored per MCP URL, not per account, so
+            only a single-user server may allow it.
+        """
+        self._allow_oauth = allow_oauth
         self._entries: dict[str, _AgentEntry] = {}
         # Most-recent agent_id at end; front is the eviction candidate.
         self._lru: list[str] = []
@@ -353,6 +360,12 @@ class ServerMcpPool:
             sets ``connection``, ``tools``, and ``error``.
         """
         try:
+            if server.config.oauth and not self._allow_oauth:
+                raise McpOAuthError(
+                    f"MCP server {server.config.name!r} uses 'auth: {{type: oauth}}', which "
+                    "is only supported on a single-user local server: its sign-in would be "
+                    "shared by every account here. Use a static 'Authorization' header."
+                )
             conn = McpServerConnection(config=server.config)
             tools = await conn.connect()
             server.connection = conn
