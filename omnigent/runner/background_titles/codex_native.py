@@ -81,6 +81,7 @@ async def generate_background_title(context: BackgroundTitleContext) -> str | No
         for override in native_server.config_overrides:
             args.extend(("--config", override))
         for override in (
+            'model_reasoning_effort="low"',
             'approval_policy="never"',
             "features.unified_exec=false",
             "features.shell_tool=false",

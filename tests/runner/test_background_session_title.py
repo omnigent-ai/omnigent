@@ -614,6 +614,9 @@ async def test_claude_native_title_uses_tool_free_print_mode(
     assert captured["command"] == "claude"
     args = list(captured["args"])
     assert args[0] == "--safe-mode"
+    assert "--strict-mcp-config" in args
+    assert args[args.index("--mcp-config") + 1] == '{"mcpServers":{}}'
+    assert "--disable-slash-commands" in args
     assert args[args.index("--tools") + 1] == ""
     assert args[args.index("--output-format") + 1] == "text"
     assert args[args.index("--model") + 1] == "claude-sonnet-4-6"
@@ -992,6 +995,7 @@ async def test_codex_native_title_uses_ephemeral_tool_free_exec(
         auth_command="printf %s sk-sentinel-do-not-use",
         wire_api="responses",
     )
+    provider_overrides.append('model_reasoning_effort="high"')
     monkeypatch.setattr(
         "omnigent.harnesses.codex_native.app_server.resolve_native_codex_launch",
         lambda *, model, spec=None: NativeCodexLaunch(provider_overrides, model, None),
@@ -1020,6 +1024,13 @@ async def test_codex_native_title_uses_ephemeral_tool_free_exec(
     args = captured["args"]
     exec_at = args.index("exec")
     assert "--config" not in args[exec_at:]
+    low_effort_at = args.index('model_reasoning_effort="low"')
+    assert args[low_effort_at - 1] == "--config"
+    assert args.index('model_reasoning_effort="high"') < low_effort_at < exec_at
+    overrides = [args[i + 1] for i in range(exec_at) if args[i] == "--config"]
+    assert (
+        dict(override.split("=", 1) for override in overrides)["model_reasoning_effort"] == '"low"'
+    )
     assert "--ephemeral" in args
     assert "--ignore-rules" in args
     assert "--skip-git-repo-check" in args
