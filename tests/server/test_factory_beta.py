@@ -40,6 +40,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.budgets import budget
+from tests.factory._beta_helpers import record_project_team
 from tests.server.helpers import create_test_session
 from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc
 
@@ -575,6 +576,7 @@ async def test_a_team_projects_managers_have_the_creators_settings(
         return None if who == "personal_manager" else FactoryTeam("team-a", "principal", "host")
 
     factory.factory_team = team_of
+    record_project_team(db_uri, project, None if who == "personal_manager" else "team-a")
     if who != "owner":
         share_project(db_uri, project, BOB, LEVEL_EDIT if who == "team_editor" else LEVEL_MANAGE)
     headers = (

@@ -56,7 +56,7 @@ from omnigent.factory.stages import (
     review_stage,
     stage_settings_fingerprint,
 )
-from omnigent.factory.team import FactoryTeam, factory_team
+from omnigent.factory.team import FactoryTeam, project_team
 from omnigent.factory.work_rules import (
     MAX_APPROVALS,
     OWNER_CONFIRMATION_KEY,
@@ -248,7 +248,7 @@ def _settings_response(
     slack_available = in_person = False
     if beta_available:
         try:
-            team = factory_team(factory, project) if team is TEAM_UNREAD else team
+            team = project_team(factory, project) if team is TEAM_UNREAD else team
         except Exception:
             # Settings still load, without a non-owner's creator parts; a write reports it.
             _logger.warning("Couldn't read project %s's Factory team", project.id, exc_info=True)

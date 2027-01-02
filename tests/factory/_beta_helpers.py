@@ -10,7 +10,7 @@ from typing import Any
 import sqlalchemy as sa
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
-from omnigent.db.db_models import SqlScheduledTaskShare, current_workspace_id
+from omnigent.db.db_models import SqlProject, SqlScheduledTaskShare, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
 from omnigent.factory.beta import kinds
 from omnigent.factory.beta.memory import MAX_TEXT_BYTES
@@ -39,6 +39,16 @@ class FakeClock:
 
     def __call__(self) -> float:
         return self.now
+
+
+def record_project_team(db_uri: str, project: str, owner_team: str | None) -> None:
+    """Record *project*'s owning team on its row, as the deployment that verifies teams does."""
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.workspace_id == current_workspace_id(), SqlProject.id == project)
+            .values(owner_team=owner_team)
+        )
 
 
 def _docs(db_uri: str, project: str, kind: int, workspace: int = 0) -> dict[bytes, Any]:

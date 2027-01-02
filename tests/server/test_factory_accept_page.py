@@ -439,7 +439,8 @@ async def test_a_rule_forward_and_its_delivery_run_a_fixed_number_of_statements(
     _write_rule(routed.beta, routed.rule, source_scope=scope)
     rule = replace(routed.rule, source_scope=scope)
     event = rule.events[0]
-    line = first_line_text(PROVIDERS["jira"], "EXAMPLE", "1", event, browse_url(site, "EXAMPLE-1"))
+    url = browse_url(site, "EXAMPLE-1")
+    line = first_line_text(PROVIDERS["jira"], "EXAMPLE", "1", event, url, "10001")
     routed.answers.append(httpx.Response(200, json={"result": "delivering"}))
     state = routed.app.state
     with recorded_statements(engines=[Engine], own_work_only=True) as statements:
@@ -728,6 +729,54 @@ def test_workspace_isolation(ready: Any) -> None:
         assert len(receipts(beta, rule)) == 1
     assert len(receipts(beta, rule)) == 1
     assert beta.accept_page(rule, rule.manager_task_id, page).duplicate == 1
+
+
+def _watching(connections: Any, provider: str, events: list[str], **scope: Any) -> Any:
+    """The store and a rule of *provider*'s on one source, watching *events*."""
+    _, project, beta, tasks, _ = connections
+    rule = _rule(project, _task(tasks), provider, "current")
+    rule = replace(rule, events=events, source_scope={**rule.source_scope, **scope})
+    assert ConnectionRuleStore(beta).put(rule)
+    return beta, rule
+
+
+def _forward(beta: Any, rule: Any, line: str) -> str:
+    """Accept the forward whose first line is *line*, and return its receipt's key."""
+    occurrence = parse_first_line(rule, line)
+    assert occurrence is not None, line
+    accepted = beta.accept_forwarded(rule, rule.manager_task_id, occurrence)
+    assert accepted.receipt is not None
+    return accepted.receipt.dedup_key
+
+
+def test_each_jira_assignment_is_its_own_receipt(connections: Any) -> None:
+    """Reassigning an issue, even to the same person, is another change with its own history
+    id, so it gets its own receipt; only a repeat of one change is the same receipt."""
+    beta, rule = _watching(connections, "jira", ["assignee_changed"], site_url=SITE)
+    url = browse_url(SITE, "EXAMPLE-1")
+    keys = [
+        _forward(
+            beta,
+            rule,
+            first_line_text(PROVIDERS["jira"], "EXAMPLE", "1", "assignee_changed", url, history),
+        )
+        for history in ("10500", "10501", "10500")
+    ]
+    assert keys[0] != keys[1] and keys[2] == keys[0]
+    assert len(receipts(beta, rule)) == 2
+
+
+def test_a_pull_request_opens_once_whichever_event_names_it(connections: Any) -> None:
+    """The issues feed lists pull requests too, so one forwarded as an opened issue and then
+    as an opened pull request is one receipt."""
+    beta, rule = _watching(connections, "github", ["issue_opened", "pr_opened"])
+    url = "https://github.com/example/repository/issues/7"
+    source = "example/repository"
+    keys = {
+        _forward(beta, rule, first_line_text(PROVIDERS["github"], source, "7", event, url))
+        for event in ("issue_opened", "pr_opened")
+    }
+    assert len(keys) == 1 and len(receipts(beta, rule)) == 1
 
 
 def test_delivery_identity_includes_project(ready: Any) -> None:

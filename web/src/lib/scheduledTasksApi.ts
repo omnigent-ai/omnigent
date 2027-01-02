@@ -89,11 +89,14 @@ export interface VerifiedScheduledTaskManagedBy {
   connection_id: string;
   provider: "slack" | "jira" | "linear" | "github" | "pagerduty";
   watcher: "current" | "retiring";
+  /** The server's sentence naming the connection that runs it; older servers send none. */
+  message?: string;
   slack_channel_id: string | null;
   run_blocked_reason: string | null;
 }
 
-export type ScheduledTaskManagedBy = VerifiedScheduledTaskManagedBy | { kind: "unverified" };
+export type ScheduledTaskManagedBy =
+  VerifiedScheduledTaskManagedBy | { kind: "unverified"; message?: string };
 
 /**
  * A scheduled task, camelCased from the server's `_to_response` shape. The
@@ -508,7 +511,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
       wire.managed_by != null &&
       wire.managed_by.kind !== "slack_binding" &&
       wire.managed_by.kind !== "connection_rule"
-        ? { kind: "unverified" }
+        ? { kind: "unverified", message: wire.managed_by.message }
         : wire.managed_by,
     agentId: wire.agent_id,
     timezone: wire.timezone,

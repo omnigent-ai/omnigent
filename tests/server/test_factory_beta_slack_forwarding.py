@@ -58,7 +58,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY as ORIGIN_LABEL
 from tests._helpers.factory_team import team_hook
 from tests._helpers.statements import recorded_statements
-from tests.factory._beta_helpers import _damage, seed_legacy_manager_grant
+from tests.factory._beta_helpers import _damage, record_project_team, seed_legacy_manager_grant
 from tests.server.helpers import build_agent_bundle, create_test_session
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.scheduled.test_fire import _drain
@@ -660,6 +660,7 @@ async def test_slack_reply_instructions_in_forward_and_slot(
             )
 
         env.factory.factory_team = team_of
+        record_project_team(env.db_uri, env.project, "team-1")
     if reply_as_bot is not None:
         assert env.beta.update_claim_metadata(
             env.project,
@@ -834,6 +835,7 @@ async def test_a_failing_team_hook_never_reads_as_a_personal_project(manager: An
     ticket_id = await _thread_ticket(env)
     env.factory.slack_reply_instructions = lambda *_: "Reply with your own Slack tools."
     team_hook(env.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
+    record_project_team(env.db_uri, env.project, "team-1")
     # A watcher session without its label yet takes it on its first forward.
     env.conversations.delete_label(env.source, TARGET_LABEL)
     source = env.conversations.get_conversation(env.source)
@@ -862,8 +864,9 @@ async def test_a_failing_team_hook_never_reads_as_a_personal_project(manager: An
         {"ticket_id": ticket_id, "text": "The result is ready."},
         {"run_as": ALICE},
     )
-    with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
+    with pytest.raises(OmnigentError, match="team can't be read now") as failed:
         slot_tool(call)
+    assert failed.value.code == ErrorCode.STORAGE_UNAVAILABLE
     assert env.beta.list_docs(env.project, "slack_msg", limit=5).items == []
 
 
