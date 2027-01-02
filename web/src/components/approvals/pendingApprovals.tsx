@@ -30,6 +30,13 @@ function refetchPendingSnapshot(queryClient: QueryClient, sessionId: string): vo
     .then(() => queryClient.invalidateQueries({ queryKey }));
 }
 
+/** The parts of a session snapshot the prompt cards read: its pending prompts, nothing heavier. */
+const PENDING_SNAPSHOT_READ = {
+  includeItems: false,
+  includeLiveness: false,
+  includeUsage: false,
+} as const;
+
 const PENDING_SNAPSHOT_FIRST_REFETCH_MS = 1000;
 const PENDING_SNAPSHOT_MAX_REFETCH_MS = 15_000;
 
@@ -73,7 +80,9 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
         row.pending_elicitations_revision ?? null,
         row.updated_at,
       ],
-      queryFn: () => getSession(row.id),
+      // Only the prompts are read. The server lists them without the items window, liveness or
+      // usage, so skipping those saves building and encoding a whole transcript per session.
+      queryFn: () => getSession(row.id, PENDING_SNAPSHOT_READ),
       retry: 1,
       // A row that leaves the waiting set drops its snapshot at once: its next prompt can repeat
       // this key, and a cached snapshot would show the answered prompt again.
