@@ -74,7 +74,7 @@ from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.planes.session_events import SessionEventSender
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.feature_flags import DeploymentGate
-from omnigent.server.session_hooks import register_session_hooks
+from omnigent.server.session_hooks import TurnTokens, register_session_hooks
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
@@ -1391,6 +1391,30 @@ class FactoryRuntime:
             owner.user_id if owner else None, owner.generation if owner else None
         ):
             self.turn_end(conversation, owner.user_id if owner else None, status)
+
+    def token_usage(self, conversation: Conversation, tokens: TurnTokens) -> None:
+        """:class:`~omnigent.server.session_hooks.SessionHooks`: log a Factory turn's tokens."""
+        # The cached project gate: at most one project read per BETA_GATE_TTL_SECONDS.
+        scope_id = parse_id(conversation.project_id) if conversation.project_id else None
+        if scope_id is None or not self.may_be_enabled() or not self.beta_open(scope_id):
+            return
+        _logger.info(
+            "factory turn token usage",
+            extra=debug_event(
+                "factory_token_usage",
+                session_id=conversation.id,
+                project_id=conversation.project_id,
+                root_session_id=conversation.root_conversation_id,
+                identity_id=identity_key(
+                    (conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
+                ),
+                model=tokens.model,
+                input_tokens=tokens.input_tokens,
+                output_tokens=tokens.output_tokens,
+                cache_read_input_tokens=tokens.cache_read_input_tokens,
+                cache_creation_input_tokens=tokens.cache_creation_input_tokens,
+            ),
+        )
 
     def turn_end(self, conversation: Conversation, owner_id: str | None, status: str) -> None:
         """Check the project gate under the event owner's authority on the hook worker."""

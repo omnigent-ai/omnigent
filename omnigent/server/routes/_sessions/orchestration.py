@@ -531,7 +531,7 @@ from omnigent.server.schemas import (
     SessionStatusEvent,
     SessionUsageEvent,
 )
-from omnigent.server.session_hooks import notify_stored_turn_end
+from omnigent.server.session_hooks import TurnTokens, notify_stored_turn_end, notify_token_usage
 from omnigent.server.session_instructions import read_session_init_payload
 from omnigent.server.session_level_cap import (
     continuation_level_cap,
@@ -2624,6 +2624,18 @@ def _accumulate_session_usage(
     new_current = conversation_store.increment_session_usage(session_id, delta)
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
     _record_daily_cost(conv, cost_delta, conversation_store)
+    # Empty when the session was deleted first: its tokens weren't stored.
+    if conv is not None and new_current:
+        notify_token_usage(
+            conv,
+            TurnTokens(
+                llm_model or None,
+                input_tokens,
+                output_tokens,
+                cache_read_input_tokens,
+                cache_creation_input_tokens,
+            ),
+        )
     return _priced_cost_for_display(new_current)
 
 
@@ -2663,6 +2675,13 @@ async def _persist_relay_reported_model(
 # Estimates kept per session. 200 × (32-hex id + 6-decimal float) stays near 12 KB of
 # JSON, far below the 64 KB usage column, so they never fail the authoritative write.
 _MAX_SUBAGENT_COSTS = 200
+# The token counts a native report's growth is logged with (see TurnTokens).
+_REPORTED_TOKEN_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
 _CONVERSATION_ID_RE = re.compile(r"[0-9a-f]{32}")
 
 
@@ -2955,9 +2974,29 @@ def _persist_native_cumulative_usage(
     # Non-negative by the monotonic clamp above; ``max(0.0, ...)`` keeps the
     # daily rollup from ever being clawed back even if that invariant changes.
     # One transaction for the usage and the daily rollup: one commit per report.
-    _set_usage_and_record_daily_cost(
-        session_id, conv, current, max(0.0, new_cost - old_cost), conversation_store
+    # Cost-only reports (claude-native, kiro-native) carry no token counts. Token growth
+    # is read under the write lock: overlapping identical reports must not both log it.
+    report_tokens = has_tokens and conv is not None and bool(conv.project_id)
+    growth = _set_usage_and_record_daily_cost(
+        session_id,
+        conv,
+        current,
+        max(0.0, new_cost - old_cost),
+        conversation_store,
+        growth_keys=_REPORTED_TOKEN_KEYS if report_tokens else (),
     )
+    # After the write, as for cost: a rolled-back report is resent from the same baseline.
+    if report_tokens and conv is not None:
+        notify_token_usage(
+            conv,
+            TurnTokens(
+                model_name if isinstance(model_name, str) and model_name else None,
+                growth["input_tokens"],
+                growth["output_tokens"],
+                growth["cache_read_input_tokens"],
+                growth["cache_creation_input_tokens"],
+            ),
+        )
     return _priced_cost_for_display(current)
 
 

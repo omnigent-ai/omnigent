@@ -40,8 +40,9 @@ class _FakeMySqlSession:
         self.scalar_queries: list[Any] = []
         self._scalar_result = scalar_result
 
-    def execute(self, statement: Any) -> None:
+    def execute(self, statement: Any) -> SimpleNamespace:
         self.executed.append(statement)
+        return SimpleNamespace(rowcount=1)
 
     def scalars(self, query: Any) -> _FakeScalars:
         self.scalar_queries.append(query)

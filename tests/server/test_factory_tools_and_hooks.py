@@ -360,6 +360,14 @@ def test_no_catalog_entry_or_session_selection_can_claim_the_factory_service() -
     assert selection.selected_services(labels) == ("omnigent_factory",)
 
 
+def _token_usage_events(caplog: pytest.LogCaptureFixture) -> list[tuple[str, dict[str, Any]]]:
+    return [
+        (record.session_id, record.attributes)
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "factory_token_usage"
+    ]
+
+
 def _hook_events(app: FastAPI) -> list[Any]:
     events: list[Any] = []
     app.state.factory.on_cost_delta(events.append, enabled=lambda: True)
@@ -382,14 +390,27 @@ async def test_session_hooks_stay_idle_until_a_callback_registers(make: Any, db_
 @pytest.mark.asyncio
 @GATES
 async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
-    make: Any, db_uri: str, features: str, opted_in: bool, open_gate: bool
+    make: Any,
+    db_uri: str,
+    caplog: pytest.LogCaptureFixture,
+    features: str,
+    opted_in: bool,
+    open_gate: bool,
 ) -> None:
+    from omnigent.server.routes._sessions.orchestration import _accumulate_session_usage
+
     app, _, session_id = await make(features, opted_in=opted_in)
     events = _hook_events(app)
     conversations = SqlAlchemyConversationStore(db_uri)
     conversation = conversations.get_conversation(session_id)
+    caplog.set_level(logging.INFO, logger="omnigent.factory.runtime")
+    counts = {"input_tokens": 1200, "output_tokens": 300, "total_tokens": 1500}
+    counts.update(cache_read_input_tokens=800, cache_creation_input_tokens=40)
+    usage = {**counts, "model": "example-model", "cost_usd": 0.25}
     with recorded_statements(db_uri) as statements:
-        _record_daily_cost(conversation, 0.25, conversations)
+        _accumulate_session_usage({"usage": usage}, session_id, conversations)
+        # A response without token counts reaches no hook.
+        _accumulate_session_usage({"usage": {"cost_usd": 0.5}}, session_id, conversations)
         await session_hooks.notify_stored_turn_end(
             session_id, "completed", conversations, before_position=conversation.next_position
         )
@@ -397,10 +418,25 @@ async def test_hook_callbacks_run_off_the_path_only_in_factory_sessions(
     if not open_gate:
         assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
         assert events == []
+        assert _token_usage_events(caplog) == []
         return
     cost, turn = events
     assert (cost.conversation.id, cost.owner_id, cost.delta_usd) == (session_id, None, 0.25)
     assert (turn.conversation.id, turn.status) == (session_id, "completed")
+    del counts["total_tokens"]
+    ids = {"project_id": conversation.project_id, "identity_id": None}
+    ids["root_session_id"] = conversation.root_conversation_id
+    assert _token_usage_events(caplog) == [
+        (session_id, {**ids, "model": "example-model", **counts})
+    ]
+    # Deleted before its usage was stored: the retained snapshot logs no tokens.
+    caplog.clear()
+    assert await conversations.delete_conversation(session_id, run_delete_hooks=False)
+    _accumulate_session_usage(
+        {"usage": usage}, session_id, conversations, conversation=conversation
+    )
+    assert session_hooks.flush_session_hooks(timeout=budget(5.0))
+    assert _token_usage_events(caplog) == []
 
 
 @pytest.mark.asyncio
@@ -434,6 +470,51 @@ async def test_native_cost_report_notifies_only_once_its_write_commits(
     ]
     saved = conversations.get_conversation(session_id)
     assert saved is not None and saved.session_usage["total_cost_usd"] == pytest.approx(0.75)
+
+
+@pytest.mark.asyncio
+async def test_native_usage_reports_log_token_growth_only_when_they_carry_tokens(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from omnigent.llms import context_window
+    from omnigent.onboarding import provider_config
+    from omnigent.server.routes._sessions.orchestration import _persist_native_cumulative_usage
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    # An unpriced model: its token growth is still logged.
+    monkeypatch.setattr(context_window, "fetch_model_pricing_with_provider", lambda *a, **k: None)
+    monkeypatch.setattr(provider_config, "load_config", dict)
+    app, _, session_id = await make("factory", opted_in=True)
+    identity_id = uuid.uuid4().hex
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id})
+    first = {"cumulative_input_tokens": 1000, "cumulative_cache_read_input_tokens": 400}
+    _persist_native_cumulative_usage(
+        session_id, {**first, "cumulative_output_tokens": 50}, conversations
+    )
+    assert session_hooks.flush_session_hooks()
+    _hook_events(app)
+    caplog.set_level(logging.INFO, logger="omnigent.factory.runtime")
+    caplog.clear()
+    later = {"model": "example-model", "cumulative_output_tokens": 150}
+    later.update(cumulative_input_tokens=3000, cumulative_cache_read_input_tokens=1000)
+    baseline = conversations.get_conversation(session_id)
+    _persist_native_cumulative_usage(session_id, later, conversations)
+    # A repeated report adds no tokens, even one that overlapped and read the same baseline.
+    _persist_native_cumulative_usage(session_id, later, conversations)
+    with monkeypatch.context() as overlap:
+        overlap.setattr(conversations, "get_conversation", lambda _session_id: baseline)
+        _persist_native_cumulative_usage(session_id, later, conversations)
+    # A cost-only report (as claude-native sends) has none.
+    _persist_native_cumulative_usage(session_id, {"cumulative_cost_usd": 1.0}, conversations)
+    assert session_hooks.flush_session_hooks()
+    assert conversations.get_conversation(session_id).session_usage["input_tokens"] == 2000
+    root_session_id = conversations.get_conversation(session_id).root_conversation_id
+    ids = {"project_id": conversations.get_conversation(session_id).project_id}
+    ids.update(root_session_id=root_session_id, identity_id=identity_id)
+    tokens = {"model": "example-model", "input_tokens": 1400, "output_tokens": 100}
+    tokens.update(cache_read_input_tokens=600, cache_creation_input_tokens=0)
+    assert _token_usage_events(caplog) == [(session_id, {**ids, **tokens})]
 
 
 @pytest.mark.asyncio

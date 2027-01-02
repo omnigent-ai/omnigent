@@ -2459,7 +2459,8 @@ class ConversationStore(ABC):
         usage: dict[str, Any],
         *,
         daily_cost: DailyCostDelta | None = None,
-    ) -> None:
+        growth_keys: Sequence[str] = (),
+    ) -> dict[str, int]:
         """
         Persist the cumulative LLM token usage for a conversation.
 
@@ -2477,6 +2478,10 @@ class ConversationStore(ABC):
         :param daily_cost: When set, also adds this increment to the
             user's daily rollup, as :meth:`add_daily_cost` would, in the
             same transaction: both land or neither does, with one commit.
+        :param growth_keys: Integer *usage* keys whose growth over the stored row to return.
+        :returns: Each growth key's increase over the stored value, read under the
+            write lock, so overlapping reports never share one increase; zeros if the
+            session is gone. Empty without keys.
         """
         ...
 
@@ -2609,7 +2614,8 @@ class ConversationStore(ABC):
             ``{"input_tokens": 1000, "total_cost_usd": 0.05,
             "by_model": {"claude-sonnet-4-6": {"input_tokens": 1000,
             "total_cost_usd": 0.05}}}``.
-        :returns: The updated ``session_usage`` dict after the increment.
+        :returns: The updated ``session_usage`` dict after the increment, or
+            ``{}`` (nothing written) if the session no longer exists.
         """
         ...
 

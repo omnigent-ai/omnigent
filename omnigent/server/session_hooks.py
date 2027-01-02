@@ -1,4 +1,4 @@
-"""Hand a session's cost deltas and turn ends to registered feature hooks, off the request path.
+"""Hand a session's cost deltas, token usage and turn ends to feature hooks, off the request path.
 
 A feature that reacts to these events registers :class:`SessionHooks`. Until one
 does, the ``notify_*`` call sites return at once and nothing else runs. Once one
@@ -19,6 +19,7 @@ import queue
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
 from omnigent.db import utils as db_utils
@@ -37,6 +38,17 @@ SLOW_HOOK_SECONDS = 1.0
 DROP_LOG_INTERVAL_SECONDS = 60.0
 
 
+@dataclass(frozen=True)
+class TurnTokens:
+    """The tokens a turn's usage report added to the session."""
+
+    model: str | None
+    input_tokens: int
+    output_tokens: int
+    cache_read_input_tokens: int
+    cache_creation_input_tokens: int
+
+
 class SessionHooks(Protocol):
     """A feature's reactions to session events. Called on the worker thread, one at a time."""
 
@@ -44,6 +56,10 @@ class SessionHooks(Protocol):
         self, conversation: Conversation, owner_id: str | None, delta_usd: float
     ) -> None:
         """A priced turn added *delta_usd* to the session's cost; *owner_id* pays for it."""
+        ...
+
+    def token_usage(self, conversation: Conversation, tokens: TurnTokens) -> None:
+        """A turn's stored usage report added *tokens*, at least one count positive."""
         ...
 
     def turn_end(self, conversation: Conversation, owner_id: str | None, status: str) -> None:
@@ -121,6 +137,18 @@ def notify_cost_delta(conversation: Conversation, owner_id: str | None, delta_us
     """Queue a session's cost delta for the hooks; a no-op when none are registered."""
     if _hooks:
         _submit(lambda hooks: hooks.cost_delta(conversation, owner_id, delta_usd))
+
+
+def notify_token_usage(conversation: Conversation, tokens: TurnTokens) -> None:
+    """Queue a stored report's token growth for the hooks; a no-op without hooks or tokens."""
+    counts = (
+        tokens.input_tokens,
+        tokens.output_tokens,
+        tokens.cache_read_input_tokens,
+        tokens.cache_creation_input_tokens,
+    )
+    if _hooks and any(count > 0 for count in counts):
+        _submit(lambda hooks: hooks.token_usage(conversation, tokens))
 
 
 def notify_turn_end(conversation: Conversation, owner_id: str | None, status: str) -> None:

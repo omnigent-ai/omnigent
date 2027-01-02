@@ -4308,7 +4308,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         usage: dict[str, Any],
         *,
         daily_cost: DailyCostDelta | None = None,
-    ) -> None:
+        growth_keys: Sequence[str] = (),
+    ) -> dict[str, int]:
         """
         Persist the cumulative LLM token usage for a conversation.
 
@@ -4324,6 +4325,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param daily_cost: When set, also adds this increment to the
             user's daily rollup (as :meth:`add_daily_cost` does) in the
             same transaction, so a priced usage report costs one commit.
+        :param growth_keys: Integer *usage* keys whose growth over the stored row to return.
+        :returns: Each growth key's increase over the stored value, read under the
+            write lock, so overlapping reports never share one increase; zeros if the
+            session is gone. Empty without keys.
         """
         import json
 
@@ -4331,10 +4336,29 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         now = now_epoch()
 
-        def write(session: Session) -> None:
+        def write(session: Session) -> dict[str, int]:
             if daily_cost is not None:
                 # Account rows lock first, as in add_daily_cost and other owned-resource writes.
                 require_active_account(session, daily_cost.user_id)
+            growth: dict[str, int] = {}
+            if growth_keys:
+                query = select(
+                    SqlConversationMetadata.id, SqlConversationMetadata.session_usage
+                ).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == conversation_id,
+                )
+                if self._meta_supports_for_update:
+                    query = query.with_for_update()
+                row = session.execute(query).first()
+                # A deleted session stores nothing, so nothing grew.
+                stored = json.loads(row.session_usage) if row and row.session_usage else {}
+                growth = {
+                    key: max(0, int(usage.get(key, 0) or 0) - int(stored.get(key, 0) or 0))
+                    if row
+                    else 0
+                    for key in growth_keys
+                }
             session.execute(
                 update(SqlConversationMetadata)
                 .where(
@@ -4347,8 +4371,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 self._add_daily_cost_rows(
                     session, daily_cost.user_id, daily_cost.day_utc, daily_cost.delta_usd, now
                 )
+            return growth
 
-        run_write_transaction(self._session_immediate, "set_session_usage", write)
+        return run_write_transaction(self._session_immediate, "set_session_usage", write)
 
     def set_session_todos(
         self,
@@ -5126,7 +5151,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param conversation_id: The conversation to update.
         :param delta: Usage increments (see
             :meth:`ConversationStore.increment_session_usage`).
-        :returns: The updated ``session_usage`` dict.
+        :returns: The updated ``session_usage`` dict, or ``{}`` if the session is gone.
         """
         import json
 
@@ -5144,7 +5169,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             raw_usage = session.scalars(q).first()
             current: dict[str, Any] = dict(json.loads(raw_usage)) if raw_usage else {}
             apply_session_usage_delta(current, delta)
-            session.execute(
+            result = session.execute(
                 update(SqlConversationMetadata)
                 .where(
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
@@ -5152,7 +5177,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .values(session_usage=json.dumps(current))
             )
-            return current
+            # The session is gone, so nothing was stored.
+            return current if cast(_RowCountResult, result).rowcount else {}
 
         return run_write_transaction(
             self._session_immediate,
