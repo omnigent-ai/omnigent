@@ -195,7 +195,7 @@ def _resolve_config() -> _ResolvedConfig:
     # OMNIGENT_AUTH_PROVIDER=header deploy declared a header-injecting
     # proxy and must stay strict.
     from omnigent.server.auth import (
-        env_var_is_truthy,
+        _auth_enabled,
         resolve_auth_source,
         warn_if_single_user_exposed,
     )
@@ -204,7 +204,7 @@ def _resolve_config() -> _ResolvedConfig:
     # ("${VAR:-}"): empty and missing both mean "not explicitly pinned".
     _raw_auth_provider = os.environ.get("OMNIGENT_AUTH_PROVIDER")
     _auth_provider_explicit = bool(_raw_auth_provider and _raw_auth_provider.strip())
-    if not _auth_provider_explicit and not env_var_is_truthy("OMNIGENT_AUTH_ENABLED"):
+    if not _auth_provider_explicit and not _auth_enabled():
         os.environ.setdefault("OMNIGENT_LOCAL_SINGLE_USER", "1")
 
     # Accounts mode ergonomics: when the operator hasn't set them, supply the
