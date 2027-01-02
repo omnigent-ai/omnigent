@@ -5818,3 +5818,205 @@ def test_a_failure_is_recorded_even_if_its_wait_cannot_be_worked_out(
     monkeypatch.setattr(sqlalchemy_store, "next_scheduled_time", out_of_time)
     assert _start(store, task.id, run=run).status == "failed"
     assert store.get(task.id).next_run_at == run.scheduled_at + 120
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "cloudflare_d1"])
+def test_skip_pending_runs_dense_null_pages_match_legacy(backend, monkeypatch) -> None:
+    """A full page of legacy runs must not hide pending requests in later workspaces."""
+    import sqlite3
+    from contextlib import ExitStack, closing
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import SCHEDULED_TASK_RUN_STATUS
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+    from tests._helpers.import_host_harness import serving_features
+
+    runs = SqlScheduledTaskRun.__table__
+    statuses = SCHEDULED_TASK_RUN_STATUS
+    timestamp = 1_800_000_000
+    monkeypatch.setattr(sqlalchemy_store, "now_epoch", lambda: timestamp)
+    seeds = []
+    pending = set()
+    for workspace, count, first_pending in ((0, 100, 0), (1, 200, 101), (7, 100, 1)):
+        for index in range(count):
+            run_id = f"{2 * index:032x}"
+            trigger_key = None
+            if index in range(first_pending, count, 2):
+                trigger_key = f"manual:{index}" if index else ""
+                pending.add((workspace, run_id))
+            seeds.append(
+                {
+                    "workspace_id": workspace,
+                    "id": run_id,
+                    "scheduled_task_id": _uid("reset"),
+                    "status": statuses["scheduled"],
+                    "scheduled_at": index,
+                    "trigger_key": trigger_key,
+                    "lease_expires_at": None,
+                }
+            )
+        for index, (status, lease) in enumerate(
+            [
+                ("scheduled", 0),
+                ("scheduled", timestamp + 60),
+                ("running", None),
+                ("succeeded", None),
+            ]
+        ):
+            seeds.append(
+                {
+                    "workspace_id": workspace,
+                    "id": f"{2 * index + 1:032x}",
+                    "scheduled_task_id": _uid("reset"),
+                    "status": statuses[status],
+                    "scheduled_at": index,
+                    "trigger_key": f"manual:control-{index}",
+                    "lease_expires_at": lease,
+                }
+            )
+    assert len(pending) == 150
+    assert sum(row["trigger_key"] is None for row in seeds) == 250
+
+    with ExitStack() as stack:
+        uri = "sqlite://"
+        if backend == "cloudflare_d1":
+            import httpx
+            import respx
+
+            pytest.importorskip("sqlalchemy_cloudflare_d1")
+            from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+            from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+            monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+            backing = stack.enter_context(
+                closing(sqlite3.connect(":memory:", isolation_level=None))
+            )
+
+            def handle_raw(request: httpx.Request) -> httpx.Response:
+                body = json.loads(request.content)
+                sql, params = body["sql"], body.get("params") or []
+                assert len(params) <= 100, sql
+                if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+                    return httpx.Response(200, json=_d1_response([], []))
+                cursor = backing.execute(sql, params)
+                columns = [column[0] for column in cursor.description or ()]
+                response = _d1_response(columns, cursor.fetchall())
+                response["result"][0]["meta"]["changes"] = max(cursor.rowcount, 0)
+                return httpx.Response(200, json=response)
+
+            router = stack.enter_context(respx.mock())
+            router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+            uri = "cloudflare_d1://acct:token@db"
+
+        engine = create_engine(uri)
+        stack.callback(engine.dispose)
+        if backend == "cloudflare_d1":
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+        SqlScheduledTask.__table__.create(engine)
+        runs.create(engine)
+        monkeypatch.setattr(sqlalchemy_store, "get_or_create_engine", lambda _uri: engine)
+        store = SqlAlchemyScheduledTaskStore(uri)
+        assert store._cleanup_batch_size == 100
+
+        def snapshot():
+            with engine.connect() as connection:
+                return {
+                    (row.workspace_id, row.id): dict(row)
+                    for row in connection.execute(sa.select(runs)).mappings()
+                }
+
+        def reset(features, expected_pages):
+            with engine.begin() as connection:
+                connection.execute(runs.delete())
+                connection.execute(runs.insert(), seeds)
+            expected = snapshot()
+            assert len(expected) == len(seeds)
+            with serving_features(features), recorded_statements(engines=[engine]) as statements:
+                store.reset_dispatch_cursors()
+            reads = [sql for sql in statements if "FROM scheduled_task_runs" in sql]
+            assert len(reads) == expected_pages
+            for key in pending:
+                expected[key].update(
+                    status=statuses["skipped"],
+                    finished_at=timestamp,
+                    error="The persistent scheduler was turned off before this run started.",
+                    error_code="dispatch_disabled",
+                )
+            after = snapshot()
+            assert after == expected
+            return after
+
+        legacy = reset(set(), expected_pages=3)
+        assert reset({Feature.BOUNDED_STORE_READS_P2}, expected_pages=5) == legacy
+
+
+@pytest.mark.parametrize("bounded", [False, True])
+def test_skip_pending_runs_reset_dispatch_sql_budget_and_plans(store, bounded) -> None:
+    """Count the entire reset, including task cursor maintenance and the final empty probe."""
+    from collections import Counter
+
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import SCHEDULED_TASK_RUN_STATUS, SCHEDULED_TASK_STATE
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    task = _due_task(store)
+    assert task.next_run_at is not None
+    with store._engine.begin() as connection:
+        connection.execute(
+            SqlScheduledTaskRun.__table__.insert(),
+            [
+                {
+                    "id": f"{index:032x}",
+                    "scheduled_task_id": task.id,
+                    "status": SCHEDULED_TASK_RUN_STATUS["scheduled"],
+                    "scheduled_at": index,
+                    "trigger_key": f"manual:{index}" if index else None,
+                }
+                for index in range(102)
+            ],
+        )
+
+    reads = []
+    mysql_reads = []
+
+    def capture(_conn, _cursor, sql, params, context, _many):
+        if "FROM scheduled_task_runs" in sql:
+            reads.append((sql, params))
+            mysql_reads.append(str(context.compiled.statement.compile(dialect=mysql.dialect())))
+
+    features = {Feature.BOUNDED_STORE_READS_P2} if bounded else set()
+    sa.event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        with (
+            serving_features(features),
+            recorded_statements(engines=[store._engine]) as statements,
+        ):
+            store.reset_dispatch_cursors()
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", capture)
+
+    pages = 2 if bounded else 3
+    assert len(reads) == pages
+    operations = Counter(
+        sql.split()[0] for sql in statements if not sql.startswith(("PRAGMA", "BEGIN"))
+    )
+    assert operations == {"SELECT": len(SCHEDULED_TASK_STATE) + 1 + pages, "UPDATE": 3}
+    index = "ix_scheduled_task_runs_expired_claims"
+    _assert_sqlite_seeks(store, reads, index)
+    for (sql, _params), mysql_sql in zip(reads, mysql_reads, strict=True):
+        where = sql.split("WHERE", 1)[1].split("ORDER BY", 1)[0]
+        assert "scheduled_task_runs.status =" in where
+        assert "scheduled_task_runs.lease_expires_at IS NULL" in where
+        assert "ORDER BY scheduled_task_runs.workspace_id, scheduled_task_runs.id" in sql
+        assert "FOR UPDATE" in mysql_sql
+        if bounded:
+            assert "trigger_key" not in where
+            assert f"FORCE INDEX ({index})" in mysql_sql
+        else:
+            assert "scheduled_task_runs.trigger_key IS NOT NULL" in where
+            assert "FORCE INDEX" not in mysql_sql
