@@ -33,7 +33,7 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests.server.test_factory_beta_slack_link import _unreadable_team
+from tests._helpers.factory_team import team_hook
 
 OWNER, EDITOR, MANAGER = "owner@example.com", "editor@example.com", "manager@example.com"
 
@@ -173,7 +173,7 @@ def test_the_team_is_read_before_the_write_and_only_for_a_managers_sign_off(
     )
     answered = tickets.comment_on_ticket(factory, manager, ticket, text="Accepted")
     assert (answered["ticket"]["ask"], reads) == (None, [False, False])
-    factory.factory_team = _unreadable_team
+    calls = team_hook(factory, None, error=RuntimeError("teams unavailable"))
     before = factory.tickets.get_ticket(project_id, ticket)
     with pytest.raises(OmnigentError) as refused:
         tickets.update_ticket(
@@ -182,8 +182,7 @@ def test_the_team_is_read_before_the_write_and_only_for_a_managers_sign_off(
     assert refused.value.code == ErrorCode.STORAGE_UNAVAILABLE
     assert factory.tickets.get_ticket(project_id, ticket) == before
     # A Manager's `approved` needs no team, so an unreadable one never refuses it.
-    calls: list[Any] = []
-    factory.factory_team = lambda found: calls.append(found) or _unreadable_team(found)
+    calls.clear()
     approved = {"key": "approved", "value": "c" * 40}
     tickets.update_ticket(factory, manager, ticket, add_labels=[approved])
     stored = factory.tickets.get_ticket(project_id, ticket)
