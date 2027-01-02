@@ -109,6 +109,15 @@ def unregister_side_chat_forwarder(bridge_dir: Path, codex_client: CodexAppServe
         _side_chat_forwarders.pop(bridge_dir)
 
 
+def session_has_running_subagents(session_id: str) -> bool:
+    """Whether the live forwarder of a Codex session still has a sub-agent turn running."""
+    return any(
+        forwarder.state.parent_session_id == session_id
+        and forwarder.state.has_running_child_threads()
+        for forwarder in tuple(_side_chat_forwarders.values())
+    )
+
+
 def _side_chat_thread_id(child: _JsonObject, parent_session_id: str | None) -> str | None:
     """The Codex thread of *child* when it is a side chat of *parent_session_id*."""
     labels = child.get("labels", {})
