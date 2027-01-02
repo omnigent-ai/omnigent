@@ -47,7 +47,7 @@ from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DOC_KINDS
 from omnigent.factory.beta.receipt_delivery import ReceiptDelivery, deliver_receipt
 from omnigent.factory.beta.slack_forwarding import RuleForward, forward_occurrence
 from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore, day_of
-from omnigent.factory.connectors.jira import browse_url
+from omnigent.factory.connection_ids import browse_url
 from omnigent.factory.connectors.types import (
     CheckpointState,
     PageResult,
@@ -770,11 +770,16 @@ def test_a_pull_request_opens_once_whichever_event_names_it(connections: Any) ->
     """The issues feed lists pull requests too, so one forwarded as an opened issue and then
     as an opened pull request is one receipt."""
     beta, rule = _watching(connections, "github", ["issue_opened", "pr_opened"])
-    url = "https://github.com/example/repository/issues/7"
     source = "example/repository"
     keys = {
-        _forward(beta, rule, first_line_text(PROVIDERS["github"], source, "7", event, url))
-        for event in ("issue_opened", "pr_opened")
+        _forward(
+            beta,
+            rule,
+            first_line_text(
+                PROVIDERS["github"], source, "7", event, f"https://github.com/{source}/{page}/7"
+            ),
+        )
+        for event, page in (("issue_opened", "issues"), ("pr_opened", "pull"))
     }
     assert len(keys) == 1 and len(receipts(beta, rule)) == 1
 

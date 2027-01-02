@@ -36,8 +36,9 @@ _SOURCE = Path("omnigent/factory/connection_reads.json")
 _OUTPUT = Path("web/src/gen/factory/connectionReads.ts")
 # Provider and fragment names, which together name the TypeScript export.
 _NAME = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
-# A placeholder, which becomes a property of the function's argument.
-_PLACEHOLDER = re.compile(r"[a-z][A-Za-z0-9]*")
+# A placeholder, which becomes a property of the function's argument. A rule watcher's read
+# fills a rule's stored source fields, which are snake_case.
+_PLACEHOLDER = re.compile(r"[a-z][A-Za-z0-9]*(?:_[a-z0-9]+)*")
 
 
 def _literal(text: str) -> str:

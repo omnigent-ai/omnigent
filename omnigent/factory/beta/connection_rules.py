@@ -161,7 +161,7 @@ def parse_first_line(rule: ConnectionRule, line: str) -> SourceOccurrence | None
     if ids is None or not ids.carries(token):
         return None
     item = f"{source}{definition.separator}{number}"
-    url = definition.url(rule.source_scope, rule.provider_instance, item, number, token)
+    url = definition.url(rule.source_scope, rule.provider_instance, item, number, match[3], token)
     if url is None or match[5].casefold() != url.casefold():
         return None
     item_id, occurrence_id = ids.ids(

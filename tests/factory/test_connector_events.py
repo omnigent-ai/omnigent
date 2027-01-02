@@ -9,6 +9,7 @@ import pytest
 from omnigent.factory.connectors import github, jira, linear, pagerduty
 from omnigent.factory.connectors.types import (
     CAPABILITIES,
+    Capability,
     CheckpointState,
     PageResult,
     ProviderResponseError,
@@ -427,7 +428,7 @@ def test_filter_validation_and_timezones() -> None:
     for provider, events, key in [
         ("jira", {"assignee_changed"}, "assignee_id"),
         ("github", {"issue_opened", "pr_opened"}, "author_id"),
-        ("github", {"review_requested", "review_requested_outstanding"}, "reviewer_id"),
+        ("github", {"review_requested"}, "reviewer_id"),
     ]:
         watch = WatchSpec(provider, "tenant-1", frozenset({"1"}), frozenset(events), {key: "1"})
         assert watch.filters == {key: "1"}
@@ -495,3 +496,30 @@ def test_throttling_preserves_scope_and_checkpoint(
 def test_rule_providers_match_the_provider_table() -> None:
     # The static Literal and the capability map must stay in step with the provider table.
     assert get_args(RuleProvider) == RULE_PROVIDERS == tuple(CAPABILITIES)
+
+
+def test_capabilities_read_from_the_providers_events_keep_every_field() -> None:
+    """Only the outstanding review requests, which no watcher reads, are gone, and setup is
+    told that a reviewer filter matches users, not team requests."""
+    assert {
+        "jira": {
+            "issue_created": Capability(True, "Visible issue creation"),
+            "assignee_changed": Capability(
+                True, "Complete issue changelog required", frozenset({"assignee_id"})
+            ),
+        },
+        "linear": {"issue_created": Capability(True, "Visible team issue creation")},
+        "github": {
+            "issue_opened": Capability(True, "Visible issue creation", frozenset({"author_id"})),
+            "pr_opened": Capability(
+                True, "Visible pull request creation", frozenset({"author_id"})
+            ),
+            "review_requested": Capability(
+                True,
+                "Review request event history required; reviewer filters match users, "
+                "not team requests",
+                frozenset({"reviewer_id"}),
+            ),
+        },
+        "pagerduty": {"incident_created": Capability(True, "Incident creation, all statuses")},
+    } == CAPABILITIES

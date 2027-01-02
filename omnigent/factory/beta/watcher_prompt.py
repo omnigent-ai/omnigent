@@ -101,10 +101,11 @@ def rule_watcher_configuration(
     source: str,
     events: Sequence[str],
     source_scope: Mapping[str, Any],
+    filters: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """A rule's watcher, built like a Slack link's from its provider's definition, whose own
-    text reads its stored *source_scope*. Its body doesn't open like a trigger template's, so the
-    scheduler staggers it and its overlap mode applies."""
+    text reads its stored *source_scope* and tells it each of *filters*. Its body doesn't open
+    like a trigger template's, so the scheduler staggers it and its overlap mode applies."""
     name = provider.name
     line_source = first_line_source(provider, source_scope)
     if line_source is None:
@@ -121,9 +122,22 @@ def rule_watcher_configuration(
         for event in events
     )
     account = f"{provider.account_instructions}\n\n" if provider.account_instructions else ""
-    polls = "\n\n".join(
-        provider.poll_instructions[event].format(**source_scope, source=source) for event in events
-    )
+    # Events listed by one feed are read once, in the feed's own text when several are watched.
+    entries = [provider.events[event] for event in events]
+    reads: dict[str, str] = {}
+    for event, entry in zip(events, entries, strict=True):
+        if entry.poll is None:
+            raise ValueError(f"{name} watchers don't read {event} yet")
+        feed = entry.feed if sum(other.feed == entry.feed for other in entries) > 1 else None
+        key, poll = (event, entry.poll) if feed is None else (feed, provider.feed_polls[feed])
+        reads.setdefault(key, poll.format(**source_scope, source=source))
+    # A rule saved without filters keeps the text it always had.
+    texts = [*reads.values()] + [
+        provider.filters[filter_name].text.format(value=value)
+        for filter_name, value in sorted((filters or {}).items())
+    ]
+    lookup = provider.source_lookup.format(**source_scope, source=source)
+    polls = (f"{lookup} " if lookup else "") + "\n\n".join(texts)
     body = (
         f"Factory watches the {name} {provider.source_name} {source} with this private manager, "
         f"which forwards each new item to the project's Lead. {PRIVATE_CONTINUATION}\n\n"

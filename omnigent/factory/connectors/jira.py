@@ -3,7 +3,7 @@
 from collections.abc import Mapping
 from typing import Any
 
-from omnigent.factory.connection_ids import EVENT_IDS
+from omnigent.factory.connection_ids import EVENT_IDS, browse_url
 
 from .types import Item, PageResult, SourceOccurrence, check_response, timestamp
 
@@ -12,11 +12,6 @@ _ASSIGNEE_CHANGED = EVENT_IDS["jira"]["assignee_changed"]
 
 def issue_source_id(issue: dict[str, Any]) -> str:
     return str(issue["fields"]["project"]["id"])
-
-
-def browse_url(browse_base_url: str, key: str) -> str:
-    """The browse page of the issue *key* on the Jira site *browse_base_url*."""
-    return f"{browse_base_url.rstrip('/')}/browse/{key}"
 
 
 def issue_item(issue: dict[str, Any], *, browse_base_url: str) -> Item:

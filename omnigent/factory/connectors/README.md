@@ -54,7 +54,7 @@ that any selected event does not support:
 - Jira assignee_changed: assignee_id, the historical target assignee rather than
   the issue's current assignee.
 - GitHub issue_opened and pr_opened: author_id.
-- GitHub review_requested and review_requested_outstanding: reviewer_id.
+- GitHub review_requested: reviewer_id.
 
 Creation events have no status, assignee or label filters because poll-time state
 cannot establish creation-time state. Source selection remains available.

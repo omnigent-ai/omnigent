@@ -32,6 +32,7 @@ from omnigent.factory.beta.connection_rules import (
     parse_first_line,
 )
 from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DOC_KINDS, PROJECT_DOC_CAP
+from omnigent.factory.beta.reply_settings import stored_reply_settings
 from omnigent.factory.beta.slack_forwarding import (
     ALREADY_FORWARDED,
     UNRECOGNIZED_FIRST_LINE,
@@ -39,7 +40,7 @@ from omnigent.factory.beta.slack_forwarding import (
 )
 from omnigent.factory.beta.slack_manager import ensure_manager
 from omnigent.factory.connection_deliveries import CAP_CONNECTION_DELIVERY_NOTICE
-from omnigent.factory.connectors.jira import browse_url
+from omnigent.factory.connection_ids import browse_url
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget, first_line_text
 from omnigent.factory.session_messaging import FORWARDING_UNAVAILABLE, MANAGER_TARGET_LABEL
@@ -69,6 +70,7 @@ from tests.server.test_factory_beta_slack_forwarding import _fake_runner, _fire
 from tests.server.test_factory_beta_slack_forwarding import manager as manager
 from tests.server.test_factory_beta_slack_link import make as make
 from tests.server.test_factory_connection_rule_ownership import _task
+from tests.server.test_factory_rule_watcher import _body, _rules, save
 
 pytestmark = pytest.mark.asyncio
 
@@ -104,19 +106,29 @@ class Watcher:
     def provider(self) -> str:
         return self.rule.provider
 
-    def line(self, number: int, *, source: str | None = None, event: str | None = None) -> str:
+    def line(
+        self,
+        number: int,
+        *,
+        source: str | None = None,
+        event: str | None = None,
+        token: str | None = None,
+    ) -> str:
+        """The first line naming item *number*, for an *event* with its own id *token*."""
         definition = PROVIDERS[self.provider]
         scope, watched = SOURCES[self.provider]
-        name = source or scope[definition.source_name]
+        name, event = source or scope[definition.source_name], event or watched
+        # A pull request's forward links its own page, as the API lists it.
+        path = "issues" if event == "issue_opened" else "pull"
         url = (
-            f"https://github.com/{name}/issues/{number}"
+            f"https://github.com/{name}/{path}/{number}"
             if self.provider == "github"
             else browse_url(SITE, f"{name}-{number}")
         )
-        return first_line_text(definition, name, str(number), event or watched, url)
+        return first_line_text(definition, name, str(number), event, url, token)
 
-    def message(self, number: int, body: str = "Widgets crash on start") -> str:
-        return f"{self.line(number)}\nAuthor: someone\n{body}"
+    def message(self, number: int, body: str = "Widgets crash on start", **line: Any) -> str:
+        return f"{self.line(number, **line)}\nAuthor: someone\n{body}"
 
     def current(self) -> ConnectionRule:
         rule = ConnectionRuleStore(self.env.beta).get(self.rule.project_id, self.rule.id)
@@ -147,14 +159,26 @@ class Watcher:
         return [body for body in self.sent if text in json.dumps(body)]
 
 
+#: Every event a GitHub rule can watch, as a "github-saved" watcher's rule is saved.
+GITHUB_EVENTS = ["issue_opened", "pr_opened", "review_requested"]
+
+
 @pytest.fixture(params=["github"])
 async def watcher(request: Any, manager: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
+    """A rule's running watcher. A "-saved" rule is saved through the rules route, watching
+    every event; a "-not-live" provider's rule only names a task, as a started one would."""
     env = manager
-    provider = request.param.removesuffix("-not-live")
+    provider = request.param.removesuffix("-not-live").removesuffix("-saved")
     live = PROVIDERS[provider].live
     owner = env.factory.project(env.project).user_id
     scope, event = SOURCES[provider]
-    rule = ConnectionRule(
+    rules = ConnectionRuleStore(env.beta)
+    saved = None
+    if request.param.endswith("-saved"):
+        response = await save(env.client, env.project, _body(events=GITHUB_EVENTS), owner)
+        assert response.status_code == 200, response.text
+        saved = rules.get(env.project, response.json()["id"])
+    rule = saved or ConnectionRule(
         id=uuid.uuid4().hex,
         project_id=env.project,
         provider=provider,
@@ -172,13 +196,13 @@ async def watcher(request: Any, manager: Any, monkeypatch: pytest.MonkeyPatch) -
         created_at=1,
         request_key=uuid.uuid4().hex,
     )
-    rules = ConnectionRuleStore(env.beta)
-    assert rules.put(rule)
+    if saved is None:
+        assert rules.put(rule)
     source, headers = env.source, env.headers
-    if live:
+    if live and saved is None:
         target = WatcherTarget(env.project, rule.id, "connection_rule", provider)
         project = env.factory.project(env.project)
-        started = await asyncio.to_thread(
+        await asyncio.to_thread(
             ensure_manager,
             env.factory,
             project,
@@ -188,8 +212,10 @@ async def watcher(request: Any, manager: Any, monkeypatch: pytest.MonkeyPatch) -
             team=None,
             actor=owner,
         )
-        await _fire(env, started["manager_task_id"])
-        source = env.tasks.get(started["manager_task_id"]).session_id
+    if live:
+        task_id = rules.get(env.project, rule.id).manager_task_id
+        await _fire(env, task_id)
+        source = env.tasks.get(task_id).session_id
         assert source is not None
         headers = {**_bind_runner(env.db_uri, source), ORCHESTRATION_SOURCE_HEADER: source}
     current = rules.get(env.project, rule.id)
@@ -330,6 +356,19 @@ async def test_a_retry_after_the_lead_moved_projects_stays_in_the_receipts_proje
         assert len(watcher.lead_turns("Widgets crash")) == 1
 
 
+async def test_a_rule_whose_lead_may_not_reply_still_forwards(watcher: Watcher) -> None:
+    """Reply settings say what the Lead may post to the source, not what reaches the Lead."""
+    off = {"allow_lead_reply": False, "ask_ticket_link": False}
+    rules = ConnectionRuleStore(watcher.env.beta)
+    settings = stored_reply_settings(PROVIDERS[watcher.provider], off)
+    assert rules.put_reply_settings(watcher.current(), settings) is not None
+    assert watcher.current().extra["allow_lead_reply"] is False
+    assert (await watcher.forward(watcher.message(1))).accepted
+    [record] = watcher.receipts().values()
+    assert record.state == "delivered"
+    await poll_until_async(lambda: bool(watcher.lead_turns("Widgets crash")), timeout_s=5)
+
+
 async def test_a_repeated_forward_is_refused_as_already_forwarded(watcher: Watcher) -> None:
     assert (await watcher.forward(watcher.message(1))).accepted
     await poll_until_async(lambda: bool(watcher.lead_turns("Widgets crash")), timeout_s=5)
@@ -341,6 +380,54 @@ async def test_a_repeated_forward_is_refused_as_already_forwarded(watcher: Watch
     )
     assert len(watcher.lead_turns("Widgets crash")) == 1
     assert watcher.lead_turns("Widgets still crash") == []
+
+
+@pytest.mark.parametrize("watcher", ["github-saved"], indirect=True)
+async def test_a_github_rule_forwards_its_pull_requests_issues_and_each_review_request(
+    watcher: Watcher,
+) -> None:
+    """A rule saved for every GitHub event reads the issues feed once. A pull request and an
+    issue each take a receipt and a repeat is refused, but each review request takes its own,
+    even one asking the same reviewer again. Pause stops its forwards and Resume restarts them;
+    test_a_github_rule_watcher_keeps_its_saved_configuration pins an issues-only watcher."""
+    env, rule = watcher.env, watcher.rule
+    prompt = env.tasks.get(watcher.task_id).prompt
+    issues = f"repositories/{rule.source_scope['repository_id']}/issues"
+    # One read lists the issues feed for both opened events, beside the review requests' own,
+    # and forwards its pull requests as pull requests rather than leaving them out.
+    assert prompt.count(issues) == 2 and f"{issues}/events" in prompt
+    assert "with a pull_request field is a pull request: forward it as pr_opened" in prompt
+    assert prompt.count("look it up by that id") == 1 and "review_requested <id> <url>" in prompt
+    forwards = [
+        watcher.message(12, event="pr_opened"),
+        watcher.message(13),
+        watcher.message(12, event="review_requested", token="3001"),
+        # The reviewer is asked again, which is a new event with its own id.
+        watcher.message(12, event="review_requested", token="3002"),
+    ]
+    for message in forwards:
+        assert (await watcher.forward(message)).accepted, message
+    again = await watcher.forward(watcher.message(12, "Widgets still crash", event="pr_opened"))
+    assert (again.accepted, again.code, again.message) == (
+        False,
+        ErrorCode.CONFLICT,
+        ALREADY_FORWARDED,
+    )
+    held = [PendingDelivery.from_payload(doc.payload) for doc in receipts(env.beta, rule)]
+    assert sorted((record.event, record.item_id, record.occurrence_id) for record in held) == [
+        ("issue_opened", "13", "13"),
+        ("pr_opened", "12", "12"),
+        ("review_requested", "12", "3001"),
+        ("review_requested", "12", "3002"),
+    ]
+    rules_url = _rules(env.project, rule.id)
+    assert (await env.client.post(f"{rules_url}/pause")).status_code == 200
+    paused = await watcher.forward(watcher.message(14))
+    assert (paused.code, paused.message) == (ErrorCode.FORBIDDEN, FORWARDING_UNAVAILABLE)
+    resumed = await env.client.post(f"{rules_url}/resume")
+    assert resumed.json()["health"]["state"] == "healthy", resumed.text
+    assert (await watcher.forward(watcher.message(14))).accepted
+    assert len(receipts(env.beta, rule)) == 5
 
 
 async def test_a_forward_past_the_projects_hourly_wake_limit_is_refused(
