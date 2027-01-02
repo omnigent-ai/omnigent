@@ -14,7 +14,16 @@
 // Each row is a Link to the target conversation page so cmd/middle-
 // click opens it in a new tab, matching the sidebar's behavior.
 
-import { lazy, Suspense, useRef, useState } from "react";
+import {
+  createContext,
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useContext,
+  useRef,
+  useState,
+} from "react";
 import type { ComponentType, SVGProps } from "react";
 import {
   BookOpenIcon,
@@ -88,6 +97,14 @@ interface SubagentsPanelProps {
 
 type ViewMode = "list" | "graph";
 
+// Each cost refresh replaces the whole map. Only the tags need to redraw.
+const SubagentCostsContext = createContext<AgentCosts | undefined>(undefined);
+
+function SubagentCost({ sessionId }: { sessionId: string }) {
+  const costs = useContext(SubagentCostsContext);
+  return <AgentCostTag cost={costs?.get(sessionId)} />;
+}
+
 export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanelProps) {
   const { children, isLoading, error } = useChildSessions(rootSessionId, ...treePollArgs());
   // One tree listing says which rows have sub-agents, so only those request their own.
@@ -96,9 +113,9 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
   const costs = useAgentCosts(rootSessionId).data ?? undefined;
   const [viewMode, setViewMode] = useState<ViewMode>("list");
   const [collapsedRows, setCollapsedRows] = useState<Record<string, boolean>>({});
-  const toggleCollapsedRow = (id: string) => {
+  const toggleCollapsedRow = useCallback((id: string) => {
     setCollapsedRows((current) => ({ ...current, [id]: !current[id] }));
-  };
+  }, []);
 
   // Loading/error states only surface when there's no cached data to
   // show alongside the "main" row.
@@ -154,19 +171,20 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
           isActive={conversationId === rootSessionId}
           cost={costs?.get(rootSessionId)}
         />
-        {children.map((child, index) => (
-          <SubagentRow
-            key={child.id}
-            child={child}
-            depth={1}
-            rootGuideContinues={index < children.length - 1}
-            conversationId={conversationId}
-            collapsedRows={collapsedRows}
-            onToggleCollapsed={toggleCollapsedRow}
-            subAgentParents={subAgentParents}
-            costs={costs}
-          />
-        ))}
+        <SubagentCostsContext.Provider value={costs}>
+          {children.map((child, index) => (
+            <SubagentRow
+              key={child.id}
+              child={child}
+              depth={1}
+              rootGuideContinues={index < children.length - 1}
+              conversationId={conversationId}
+              collapsedRows={collapsedRows}
+              onToggleCollapsed={toggleCollapsedRow}
+              subAgentParents={subAgentParents}
+            />
+          ))}
+        </SubagentCostsContext.Provider>
       </ul>
     </div>
   );
@@ -478,7 +496,9 @@ function rowPaddingLeft(depth: number): number {
   );
 }
 
-function SubagentRow({
+// Child lists share unchanged summaries. Recurse through the memoized row so
+// a status update doesn't redraw its siblings or their descendants.
+const SubagentRow = memo(function SubagentTreeRow({
   child,
   depth,
   rootGuideContinues,
@@ -486,7 +506,6 @@ function SubagentRow({
   collapsedRows,
   onToggleCollapsed,
   subAgentParents,
-  costs,
 }: {
   child: ChildSessionInfo;
   /** Levels below the root, 1 = direct child of "main". */
@@ -499,7 +518,6 @@ function SubagentRow({
   onToggleCollapsed: (id: string) => void;
   /** The rows the tree listing shows with sub-agents of their own. */
   subAgentParents: SubAgentParents;
-  costs: AgentCosts | undefined;
 }) {
   const collapsed = collapsedRows[child.id] ?? false;
   const status = childStatus(child);
@@ -642,7 +660,7 @@ function SubagentRow({
                     {shortModelName(child.routed_model)}
                   </span>
                 ) : null}
-                <AgentCostTag cost={costs?.get(child.id)} />
+                <SubagentCost sessionId={child.id} />
               </div>
               {child.last_message_preview && (
                 <p className="mt-0.5 truncate text-sm text-muted-foreground">
@@ -664,9 +682,8 @@ function SubagentRow({
             collapsedRows={collapsedRows}
             onToggleCollapsed={onToggleCollapsed}
             subAgentParents={subAgentParents}
-            costs={costs}
           />
         ))}
     </>
   );
-}
+});
