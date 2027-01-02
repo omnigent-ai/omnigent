@@ -68,16 +68,23 @@ def test_workflow_run_descendants_batch_their_first_plan_reads(tmp_path: Path) -
         )
         assert run["descendant_runs_cursor"] is None
 
+    statements = [span["attributes"].get("db.statement", "") for span in spans]
     first_plan_reads = [
         statement
-        for span in spans
-        if "FROM session_journal_entries"
-        in (statement := span["attributes"].get("db.statement", ""))
+        for statement in statements
+        if "FROM session_journal_entries" in statement
         and "ORDER BY session_journal_entries.position" in statement
         and "session_journal_entries.position DESC" not in statement
         and "session_journal_entries.position >" not in statement
     ]
     assert len(first_plan_reads) == 1, first_plan_reads
+    # One batch each for the listed run, its family and the page of descendant runs.
+    conversation_reads = [
+        statement
+        for statement in statements
+        if "FROM conversations" in statement and "conversations.id IN (" in statement
+    ]
+    assert len(conversation_reads) == 3, conversation_reads
 
 
 def test_workflow_delete_uses_one_keyed_statement_and_removes_sharing(tmp_path: Path) -> None:
