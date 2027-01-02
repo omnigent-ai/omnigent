@@ -428,6 +428,7 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         overrides = body.session_overrides or {}
         host_id = overrides.get("host_id")
         validated_overrides = None
+        current_identity = None
         if (
             isinstance(host_id, str)
             and host_id.strip()
@@ -436,17 +437,17 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         ):
             if not caller.is_owner:
                 factory = factory_for(request, caller.project.user_id)
-                current = await asyncio.to_thread(
+                current_identity = await asyncio.to_thread(
                     factory.identities.get_identity, caller.project.id, identity_id
                 )
-                if current is not None and {
+                if current_identity is not None and {
                     key: value for key, value in overrides.items() if key in _PLACEMENT_KEYS
                 } == {
                     key: value
-                    for key, value in current.session_overrides.items()
+                    for key, value in current_identity.session_overrides.items()
                     if key in _PLACEMENT_KEYS
                 }:
-                    validated_overrides = current.session_overrides
+                    validated_overrides = current_identity.session_overrides
             if validated_overrides is None:
                 await check_request_host(request, caller.principal_id, host_id)
         changes = {
@@ -456,6 +457,8 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
         }
         if validated_overrides is not None:
             changes["validated_overrides"] = validated_overrides
+        if current_identity is not None:
+            changes["current_identity"] = current_identity
         updated = await run(
             request,
             caller,
