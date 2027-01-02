@@ -32,10 +32,11 @@ from omnigent.memory_availability import without_memory_tools
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_instructions
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes.sessions.routes_agent import register_agent_routes
 from omnigent.server.routes.skills import create_skills_router
+from omnigent.server.single_flight import PollSingleFlightMiddleware
 from omnigent.spec.skill_sources import resolve_session_skills
 from omnigent.spec.types import SkillSpec
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -45,6 +46,7 @@ from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests.budgets import budget
 from tests.server.helpers import build_agent_bundle
+from tests.server.test_single_flight import _Poll
 
 
 class _Auth:
@@ -122,6 +124,111 @@ def presession_app(skills_app):
     _, _, conn, _, _, hosts = skills_app
     hosts.upsert_on_connect(conn.host_id, "host", "owner")
     return skills_app
+
+
+@pytest.mark.parametrize(
+    "boundary", ["same", "session", "session_editor", "target", "viewer", "disabled", "failure"]
+)
+async def test_skill_poll_bursts_share_only_identical_authorized_discoveries(
+    presession_app, boundary: str
+) -> None:
+    app, _, conn, conv, _, _ = presession_app
+    app.state.feature_flags = resolve_feature_flags(
+        {
+            "OMNIGENT_FEATURES": "-serving_capacity"
+            if boundary == "disabled"
+            else "serving_capacity"
+        }
+    )
+    app.add_middleware(
+        PollSingleFlightMiddleware,
+        enabled=lambda: app.state.feature_flags.enabled(Feature.SERVING_CAPACITY),
+    )
+    params = (
+        {"session_id": conv.id}
+        if boundary in {"session", "session_editor"}
+        else {"host_id": conn.host_id, "harness": "claude-native", "path": "/repo"}
+    )
+    polls = [
+        _Poll(
+            app,
+            "/v1/skills",
+            headers=[(b"host", b"test"), (b"x-test-user", b"owner")],
+            query_string=str(httpx.QueryParams(params)).encode(),
+        )
+        for _ in range(20)
+    ]
+    if boundary == "target":
+        polls[-1].query_string = str(httpx.QueryParams({**params, "path": "/other"})).encode()
+    elif boundary in {"viewer", "session_editor"}:
+        polls[-1].headers = [(b"host", b"test"), (b"x-test-user", b"editor")]
+    entered, release = asyncio.Event(), asyncio.Event()
+    frames: list[HostSkillsFrame] = []
+
+    async def answer_host() -> None:
+        # Only the host is substituted; real routing, authorization, and sharing run above it.
+        while True:
+            outbound = await conn.outbound_queue.get()
+            frame = decode_host_frame(outbound.data)
+            assert isinstance(frame, HostSkillsFrame)
+            frames.append(frame)
+            entered.set()
+            await release.wait()
+            conn.pending_skills[frame.request_id].set_result(
+                HostSkillsResultFrame(
+                    frame.request_id,
+                    "error" if boundary == "failure" else "ok",
+                    skills=[{"name": "review", "description": frame.path}],
+                    session_id=frame.session_id,
+                    error="Skill discovery failed" if boundary == "failure" else None,
+                )
+            )
+
+    responder = asyncio.create_task(answer_host())
+    tasks = [asyncio.create_task(poll.run()) for poll in polls]
+    try:
+        await asyncio.gather(*(poll.started.wait() for poll in polls))
+        await asyncio.wait_for(entered.wait(), budget(5))
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), budget(10))
+        expected_reads = (
+            20
+            if boundary in {"disabled", "failure"}
+            else 2
+            if boundary in {"target", "session_editor"}
+            else 1
+        )
+        assert len(frames) == expected_reads
+        for index, poll in enumerate(polls):
+            if boundary == "failure":
+                assert poll.messages[0]["status"] == 502
+            elif boundary == "viewer" and index == len(polls) - 1:
+                assert poll.messages[0]["status"] == 403
+            else:
+                path = (
+                    conv.workspace
+                    if "session_id" in params
+                    else "/other"
+                    if boundary == "target" and index == len(polls) - 1
+                    else "/repo"
+                )
+                assert poll.body() == {
+                    "skills": [{"name": "review", "description": path, "display_name": None}],
+                    "warnings": [],
+                }
+        # A later poll must discover again, not reuse a completed host response.
+        later = _Poll(
+            app, "/v1/skills", headers=polls[0].headers, query_string=polls[0].query_string
+        )
+        await asyncio.wait_for(later.run(), budget(5))
+        assert later.messages[0]["status"] == (502 if boundary == "failure" else 200)
+        assert len(frames) == expected_reads + 1
+        assert not conn.pending_skills
+    finally:
+        release.set()
+        for task in [*tasks, responder]:
+            task.cancel()
+        await asyncio.gather(*tasks, responder, return_exceptions=True)
 
 
 @pytest.mark.parametrize("user", ["owner", "editor"])
