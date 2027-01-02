@@ -11,6 +11,7 @@ import pytest
 from playwright.sync_api import Locator, Page, expect
 
 from tests._helpers.polling import poll_until
+from tests.e2e_ui.spaces.space_setup import wait_until_sessions_access_prompt_arms
 from tests.e2e_ui.spaces.test_space_pending_input import (
     _FORM,
     _FORMAT_QUESTION,
@@ -67,6 +68,7 @@ def test_phone_answer_sheet_takes_a_tap_on_an_option(page: Page, spaces_server: 
     _expect_touch_size(
         page.get_by_role("button", name="Don’t allow", exact=True), "consent decline"
     )
+    wait_until_sessions_access_prompt_arms(page)
     page.get_by_role("button", name="Allow", exact=True).click()
     expect(frame.get_by_role("button", name="Live status on")).to_be_visible(timeout=_UI_MS)
 

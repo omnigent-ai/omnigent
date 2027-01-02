@@ -8914,6 +8914,7 @@ def _make_recovery_fake_sdk():
                 self.prompts = []
                 self._query = None
                 self._transport = _make_transport_with_process(None)
+                self.cli_process = self._transport._process
                 _FakeSDK.created_clients.append(self)
 
             async def connect(self):
@@ -9216,6 +9217,79 @@ async def test_effort_changes_rebuild_client_with_history(initial_effort, compac
 
     assert len(fake_sdk.created_clients) == 3
     assert [call.args[0] for call in close.await_args_list] == fake_sdk.created_clients[:2]
+
+
+_STOPPED = "SDK MCP server 'omnigent' stopped: its run() returned"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "content", "rebuilt"),
+    [
+        ("mcp__omnigent__sys_os_shell", f"MCP error -32603: {_STOPPED}", True),
+        ("mcp__omnigent__sys_os_shell", [{"type": "text", "text": _STOPPED}], True),
+        # Output quoting the text, from another tool or an Omnigent tool, is not the SDK's error.
+        ("Bash", f"grep: {_STOPPED}", False),
+        ("mcp__omnigent__sys_os_shell", json.dumps({"stdout": _STOPPED, "exit_code": 1}), False),
+    ],
+    ids=["text", "blocks", "other-tool", "quoted-by-omnigent-tool"],
+)
+async def test_stopped_omnigent_mcp_server_rebuilds_client_next_turn(
+    tool_name, content, rebuilt
+) -> None:
+    """A stopped Omnigent MCP server stays down for its client, so the next turn replaces it."""
+    from claude_agent_sdk.types import AssistantMessage as SDKAssistantMessage
+    from claude_agent_sdk.types import TextBlock as SDKTextBlock
+    from claude_agent_sdk.types import ThinkingBlock as SDKThinkingBlock
+    from claude_agent_sdk.types import ToolResultBlock as SDKToolResultBlock
+    from claude_agent_sdk.types import ToolUseBlock as SDKToolUseBlock
+    from claude_agent_sdk.types import UserMessage as SDKUserMessage
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    fake_sdk = _make_recovery_fake_sdk()
+    fake_sdk.AssistantMessage = SDKAssistantMessage
+    fake_sdk.TextBlock = SDKTextBlock
+    fake_sdk.ThinkingBlock = SDKThinkingBlock
+    fake_sdk.ToolUseBlock = SDKToolUseBlock
+    fake_sdk.UserMessage = SDKUserMessage
+    fake_sdk.ToolResultBlock = SDKToolResultBlock
+    finished = fake_sdk.ClaudeSDKClient.receive_response
+    tool_call = SDKAssistantMessage(
+        content=[SDKToolUseBlock(id="call-1", name=tool_name, input={})], model="model"
+    )
+    stopped_result = SDKUserMessage(
+        content=[SDKToolResultBlock(tool_use_id="call-1", content=content, is_error=True)]
+    )
+
+    async def receive_stopped_then_finish(self):
+        if self is fake_sdk.created_clients[0] and not self.prompts[1:]:
+            yield tool_call
+            yield stopped_result
+        async for message in finished(self):
+            yield message
+
+    fake_sdk.ClaudeSDKClient.receive_response = receive_stopped_then_finish
+    executor = ClaudeSDKExecutor()
+    messages = [{"role": "user", "content": "question 0", "session_id": "stopped"}]
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        for index in range(3):
+            events = [event async for event in executor.run_turn(messages, [], "")]
+            assert any(isinstance(event, TurnComplete) for event in events)
+            messages += [
+                {"role": "assistant", "content": f"answer {index}"},
+                {"role": "user", "content": f"question {index + 1}", "session_id": "stopped"},
+            ]
+
+    *replaced, current = fake_sdk.created_clients
+    assert len(replaced) == int(rebuilt)
+    assert executor._clients["stopped"].client is current
+    assert not executor._clients["stopped"].omnigent_mcp_stopped
+    assert all(client.cli_process.terminate.called for client in replaced)
+    assert not current.cli_process.terminate.called
+    # A replacement starts from the history; the turns after reuse it.
+    assert ("answer 0" in current.prompts[0]) is rebuilt
+    assert current.prompts[-1] == "question 2"
 
 
 def test_tool_call_metadata_marks_only_omnigent_mcp_tools_as_dispatched() -> None:

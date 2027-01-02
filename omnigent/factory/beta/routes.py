@@ -48,7 +48,7 @@ from omnigent.factory.beta.store import (
 )
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.runtime import FactoryRuntime
-from omnigent.factory.team import FactoryTeam, require_factory_team
+from omnigent.factory.team import FactoryTeam, project_team
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
@@ -88,7 +88,10 @@ async def require_creator_controls(
     :raises OmnigentError: ``NOT_FOUND`` for a personal project's other members, who never
         see its connections change; ``FORBIDDEN`` below Manager on a team's project.
     """
-    team = await asyncio.to_thread(require_factory_team, runtime, caller.project)
+    # Below Manager the row alone decides, so an unreadable team doesn't turn it into a 503.
+    if not caller.is_owner and caller.level < LEVEL_MANAGE:
+        raise _not_found() if caller.project.owner_team is None else _needs_more_access()
+    team = await asyncio.to_thread(project_team, runtime, caller.project)
     if not caller.has_creator_controls(team):
         raise _not_found() if team is None else _needs_more_access()
     return team
