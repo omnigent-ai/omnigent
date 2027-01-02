@@ -1792,9 +1792,13 @@ def _expected_status_data(status: str, turn_id: str) -> dict[str, Any]:
 
     :param status: Omnigent session status, e.g. ``"running"``.
     :param turn_id: Codex turn id, e.g. ``"turn_123"``.
-    :returns: Expected ``external_session_status`` data payload.
+    :returns: Expected ``external_session_status`` data payload; a terminal edge
+        also names its report by the turn's response id.
     """
-    return {"status": status, "response_id": f"codex_{turn_id}"}
+    data = {"status": status, "response_id": f"codex_{turn_id}"}
+    if status in ("idle", "failed"):
+        data["report_id"] = data["response_id"]
+    return data
 
 
 def _usage_event(input_tokens: int, context_window: int = 200_000) -> dict[str, Any]:

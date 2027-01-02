@@ -15,11 +15,14 @@ from omnigent.factory.beta.watcher_health import (
     MANAGER_OPERATION_TIMEOUT_SECONDS,
     GrantObservation,
     WatcherHealth,
+    holds_manager_operation,
     manager_session_matches,
+    run_refusal,
     watcher_health,
 )
 from omnigent.factory.managed_tasks import PROVIDERS, WatcherTarget
 from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
+from omnigent.factory.team import TEAM_EXECUTION_UNAVAILABLE
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 from tests.server.test_factory_connection_rule_ownership import _rule
@@ -96,13 +99,18 @@ def _health(
     )
 
 
-@pytest.mark.parametrize("provider", ["jira", "linear", "github", "pagerduty"])
-def test_healthy_is_pure_and_ignores_unknown_grant(watcher: Any) -> None:
+@pytest.mark.parametrize(
+    "provider,owner_team",
+    [("jira", None), ("linear", None), ("github", None), ("pagerduty", None), ("github", "team")],
+)
+def test_healthy_is_pure_and_ignores_unknown_grant(watcher: Any, owner_team: str | None) -> None:
     rule, task, session = watcher
-    before = [asdict(value) for value in watcher]
-    assert _health(rule, task, session) == WatcherHealth("healthy")
-    assert _health(rule, task, session, grant="unknown") == WatcherHealth("healthy")
-    assert [asdict(value) for value in watcher] == before
+    task = replace(task, owner_team=owner_team)
+    before = [asdict(value) for value in (rule, task, session)]
+    healthy = WatcherHealth("healthy", reason=TEAM_EXECUTION_UNAVAILABLE if owner_team else None)
+    assert _health(rule, task, session) == healthy
+    assert _health(rule, task, session, grant="unknown") == healthy
+    assert [asdict(value) for value in (rule, task, session)] == before
 
 
 @pytest.mark.parametrize("lead_started", [False, True])
@@ -122,6 +130,8 @@ def test_missing_task_needs_repair(watcher: Any, lead_started: bool) -> None:
         {"state": "completed"},
         {"session_id": None},
         {"project_id": "example-project"},
+        # A team task's problem wins over why this server refuses its runs.
+        {"owner_team": "team", "prompt": "edited"},
     ],
 )
 def test_invalid_task_needs_repair(watcher: Any, changes: dict[str, Any]) -> None:
@@ -267,3 +277,22 @@ def test_read_only_view_has_no_actions_or_identities(watcher: Any, mode: str) ->
     for identity in (task.id, task.session_id, rule.account_ref.principal_user_id):
         if identity is not None:
             assert identity not in repr(reader)
+
+
+def test_a_paused_watcher_names_its_connection() -> None:
+    paused = WatcherHealth("paused")
+    assert [run_refusal(PROVIDERS[source], paused) for source in ("slack", "github")] == [
+        "This Slack link is paused in Connections.",
+        "This GitHub connection is paused in Connections.",
+    ]
+
+
+def test_a_held_operation_is_the_callers_until_it_expires() -> None:
+    now = time.time()
+    held = {"token": "mine", "started_at": int(now)}
+    stale = {**held, "started_at": int(now) - MANAGER_OPERATION_TIMEOUT_SECONDS}
+    assert holds_manager_operation({"manager_operation": held}, held, now)
+    other = {**held, "token": "other"}
+    assert not holds_manager_operation({"manager_operation": other}, held, now)
+    assert not holds_manager_operation({"manager_operation": stale}, stale, now)
+    assert not holds_manager_operation(None, held, now)

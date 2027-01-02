@@ -268,6 +268,27 @@ def _remove_flat(directory: Path, names: set[str]) -> None:
     directory.rmdir()
 
 
+_LOCK_WAIT_SECONDS = 5
+
+
+def acquire_lock(descriptor: int) -> None:
+    """Take an exclusive lock without waiting indefinitely for another preparation."""
+    import fcntl
+
+    deadline = time.monotonic() + _LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError as error:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    "Builder lock wait expired; leaving state for a later sweep"
+                ) from error
+            time.sleep(min(0.05, remaining))
+
+
 def prepare_tool_cache(
     root: Path,
     source: ReleaseSource,
@@ -281,8 +302,6 @@ def prepare_tool_cache(
     an explicit filtered source. Production callers must use the pinned releases;
     the parameter also supports small release fixtures at the network boundary.
     """
-    import fcntl
-
     files = tuple(tool for release in releases for tool in release.files)
     names = {tool.name for tool in files}
     if (
@@ -312,7 +331,7 @@ def prepare_tool_cache(
             or info.st_mode & 0o077
         ):
             raise CacheError("Unsafe build-tool cache lock")
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        acquire_lock(lock_fd)
         target = root / key
         if _valid(target, files):
             return target
