@@ -12572,6 +12572,29 @@ def test_claude_transcript_pdf_read_result_replays_as_one_document_block() -> No
     assert json.dumps(record).count(pdf_b64) == 1
 
 
+def test_store_capped_pdf_read_result_resumes_without_the_payload() -> None:
+    """An oversized PDF Read result resumes as its text plus an omitted-document note."""
+    from omnigent.runtime.tool_output import MAX_TOOL_OUTPUT_BYTES, cap_tool_output
+    from omnigent.runtime.tool_result_replay import document_omitted_placeholder
+
+    pdf_b64 = base64.b64encode(b"%PDF-1.7\n" + b"0" * MAX_TOOL_OUTPUT_BYTES).decode()
+    text_block = {"type": "text", "text": "PDF file read: /tmp/test/report.pdf (1.0MB)"}
+    document_block = {
+        "type": "document",
+        "source": {"type": "base64", "media_type": "application/pdf", "data": pdf_b64},
+    }
+    output = json.dumps([text_block, document_block], separators=(",", ":"))
+
+    records = _image_output_records(cap_tool_output(output))
+
+    assert len(records) == 1
+    assert records[0]["message"]["content"][0]["content"] == [
+        text_block,
+        {"type": "text", "text": document_omitted_placeholder("application/pdf")},
+    ]
+    assert pdf_b64[:64] not in json.dumps(records[0])
+
+
 def test_tool_use_result_redaction_is_tool_name_independent() -> None:
     """
     Redaction keys on the payload shape, not the tool that produced it.

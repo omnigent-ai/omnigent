@@ -58,6 +58,19 @@ def image_omitted_placeholder(media_type: str | None) -> str:
     return _omitted_placeholder(media_type, "image")
 
 
+def document_omitted_placeholder(media_type: str | None) -> str:
+    """Return the placeholder text for a stripped inline document.
+
+    :param media_type: Document MIME type when known, e.g. ``"application/pdf"``.
+    :returns: Human/agent-readable placeholder naming how to recover it.
+    """
+    return _omitted_placeholder(media_type, "document")
+
+
+#: RFC 6838 caps the type and subtype at 127 characters each; longer labels are untrusted data.
+_MAX_MEDIA_TYPE_CHARS = 255
+
+
 def _omitted_placeholder(media_type: object, kind: str) -> str:
     """Return the placeholder text for a stripped inline payload.
 
@@ -65,7 +78,8 @@ def _omitted_placeholder(media_type: object, kind: str) -> str:
     :param kind: What was stripped, e.g. ``"image"`` or ``"document"``.
     :returns: Human/agent-readable placeholder naming how to recover it.
     """
-    label = f"{media_type} {kind}" if isinstance(media_type, str) and media_type else kind
+    known = isinstance(media_type, str) and 0 < len(media_type) <= _MAX_MEDIA_TYPE_CHARS
+    label = f"{media_type} {kind}" if known else kind
     return (
         f"[{label} omitted from history to save context — "
         "re-run the tool call above (e.g. Read the same path) to view it again]"
