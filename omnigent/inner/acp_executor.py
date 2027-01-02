@@ -97,6 +97,7 @@ from .sandbox import (
     HarnessSandboxPreparationError,
     HarnessSandboxValidationError,
     harness_sandbox_preparation,
+    pin_session_workspace,
     validate_harness_sandbox,
 )
 
@@ -1160,7 +1161,7 @@ class AcpExecutor(Executor):
         if os_env is None:
             return binary, rest
         with harness_sandbox_preparation():
-            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
+            cwd = pin_session_workspace(os_env, Path(self._cwd or os.getcwd()))
             validate_harness_sandbox(os_env, "ACP", cwd=cwd)
             sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
             if sandbox_spec.type == "none":
