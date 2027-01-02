@@ -25,6 +25,19 @@ final class ThemeBackgroundTests: XCTestCase {
     try assertBackgrounds(window, scheme: .dark)
   }
 
+  func testControllerStartsFromTheLastAppliedTheme() throws {
+    let suite = "ThemeBackgroundTests.lastApplied"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defaults.removePersistentDomain(forName: suite)
+    defer { defaults.removePersistentDomain(forName: suite) }
+    XCTAssertEqual(ThemeController(defaults: defaults).source, .system)
+
+    let controller = ThemeController(defaults: defaults)
+    controller.apply(.dark)
+    defer { controller.apply(.system) }
+    XCTAssertEqual(ThemeController(defaults: defaults).source, .dark)
+  }
+
   func testSwitchingThemesUpdatesAnExistingWindow() throws {
     let window = makeWindow()
     ThemeController.apply(.dark, to: window)

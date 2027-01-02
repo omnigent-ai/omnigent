@@ -469,6 +469,8 @@ struct OmnigentWebView: UIViewRepresentable {
     private var navigationID = UUID()
     private var lastWorkspacePageURL: URL?
     private var activationObserver: NSObjectProtocol?
+    private var coversUntilThemed = false
+    private var uncoverTask: Task<Void, Never>?
     private var activationTask: Task<Void, Never>?
     private var reportedWorkspaceReady = false
 
@@ -561,6 +563,9 @@ struct OmnigentWebView: UIViewRepresentable {
       activationTask = nil
       if let activationObserver { NotificationCenter.default.removeObserver(activationObserver) }
       activationObserver = nil
+      uncoverTask?.cancel()
+      uncoverTask = nil
+      coversUntilThemed = false
       authenticationTask?.cancel()
       workspaceBootstrap.cancel()
       let detachedWebView = webView
@@ -702,6 +707,8 @@ struct OmnigentWebView: UIViewRepresentable {
       rootBouncePending = false
       rootHandledForCurrentDocument = false
       deferredRootObservation = false
+      coversUntilThemed = false
+      uncoverTask?.cancel()
       publishModelChanges { [weak self] model in
         model.currentURL = self?.workspaceSession?.pageURL ?? url
         model.isAuthenticating = self?.webStore != nil && self?.workspaceSession == nil
@@ -778,6 +785,8 @@ struct OmnigentWebView: UIViewRepresentable {
           parent.model.isAuthenticating = false
           parent.model.cancelAuthentication = nil
           parent.model.currentURL = session.pageURL
+          coversUntilThemed = true
+          parent.model.hidesPage = true
           webView.load(URLRequest(url: session.pageURL))
         } catch {
           guard navigationID == id, self.webView === webView else { return }
@@ -1362,6 +1371,7 @@ struct OmnigentWebView: UIViewRepresentable {
           let source = ThemeSource(rawValue: scheme)
         else { return }
         ThemeController.shared.apply(source)
+        uncoverThemedPage()
         markWorkspaceReady()
       case "setBadgeCount":
         let count = (body["count"] as? NSNumber)?.intValue ?? 0
@@ -1399,6 +1409,14 @@ struct OmnigentWebView: UIViewRepresentable {
       default:
         return
       }
+    }
+
+    private func uncoverThemedPage() {
+      guard coversUntilThemed else { return }
+      coversUntilThemed = false
+      uncoverTask?.cancel()
+      uncoverTask = nil
+      parent.model.hidesPage = false
     }
 
     private func markWorkspaceReady() {
@@ -1472,7 +1490,7 @@ struct OmnigentWebView: UIViewRepresentable {
         }
       }
       if let url = webView.url { rememberOidcPage(url) }
-      parent.model.hidesPage = false
+      if !coversUntilThemed { parent.model.hidesPage = false }
       parent.model.currentURL = webView.url ?? parent.model.currentURL
       // Workspace roots are caught here too, not only in decidePolicyFor: that
       // callback is skipped for loads the shell starts itself, and the Databricks
@@ -1485,6 +1503,14 @@ struct OmnigentWebView: UIViewRepresentable {
       guard isCurrent(webView), webStore == nil || workspaceSession != nil else { return }
       parent.model.isLoading = false
       parent.model.currentURL = webView.url ?? parent.model.currentURL
+      if coversUntilThemed {
+        uncoverTask?.cancel()
+        uncoverTask = Task { @MainActor [weak self] in
+          try? await Task.sleep(nanoseconds: 10_000_000_000)
+          guard !Task.isCancelled else { return }
+          self?.uncoverThemedPage()
+        }
+      }
       if deferredRootObservation {
         deferredRootObservation = false
         bounceIfWorkspaceRoot(webView)
@@ -2080,12 +2106,18 @@ enum ThemeSource: String, Equatable, CaseIterable {
 final class ThemeController: ObservableObject {
   static let shared = ThemeController()
 
-  @Published private(set) var source: ThemeSource = .system
+  @Published private(set) var source: ThemeSource
+  private let defaults: UserDefaults
+  private static let sourceKey = "themeSource"
 
-  private init() {}
+  init(defaults: UserDefaults = .standard) {
+    self.defaults = defaults
+    source = defaults.string(forKey: Self.sourceKey).flatMap(ThemeSource.init(rawValue:)) ?? .system
+  }
 
   func apply(_ source: ThemeSource) {
     self.source = source
+    defaults.set(source.rawValue, forKey: Self.sourceKey)
     for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
       for window in scene.windows {
         Self.apply(source, to: window)
