@@ -40,7 +40,7 @@ import yaml
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from tests._helpers.cpu_budget import cpu_budgets_enabled
-from tests._helpers.loop_responsiveness import ResponsivenessProbe, assert_responsive, rest_probe
+from tests._helpers.loop_responsiveness import ProbeWindow, assert_responsive, out_of_process_probe
 from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 from tests.e2e.conftest import (
@@ -213,7 +213,7 @@ def stack(tmp_path: Path) -> Iterator[tuple[str, str, Path]]:
 
 
 def test_many_viewers_get_streamed_deltas_without_a_per_event_body_relay(
-    stack: tuple[str, str, Path], isolated_mock_llm_server_url: str
+    stack: tuple[str, str, Path], isolated_mock_llm_server_url: str, tmp_path: Path
 ) -> None:
     base_url, runner_id, stats_file = stack
     mock_url = isolated_mock_llm_server_url
@@ -232,13 +232,12 @@ def test_many_viewers_get_streamed_deltas_without_a_per_event_body_relay(
         try:
             for viewer in viewers:
                 assert viewer.connected.wait(60), "SSE viewer never connected"
-            with (
-                rest_probe(base_url, "/health") as health_call,
-                ResponsivenessProbe(health_call, name="health") as health,
-            ):
-                health.wait_for_samples(5)
+            # Keep pytest's SSE readers, GIL and GC pauses out of the server latency measurement.
+            with out_of_process_probe(
+                f"{base_url}/health", tmp_path / "health-subprocess.jsonl", interval_s=0.1
+            ) as samples:
                 before = _relay_stats(stats_file)
-                started = ResponsivenessProbe.mark()
+                started = time.monotonic()
                 response_id = send_user_message_to_session(
                     client, session_id=session_id, content="Go."
                 )
@@ -251,8 +250,13 @@ def test_many_viewers_get_streamed_deltas_without_a_per_event_body_relay(
                 deadline = time.monotonic() + 60
                 while min(v.deltas for v in viewers) < _WORDS and time.monotonic() < deadline:
                     time.sleep(0.05)
-                ended = ResponsivenessProbe.mark()
-                window = health.window(started, ended, label="GET /health while viewers stream")
+                ended = time.monotonic()
+            window = ProbeWindow(
+                "GET /health while viewers stream",
+                started,
+                ended,
+                tuple(s for s in samples if s.started <= ended and s.finished >= started),
+            )
             after = _relay_stats(stats_file)
         finally:
             for viewer in viewers:
