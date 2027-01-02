@@ -38,9 +38,9 @@ async def team_session(
     """Whether *conv* runs for a verified team, so it uses no person's own MCP services: by its
     watcher's recorded team first, then its nearest project. Fails closed; reuses *ancestry*."""
     from omnigent.factory.team import (
-        factory_team,
         family_root,
         may_be_a_watchers,
+        project_team,
         watcher_records_a_team,
     )
 
@@ -68,7 +68,7 @@ async def team_session(
         return False
     project = await asyncio.to_thread(factory.project, project_id, refresh_gate=False)
     # A project that's gone can't show it's personal, so it fails closed.
-    return project is None or await asyncio.to_thread(factory_team, factory, project) is not None
+    return project is None or await asyncio.to_thread(project_team, factory, project) is not None
 
 
 async def registry_tools(

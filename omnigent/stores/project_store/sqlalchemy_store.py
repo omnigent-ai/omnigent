@@ -28,6 +28,7 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.engine import Connection, Engine, RowMapping
 from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.interfaces import ORMOption
 
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode, encode
@@ -422,13 +423,17 @@ def decode_config(raw: str | None) -> dict[str, Any]:
     return decoded if isinstance(decoded, dict) else {}
 
 
-def lock_project(session: Session, project_id: str) -> SqlProject | None:
-    """Serialize membership admission and deletion on the same parent row."""
+def lock_project(
+    session: Session, project_id: str, *, options: Sequence[ORMOption] = ()
+) -> SqlProject | None:
+    """Serialize membership admission and deletion on the same parent row, loading the
+    columns *options* name."""
     return session.get(
         SqlProject,
         (current_workspace_id(), project_id),
         with_for_update=True,
         populate_existing=True,
+        options=options,
     )
 
 
