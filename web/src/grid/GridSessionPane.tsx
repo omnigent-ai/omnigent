@@ -48,6 +48,7 @@ import { retrySession } from "@/lib/sessionsApi";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
 import { readTranscriptViewDefault } from "@/lib/transcriptViewPreferences";
 import { MainTerminalView } from "@/shell/MainTerminalView";
+import { reconcileCommittedItems } from "@/store/chatStore";
 import { TerminalFirstContextProvider, type TerminalFirstView } from "@/shell/TerminalFirstContext";
 import { ViewModeToggle } from "@/shell/ViewModeToggle";
 import { Link } from "@/lib/routing";
@@ -193,6 +194,7 @@ export function GridSessionPane({
       if (terminalFirst && isClaudeNative && next !== view) {
         handOffClaudeDraft(sessionId, next);
       }
+      if (next === "chat" && next !== view) reconcileCommittedItems(sessionId);
       setViewState(next);
       try {
         sessionStorage.setItem(
