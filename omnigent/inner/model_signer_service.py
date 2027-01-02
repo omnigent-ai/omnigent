@@ -1053,7 +1053,7 @@ async def _run(config_fd: int) -> int:
         placeholder = f"oa_cred_{secrets.token_urlsafe(24)}"
         provider_port: int | None = None
         if binding_id == _TEST_BINDING:
-            provider_context = HostCertCache(ca_cert, ca_key).get_ssl_context(route.host)
+            provider_context = HostCertCache(ca_cert, ca_key).get_renewing_ssl_context(route.host)
             provider = await asyncio.start_server(
                 lambda reader, writer: _fake_provider(
                     reader,

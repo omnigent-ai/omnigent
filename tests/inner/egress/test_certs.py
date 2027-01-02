@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime
 import ssl
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from cryptography import x509
@@ -13,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 from cryptography.x509.oid import NameOID
 from cryptography.x509.verification import PolicyBuilder, Store
 
+from omnigent.inner.egress import certs
 from omnigent.inner.egress.ca import ensure_ca
 from omnigent.inner.egress.certs import HostCertCache
 
@@ -130,3 +133,145 @@ def test_host_cert_signed_by_ca(tmp_path: Path) -> None:
     # Host cert is NOT a CA
     bc = host_cert.extensions.get_extension_for_class(x509.BasicConstraints)
     assert bc.value.ca is False
+
+
+_REAL_DATETIME = datetime.datetime
+
+
+def _set_clock(monkeypatch: pytest.MonkeyPatch, now: datetime.datetime) -> None:
+    """Make the cert module read *now* as the current time."""
+
+    class _Clock(_REAL_DATETIME):
+        @classmethod
+        def now(cls, tz: datetime.tzinfo | None = None) -> datetime.datetime:
+            return now
+
+    monkeypatch.setattr(
+        certs,
+        "datetime",
+        SimpleNamespace(datetime=_Clock, timedelta=datetime.timedelta, UTC=datetime.UTC),
+    )
+
+
+def _serial(cache: HostCertCache, host: str) -> int:
+    return x509.load_pem_x509_certificate(cache._get_or_create(host)[0]).serial_number
+
+
+def test_host_cert_is_reused_while_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cached cert is served again while most of its life is left."""
+    cache = HostCertCache(*ensure_ca(cache_dir=tmp_path))
+    start = _REAL_DATETIME.now(datetime.UTC)
+    _set_clock(monkeypatch, start)
+    first = _serial(cache, "api.example.test")
+
+    _set_clock(monkeypatch, start + datetime.timedelta(hours=17))
+
+    assert _serial(cache, "api.example.test") == first
+
+
+def test_host_cert_is_renewed_before_it_expires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With under a quarter of its life left, a cached cert is replaced."""
+    cache = HostCertCache(*ensure_ca(cache_dir=tmp_path))
+    start = _REAL_DATETIME.now(datetime.UTC)
+    _set_clock(monkeypatch, start)
+    first = _serial(cache, "api.example.test")
+
+    _set_clock(monkeypatch, start + datetime.timedelta(hours=19))
+
+    assert _serial(cache, "api.example.test") != first
+
+
+def test_tls_handshake_succeeds_after_the_first_cert_expired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long-running cache still serves a cert that a real client accepts."""
+    cert_path, key_path = ensure_ca(cache_dir=tmp_path)
+    cache = HostCertCache(cert_path, key_path)
+    real_now = _REAL_DATETIME.now(datetime.UTC)
+    # The client checks the real clock, so mint the first cert 25 hours ago.
+    _set_clock(monkeypatch, real_now - datetime.timedelta(hours=25))
+    cache.get_ssl_context("api.example.test")
+    _set_clock(monkeypatch, real_now)
+
+    _handshake(cache.get_ssl_context("api.example.test"), cert_path, "api.example.test")
+
+
+def test_host_cert_does_not_outlive_the_ca(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A leaf minted near the CA's expiry ends when the CA does."""
+    cert_path, key_path = ensure_ca(cache_dir=tmp_path)
+    ca_cert = x509.load_pem_x509_certificate(cert_path.read_bytes())
+    cache = HostCertCache(cert_path, key_path)
+    _set_clock(monkeypatch, ca_cert.not_valid_after_utc - datetime.timedelta(hours=1))
+
+    leaf = x509.load_pem_x509_certificate(cache._get_or_create("api.example.test")[0])
+
+    assert leaf.not_valid_after_utc == ca_cert.not_valid_after_utc
+
+
+def test_host_cert_cache_keeps_its_size_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The least recently used host is dropped once the cache is full."""
+    monkeypatch.setattr(certs, "_CACHE_MAX_SIZE", 2)
+    cache = HostCertCache(*ensure_ca(cache_dir=tmp_path))
+    kept = _serial(cache, "a.example.test")
+    dropped = _serial(cache, "b.example.test")
+    assert _serial(cache, "a.example.test") == kept
+
+    _serial(cache, "c.example.test")
+
+    assert _serial(cache, "a.example.test") == kept
+    assert _serial(cache, "b.example.test") != dropped
+
+
+def test_host_cert_cache_is_safe_across_threads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent lookups that evict each other all get their own host's cert."""
+    monkeypatch.setattr(certs, "_CACHE_MAX_SIZE", 2)
+    cache = HostCertCache(*ensure_ca(cache_dir=tmp_path))
+    hosts = [f"{name}.example.test" for name in "abc"] * 8
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pems = list(pool.map(lambda host: cache._get_or_create(host)[0], hosts))
+
+    for host, pem in zip(hosts, pems, strict=True):
+        cert = x509.load_pem_x509_certificate(pem)
+        assert cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)[0].value == host
+
+
+def test_renewing_context_serves_a_new_cert_on_a_later_handshake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A context built once and kept by a server does not go stale."""
+    cert_path, key_path = ensure_ca(cache_dir=tmp_path)
+    cache = HostCertCache(cert_path, key_path)
+    real_now = _REAL_DATETIME.now(datetime.UTC)
+    _set_clock(monkeypatch, real_now - datetime.timedelta(hours=25))
+    kept = cache.get_renewing_ssl_context("api.example.test")
+    _set_clock(monkeypatch, real_now)
+
+    _handshake(kept, cert_path, "api.example.test")
+
+
+def _handshake(server_context: ssl.SSLContext, ca_path: Path, host: str) -> None:
+    """Run a real TLS handshake in memory, verifying the server's cert."""
+    client_context = ssl.create_default_context(cafile=str(ca_path))
+    to_server, to_client = ssl.MemoryBIO(), ssl.MemoryBIO()
+    client = client_context.wrap_bio(to_client, to_server, server_hostname=host)
+    server = server_context.wrap_bio(to_server, to_client, server_side=True)
+    pending = [client, server]
+    for _ in range(10):
+        for side in list(pending):
+            try:
+                side.do_handshake()
+            except ssl.SSLWantReadError:
+                continue
+            pending.remove(side)
+        if not pending:
+            return
+    raise AssertionError("TLS handshake did not finish")
