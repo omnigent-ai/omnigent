@@ -2489,7 +2489,10 @@ class AcpExecutor(Executor):
         self._active_model = current
         return current
 
-    async def _apply_model_override(self, session_id: str, model: str | None) -> None:
+    def _model_selection_required(self, requested_model: str | None) -> bool:
+        return bool(requested_model or self._config.available_models)
+
+    async def _apply_model_override(self, session_id: str, requested_model: str | None) -> None:
         """Warm-switch the agent's model via ACP ``session/set_config_option``.
 
         Standard ACP (not a vendor extension), so this works for any agent that
@@ -2497,14 +2500,15 @@ class AcpExecutor(Executor):
         the session is not recreated — so a ``/model`` pick mid-conversation keeps
         the history the agent has already built up.
 
-        Curated sessions fail the turn if the requested model cannot be selected.
-        Uncurated sessions retain the fallback to the current model and disable
-        unsupported switching for this process.
+        Explicit picks and curated selections must succeed before prompting.
+        An optional default can fall back to the current model and suppress
+        further automatic attempts without blocking explicit picks.
 
         :param session_id: The live ACP session to reconfigure.
-        :param model: Requested model id, or ``None`` to restore the configured default.
+        :param requested_model: Explicit model id, or ``None`` to restore the default.
         """
-        model = model or self._default_model()
+        required = self._model_selection_required(requested_model)
+        model = requested_model or self._default_model()
         if not model:
             return
         available = getattr(self._config, "available_models", ())
@@ -2514,20 +2518,18 @@ class AcpExecutor(Executor):
             )
         if model == self._active_model:
             return
-        if not self._model_switch_supported:
-            if available:
-                raise _AcpModelSwitchError(f"ACP agent cannot switch to model {model!r}.")
+        if not self._model_switch_supported and not required:
             return
         # An agent that returned a model catalog from ``session/new`` selects
         # models with ``session/set_model`` and never advertises a ``model``
         # config option, so the config-option path below would bail out and leave
         # it on its own default. Take the catalog route first when we have one.
         if self._session_model_ids:
-            await self._set_model_via_catalog(session_id, model)
+            await self._set_model_via_catalog(session_id, model, required=required)
             return
         # Before the first config update, the RPC response determines support.
         if self._config_option_ids and self._model_config_option_id is None:
-            if available:
+            if required:
                 raise _AcpModelSwitchError(
                     f"ACP agent exposes no model option for switching to {model!r}."
                 )
@@ -2548,7 +2550,7 @@ class AcpExecutor(Executor):
             },
         )
         if "error" in response:
-            if available:
+            if required:
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
                     f"{response['error'].get('message', response['error'])}"
@@ -2575,10 +2577,11 @@ class AcpExecutor(Executor):
         )
         if echoed_model is None:
             self._active_model = model
-        elif available and echoed_model != model:
+        elif required and echoed_model != model:
             raise _AcpModelSwitchError(
                 f"ACP agent selected {echoed_model!r} instead of requested model {model!r}."
             )
+        self._model_switch_supported = True
         logger.info(
             "acp[%s] model set to %s (transcript kept)", self._config.name, self._active_model
         )
@@ -2603,13 +2606,13 @@ class AcpExecutor(Executor):
             for model_id, name in self._advertised_models or []
         ]
 
-    async def _set_model_via_catalog(self, session_id: str, model: str) -> None:
+    async def _set_model_via_catalog(self, session_id: str, model: str, *, required: bool) -> None:
         """Warm-switch the model with ``session/set_model``.
 
         Used for agents that advertise a catalog in ``session/new`` rather than a
         ``model`` config option. Like the config-option path this preserves the
-        transcript. A rejection fails curated turns; uncurated sessions retain
-        their current model and disable further switch attempts.
+        transcript. A rejected required selection fails the turn; a rejected
+        optional default leaves the current model alone.
 
         The requested id is *not* checked against ``availableModels``: that list
         is what the agent offers interactively, and an id outside it can still be
@@ -2619,12 +2622,13 @@ class AcpExecutor(Executor):
 
         :param session_id: The live ACP session to reconfigure.
         :param model: Requested model id.
+        :param required: Whether rejection must stop the turn.
         """
         response = await self._rpc(
             _AGENT_METHOD_SET_MODEL, {"sessionId": session_id, "modelId": model}
         )
         if "error" in response:
-            if self._config.available_models:
+            if required:
                 raise _AcpModelSwitchError(
                     f"ACP agent rejected model {model!r}: "
                     f"{response['error'].get('message', response['error'])}"
@@ -2639,6 +2643,7 @@ class AcpExecutor(Executor):
             )
             return
         self._active_model = model
+        self._model_switch_supported = True
         logger.info(
             "acp[%s] model set to %s via %s (transcript kept)",
             self._config.name,
@@ -2719,13 +2724,13 @@ class AcpExecutor(Executor):
         try:
             await self._apply_model_override(session_id, requested_model)
         except Exception as exc:  # noqa: BLE001
-            if self._config.available_models:
+            if self._model_selection_required(requested_model):
                 if not isinstance(exc, _AcpModelSwitchError):
                     # A transport failure leaves the actual selection uncertain.
                     self._active_model = None
                 yield ExecutorError(
                     message=f"ACP model selection failed: {describe_exception(exc)}. "
-                    "No prompt was sent; retry or select another configured model.",
+                    "No prompt was sent; retry or select another model.",
                     retryable=True,
                     preserve_session=(
                         isinstance(exc, (_AcpModelSwitchError, TimeoutError))
