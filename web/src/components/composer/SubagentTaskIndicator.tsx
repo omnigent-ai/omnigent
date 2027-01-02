@@ -12,7 +12,7 @@ import { useOpenSubagentInPanel } from "@/shell/subagentPanelOpener";
 import { childStatus } from "@/shell/subagentStatus";
 
 /**
- * Direct-child attention tally for the ComposerWorkspaceBar, sitting beside
+ * Direct-child attention tally for the workspace bar and mobile header, sitting beside
  * the background-task tally: a bot icon + count badge toggling a popover
  * listing each active, parked, disconnected, or errored child. Descendant
  * hierarchy remains in the Agents rail. Mirrors ``BackgroundTaskIndicator``
@@ -145,7 +145,13 @@ function SubagentNavigationRow({
   );
 }
 
-export function SubagentTaskIndicator({ conversationId }: { conversationId: string | null }) {
+export function SubagentTaskIndicator({
+  conversationId,
+  className,
+}: {
+  conversationId: string | null;
+  className?: string;
+}) {
   const { children } = useChildSessions(conversationId);
   const items = children
     .map(indicatorChild)
@@ -213,6 +219,7 @@ export function SubagentTaskIndicator({ conversationId }: { conversationId: stri
             aria-label={countLabel}
             className={cn(
               "shrink-0 gap-1 px-1 font-normal tabular-nums md:px-2",
+              className,
               triggerState === "error" && "text-destructive hover:text-destructive",
               triggerState === "parked" && "text-warning hover:text-warning",
             )}

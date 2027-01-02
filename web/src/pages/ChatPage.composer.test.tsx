@@ -4785,16 +4785,18 @@ describe("Composer shared visible controls", () => {
       },
     ];
 
-    render(
-      <MemoryRouter initialEntries={["/c/conv_parent?file=README.md&debug=1"]}>
-        <TooltipProvider>
-          <Composer {...composerProps()} />
-        </TooltipProvider>
-      </MemoryRouter>,
-    );
-
+    const renderParent = () =>
+      renderWithTooltips(
+        <MemoryRouter initialEntries={["/c/conv_parent?file=README.md&debug=1"]}>
+          <MobileHeaderControlsProvider>
+            <MobileHeaderControlsSlot sessionId="conv_parent" />
+            <Composer {...composerProps()} />
+          </MobileHeaderControlsProvider>
+        </MemoryRouter>,
+      );
+    const { unmount } = renderParent();
     const workspace = screen.getByTestId("composer-workspace-controls");
-    const taskIndicators = within(workspace).getByTestId("composer-task-indicators");
+    const tasks = within(workspace).getByTestId("composer-task-indicators");
     const context = within(workspace).getByTestId("composer-context-ring");
     const background = within(workspace).getByTestId("background-task-pill");
     const subagent = within(workspace).getByTestId("subagent-task-pill");
@@ -4804,14 +4806,23 @@ describe("Composer shared visible controls", () => {
     expect(subagent.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING).not.toBe(
       0,
     );
-    expect(taskIndicators).toHaveClass("gap-0");
+    expect(tasks).toHaveClass("gap-0");
     expect(context.parentElement).toHaveClass("gap-1");
     expect(childSessionsArgsSpy).toHaveBeenCalledWith("conv_parent");
 
-    fireEvent.click(subagent);
-    expect(
-      screen.getByRole("link", { name: /Verify queue behavior.*Working.*developer/ }),
-    ).toHaveAttribute("href", "/c/conv_child?debug=1");
+    function checkLink(button: HTMLElement) {
+      fireEvent.click(button);
+      expect(
+        screen.getByRole("link", { name: /Verify queue behavior.*Working.*developer/ }),
+      ).toHaveAttribute("href", "/c/conv_child?debug=1");
+    }
+    checkLink(subagent);
+
+    unmount();
+    onTestFinished(forceMobileViewport());
+    renderParent();
+    const header = within(screen.getByTestId("mobile-header-controls-slot"));
+    checkLink(header.getByRole("button", { name: "1 sub-agent: 1 active" }));
   });
 
   it("docks the context tray above the card and trades places with the slash menu", async () => {
