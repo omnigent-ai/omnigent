@@ -52,6 +52,7 @@ from omnigent.server._elicitation_registry import (
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.server.routes import sessions as sessions_route
+from omnigent.server.routes._sessions.helpers import _RunnerForwardResult
 from tests.budgets import budget
 from tests.server.helpers import create_session_for_agent as _create_session
 from tests.server.helpers import create_test_agent, start_session_stream_collector
@@ -2678,6 +2679,175 @@ async def test_permission_hook_verdict_during_gap_honored_on_repark(
     # "allow" proves the gap verdict was honored; an empty body here
     # would mean the tombstone was dropped and the click lost.
     assert body["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+    pending_elicitations.reset_for_tests()
+
+
+_PICKER_QUESTIONS = [
+    {
+        "question": "Which option?",
+        "header": "Choice",
+        "options": [
+            {"label": "Alpha", "description": "Use alpha."},
+            {"label": "Bravo", "description": "Use bravo."},
+        ],
+        "multiSelect": False,
+    }
+]
+_PICKER_EVENT = {
+    "type": "claude_native_question_answer",
+    "elicitation_id": _REATTACH_ELICITATION_ID,
+    "questions": [
+        {
+            "question": "Which option?",
+            "multiSelect": False,
+            "options": [{"label": "Alpha"}, {"label": "Bravo"}],
+        }
+    ],
+    "answers": {"Which option?": "Bravo"},
+}
+_PICKER_ANSWERED = _RunnerForwardResult(status_code=200, body='{"outcome": "answered"}')
+_PICKER_REFUSED = _RunnerForwardResult(
+    status_code=409, body='{"error": "claude_native_question_not_answerable"}'
+)
+
+
+@pytest.mark.parametrize(
+    ("questions", "runner_reply", "expected_forwards"),
+    [
+        (_PICKER_QUESTIONS, _PICKER_ANSWERED, [_PICKER_EVENT]),
+        (
+            _PICKER_QUESTIONS,
+            _RunnerForwardResult(
+                status_code=409, body='{"error": "claude_native_question_hook_waiting"}'
+            ),
+            [_PICKER_EVENT],
+        ),
+        (_PICKER_QUESTIONS, None, [_PICKER_EVENT]),
+        (_PICKER_QUESTIONS * 5, _PICKER_REFUSED, []),
+    ],
+    ids=["picker-answered", "hook-waiting", "runner-times-out", "beyond-picker-limits"],
+)
+async def test_gap_question_answer_is_sent_to_claude_codes_picker(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    held_repark_grace: asyncio.Event,
+    questions: list[dict[str, Any]],
+    runner_reply: _RunnerForwardResult | None,
+    expected_forwards: list[dict[str, Any]],
+) -> None:
+    """
+    An ``AskUserQuestion`` answer with no hook parked goes to Claude Code's picker.
+
+    Only what the picker shows travels, within a bounded wait. The verdict is
+    still kept for a retrying hook, so a runner that could not confirm the
+    picker, or an answer too large to send, loses nothing.
+    """
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions import orchestration
+
+    forwarded: list[dict[str, Any]] = []
+    conversation_ids: list[str] = []
+
+    async def record_forward(
+        _session_id: str, _router: object, event: dict[str, Any], **kwargs: Any
+    ) -> _RunnerForwardResult | None:
+        forwarded.append(event)
+        conversation_ids.append(kwargs["conversation"].id)
+        if runner_reply is None:
+            await asyncio.Event().wait()
+        return runner_reply
+
+    monkeypatch.setattr(orchestration, "_forward_session_change_to_runner", record_forward)
+    monkeypatch.setattr(orchestration, "_TUI_INJECT_FORWARD_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(sessions_route, "_poll_request_disconnect", AsyncMock(return_value=None))
+    pending_elicitations.reset_for_tests()
+    agent = await create_test_agent(client, "test-gap-question-picker")
+    session_id = await _create_session(client, agent["id"])
+    payload = {
+        **(await _claude_permission_payload(tool_name="AskUserQuestion")),
+        "tool_input": {"questions": questions},
+        "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
+    }
+    first = await client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    assert first.content == b"", first.text
+    await asyncio.wait_for(held_repark_grace.wait(), timeout=budget(5.0))
+
+    verdict = await asyncio.wait_for(
+        _post_approval(
+            client, session_id, _REATTACH_ELICITATION_ID, "accept", {"Which option?": "Bravo"}
+        ),
+        timeout=budget(5.0),
+    )
+
+    assert verdict.status_code == 202, verdict.text
+    assert forwarded == expected_forwards
+    assert conversation_ids == [session_id] * len(expected_forwards)
+    assert pending_elicitations.count_for(session_id) == 0
+    retry = await client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    assert retry.json()["hookSpecificOutput"]["decision"]["behavior"] == "allow"
+    pending_elicitations.reset_for_tests()
+
+
+@pytest.mark.parametrize("expires_during_delivery", [False, True], ids=["open", "expires"])
+async def test_gap_question_answer_the_picker_refuses_stays_unsent(
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    held_repark_grace: asyncio.Event,
+    expires_during_delivery: bool,
+) -> None:
+    """
+    A picker that cannot take the answer leaves the answer unsent.
+
+    Keeping the verdict would report it submitted while Claude Code never sees
+    it. A card still open can be retried. Once the repark grace runs out during
+    delivery, no picker is left to check, so a retry only keeps the verdict for
+    a hook that re-parks, as any unparked answer is kept.
+    """
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.routes._sessions import orchestration
+
+    replies = [_PICKER_REFUSED, _PICKER_ANSWERED]
+    forwarded: list[dict[str, Any]] = []
+
+    async def record_forward(
+        session_id: str, _router: object, event: dict[str, Any], **_kwargs: object
+    ) -> _RunnerForwardResult:
+        forwarded.append(event)
+        if expires_during_delivery:
+            # What the repark grace's cleanup publishes once it runs out.
+            orchestration._publish_elicitation_resolved(
+                session_id, _REATTACH_ELICITATION_ID, reason="unanswered"
+            )
+        return replies[len(forwarded) - 1]
+
+    monkeypatch.setattr(orchestration, "_forward_session_change_to_runner", record_forward)
+    monkeypatch.setattr(sessions_route, "_poll_request_disconnect", AsyncMock(return_value=None))
+    pending_elicitations.reset_for_tests()
+    agent = await create_test_agent(client, "test-gap-question-refused")
+    session_id = await _create_session(client, agent["id"])
+    payload = {
+        **(await _claude_permission_payload(tool_name="AskUserQuestion")),
+        "tool_input": {"questions": _PICKER_QUESTIONS},
+        "_omnigent_elicitation_id": _REATTACH_ELICITATION_ID,
+    }
+    first = await client.post(f"/v1/sessions/{session_id}/hooks/permission-request", json=payload)
+    assert first.content == b"", first.text
+    await asyncio.wait_for(held_repark_grace.wait(), timeout=budget(5.0))
+    answer = {"Which option?": "Bravo"}
+
+    refused = await _post_approval(client, session_id, _REATTACH_ELICITATION_ID, "accept", answer)
+
+    assert refused.status_code == 409, refused.text
+    assert "Answer the question in the session's terminal" in refused.text
+    assert _REATTACH_ELICITATION_ID not in _harness_pre_resolved_elicitations
+    assert pending_elicitations.count_for(session_id) == (0 if expires_during_delivery else 1)
+
+    retried = await _post_approval(client, session_id, _REATTACH_ELICITATION_ID, "accept", answer)
+
+    assert retried.status_code == 202, retried.text
+    assert len(forwarded) == (1 if expires_during_delivery else 2)
+    assert _REATTACH_ELICITATION_ID in _harness_pre_resolved_elicitations
+    assert pending_elicitations.count_for(session_id) == 0
     pending_elicitations.reset_for_tests()
 
 

@@ -566,9 +566,14 @@ async def test_unreadable_bundle_does_not_block_other_sessions_on_old_runner(
             {"type": "model_change", "model": "example-model"},
         ):
             assert await _forward_session_change_to_runner_impl(failed.id, router, event) is None
-        for event_type in ("cost_approval_popup", "policy_blocked_notice"):
+        control_events = (
+            "cost_approval_popup",
+            "policy_blocked_notice",
+            "claude_native_question_answer",
+        )
+        for event_type in control_events:
             await _forward_session_change_to_runner_impl(failed.id, router, {"type": event_type})
-        assert controls[-2:] == ["cost_approval_popup", "policy_blocked_notice"]
+        assert controls[-3:] == list(control_events)
         with pytest.raises(OmnigentError):
             await _forward_session_change_to_runner_impl(failed.id, router, {"type": "compact"})
 

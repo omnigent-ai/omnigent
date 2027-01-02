@@ -147,6 +147,7 @@ def register_elicitations_routes(
             runner_router,
             conversation_store,
             resolved_by=_attribution_user(user_id),
+            conversation=conv,
         )
         if resolution == "in_flight":
             return {"queued": False, "already_answered": True}

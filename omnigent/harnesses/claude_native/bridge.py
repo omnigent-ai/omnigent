@@ -66,7 +66,7 @@ from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePath, PureWindowsPath
 from threading import Thread as _McpRequestThread
-from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, TypeVar, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, Literal, NamedTuple, TypeVar, cast
 from urllib import request
 
 from filelock import FileLock
@@ -10176,6 +10176,13 @@ def native_input_ready(session_id: str, instance: TerminalInstance) -> bool:
     return claude_pane_text_ready(instance.last_pane_text() or "")
 
 
+def _decision_dialog_region(pane: str) -> str:
+    """Return the rows a bottom-docked decision dialog occupies."""
+    lines = [line for line in pane.splitlines() if line.strip()]
+    rules = [i for i, line in enumerate(lines) if _is_box_rule(line)]
+    return "\n".join(lines[rules[-2] + 1 :] if len(rules) >= 2 else lines)
+
+
 def _user_prompt_visible(pane: str) -> bool:
     """Recognize a native decision dialog, excluding text above a mounted composer."""
     if not pane.strip():
@@ -10184,7 +10191,7 @@ def _user_prompt_visible(pane: str) -> bool:
         return _dialog_controls_below_composer(pane)
     lines = [line for line in pane.splitlines() if line.strip()]
     rules = [i for i, line in enumerate(lines) if _is_box_rule(line)]
-    region = "\n".join(lines[rules[-2] + 1 :] if len(rules) >= 2 else lines)
+    region = _decision_dialog_region(pane)
     # Narrow panes can wrap inside the decision footer's words.
     footer = "".join(region.split())
     # A short pane can clip the plan decision's footer entirely.
@@ -13995,6 +14002,175 @@ def dismiss_btw_overlay(bridge_dir: Path) -> bool:
         return False
     _run_tmux(socket_path, "send-keys", "-t", tmux_target, "Escape")
     return True
+
+
+_QUESTION_ANSWER_TIMEOUT_S = 10.0
+_QUESTION_ANSWER_POLL_S = 0.2
+_QUESTION_REVIEW_HINT = "Review your answers"
+_QUESTION_OPTION_ROW = re.compile(r"^\s*(?:❯\s*)?(\d+)\.\s+(.*\S)\s*$")
+_QUESTION_BUILT_IN_OPTIONS = ("Type something.", "Chat about this")
+QuestionAnswerOutcome = Literal["answered", "hook_waiting", "not_answerable", "unconfirmed"]
+
+
+def _single_line(text: str) -> str:
+    """Return *text* with whitespace runs, including Ink's soft wraps, as single spaces."""
+    return " ".join(text.split())
+
+
+def _question_answer_keys(
+    questions: Sequence[Any], answers: Mapping[str, Any]
+) -> list[tuple[str, list[str], str]] | None:
+    """
+    Map single-select ``AskUserQuestion`` answers to the digit keys Claude's picker takes.
+
+    :param questions: The tool input's ``questions`` list.
+    :param answers: Answer label per question text, e.g. ``{"Color?": "Blue"}``.
+    :returns: ``(question, option labels, key)`` per question, or ``None`` when
+        any answer is multi-select, free text, or otherwise not one listed option.
+    """
+    plan: list[tuple[str, list[str], str]] = []
+    for question in questions:
+        if not isinstance(question, dict) or question.get("multiSelect"):
+            return None
+        text = question.get("question")
+        options = question.get("options")
+        if not isinstance(text, str) or not text.strip() or not isinstance(options, list):
+            return None
+        labels = [option.get("label") if isinstance(option, dict) else None for option in options]
+        answer = answers.get(text)
+        if not all(isinstance(label, str) and label.strip() for label in labels):
+            return None
+        if answer not in labels or labels.index(answer) >= 9:
+            return None
+        plan.append((text, cast(list[str], labels), str(labels.index(answer) + 1)))
+    if not plan or len({text for text, _, _ in plan}) != len(plan) or len(plan) != len(answers):
+        return None
+    return plan
+
+
+def _question_dialog_shows(pane: str, question: str, labels: Sequence[str]) -> bool:
+    """Whether the bottom dialog asks exactly *question* with exactly *labels* as its options."""
+    if _composer_row(pane) is not None or not _user_prompt_visible(pane):
+        return False
+    lines = _decision_dialog_region(pane).splitlines()
+    option_rows: list[tuple[int, re.Match[str]]] = []
+    for index, line in enumerate(lines):
+        match = _QUESTION_OPTION_ROW.match(line)
+        if match is not None:
+            option_rows.append((index, match))
+    if len(option_rows) <= len(labels):
+        return False
+    prompt = lines[: option_rows[0][0]]
+    # A soft-wrapped question must still equal whole rows directly above the options.
+    asks_question = any(
+        _single_line(" ".join(prompt[start:])) == _single_line(question)
+        for start in range(len(prompt))
+    )
+    # Claude's own rows follow the provided options, so no further provided option can hide.
+    listed = [(match[1], _single_line(match[2])) for _, match in option_rows]
+    expected = [
+        (str(number), _single_line(label))
+        for number, label in enumerate((*labels, *_QUESTION_BUILT_IN_OPTIONS), 1)
+    ]
+    return asks_question and listed == expected[: len(listed)]
+
+
+def _question_review_shows(pane: str, answered: Sequence[tuple[str, str]]) -> bool:
+    """Whether the bottom dialog is the multi-question review listing exactly *answered*."""
+    if _composer_row(pane) is not None:
+        return False
+    _, found, review = pane.rpartition(_QUESTION_REVIEW_HINT)
+    rows = [line for line in review.splitlines() if line.strip()]
+    choices = [
+        (index, match)
+        for index, line in enumerate(rows)
+        if (match := _QUESTION_OPTION_ROW.match(line))
+    ]
+    # Submit and Cancel must be the only choices and end the pane, so no other dialog follows.
+    if (
+        not found
+        or [(match[1], _single_line(match[2])) for _, match in choices]
+        != [("1", "Submit answers"), ("2", "Cancel")]
+        or choices[-1][0] != len(rows) - 1
+    ):
+        return False
+    listed: list[tuple[str, str]] = []
+    question_rows: list[str] | None = None
+    for line in rows[: choices[0][0]]:
+        row = line.strip()
+        if row.startswith("●"):
+            question_rows = [row[1:]]
+        elif row.startswith("→") and question_rows is not None:
+            listed.append((_single_line(" ".join(question_rows)), _single_line(row[1:])))
+            question_rows = None
+        elif question_rows is not None:
+            question_rows.append(row)
+    expected = [(_single_line(question), _single_line(answer)) for question, answer in answered]
+    return listed == expected
+
+
+def _wait_for_pane(
+    socket_path: str, tmux_target: str, ready: Callable[[str], bool], deadline: float
+) -> bool:
+    """Poll the pane until *ready* accepts a capture; ``False`` once *deadline* passes."""
+    while not ready(_capture_pane(socket_path, tmux_target)):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(_QUESTION_ANSWER_POLL_S)
+    return True
+
+
+@_serialize_bridge_injection
+def answer_question_dialog(
+    bridge_dir: Path, *, questions: Sequence[Any], answers: Mapping[str, Any]
+) -> QuestionAnswerOutcome:
+    """
+    Answer Claude's own ``AskUserQuestion`` picker after its permission hook stopped waiting.
+
+    Every key goes only to a verified dialog for that exact question and its
+    options, and only while no hook is parked to take the verdict itself. A
+    pane that diverges stops the sequence, so keys never reach the composer.
+
+    :param bridge_dir: Bridge directory path, e.g. ``/tmp/omnigent/claude-native/<digest>``.
+    :param questions: The tool input's ``questions`` list.
+    :param answers: Answer label per question text, e.g. ``{"Color?": "Blue"}``.
+    :returns: ``"answered"`` once the picker closed with the answers submitted;
+        ``"hook_waiting"`` when a parked hook still owns the verdict;
+        ``"not_answerable"`` when no key was sent because the answers are not
+        listed options or the pane does not show this picker; ``"unconfirmed"``
+        when keys were sent but the picker did not close as expected.
+    :raises RuntimeError: If tmux rejects a keystroke.
+    :raises OSError: If the tmux binary cannot be run.
+    """
+    if _has_approval_wait(bridge_dir):
+        return "hook_waiting"
+    plan = _question_answer_keys(questions, answers)
+    payload = _read_json_file(bridge_dir / _TMUX_FILE)
+    if plan is None or not isinstance(payload, dict):
+        return "not_answerable"
+    socket_path = payload.get("socket_path")
+    tmux_target = payload.get("tmux_target")
+    if not isinstance(socket_path, str) or not isinstance(tmux_target, str):
+        return "not_answerable"
+    deadline = time.monotonic() + _QUESTION_ANSWER_TIMEOUT_S
+    for index, (question, labels, key) in enumerate(plan):
+        shows_question = functools.partial(
+            _question_dialog_shows, question=question, labels=labels
+        )
+        if not _wait_for_pane(socket_path, tmux_target, shows_question, deadline):
+            return "unconfirmed" if index else "not_answerable"
+        _run_tmux(socket_path, "send-keys", "-t", tmux_target, key)
+    if len(plan) > 1:
+        # Claude always reviews multiple answers first; a composer without it means a cancel.
+        answered = [(question, labels[int(key) - 1]) for question, labels, key in plan]
+        review = functools.partial(_question_review_shows, answered=answered)
+        if not _wait_for_pane(socket_path, tmux_target, review, deadline):
+            return "unconfirmed"
+        _run_tmux(socket_path, "send-keys", "-t", tmux_target, "1")
+    composer_back = _wait_for_pane(
+        socket_path, tmux_target, lambda pane: _composer_row(pane) is not None, deadline
+    )
+    return "answered" if composer_back else "unconfirmed"
 
 
 def read_claude_status_model(bridge_dir: Path) -> str | None:

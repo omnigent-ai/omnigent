@@ -688,6 +688,144 @@ async def test_events_run_in_background_on_non_native_session_is_204_noop(
     assert resp.status_code == 204, resp.text
 
 
+_PICKER_QUESTIONS = [
+    {
+        "question": "Which option?",
+        "multiSelect": False,
+        "options": [{"label": "Alpha"}, {"label": "Bravo"}],
+    }
+]
+_PICKER_RULE = "─" * 80
+_TUI_PICKER = (
+    f"{_PICKER_RULE}\n"
+    " ☐ Option\n"
+    "Which option?\n"
+    "❯ 1. Alpha\n"
+    "  2. Bravo\n"
+    "  3. Type something.\n"
+    f"{_PICKER_RULE}\n"
+    "  4. Chat about this\n"
+    "Enter to select · ↑/↓ to navigate · Esc to cancel\n"
+)
+_PICKER_SESSION_ID = "5a9e1c3b7d2f4e6a8b0c1d2e3f4a5b6c"
+
+
+async def _answer_picker(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    *,
+    capture: Any,
+    send: Any,
+    hold_pane: bool = False,
+) -> httpx.Response:
+    """Post a picker answer to a claude-native session whose tmux pane is faked."""
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._auto_create_claude_terminal",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(claude_native_bridge, "_BRIDGE_ROOT", tmp_path)
+    monkeypatch.setattr(claude_native_bridge, "_QUESTION_ANSWER_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(claude_native_bridge, "_QUESTION_ANSWER_POLL_S", 0.01)
+    app, _ = await _build_app_for_spec(_harness_spec("claude-native"))
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions",
+            json={
+                "session_id": _PICKER_SESSION_ID,
+                "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
+            },
+        )
+        assert created.status_code == 201, created.text
+        bridge_dir = bridge_dir_for_bridge_id(_PICKER_SESSION_ID)
+        claude_native_bridge.write_tmux_target(
+            bridge_dir, socket_path=tmp_path / "tmux.sock", tmux_target="main"
+        )
+        monkeypatch.setattr(claude_native_bridge, "_capture_pane", capture)
+        monkeypatch.setattr(claude_native_bridge, "_run_tmux", send)
+        answer = client.post(
+            f"/v1/sessions/{_PICKER_SESSION_ID}/events",
+            json={
+                "type": "claude_native_question_answer",
+                "elicitation_id": "elicit_claude_0123456789abcdef0123456789abcdef",
+                "questions": _PICKER_QUESTIONS,
+                "answers": {"Which option?": "Bravo"},
+            },
+        )
+        if not hold_pane:
+            return await asyncio.wait_for(answer, timeout=5)
+        with claude_native_bridge._bridge_injection_lock(bridge_dir):
+            return await asyncio.wait_for(answer, timeout=5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("picker_shown", "tmux_error", "expected_status", "expected_body", "expected_keys"),
+    [
+        (True, None, 200, {"outcome": "answered"}, ["2"]),
+        (False, None, 409, {"error": "claude_native_question_not_answerable"}, []),
+        (True, RuntimeError("tmux refused the key"), 503, None, []),
+    ],
+    ids=["answered", "picker-not-shown", "tmux-rejects-the-key"],
+)
+async def test_events_question_answer_on_claude_native_reports_the_picker_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    picker_shown: bool,
+    tmux_error: Exception | None,
+    expected_status: int,
+    expected_body: dict[str, str] | None,
+    expected_keys: list[str],
+) -> None:
+    """
+    ``claude_native_question_answer`` answers the session's own picker within the control budget.
+
+    A 409 tells the server nothing reached the pane, so it can keep or refuse the
+    verdict; 200 means keys were sent and the picker closed.
+    """
+    keys: list[str] = []
+    deadlines: list[float | None] = []
+    screen = _TUI_PICKER if picker_shown else _tui_composer()
+
+    def capture(_socket: str, _target: str) -> str:
+        deadlines.append(_injection_deadline())
+        return "● User answered Claude's questions:\n" + _tui_composer() if keys else screen
+
+    def send(_socket: str, *args: str) -> None:
+        if tmux_error is not None:
+            raise tmux_error
+        keys.append(args[-1])
+
+    resp = await _answer_picker(monkeypatch, tmp_path, capture=capture, send=send)
+
+    assert resp.status_code == expected_status, resp.text
+    assert keys == expected_keys
+    assert deadlines and None not in deadlines
+    if expected_body is not None:
+        assert resp.json() == expected_body
+    else:
+        assert resp.json()["error"] == "claude_native_question_send_failed"
+
+
+@pytest.mark.asyncio
+async def test_events_question_answer_stops_waiting_for_a_busy_pane(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A pane another write holds past the control budget gets no keys, so the request ends."""
+    keys: list[str] = []
+    monkeypatch.setattr(native_controls, "_CLAUDE_CONTROL_BUDGET_S", 0.3)
+
+    def send(_socket: str, *args: str) -> None:
+        keys.append(args[-1])
+
+    resp = await _answer_picker(
+        monkeypatch, tmp_path, capture=lambda *_: _TUI_PICKER, send=send, hold_pane=True
+    )
+
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error"] == "claude_native_question_send_failed"
+    assert keys == []
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error_type", [RuntimeError, OSError])
 async def test_events_compact_on_native_session_returns_503_when_bridge_not_ready(

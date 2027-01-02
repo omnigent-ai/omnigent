@@ -1,4 +1,4 @@
-"""Real Claude questions round-trip through chat, including hook timeouts.
+"""Real Claude questions round-trip through chat, including hook timeouts and exits.
 
 Only model replies and the timed-out permission HTTP response are scripted.
 Claude's tool, command hook, transcript forwarding, and the browser run live.
@@ -14,6 +14,7 @@ from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
+import psutil
 import pytest
 from playwright.sync_api import Page, expect
 
@@ -62,10 +63,22 @@ def _permission_timeout(session_id: str) -> Iterator[list[dict]]:
         thread.join(timeout=5)
 
 
+def _stop_parked_hook(session_id: str) -> None:
+    """End the parked permission hook while Claude Code's own picker keeps waiting."""
+    bridge_dir = bridge.bridge_dir_for_conversation_id(session_id)
+    poll_until(lambda: bridge.fresh_approval_wait_markers(session_id, bridge_dir=bridge_dir))
+    for marker in bridge.fresh_approval_wait_markers(session_id, bridge_dir=bridge_dir):
+        hook = psutil.Process(int(marker.split(".")[1]))
+        assert "permission-request" in hook.cmdline()
+        hook.terminate()
+    poll_until(lambda: not bridge.fresh_approval_wait_markers(session_id, bridge_dir=bridge_dir))
+
+
 @pytest.mark.nightly
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize(
-    ("input_surface", "hook_result"), [("chat", "answer"), ("terminal", "timeout")]
+    ("input_surface", "hook_result"),
+    [("chat", "answer"), ("chat", "hook_exited"), ("terminal", "timeout")],
 )
 def test_native_question_reaches_chat_and_returns_to_claude(
     page: Page,
@@ -108,7 +121,7 @@ def test_native_question_reaches_chat_and_returns_to_claude(
                     }
                 ]
             },
-            {"text": completion if hook_result == "answer" else fallback_question},
+            {"text": fallback_question if hook_result == "timeout" else completion},
         ],
         match=marker,
         required_tools=["AskUserQuestion"],
@@ -132,16 +145,19 @@ def test_native_question_reaches_chat_and_returns_to_claude(
             composer.fill(prompt)
             page.get_by_role("button", name="Send", exact=True).click()
 
-        if hook_result == "answer":
+        answered = hook_result != "timeout"
+        if answered:
             form = page.get_by_test_id("ask-user-question-form")
             expect(form).to_be_visible(timeout=60_000)
             expect(form).to_contain_text(question)
+            if hook_result == "hook_exited":
+                _stop_parked_hook(session_id)
             pending = httpx.get(f"{base_url}/v1/sessions/{session_id}", timeout=10).json()
             assert pending["pending_elicitations"]
             form.get_by_role("radio", name="Alpha").check()
             form.get_by_test_id("ask-user-question-submit").click()
 
-        expected = completion if hook_result == "answer" else fallback_question
+        expected = completion if answered else fallback_question
         expect(page.get_by_text(expected, exact=True)).to_be_visible(timeout=60_000)
 
         def tool_results() -> list[dict]:
@@ -156,7 +172,7 @@ def test_native_question_reaches_chat_and_returns_to_claude(
 
         poll_until(tool_results)
         results = tool_results()
-        if hook_result == "answer":
+        if answered:
             assert all(not result.get("is_error") for result in results)
             assert "Alpha" in json.dumps(results)
         else:

@@ -313,6 +313,9 @@ class NativeControls:
     handle_claude_native_permission_mode_change: Callable[
         [str, str | None, bool], Coroutine[Any, Any, Response]
     ]
+    handle_claude_native_question_answer: Callable[
+        [str, list[Any], dict[str, Any]], Coroutine[Any, Any, Response]
+    ]
     handle_claude_native_run_in_background: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_sdk_clear: Callable[[str], Coroutine[Any, Any, Response]]
     handle_claude_sdk_compact: Callable[[str], Coroutine[Any, Any, Response]]
@@ -1253,6 +1256,48 @@ def build_native_controls(
             # Nothing to recover: the pane overlay closes on the next inject.
             return Response(status_code=204)
         return Response(status_code=200)
+
+    async def _handle_claude_native_question_answer(
+        conv_id: str, questions: list[Any], answers: dict[str, Any]
+    ) -> Response:
+        """
+        Answer the pane's ``AskUserQuestion`` picker after its permission hook stopped waiting.
+
+        200 means the bridge sent the answer to the picker, confirmed or not;
+        409 says nothing was sent, so the server keeps or refuses the verdict.
+        """
+        from omnigent.harnesses.claude_native.bridge import (
+            answer_question_dialog,
+            bridge_dir_for_bridge_id,
+        )
+
+        deadline = _ClaudeControlDeadline()
+        bridge_id = await _claude_native_bridge_id_for_session(
+            server_client=server_client,
+            session_id=conv_id,
+        )
+        try:
+            outcome = await _drive_claude_pane(
+                deadline,
+                answer_question_dialog,
+                bridge_dir_for_bridge_id(bridge_id),
+                questions=questions,
+                answers=answers,
+            )
+        except (RuntimeError, ValueError, OSError):
+            _logger.warning(
+                "Could not answer the claude-native question picker for session=%s",
+                conv_id,
+                exc_info=True,
+            )
+            return JSONResponse(
+                status_code=503, content={"error": "claude_native_question_send_failed"}
+            )
+        if outcome in ("answered", "unconfirmed"):
+            return JSONResponse(status_code=200, content={"outcome": outcome})
+        return JSONResponse(
+            status_code=409, content={"error": f"claude_native_question_{outcome}"}
+        )
 
     async def _handle_claude_native_run_in_background(conv_id: str) -> Response:
         """
@@ -2701,6 +2746,7 @@ def build_native_controls(
         handle_claude_native_effort_change=_handle_claude_native_effort_change,
         handle_claude_native_model_change=_handle_claude_native_model_change,
         handle_claude_native_permission_mode_change=_handle_claude_native_permission_mode_change,
+        handle_claude_native_question_answer=_handle_claude_native_question_answer,
         handle_claude_native_run_in_background=_handle_claude_native_run_in_background,
         handle_claude_sdk_clear=_handle_claude_sdk_clear,
         handle_claude_sdk_compact=_handle_claude_sdk_compact,
