@@ -3006,11 +3006,11 @@ async def test_identity_tool_accepts_agent_field_but_never_changes_it_as_an_agen
         failed, output = await _call(
             client, agent, "identity_update", identity_id=role["id"], agent_id=reference
         )
-        assert failed and "owner, in person" in output, output
+        assert failed and "Manager, in person" in output, output
     failed, output = await _call(
         client, agent, "identity_create", name="Chosen", agent_id=IDENTITY_AGENT_ID
     )
-    assert failed and "owner, in person" in output, output
+    assert failed and "Manager, in person" in output, output
 
 
 async def _created_session(

@@ -47,6 +47,27 @@ _ASSISTANT_TIMEOUT_MS = 120_000
 _TIME_RE = re.compile(r"^\d{1,2}:\d{2}(\s?[AP]M)?$")
 
 
+def _clock_text(*epochs: float) -> re.Pattern[str]:
+    """Match the clock time of any of ``epochs``, in a 12-hour or 24-hour locale."""
+    texts = []
+    for local in map(time.localtime, epochs):
+        minute = f"{local.tm_min:02d}"
+        half = "AM" if local.tm_hour < 12 else "PM"
+        texts += [rf"{local.tm_hour % 12 or 12}:{minute}\s{half}", f"{local.tm_hour}:{minute}"]
+    return re.compile(rf"^(?:{'|'.join(texts)})$")
+
+
+def _saved_at(base_url: str, session_id: str, role: str) -> float:
+    """When the server saved the session's latest message from ``role``."""
+    response = httpx.get(f"{base_url}/v1/sessions/{session_id}/items", timeout=10.0)
+    response.raise_for_status()
+    return max(
+        item["created_at"]
+        for item in response.json()["data"]
+        if item["type"] == "message" and item["role"] == role
+    )
+
+
 def _send(page: Page, text: str) -> None:
     """Type ``text`` into the composer and click Send."""
     composer = page.get_by_placeholder(_COMPOSER_PLACEHOLDER)
@@ -96,6 +117,7 @@ def test_hover_reveals_timestamp_on_user_and_assistant_bubbles(
     base_url, session_id = seeded_session
     page.goto(f"{base_url}/c/{session_id}")
 
+    sent_at = time.time()
     _send(page, "Timestamp probe: say anything.")
 
     # --- user bubble ---
@@ -141,14 +163,17 @@ def test_hover_reveals_timestamp_on_user_and_assistant_bubbles(
     assert assistant_copy.bounding_box()["x"] < assistant_ts.bounding_box()["x"]
 
     # --- persistence: reload must show the same server-stamped values ---
-    user_stamp = user_ts.inner_text()
-    assistant_stamp = assistant_ts.inner_text()
+    # A live bubble shows the browser's own time, and the minute can change before the save.
+    user_saved_at = _saved_at(base_url, session_id, "user")
+    assistant_saved_at = _saved_at(base_url, session_id, "assistant")
+    expect(user_ts).to_have_text(_clock_text(sent_at, user_saved_at))
+    expect(assistant_ts).to_have_text(_clock_text(assistant_saved_at, time.time()))
     page.reload()
     expect(page.locator(_USER_BUBBLE).first.locator(_TIMESTAMP)).to_have_text(
-        user_stamp, timeout=30_000
+        _clock_text(user_saved_at), timeout=30_000
     )
     expect(page.locator(_ASSISTANT_BUBBLE).first.locator(_TIMESTAMP)).to_have_text(
-        assistant_stamp, timeout=30_000
+        _clock_text(assistant_saved_at), timeout=30_000
     )
 
 
@@ -232,16 +257,11 @@ def test_assistant_bubble_timestamp_tracks_latest_turn_activity(
     # The browser locale decides 12h vs 24h rendering; both describe the
     # same minute. The turn start is exactly one hour earlier, so it can
     # never format to either string.
-    end_local = time.localtime(turn_end)
-    twelve_h = (
-        f"{end_local.tm_hour % 12 or 12}:{end_local.tm_min:02d} "
-        f"{'AM' if end_local.tm_hour < 12 else 'PM'}"
-    )
-    twenty_four_h = f"{end_local.tm_hour}:{end_local.tm_min:02d}"
     stamp = assistant_ts.inner_text()
-    assert stamp in (twelve_h, twenty_four_h), (
-        f"bubble shows {stamp!r}; expected the turn's latest activity "
-        f"({twelve_h!r} or {twenty_four_h!r}), not its start"
+    expected = _clock_text(turn_end)
+    assert expected.match(stamp), (
+        f"bubble shows {stamp!r}; expected the turn's latest activity ({expected.pattern}), "
+        "not its start"
     )
 
 
