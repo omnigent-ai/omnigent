@@ -104,10 +104,11 @@ def test_pi_launch_waits_for_its_input_ready_marker(tmp_path: Path, monkeypatch,
         finally:
             child.logfile_read.close()
     else:
-        expected = journey.pexpect.EOF if startup == "exit" else AssertionError
-        with pytest.raises(expected) as failure:
+        with pytest.raises(AssertionError) as failure:
             journey._launch_pi(env, "http://127.0.0.1:6767")
         assert stopped == [child] and child.logfile_read.closed
+        cause = journey.pexpect.EOF if startup == "exit" else journey.pexpect.TIMEOUT
+        assert isinstance(failure.value.__cause__, cause)
         if startup == "wrong-session":
             assert 1 <= clock.now <= 1.1, "readiness reset the original launch budget"
             assert startup_message not in child.before

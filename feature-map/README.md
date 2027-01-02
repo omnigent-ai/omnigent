@@ -113,6 +113,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 
 ## Features
 
+- [Factory ticket activity order](./factory-ticket-activity-order.md) covers the
+  Activity Sort menu, newest-first paging and the saved per-browser order.
 - [Factory ticket delivery notices](./factory-ticket-notices.md) covers missed
   role notifications in ticket activity and the router digest.
 - [Factory ticket priority](./factory-ticket-priority.md) covers API writes, indexed work order, role guidance and digest names.
