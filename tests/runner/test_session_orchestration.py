@@ -465,6 +465,8 @@ async def test_create_placement(placement, monkeypatch, profile, capability, num
     assert result["conversation_id"] == session_id
     body = json.loads(requests[0].content)
     assert not {"project_id", "workspace", "git"} & body.keys()
+    # Only a child reports back, so only the others need telling how to follow up.
+    assert ("sys_reminder_set" in result.get("follow_up", "")) == (placement != "child")
     if placement == "child":
         assert [(request.method, request.url.path) for request in requests] == [
             ("POST", "/v1/sessions"),
