@@ -524,6 +524,9 @@ class ClaudeNativeUcodeConfig:
     :param subscription_auth: Use the selected claude.ai login without inherited
         API keys or bearer tokens. Claude still owns its model configuration.
     :param catalog_stale: Model discovery failed and the provider models are cached.
+    :param served_models_known: ``routable_models`` is the endpoint's enumerated
+        inventory, so an empty one means it serves no Claude model rather than
+        that its models are unknown.
     """
 
     env: dict[str, str]
@@ -533,6 +536,7 @@ class ClaudeNativeUcodeConfig:
     model_overrides: dict[str, str] = field(default_factory=dict)
     subscription_auth: bool = False
     catalog_stale: bool = False
+    served_models_known: bool = False
 
     @property
     def require_model(self) -> bool:
@@ -1535,6 +1539,7 @@ def claude_catalog_fingerprint(claude_config: ClaudeNativeUcodeConfig | None) ->
         claude_config.api_key_helper if claude_config is not None else None,
         claude_config.model if claude_config is not None else None,
         sorted(claude_config.routable_models) if claude_config is not None else None,
+        claude_config.served_models_known if claude_config is not None else False,
         claude_config.subscription_auth if claude_config is not None else False,
         command,
         launch_args,
@@ -1565,6 +1570,13 @@ async def claude_model_catalog(
     :param claude_config: The resolved launch config, or ``None``.
     :returns: Catalog rows, or ``None`` when the probe failed.
     """
+    if (
+        claude_config is not None
+        and claude_config.served_models_known
+        and not claude_config.routable_models
+    ):
+        # The CLI would still list its own aliases and settings pins, none served.
+        return []
     probe = await probe_claude_model_options(claude_config)
     if probe is None:
         return None
@@ -4497,6 +4509,7 @@ def resolve_native_claude_config(
                     routable_models=served,
                     model_overrides=served_canonical_overrides(served),
                     catalog_stale=stale,
+                    served_models_known=True,
                 )
             elif broker_config.model is not None:
                 broker_config = replace(broker_config, catalog_stale=True)
