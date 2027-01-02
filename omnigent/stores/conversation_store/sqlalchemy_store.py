@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -9416,7 +9419,66 @@ class SqlAlchemyConversationStore(ConversationStore):
             another replica already re-stamped it after the runner
             reconnected there.
         """
-        from sqlalchemy import update
+        from sqlalchemy import null, update
+
+        if bounded_store_reads_p1_enabled():
+            workspace_id = current_workspace_id()
+            dialect_name = self._engine.dialect.name
+            # D1 caps binds at 100: workspace_id + runner_id + optional not_after + <=97 IDs.
+            page_size = 97 if dialect_name == "cloudflare_d1" else 200
+            release_shared_read_session(self._engine)
+            after_id: str | None = None
+            while True:
+                read_stmt = (
+                    select(SqlConversationMetadata.id)
+                    .with_hint(
+                        SqlConversationMetadata,
+                        "FORCE INDEX (ix_conversation_metadata_runner_id)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.runner_id == runner_id,
+                    )
+                )
+                if after_id is not None:
+                    read_stmt = read_stmt.where(
+                        keyset_after(dialect_name, (SqlConversationMetadata.id,), (after_id,))
+                    )
+                read_stmt = read_stmt.order_by(SqlConversationMetadata.id.asc()).limit(page_size)
+                with self._unshared_session("clear_runner_liveness") as session:
+                    page_ids = list(session.scalars(read_stmt).all())
+                if not page_ids:
+                    break
+                sorted_ids = sorted(page_ids)
+
+                def write_chunk(session: Session, batch_ids: list[str] = sorted_ids) -> None:
+                    predicates: list[Any] = [
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.id.in_(batch_ids),
+                        SqlConversationMetadata.runner_id == runner_id,
+                    ]
+                    if not_after is not None:
+                        predicates.append(
+                            or_(
+                                SqlConversationMetadata.runner_last_seen.is_(None),
+                                SqlConversationMetadata.runner_last_seen <= not_after,
+                            )
+                        )
+                    session.execute(
+                        update(SqlConversationMetadata)
+                        .where(*predicates)
+                        .values(runner_last_seen=null())
+                        .with_hint("FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    )
+
+                run_write_transaction(
+                    self._session_immediate, "clear_runner_liveness", write_chunk
+                )
+                if len(page_ids) < page_size:
+                    break
+                after_id = page_ids[-1]
+            return
 
         def write(session: Session) -> None:
             stmt = update(SqlConversationMetadata).where(
