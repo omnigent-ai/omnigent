@@ -1092,6 +1092,13 @@ class SqlProjectGrant(OmnigentBase):
             "pending_operation_id_digest IS NULL OR length(pending_operation_id_digest) = 32",
             name="ck_project_grants_pending_operation_id_digest",
         ),
+        *(
+            CheckConstraint(
+                f"{column} IS NULL OR typeof({column}) = 'blob'",
+                name=f"ck_project_grants_{column}_blob",
+            ).ddl_if(callable_=_on_sqlite_family)
+            for column in ("grant_id_digest", "pending_operation_id_digest")
+        ),
         *sqlite_value_checks(
             "project_grants",
             binary_bytes={"payload": MAX_STORED_VALUE_BYTES},
@@ -1125,6 +1132,13 @@ class SqlProjectGrantEvent(OmnigentBase):
         ),
         CheckConstraint(
             "length(operation_id_digest) = 32", name="ck_project_grant_events_operation_id_digest"
+        ),
+        *(
+            CheckConstraint(
+                f"{column} IS NULL OR typeof({column}) = 'blob'",
+                name=f"ck_project_grant_events_{column}_blob",
+            ).ddl_if(callable_=_on_sqlite_family)
+            for column in ("grant_id_digest", "operation_id_digest")
         ),
         *sqlite_value_checks(
             "project_grant_events",

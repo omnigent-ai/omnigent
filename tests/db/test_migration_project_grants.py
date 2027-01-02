@@ -17,6 +17,8 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 
 from omnigent.db.db_models import SqlProjectGrant, SqlProjectGrantEvent
 from omnigent.db.utils import _build_alembic_config
+from tests.db.test_migration_beta_events_purge_index import engine as engine
+from tests.db.test_migration_scheduled_tasks import _migrate_on_one_connection
 
 _PREVIOUS = "9c27d4e8b6a1"
 _REVISION = "7f6a93c2d810"
@@ -55,6 +57,27 @@ _COLUMNS = {
         ("sequence", "BIGINT", False),
         ("payload", "VARBINARY(16383)", False),
     ],
+}
+_ROWS = {
+    "project_grants": {
+        "workspace_id": 1,
+        "project_id": b"p" * 16,
+        "grant_id_digest": b"g" * 32,
+        "grant_kind": 1,
+        "revision": 1,
+        "status": 1,
+        "generation": 1,
+        "pending_operation_id_digest": None,
+        "payload": b"x" * 16_383,
+    },
+    "project_grant_events": {
+        "workspace_id": 1,
+        "project_id": b"p" * 16,
+        "grant_id_digest": b"g" * 32,
+        "operation_id_digest": b"o" * 32,
+        "sequence": 1,
+        "payload": b"x" * 16_383,
+    },
 }
 
 
@@ -125,17 +148,7 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
         # A committed first table can precede an interrupted upgrade.
         SqlProjectGrant.__table__.create(engine)
         grants = sa.Table("project_grants", sa.MetaData(), autoload_with=engine)
-        grant_row = {
-            "workspace_id": 1,
-            "project_id": b"p" * 16,
-            "grant_id_digest": b"g" * 32,
-            "grant_kind": 1,
-            "revision": 1,
-            "status": 1,
-            "generation": 1,
-            "pending_operation_id_digest": None,
-            "payload": b"x" * 16_383,
-        }
+        grant_row = _ROWS["project_grants"]
         with engine.begin() as connection:
             connection.execute(grants.insert(), grant_row)
         migrate(_REVISION)
@@ -147,24 +160,8 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
         with engine.connect() as connection:
             assert connection.execute(sa.select(grants)).mappings().one() == grant_row
 
-        # Index recovery tests rewind only the stamp, then their fixture restores head.
-        with engine.begin() as connection:
-            connection.execute(sa.text("UPDATE alembic_version SET version_num = '46dcd45ae38a'"))
-        migrate("c4e8a136d702")
-        migrate("head")
-        assert _schema(engine) == after
-        with engine.connect() as connection:
-            assert connection.execute(sa.select(grants)).mappings().one() == grant_row
-
         events = sa.Table("project_grant_events", sa.MetaData(), autoload_with=engine)
-        event_row = {
-            "workspace_id": 1,
-            "project_id": b"p" * 16,
-            "grant_id_digest": b"g" * 32,
-            "operation_id_digest": b"o" * 32,
-            "sequence": 1,
-            "payload": b"x" * 16_383,
-        }
+        event_row = _ROWS["project_grant_events"]
         with engine.begin() as connection:
             connection.execute(events.insert(), event_row)
         for override in ({"sequence": 2}, {"operation_id_digest": b"n" * 32}):
@@ -231,6 +228,76 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
         engine.dispose()
 
 
+@pytest.mark.parametrize("schema", ["migration", "metadata"])
+def test_sqlite_digest_storage(tmp_path: Path, schema: str) -> None:
+    """Raw SQL must store every digest as 32 bytes, with only pending nullable."""
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'digests.db'}")
+    try:
+        if schema == "metadata":
+            for model in _MODELS:
+                model.__table__.create(engine)
+        else:
+            migration = importlib.import_module(
+                "omnigent.db.migrations.versions.7f6a93c2d810_add_project_grant_tables"
+            )
+            with engine.begin() as connection:
+                with Operations.context(MigrationContext.configure(connection)):
+                    migration.upgrade()
+        for table, row in _ROWS.items():
+            insert = sa.text(
+                f"INSERT INTO {table} ({', '.join(row)}) "
+                f"VALUES ({', '.join(':' + column for column in row)})"
+            )
+            with engine.connect() as connection:
+                for column in (name for name in row if name.endswith("_digest")):
+                    for value in (
+                        b"d" * 32,
+                        None,
+                        "d" * 32,
+                        "d" * 32 + "\0" + "x" * 20_000,
+                        b"d" * 31,
+                        b"d" * 33,
+                    ):
+                        try:
+                            if value == b"d" * 32 or (
+                                value is None and column == "pending_operation_id_digest"
+                            ):
+                                connection.execute(insert, row | {column: value})
+                            else:
+                                with pytest.raises(sa.exc.IntegrityError):
+                                    connection.execute(insert, row | {column: value})
+                        finally:
+                            connection.rollback()
+    finally:
+        engine.dispose()
+
+
+def test_replay_preserves_rows_on_configured_backend(db_uri: str, engine: sa.Engine) -> None:
+    """The isolated db_uri fixture exercises actual backend reflection on replay."""
+    tables = [sa.Table(name, sa.MetaData(), autoload_with=engine) for name in _ROWS]
+    with engine.begin() as connection:
+        for table in tables:
+            connection.execute(table.insert(), _ROWS[table.name])
+        connection.execute(
+            sa.text("UPDATE alembic_version SET version_num = :revision"),
+            {"revision": _PREVIOUS},
+        )
+    _migrate_on_one_connection(engine, "head")
+    with engine.connect() as connection:
+        for table in tables:
+            assert connection.execute(sa.select(table)).mappings().one() == _ROWS[table.name]
+        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == _REVISION
+
+
+def test_offline_downgrade_requires_live_connection() -> None:
+    config = _build_alembic_config("postgresql://")
+    config.output_buffer = StringIO()
+    with pytest.raises(RuntimeError, match="Downgrade requires a live connection"):
+        command.downgrade(config, f"{_REVISION}:{_PREVIOUS}", sql=True)
+    assert "SELECT" not in config.output_buffer.getvalue()
+    assert "DROP" not in config.output_buffer.getvalue()
+
+
 def test_replay_accepts_only_the_sequence_index_unique_constraint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -280,6 +347,22 @@ def test_replay_accepts_only_the_sequence_index_unique_constraint(
         ]
         with pytest.raises(RuntimeError, match="project_grants has conflicting constraints"):
             replay()
+        assert _schema(engine) == before
+
+        reflected.clear()
+        get_check_constraints = engine.dialect.get_check_constraints
+
+        def reflect_checks(connection, table_name, schema=None, **kwargs):
+            return [
+                check
+                for check in get_check_constraints(connection, table_name, schema=schema, **kwargs)
+                if check["name"] != "ck_project_grants_grant_id_digest_blob"
+            ]
+
+        with monkeypatch.context() as patch:
+            patch.setattr(engine.dialect, "get_check_constraints", reflect_checks)
+            with pytest.raises(RuntimeError, match="project_grants has conflicting constraints"):
+                replay()
         assert _schema(engine) == before
     finally:
         engine.dispose()

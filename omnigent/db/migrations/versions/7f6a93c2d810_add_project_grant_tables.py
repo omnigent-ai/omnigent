@@ -188,11 +188,20 @@ def _create_sequence_index() -> None:
             raise RuntimeError(f"{_SEQUENCE_INDEX} is not valid and ready")
 
 
-def _sqlite_checks(table: str, integers: tuple[str, ...]) -> list[sa.CheckConstraint]:
+def _sqlite_checks(
+    table: str, integers: tuple[str, ...], digests: tuple[str, ...]
+) -> list[sa.CheckConstraint]:
     """Bound SQLite/D1 values where declared column types do not enforce bounds."""
     if op.get_bind().dialect.name not in {"sqlite", "cloudflare_d1"}:
         return []
     return [
+        *(
+            sa.CheckConstraint(
+                f"{column} IS NULL OR typeof({column}) = 'blob'",
+                name=f"ck_{table}_{column}_blob",
+            )
+            for column in digests
+        ),
         sa.CheckConstraint(
             "payload IS NULL OR length(CAST(payload AS BLOB)) <= 16383",
             name=f"ck_{table}_payload_bytes",
@@ -234,7 +243,9 @@ def upgrade() -> None:
             name="ck_project_grants_pending_operation_id_digest",
         ),
         *_sqlite_checks(
-            "project_grants", ("workspace_id", "grant_kind", "revision", "status", "generation")
+            "project_grants",
+            ("workspace_id", "grant_kind", "revision", "status", "generation"),
+            ("grant_id_digest", "pending_operation_id_digest"),
         ),
     )
     _create_table(
@@ -254,13 +265,19 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "length(operation_id_digest) = 32", name="ck_project_grant_events_operation_id_digest"
         ),
-        *_sqlite_checks("project_grant_events", ("workspace_id", "sequence")),
+        *_sqlite_checks(
+            "project_grant_events",
+            ("workspace_id", "sequence"),
+            ("grant_id_digest", "operation_id_digest"),
+        ),
     )
     _create_sequence_index()
 
 
 def downgrade() -> None:
     """Undo only before use; never discard grant state or its operation history."""
+    if op.get_context().as_sql:
+        raise RuntimeError("Downgrade requires a live connection to check grant tables")
     bind = op.get_bind()
     for table_name in ("project_grant_events", "project_grants"):
         row = bind.execute(
