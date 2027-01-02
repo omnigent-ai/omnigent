@@ -14,11 +14,10 @@ import httpx
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 _REDACTED = "[REDACTED]"
-_PRIVATE_KEY = re.compile(
-    r"-----BEGIN (?P<label>(?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)?)-----"
-    r"(?:(?>[^-]+)|-(?!----BEGIN ))*?"
-    r"(?:-----END (?P=label)-----|(?=-----BEGIN |\Z))",
+_PRIVATE_KEY_BEGIN = re.compile(
+    r"-----BEGIN (?P<label>(?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)?)-----",
 )
+_PEM_BEGIN = "-----BEGIN "
 _EVENT_PATH = re.compile(r"/v1/sessions/[^/]+/events$")
 _THREAD_THRESHOLD = 64 * 1024
 _Value = TypeVar("_Value")
@@ -59,12 +58,18 @@ class EventRedactor:
         if isinstance(value, str):
             parts: list[str] | None = None
             end = 0
-            for match in _PRIVATE_KEY.finditer(value):
+            while match := _PRIVATE_KEY_BEGIN.search(value, end):
                 if parts is None:
                     parts = []
                 prefix = value[end : match.start()]
                 parts.extend((self._redact_tokens(prefix), _REDACTED))
-                end = match.end()
+                next_begin = value.find(_PEM_BEGIN, match.end())
+                boundary = len(value) if next_begin < 0 else next_begin
+                end_marker = f"-----END {match['label']}-----"
+                # Bound each END lookup so unmatched BEGINs never rescan the suffix.
+                # A complete END can overlap the next BEGIN's opening dashes.
+                end_start = value.find(end_marker, match.end(), boundary + len(end_marker) - 1)
+                end = boundary if end_start < 0 else end_start + len(end_marker)
             if parts is None:
                 return cast("_Value", self._redact_tokens(value))
             parts.append(self._redact_tokens(value[end:]))
@@ -176,7 +181,8 @@ class RunnerEventRedactionMiddleware:
             nonlocal is_sse, pending
             if message["type"] == "http.response.start":
                 is_sse = any(
-                    name.lower() == b"content-type" and value.startswith(b"text/event-stream")
+                    name.lower() == b"content-type"
+                    and value.lower().startswith(b"text/event-stream")
                     for name, value in message.get("headers", [])
                 )
                 if is_sse:

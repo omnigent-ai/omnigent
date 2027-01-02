@@ -3419,7 +3419,8 @@ async def test_session_stream_redacts_distinct_runner_credentials() -> None:
         assert event["output"] == [binding_token, auth_token, "q" * 43]
 
 
-async def test_runner_sse_redaction_drops_content_length() -> None:
+@pytest.mark.parametrize("media_type", ["text/event-stream", "Text/Event-Stream"])
+async def test_runner_sse_redaction_drops_content_length(media_type: str) -> None:
     from fastapi.responses import Response
 
     token = "length-credential-" * 4
@@ -3431,7 +3432,7 @@ async def test_runner_sse_redaction_drops_content_length() -> None:
 
         @app.get("/redaction-buffered-output")
         async def output() -> Response:
-            return Response(content=body, media_type="text/event-stream")
+            return Response(content=body, media_type=media_type)
 
         async with _runner_client(app) as client:
             response = await client.get(
