@@ -136,31 +136,39 @@ class OmnigentBridgeListenerTest {
     }
 
     private fun serverSelectionListener(
-        pickerRequests: MutableList<Boolean> = mutableListOf(),
+        pickerRequests: MutableList<Pair<Boolean, Boolean>> = mutableListOf(),
         switchCalls: MutableList<String> = mutableListOf(),
         setupCalls: MutableList<Unit> = mutableListOf(),
     ) = OmnigentBridgeListener(
         notifications = NativeNotificationManager(context),
         blobSaver = BlobSaver(context),
-        onServerPickerRequested = { pickerRequests.add(it) },
+        onServerPickerRequested = { reload, debug -> pickerRequests.add(reload to debug) },
         onSwitchServer = { switchCalls.add(it) },
         onOpenServerSetup = { setupCalls.add(Unit) },
     )
 
     @Test
     fun `requestServerPicker and openServerSetup dispatch to their callbacks`() {
-        val pickerRequests = mutableListOf<Boolean>()
+        val pickerRequests = mutableListOf<Pair<Boolean, Boolean>>()
         val setupCalls = mutableListOf<Unit>()
         val wired =
             serverSelectionListener(pickerRequests = pickerRequests, setupCalls = setupCalls)
 
-        // Older pages send no flag; only a literal true says the picker renders Reload.
+        // Older pages advertise neither capability or only Reload.
         wired.handle("""{"method":"requestServerPicker"}""")
         wired.handle("""{"method":"requestServerPicker","rendersReload":true}""")
-        wired.handle("""{"method":"requestServerPicker","rendersReload":"true"}""")
+        wired.handle(
+            """{"method":"requestServerPicker","rendersReload":true,"rendersDebugActions":true}""",
+        )
+        wired.handle(
+            """{"method":"requestServerPicker","rendersReload":"true","rendersDebugActions":1}""",
+        )
         wired.handle("""{"method":"openServerSetup"}""")
 
-        assertEquals(listOf(false, true, false), pickerRequests)
+        assertEquals(
+            listOf(false to false, true to false, true to true, false to false),
+            pickerRequests,
+        )
         assertEquals(1, setupCalls.size)
     }
 
@@ -210,5 +218,27 @@ class OmnigentBridgeListenerTest {
         wired.handle("""{"method":"switchServer"}""")
 
         assertEquals(listOf("https://other.example.test"), switchCalls)
+    }
+
+    @Test
+    fun `runAuthDebugAction forwards integer ids and drops anything else`() {
+        val requested = mutableListOf<Int>()
+        val wired =
+            OmnigentBridgeListener(
+                notifications = NativeNotificationManager(context),
+                blobSaver = BlobSaver(context),
+                onAuthDebugAction = { requested.add(it) },
+            )
+
+        wired.handle("""{"method":"runAuthDebugAction","id":20101}""")
+        wired.handle("""{"method":"runAuthDebugAction","id":"20101"}""")
+        wired.handle("""{"method":"runAuthDebugAction","id":2.5}""")
+        wired.handle("""{"method":"runAuthDebugAction"}""")
+
+        assertEquals(listOf(20_101), requested)
+        assertTrue(NativeBridgeScript.source.contains("runAuthDebugAction(id)"))
+        assertTrue(
+            NativeBridgeScript.source.contains("offersReload: payload.offersReload === true"),
+        )
     }
 }

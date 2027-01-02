@@ -23,8 +23,11 @@ import org.json.JSONObject
 class OmnigentBridgeListener(
     private val notifications: NativeNotificationManager,
     private val blobSaver: BlobSaver,
-    /** Web asked for the server-picker payload; true when its picker renders Reload. */
-    private val onServerPickerRequested: (rendersReload: Boolean) -> Unit = {},
+    /** Web asks for the picker payload and reports which actions it can show. */
+    private val onServerPickerRequested: (
+        rendersReload: Boolean,
+        rendersDebugActions: Boolean,
+    ) -> Unit = { _, _ -> },
     /** Web asked to re-point the shell at a picker-offered server URL. */
     private val onSwitchServer: (String) -> Unit = {},
     /** Web asked to open the shell's "connect to server" setup page. */
@@ -33,6 +36,8 @@ class OmnigentBridgeListener(
     private val onSignOut: (() -> Unit)? = null,
     /** Web asked to sign the server out; the shell answers whether it took over. */
     private val onSignOutOfServer: () -> Unit = {},
+    /** Web picked a debug authentication fault the picker payload offered. */
+    private val onAuthDebugAction: (Int) -> Unit = {},
 ) : WebViewCompat.WebMessageListener {
     override fun onPostMessage(
         view: WebView,
@@ -107,7 +112,10 @@ class OmnigentBridgeListener(
 
             // Server-selection protocol, mirroring the iOS picker bridge.
             "requestServerPicker" -> {
-                onServerPickerRequested(json.opt("rendersReload") == true)
+                onServerPickerRequested(
+                    json.opt("rendersReload") == true,
+                    json.opt("rendersDebugActions") == true,
+                )
             }
 
             "switchServer" -> {
@@ -124,6 +132,11 @@ class OmnigentBridgeListener(
 
             "signOutOfServer" -> {
                 onSignOutOfServer()
+            }
+
+            "runAuthDebugAction" -> {
+                val id = json.opt("id") as? Int ?: return
+                onAuthDebugAction(id)
             }
         }
     }
