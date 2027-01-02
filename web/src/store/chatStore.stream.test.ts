@@ -15,7 +15,17 @@ import {
   type FrameScheduler,
 } from "./chatStore";
 
-import { pushableStream, sse, tick, userMessage } from "./chatStore.testHarness";
+import {
+  defaultFetchHandler,
+  fetchMock,
+  holdNextSessionSnapshot,
+  mockResponse,
+  pushableStream,
+  seedSession,
+  sse,
+  tick,
+  userMessage,
+} from "./chatStore.testHarness";
 
 vi.mock("@/lib/identity", async (importOriginal) => {
   const actual = await importOriginal<typeof IdentityModule>();
@@ -934,30 +944,111 @@ describe("chatStore — native reply ordering", () => {
     };
   }
 
-  it.each([{ receiptFirst: true }, { receiptFirst: false }])(
-    "starts a new turn for a later send whose reply streams before its receipt (receipt first: $receiptFirst)",
-    async ({ receiptFirst }) => {
+  const storedMessage = (
+    id: string,
+    responseId: string,
+    role: "user" | "assistant",
+    text: string,
+  ) => ({
+    id,
+    response_id: responseId,
+    type: "message" as const,
+    role,
+    status: "completed" as const,
+    content: [{ type: role === "user" ? "input_text" : "output_text", text }],
+  });
+
+  it.each([
+    { receiptFirst: true, interrupted: false },
+    { receiptFirst: false, interrupted: false },
+    { receiptFirst: false, interrupted: true },
+  ])(
+    "starts a new turn for a later send whose reply streams before its receipt (receipt first: $receiptFirst, missed chunk: $interrupted)",
+    async ({ receiptFirst, interrupted }) => {
       const { sink, finish } = await afterFirstTurn();
       await useChatStore.getState().send("turn 2", "agent_xyz");
-      sink.push(preview("m2", "ast-2"));
+      if (interrupted) {
+        sink.push(sse("response.output_text.delta", { message_id: "m2", index: 0, delta: "ast" }));
+        sink.push(sse("response.output_text.delta", { message_id: "m2", index: 2, delta: "-2" }));
+        await vi.waitFor(() =>
+          expect(useChatStore.getState().blocks).toContainEqual(
+            expect.objectContaining({ fullText: "ast-2", previewInterrupted: true }),
+          ),
+        );
+      } else {
+        sink.push(preview("m2", "ast-2"));
+      }
       await tick();
       const answered = ["you: turn 1", "reply: ast-1", "you: turn 2", "reply: ast-2"];
       expect(transcript()).toEqual(answered);
 
-      const settleWith = async (event: string) => {
-        sink.push(event);
-        await tick();
-        expect(transcript()).toEqual(answered);
-      };
+      let releaseReconcile: (() => void) | undefined;
+      if (interrupted) {
+        // Settling an interrupted preview reconciles with the server; hold it past the receipt.
+        seedSession("conv_native_turns", [
+          storedMessage("msg_turn_1", "resp_1", "user", "turn 1"),
+          storedMessage("msg_reply_1", "resp_1", "assistant", "ast-1"),
+          storedMessage("msg_turn_2", "resp_2", "user", "turn 2"),
+          storedMessage("msg_reply_2", "resp_2", "assistant", "ast-2"),
+        ] as Parameters<typeof seedSession>[1]);
+        releaseReconcile = holdNextSessionSnapshot("conv_native_turns");
+      }
       const receipt = consumed("msg_turn_2", "turn 2");
       const done = replyDone("m2", "msg_reply_2", "ast-2");
-      await settleWith(receiptFirst ? receipt : done);
-      await settleWith(receiptFirst ? done : receipt);
+      const receiptLanded = () => expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      const replyLanded = () =>
+        expect(useChatStore.getState().blocks.map((block) => block.ctx.itemId)).toContain(
+          "msg_reply_2",
+        );
+      const settle = async (event: string, landed: () => void) => {
+        sink.push(event);
+        await vi.waitFor(landed);
+        expect(transcript()).toEqual(answered);
+      };
+      if (receiptFirst) {
+        await settle(receipt, receiptLanded);
+        await settle(done, replyLanded);
+      } else {
+        await settle(done, replyLanded);
+        await settle(receipt, receiptLanded);
+      }
+      if (releaseReconcile !== undefined) {
+        const beforeReconcile = useChatStore.getState().failedInputs;
+        releaseReconcile();
+        // The reconcile replaces failedInputs from the snapshot.
+        await vi.waitFor(() =>
+          expect(useChatStore.getState().failedInputs).not.toBe(beforeReconcile),
+        );
+        expect(transcript()).toEqual(answered);
+      }
       expect(useChatStore.getState().pendingUserMessages).toEqual([]);
       expect(replyClaims()).toEqual([]);
       await finish();
     },
   );
+
+  it("releases the reply a denied send had claimed", async () => {
+    const { sink, finish } = await afterFirstTurn();
+    let denyPost: (() => void) | undefined;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).endsWith("/v1/sessions/conv_native_turns/events")) {
+        return new Promise<Response>((resolve) => {
+          denyPost = () => resolve(mockResponse({ queued: false, denied: true }));
+        });
+      }
+      return defaultFetchHandler(input, init);
+    });
+    const sending = useChatStore.getState().send("turn 2", "agent_xyz");
+    sink.push(preview("m2", "ast-2"));
+    await vi.waitFor(() => expect(denyPost).toBeDefined());
+    expect(replyClaims()).toHaveLength(1);
+
+    denyPost!();
+    await sending;
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    expect(replyClaims()).toEqual([]);
+    await finish();
+  });
 
   it("keeps a message sent mid-turn below the rest of the running reply", async () => {
     const { sink, finish } = await afterFirstTurn();
@@ -999,23 +1090,39 @@ describe("chatStore — native reply ordering", () => {
     await finish();
   });
 
-  it("gives the reply to input the agent received before the pending send", async () => {
-    const { sink, finish } = await afterFirstTurn();
-    await useChatStore.getState().send("turn 2", "agent_xyz");
-    sink.push(preview("m2", "ast-loop"));
-    await tick();
-    sink.push(consumed("msg_loop", "check CI", "loop"));
-    await tick();
-    expect(transcript()).toEqual([
-      "you: turn 1",
-      "reply: ast-1",
-      "you: check CI",
-      "reply: ast-loop",
-      "you: turn 2",
-    ]);
-    expect(replyClaims()).toEqual([]);
-    await finish();
-  });
+  it.each([{ merged: false }, { merged: true }])(
+    "gives the reply to input the agent received before the pending send (already merged: $merged)",
+    async ({ merged }) => {
+      const { sink, finish } = await afterFirstTurn();
+      await useChatStore.getState().send("turn 2", "agent_xyz");
+      sink.push(preview("m2", "ast-loop"));
+      await tick();
+      if (merged) {
+        // A snapshot merge can insert the mirrored item before its receipt arrives.
+        const loopItem = {
+          ...storedMessage("msg_loop", "resp_loop", "user", "check CI"),
+          origin: "loop",
+        };
+        useChatStore.setState((s) => ({
+          blocks: [
+            ...s.blocks,
+            ...itemsToBlocks([loopItem as Parameters<typeof itemsToBlocks>[0][0]]),
+          ],
+        }));
+      }
+      sink.push(consumed("msg_loop", "check CI", "loop"));
+      await tick();
+      expect(transcript()).toEqual([
+        "you: turn 1",
+        "reply: ast-1",
+        "you: check CI",
+        "reply: ast-loop",
+        "you: turn 2",
+      ]);
+      expect(replyClaims()).toEqual([]);
+      await finish();
+    },
+  );
 
   it("keeps the reply below a send when the previous turn's interrupt record lands first", async () => {
     const { sink, finish } = await afterFirstTurn();

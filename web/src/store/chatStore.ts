@@ -3829,9 +3829,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // away while the POST was open, and settling the VISIBLE conversation
         // would clobber an unrelated chat's composer state.
         setterFor(sessionId)((s) => {
-          const patch: Partial<ChatState> = {
-            pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
-          };
+          const patch: Partial<ChatState> = withPendingSends(
+            s,
+            s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+          );
           if (!alreadyStreaming) {
             patch.status = "idle";
             patch.sessionStatus = "idle";
@@ -3852,7 +3853,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // consumed event pops it.
         setterFor(sessionId)((s) => ({
           // A command whose receipt beat this reply is already in the transcript.
-          pendingUserMessages:
+          ...withPendingSends(
+            s,
             postResult.pendingId && s.settledCommandIds.includes(postResult.pendingId)
               ? s.pendingUserMessages.filter((p) => p.tempId !== tempId)
               : s.pendingUserMessages.map((p) =>
@@ -3864,6 +3866,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                       }
                     : p,
                 ),
+          ),
           settledShellInputs: s.settledShellInputs.map((entry) =>
             entry.tempId === tempId && postResult.pendingId
               ? { ...entry, pendingId: postResult.pendingId }
@@ -3907,7 +3910,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         // attempt's bubble and latch. A turn seen starting since isn't this send's to end.
         const target = postedSessionId ?? submitConversationId;
         (target === null ? setActive : setterFor(target))((s) => ({
-          pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+          ...withPendingSends(
+            s,
+            s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+          ),
           ...(!alreadyStreaming && s.sessionStatus !== "running" && s.activeResponse === null
             ? { status: "idle" as const, sendLatchedAt: null, sendLatchSeenRunning: null }
             : {}),
@@ -4235,7 +4241,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // Roll back the optimistic bubble — no server idle will fire. A parked send moves to
       // `failedUploads` instead, so the consumed-event FIFO never sees it.
       failSet((s) => ({
-        pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+        ...withPendingSends(
+          s,
+          s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+        ),
         ...(parked !== null ? { failedUploads: [...s.failedUploads, parked] } : {}),
       }));
       // A delivered send needs no card. One the server never answered may still
@@ -9162,6 +9171,15 @@ function withoutStaleReplyClaims(blocks: AnyBlock[], pending: PendingUserMessage
   );
 }
 
+/** Replace the pending sends, releasing any reply claimed by a send dropped without a receipt. */
+function withPendingSends(
+  s: ChatState,
+  pendingUserMessages: PendingUserMessage[],
+): Pick<ChatState, "pendingUserMessages"> & Partial<Pick<ChatState, "blocks">> {
+  const blocks = withoutStaleReplyClaims(s.blocks, pendingUserMessages);
+  return blocks === s.blocks ? { pendingUserMessages } : { pendingUserMessages, blocks };
+}
+
 /** Input committed ahead of a claiming send owns the reply in flight, so it moves above it. */
 function withReplyOwnedBy(
   blocks: AnyBlock[],
@@ -9906,6 +9924,7 @@ export async function pumpStreamEvents(
         continue;
       }
 
+      let answersPendingSend: string | undefined;
       if (
         block.type === "text_done" &&
         block.ctx.itemId &&
@@ -9919,6 +9938,10 @@ export async function pumpStreamEvents(
         )
       ) {
         flush();
+        const oldestPreview = get().blocks.find(isLiveProvisionalBlock);
+        if (oldestPreview?.type === "text_done") {
+          answersPendingSend = oldestPreview.answersPendingSend;
+        }
         set((s) => {
           const blocks = withoutInterruptedNativePreviews(s.blocks, ignoredMessages);
           return blocks === s.blocks ? {} : { blocks };
@@ -10031,7 +10054,6 @@ export async function pumpStreamEvents(
         // fall through and append as a normal block.
       }
 
-      let answersPendingSend: string | undefined;
       if (block.type === "text_done" && get().isNativeTerminalSession) {
         const provIdx = get().blocks.findIndex(isLiveProvisionalBlock);
         if (provIdx !== -1) {
@@ -11720,10 +11742,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             };
           }
           if (settledShell) return {};
-          if (origin !== undefined && eventContent !== null) {
-            const pending = withoutSavedEcho(s.pendingUserMessages, origin, eventContent);
-            return pending === s.pendingUserMessages ? {} : { pendingUserMessages: pending };
-          }
+          const pending =
+            origin !== undefined && eventContent !== null
+              ? withoutSavedEcho(s.pendingUserMessages, origin, eventContent)
+              : s.pendingUserMessages;
           // FIFO-head fallback — same marker guard as the promote path below. A
           // mirrored system marker (the vendor CLI's own `[Request interrupted
           // by user]` record) is synthesized by the CLI, owns no pending entry,
@@ -11737,11 +11759,14 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             const input = s.blocks.find(
               (b) => b.type === "user_message" && b.ctx.itemId === event.itemId,
             );
-            return input === undefined ||
-              eventContent === null ||
-              isInterruptUserContent(eventContent)
-              ? {}
-              : withReplyOwnedBy(s.blocks, s.pendingUserMessages, input);
+            const owned =
+              input === undefined || eventContent === null || isInterruptUserContent(eventContent)
+                ? {}
+                : withReplyOwnedBy(s.blocks, pending, input);
+            return {
+              ...(pending === s.pendingUserMessages ? {} : { pendingUserMessages: pending }),
+              ...owned,
+            };
           }
           if (s.pendingUserMessages.length === 0 || s.pendingUserMessages[0]?.initialDraft)
             return {};
@@ -11875,8 +11900,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         }
         if (named === undefined && !s.pendingUserMessages[0]?.initialDraft) at = 0;
         return {
-          pendingUserMessages:
+          ...withPendingSends(
+            s,
             at < 0 ? s.pendingUserMessages : s.pendingUserMessages.filter((_, i) => i !== at),
+          ),
           // A named receipt can beat its POST reply; repeated receipts are inert.
           settledCommandIds: [...s.settledCommandIds, receiptId, ...(named ? [named] : [])].slice(
             -MAX_SETTLED_SHELL_INPUTS,
@@ -11886,7 +11913,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       return;
     case "terminal_command": {
       if (event.kind !== "input") return;
-      applyToConversation((s) => settleShellInputs(s, [event], true));
+      applyToConversation((s) => {
+        const settled = settleShellInputs(s, [event], true);
+        return { ...settled, ...withPendingSends(s, settled.pendingUserMessages) };
+      });
       return;
     }
     case "session_interrupted": {
