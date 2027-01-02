@@ -15648,3 +15648,198 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("reject_ambiguous", [False, True])
+def test_get_item_bounded_reads_p1_parity_and_sql(
+    conversation_store: SqlAlchemyConversationStore, reject_ambiguous: bool
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.entities import ConversationItem
+
+    store = conversation_store
+    engine = store._conv_engine
+    workspace_id = current_workspace_id()
+    conversation_id = store.create_conversation().id
+    single, duplicate = store.append(conversation_id, [_message("unique"), _message("first")])
+    # Append deduplicates stable IDs. A second timestamp is legal in the composite PK.
+    with store._conv_session("test_setup") as session:
+        session.add(
+            SqlConversationItem(
+                workspace_id=workspace_id,
+                conversation_id=conversation_id,
+                id=duplicate.id,
+                created_at=duplicate.created_at + 1,
+                position=2,
+                response_id="resp_second",
+                type=encode_item_type("message"),
+                status=encode_item_status("completed"),
+                data=store._encode_item_data(_message("second").data.model_dump_json()),
+                search_text="second",
+            )
+        )
+
+    def lookup(cid: str, item_id: str) -> ConversationItem | None:
+        return store.get_item(cid, item_id, reject_ambiguous=reject_ambiguous)
+
+    def capture_mysql(conn, clauseelement, multiparams, params, execution_options):
+        compiled = clauseelement.compile(dialect=mysql.dialect(paramstyle="pyformat"))
+        if "FROM conversation_items" in str(compiled):
+            mysql_reads.append((str(compiled), compiled.params))
+
+    for enabled in (False, True):
+        mysql_reads: list[tuple[str, Any]] = []
+        features = {Feature.BOUNDED_STORE_READS_P1} if enabled else set()
+        event.listen(engine, "before_execute", capture_mysql)
+        try:
+            with (
+                serving_features(features),
+                recorded_statements(engines=[engine]) as statements,
+                _capture_sql_with_params(engine) as executed,
+            ):
+                assert lookup(conversation_id, uuid.uuid4().hex) is None
+                assert lookup(uuid.uuid4().hex, single.id) is None
+                assert lookup(conversation_id, single.id) == single
+                dashed_conv = str(uuid.UUID(conversation_id)).upper()
+                dashed_item = str(uuid.UUID(single.id)).upper()
+                assert lookup(dashed_conv, f"msg_{single.id}") == single
+                assert lookup(f"conv_{conversation_id}", dashed_item) == single
+                with workspace_scope(workspace_id + 1):
+                    assert lookup(conversation_id, single.id) is None
+                if reject_ambiguous:
+                    assert lookup(conversation_id, duplicate.id) is None
+                else:
+                    with pytest.raises(MultipleResultsFound):
+                        lookup(conversation_id, duplicate.id)
+        finally:
+            event.remove(engine, "before_execute", capture_mysql)
+
+        reads = [sql for sql in statements if "FROM conversation_items" in sql]
+        assert len(reads) == 7
+        if enabled:
+            assert all("FORCE INDEX (PRIMARY)" in sql for sql, _ in mysql_reads)
+        else:
+            assert all("FORCE INDEX" not in sql for sql in reads)
+            assert all("FORCE INDEX" not in sql for sql, _ in mysql_reads)
+        if not enabled and not reject_ambiguous:
+            assert all("LIMIT" not in sql and "ORDER BY" not in sql for sql in reads)
+
+        actual = [(sql, params) for sql, params in executed if "FROM conversation_items" in sql]
+        assert len(actual) == len(mysql_reads) == len(reads)
+        for sql, params in actual + mysql_reads:
+            if enabled or reject_ambiguous:
+                assert "ORDER BY conversation_items.created_at" in sql
+                assert _extract_sql_limits(sql, params) == [2]
+            else:
+                assert "LIMIT" not in sql and "ORDER BY" not in sql
+
+
+@pytest.mark.parametrize("reject_ambiguous", [False, True])
+def test_get_item_bounded_reads_p1_d1_parity_and_primary_key_seek(
+    monkeypatch: pytest.MonkeyPatch, reject_ambiguous: bool
+) -> None:
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+    from omnigent.entities import ConversationItem
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    reads: list[tuple[str, list[Any]]] = []
+
+    def handle_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params", [])
+        assert len(params) <= 100
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if "FROM conversation_items" in sql:
+            reads.append((sql, params))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+        contextlib.ExitStack() as stack,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+        uri = "cloudflare_d1://acct:token@db"
+        engine = create_engine(uri)
+        stack.callback(engine.dispose)
+        assert isinstance(engine.dialect, CloudflareD1Dialect)
+        SqlConversationItem.__table__.create(engine)
+        # Use the isolated D1 table without running the application's full migrations.
+        with patch.object(store_mod, "get_or_create_engine", return_value=engine):
+            store = SqlAlchemyConversationStore(uri)
+
+        conversation_id = uuid.uuid4().hex
+        expected = ConversationItem(
+            id=uuid.uuid4().hex,
+            type="message",
+            status="completed",
+            response_id="resp_d1",
+            created_at=1_700_000_000,
+            data=_message("D1 round trip").data,
+            created_by="author@example.test",
+        )
+        workspace_id = current_workspace_id()
+        duplicate_id = uuid.uuid4().hex
+        with engine.begin() as connection:
+            for position, item_id in enumerate((expected.id, duplicate_id, duplicate_id)):
+                connection.execute(
+                    SqlConversationItem.__table__.insert().values(
+                        workspace_id=workspace_id,
+                        conversation_id=conversation_id,
+                        id=item_id,
+                        created_at=expected.created_at + position,
+                        position=position,
+                        response_id=expected.response_id,
+                        type=encode_item_type(expected.type),
+                        status=encode_item_status(expected.status),
+                        data=expected.data.model_dump_json(),
+                        created_by=expected.created_by,
+                        search_text="D1 round trip",
+                    )
+                )
+
+        def lookup(item_id: str) -> ConversationItem | None:
+            return store.get_item(conversation_id, item_id, reject_ambiguous=reject_ambiguous)
+
+        for enabled in (False, True):
+            reads.clear()
+            features = {Feature.BOUNDED_STORE_READS_P1} if enabled else set()
+            with serving_features(features):
+                assert lookup(uuid.uuid4().hex) is None
+                assert lookup(expected.id) == expected
+                assert lookup(str(uuid.UUID(expected.id)).upper()) == expected
+                with workspace_scope(workspace_id + 1):
+                    assert lookup(expected.id) is None
+                if reject_ambiguous:
+                    assert lookup(duplicate_id) is None
+                else:
+                    with pytest.raises(MultipleResultsFound):
+                        lookup(duplicate_id)
+
+            assert len(reads) == 5
+            for sql, params in reads:
+                assert "FORCE INDEX" not in sql
+                if enabled or reject_ambiguous:
+                    assert "ORDER BY conversation_items.created_at" in sql
+                    assert _extract_sql_limits(sql, params) == [2]
+                else:
+                    assert "LIMIT" not in sql
+                plan = " ".join(
+                    row[3] for row in backing.execute("EXPLAIN QUERY PLAN " + sql, params)
+                )
+                pk_index = "sqlite_autoindex_conversation_items_"
+                assert f"SEARCH conversation_items USING INDEX {pk_index}" in plan, plan
+                assert "workspace_id=? AND conversation_id=? AND id=?" in plan, plan
+                assert "TEMP B-TREE" not in plan, plan
