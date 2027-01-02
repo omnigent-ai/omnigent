@@ -68,6 +68,7 @@ CONVERSATION_READS = frozenset(
         "storage_location",
         "conversation_storage_location",
         "supports_session_recovery",
+        "read_sharing_key",
     }
 )
 
