@@ -7678,11 +7678,12 @@ def create_runner_app(
             )
             return
 
+        tools_changed = True
         try:
             if current is not None and current.bridge_dir == bridge_dir:
                 # Native policy hooks can cache the relay URL/token at startup.
                 relay = current.relay
-                relay.update_tools(
+                tools_changed = relay.update_tools(
                     relay_schemas, _relay_tool_executor, managed_memory_tools=managed_memory_tools
                 )
             else:
@@ -7724,6 +7725,9 @@ def create_runner_app(
         # keeps the new file.
         if superseded is not None and superseded.relay is not relay:
             superseded.relay.close()
+
+        if not tools_changed and superseded is not None and superseded.relay is relay:
+            return
 
         async def _notify_tools_changed() -> None:
             from threading import Event

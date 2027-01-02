@@ -1708,15 +1708,26 @@ class ClaudeNativeToolRelay:
         tool_executor: ToolExecutor,
         *,
         managed_memory_tools: frozenset[str] = frozenset(),
-    ) -> None:
+    ) -> bool:
         """Refresh tools on the owning event loop without changing cached relay credentials.
 
         :param tools: Replacement tool schemas.
         :param tool_executor: Callback dispatching against the updated spec.
+        :returns: Whether tool rediscovery is needed, including advertisement recovery.
         """
+        normalized_tools = _normalize_relay_tool_specs(tools, managed_memory_tools)
+        advertised = _read_json_file(self._bridge_dir / _TOOL_RELAY_FILE)
+        tools_changed = (
+            self._closed.is_set()
+            or normalized_tools != self._relay_info.get("tools")
+            or any(
+                advertised.get(key) != self._relay_info.get(key)
+                for key in ("url", "token", "tools")
+            )
+        )
         relay_info = {
             **self._relay_info,
-            "tools": _normalize_relay_tool_specs(tools, managed_memory_tools),
+            "tools": normalized_tools,
             "updated_at": time.time(),
         }
         _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
@@ -1724,6 +1735,7 @@ class ClaudeNativeToolRelay:
         self._managed_memory_tools = managed_memory_tools
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
+        return tools_changed
 
     def close(self) -> None:
         """

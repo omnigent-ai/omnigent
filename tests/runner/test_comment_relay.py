@@ -2856,3 +2856,130 @@ async def test_transfer_start_advertises_before_the_bridge_names_the_new_session
                 with contextlib.suppress(httpx.HTTPError):
                     await client.delete(f"/v1/sessions/{session_id}")
             shutil.rmtree(bridge_dir, ignore_errors=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("await_notify", [False, True])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "identical",
+        "added",
+        "removed",
+        "modified",
+        "reordered",
+        "annotations",
+        "missing",
+        "replaced",
+        "bridge",
+    ],
+)
+async def test_relay_refresh_notifies_only_when_rediscovery_is_needed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, await_notify: bool
+) -> None:
+    import omnigent.runner.app as runner_app
+    from omnigent.runner import tool_dispatch
+    from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+
+    register = runner_app.register_resource_routes
+    callbacks: dict[str, Any] = {}
+
+    def capture(*args: Any, **kwargs: Any) -> Any:
+        callbacks.update(kwargs)
+        return register(*args, **kwargs)
+
+    monkeypatch.setattr(runner_app, "register_resource_routes", capture)
+    notify = Mock()
+    monkeypatch.setattr(bridge, "post_tools_changed", notify)
+    schemas = [{"name": "memory_write"}, {"name": "memory_get"}]
+    monkeypatch.setattr(tool_dispatch, "build_native_relay_tool_schemas", lambda spec: schemas)
+    started: list[bridge.ClaudeNativeToolRelay] = []
+    start = bridge.start_tool_relay
+
+    def record_start(**kwargs: Any) -> bridge.ClaudeNativeToolRelay:
+        relay = start(**kwargs)
+        started.append(relay)
+        return relay
+
+    monkeypatch.setattr(bridge, "start_tool_relay", record_start)
+    call_tool = AsyncMock(return_value='{"ok": true}')
+    monkeypatch.setattr(ProxyMcpManager, "call_tool", call_tool)
+    spec = _spec_without_terminals()
+    app = _switch_app(tmp_path, _SwitchableServerClient("ag_refresh"), {"ag_refresh": spec})
+    ensure = callbacks["_ensure_comment_relay_started"]
+    session_id = f"conv_{uuid.uuid4().hex[:12]}"
+    bridge_dir = prepare_bridge_dir(session_id, workspace=tmp_path)
+
+    async def refresh(directory: Path, entry: ResolvedSpec) -> None:
+        await ensure(
+            session_id,
+            explicit_bridge_dir=directory,
+            effective_spec_entry=entry,
+            await_notify=await_notify,
+        )
+        pending = [
+            task
+            for task in asyncio.all_tasks()
+            if task.get_name() == f"tools-changed:{session_id}"
+        ]
+        if pending:
+            await asyncio.wait_for(asyncio.gather(*pending), timeout=5)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        try:
+            await refresh(bridge_dir, ResolvedSpec(spec=spec, workdir=tmp_path))
+            assert notify.call_count == 1
+            relay = started[0]
+            previous_executor = relay._tool_executor
+            relay_file = bridge_dir / _TOOL_RELAY_FILE
+            previous_info = json.loads(relay_file.read_text())
+            if change == "added":
+                schemas = [*schemas, {"name": "extra"}]
+            elif change == "removed":
+                schemas = schemas[:1]
+            elif change == "modified":
+                schemas = [{**schemas[0], "description": "Updated description"}, schemas[1]]
+            elif change == "reordered":
+                schemas = list(reversed(schemas))
+            elif change == "annotations":
+                # Same names and parameters, but only built-in memory reads get annotations.
+                schemas = [{"name": "memory_write"}, {"name": "memory_get"}]
+                monkeypatch.setattr("omnigent.spec.types.MEMORY_TOOL_NAMES", frozenset())
+            elif change == "missing":
+                relay_file.unlink()
+            elif change == "replaced":
+                relay_file.write_text(json.dumps({**previous_info, "url": "http://localhost:1"}))
+            elif change == "bridge":
+                bridge_dir = prepare_bridge_dir(
+                    session_id, bridge_id=f"bridge_{uuid.uuid4().hex[:12]}", workspace=tmp_path
+                )
+            # The write tool has no annotation: refreshing its live permission set alone
+            # must not require rediscovery when the normalized schemas stay the same.
+            relay._managed_memory_tools = frozenset()
+            updated_spec = _spec_without_terminals()
+            await refresh(bridge_dir, ResolvedSpec(spec=updated_spec, workdir=tmp_path))
+            assert notify.call_count == (1 if change == "identical" else 2)
+            active = started[-1]
+            assert active._tool_executor is not previous_executor
+            expected_memory = frozenset() if change == "annotations" else MEMORY_TOOL_NAMES
+            assert active._managed_memory_tools == expected_memory.intersection(
+                tool["name"] for tool in schemas
+            )
+            assert await active._tool_executor("memory_write", {}) == {"ok": True}
+            assert call_tool.await_args.args[0] is updated_spec
+            updated_info = json.loads((bridge_dir / _TOOL_RELAY_FILE).read_text())
+            if change == "bridge":
+                assert len(started) == 2
+                assert relay._closed.is_set()
+            else:
+                assert len(started) == 1
+                assert updated_info["url"] == previous_info["url"]
+                assert updated_info["token"] == previous_info["token"]
+            if change == "identical":
+                assert updated_info["tools"] == previous_info["tools"]
+        finally:
+            await client.delete(f"/v1/sessions/{session_id}")
+            for relay in started:
+                shutil.rmtree(relay._bridge_dir, ignore_errors=True)
