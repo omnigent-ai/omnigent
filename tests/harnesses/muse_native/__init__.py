@@ -1,0 +1,1 @@
+"""Muse-native adapter tests."""

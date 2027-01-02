@@ -23,6 +23,7 @@ export const BUILTIN_AGENTS = new Set([
   "qwen-native-ui", // Qwen Code
   "kimi-native-ui", // Kimi
   "devin-native-ui", // Devin
+  "muse-native-ui", // Muse
   "polly",
   "debby",
 ]);
@@ -70,6 +71,7 @@ export const AGENT_DISPLAY_ORDER = [
   "Antigravity",
   "Qwen Code",
   "Kimi",
+  "Muse",
   "Polly",
   "Debby",
 ];
@@ -128,7 +130,13 @@ export function isBuiltInGenie(
 // `kimi` / `kimi-code` are the headless SDK harness (kept for sub-agent /
 // `run --harness kimi` use) — pickers offer only the native TUI
 // (`kimi-native-ui`).
-export const NEW_SESSION_HIDDEN_AGENTS = new Set(["nessie", "kimi", "kimi-code"]);
+export const NEW_SESSION_HIDDEN_AGENTS = new Set([
+  "nessie",
+  "kimi",
+  "kimi-code",
+  "muse",
+  "muse-code",
+]);
 
 /**
  * The pickable agent set for session-creation surfaces. The new-session

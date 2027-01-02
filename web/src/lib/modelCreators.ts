@@ -66,7 +66,7 @@ const CREATOR_RULES: readonly CreatorRule[] = [
     label: "Meta",
     namespaces: ["meta", "meta-llama", "facebook"],
     // NVIDIA's Nemotron fine-tunes keep the Llama name.
-    models: /^(?:(?:meta-|code)?llama(?!.*nemotron)|muse-spark)/,
+    models: /^(?:(?:meta-|code)?llama(?!.*nemotron)|muse-(?:spark|glimmer|large|small|mini|code))/,
   },
   {
     id: "deepseek",
