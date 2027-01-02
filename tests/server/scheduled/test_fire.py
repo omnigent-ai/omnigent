@@ -5136,6 +5136,40 @@ async def test_continue_dispatch_failure_records_a_failed_run(
     assert (records[0].exc_info is not None) == logged_exception
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("failed_launches", "pauses"), [(2, False), (3, True)])
+async def test_a_continued_sandbox_that_keeps_failing_records_a_pausing_failure(
+    failed_launches: int, pauses: bool
+) -> None:
+    """A session whose sandbox launches keep failing gets a code that can pause the task."""
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.server.managed_hosts import ManagedLaunchTracker
+    from omnigent.server.scheduled.schedule import PAUSING_STARTUP_ERROR_CODES
+
+    tracker = ManagedLaunchTracker()
+    for _ in range(failed_launches):
+        tracker.begin("conv_prev")
+        tracker.fail("conv_prev", "your sign-in on the sandbox has expired.")
+    conv_store = _ExistingConversationStore(_continued_session())
+    store = FakeScheduledTaskStore(rows={"task_1": _continuing_task()})
+
+    async def _launch(conv: Any, task: Any) -> None:
+        raise OmnigentError("not woken while it backs off", code=ErrorCode.RUNNER_UNAVAILABLE)
+
+    deps = _deps(store, conversation_store=conv_store, managed_launches=tracker)
+    await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
+    await _drain()
+
+    [run] = store.runs
+    assert (run["error_code"] in PAUSING_STARTUP_ERROR_CODES) is pauses
+    if pauses:
+        assert run["error_code"] == "continued_session_sandbox_failing"
+        assert "failed to start 3 times in a row" in run["error"]
+        assert "your sign-in on the sandbox has expired" in run["error"]
+    else:
+        assert run["error_code"] == "launch_failed"
+
+
 class _UnreadableHostStore(FakeHostStore):
     """A host store whose row reads fail, as an unavailable database does."""
 

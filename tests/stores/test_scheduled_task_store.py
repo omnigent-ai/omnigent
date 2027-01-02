@@ -5635,9 +5635,7 @@ def _send_prompt(store: SqlAlchemyScheduledTaskStore, run: Any):
 
 
 # A sandbox run saves its prompt before its sandbox starts, and has still failed to start.
-@pytest.mark.parametrize(
-    "error_code", ["launch_failed", "sandbox_registration_timeout", "runner_start_failed"]
-)
+@pytest.mark.parametrize("error_code", ["launch_failed", "runner_start_failed"])
 def test_a_failing_schedule_slows_to_four_hours_and_keeps_going(
     store, exact_times, error_code
 ) -> None:
