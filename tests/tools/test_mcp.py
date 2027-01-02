@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from anyio import ClosedResourceError
 from cachetools import TTLCache
 from mcp.shared.exceptions import McpError
 from mcp.types import CONNECTION_CLOSED, CallToolResult, ErrorData, ImageContent, TextContent
@@ -33,8 +34,10 @@ from omnigent.tools.mcp import (
     _collect_problematic_keywords,
     _discovery_cache,
     _format_call_result,
+    _is_anyio_cancel_scope_error,
     _is_connection_error,
     _is_dead_session_timeout,
+    _is_dead_transport_failure,
     _normalize_input_schema,
     _TransportErrorRecordingStream,
     clear_discovery_cache,
@@ -113,6 +116,7 @@ def _mock_mcp_transport(
     mock_session = AsyncMock()
     mock_tools_result = MagicMock()
     mock_tools_result.tools = tools or []
+    mock_tools_result.nextCursor = None
     mock_session.list_tools.return_value = mock_tools_result
     mock_session.initialize = AsyncMock()
     mock_session.__aenter__ = AsyncMock(return_value=mock_session)
@@ -903,6 +907,43 @@ def test_is_connection_error_httpx_timeout_not_transient() -> None:
     assert _is_connection_error(httpx.ReadTimeout("slow")) is False
 
 
+# ── _is_anyio_cancel_scope_error / _is_dead_transport_failure ────
+
+
+def test_anyio_cancel_scope_error_detected() -> None:
+    """
+    anyio marks its cancel-scope cancellation with a message; a task
+    cancelled by its owner has the same class but no message. anyio
+    4.5-4.10 say "Cancelled by cancel scope", 4.11+ "Cancelled via".
+    """
+    scoped = asyncio.CancelledError("Cancelled via cancel scope 7f00; reason: deadline exceeded")
+    assert _is_anyio_cancel_scope_error(scoped) is True
+    older = asyncio.CancelledError("Cancelled by cancel scope 7f00")
+    assert _is_anyio_cancel_scope_error(older) is True
+    assert _is_anyio_cancel_scope_error(asyncio.CancelledError()) is False
+    # anyio may re-wrap the original cancellation in __context__.
+    try:
+        try:
+            raise asyncio.CancelledError("Cancelled via cancel scope 7f00")
+        except asyncio.CancelledError:
+            raise asyncio.CancelledError()  # noqa: B904 — __context__ is what is under test
+    except asyncio.CancelledError as wrapped:
+        assert _is_anyio_cancel_scope_error(wrapped) is True
+    assert _is_anyio_cancel_scope_error(RuntimeError("not a cancel")) is False
+
+
+def test_dead_transport_failure_classification() -> None:
+    """
+    A JSON-RPC error response leaves the session usable; transport
+    failures and cancel-scope cancellations mean it may be dead.
+    """
+    jsonrpc_error = McpError(ErrorData(code=-32603, message="internal error"))
+    assert _is_dead_transport_failure(jsonrpc_error) is False
+    assert _is_dead_transport_failure(_request_timeout_error()) is True
+    assert _is_dead_transport_failure(ClosedResourceError()) is True
+    assert _is_dead_transport_failure(httpx.ReadError("reset")) is True
+
+
 # ── _is_dead_session_timeout ─────────────────────────────
 
 
@@ -1658,6 +1699,7 @@ async def test_connect_passes_timeout_to_client_session() -> None:
         mock_session.initialize = AsyncMock()
         mock_tools = MagicMock()
         mock_tools.tools = []
+        mock_tools.nextCursor = None
         mock_session.list_tools.return_value = mock_tools
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=False)
@@ -1721,6 +1763,7 @@ async def test_connect_passes_none_timeout_to_client_session() -> None:
         mock_session.initialize = AsyncMock()
         mock_tools = MagicMock()
         mock_tools.tools = []
+        mock_tools.nextCursor = None
         mock_session.list_tools.return_value = mock_tools
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=False)
@@ -1889,6 +1932,7 @@ def _mock_http_transport(
         mock_session.initialize = AsyncMock()
         mock_tools_result = MagicMock()
         mock_tools_result.tools = tools or []
+        mock_tools_result.nextCursor = None
         mock_session.list_tools.return_value = mock_tools_result
         mock_session.__aenter__ = AsyncMock(return_value=mock_session)
         mock_session.__aexit__ = AsyncMock(return_value=False)
@@ -2020,6 +2064,7 @@ async def test_http_falls_back_to_sse_when_streamable_fails(transport: str) -> N
     mock_session.initialize = AsyncMock()
     mock_tools_result = MagicMock()
     mock_tools_result.tools = [_make_mcp_tool_def("legacy_tool")]
+    mock_tools_result.nextCursor = None
     mock_session.list_tools.return_value = mock_tools_result
     mock_session.__aenter__ = AsyncMock(return_value=mock_session)
     mock_session.__aexit__ = AsyncMock(return_value=False)
@@ -2648,6 +2693,7 @@ def _mock_session() -> AsyncMock:
     mock_session = AsyncMock()
     mock_tools_result = MagicMock()
     mock_tools_result.tools = []
+    mock_tools_result.nextCursor = None
     mock_session.list_tools.return_value = mock_tools_result
     mock_session.initialize = AsyncMock()
     mock_session.__aenter__ = AsyncMock(return_value=mock_session)
@@ -3090,5 +3136,333 @@ async def test_bounded_discovery_rejects_repeated_cursor() -> None:
                 await conn.connect()
             assert session.list_tools.await_count == 2
             session.list_tools.assert_awaited_with(cursor="same-page")
+        finally:
+            await conn.close()
+
+
+def _mock_paged_tools_session(pages: list[list[MagicMock]]) -> AsyncMock:
+    """
+    Build a mock session whose ``list_tools()`` answers from *pages*.
+
+    Each call returns the next page's tools with the following page's
+    index as ``nextCursor``; the last page has ``nextCursor=None``.
+
+    :param pages: Tool lists, in page order.
+    :returns: The mock ``ClientSession`` instance.
+    """
+    results = []
+    for index, tools in enumerate(pages):
+        result = MagicMock()
+        result.tools = tools
+        result.nextCursor = str(index + 1) if index + 1 < len(pages) else None
+        results.append(result)
+    session = AsyncMock()
+    session.list_tools.side_effect = results
+    session.initialize = AsyncMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+    return session
+
+
+@contextmanager
+def _mock_paged_transport(session: AsyncMock | list[AsyncMock]) -> Iterator[AsyncMock]:
+    """
+    Patch the streamable-HTTP transport and ``ClientSession`` to hand
+    back prepared *session* instances (e.g. from
+    :func:`_mock_paged_tools_session`), one per ``ClientSession(...)``
+    call when a list is given.
+    """
+    mock_ctx = AsyncMock()
+    mock_ctx.__aenter__ = AsyncMock(return_value=(MagicMock(), MagicMock(), MagicMock()))
+    mock_ctx.__aexit__ = AsyncMock(return_value=False)
+    if isinstance(session, list):
+        session_patch = patch("omnigent.tools.mcp.ClientSession", side_effect=list(session))
+    else:
+        session_patch = patch("omnigent.tools.mcp.ClientSession", return_value=session)
+    with patch("omnigent.tools.mcp.streamablehttp_client", return_value=mock_ctx):
+        with session_patch:
+            yield session if isinstance(session, AsyncMock) else session[0]
+
+
+@pytest.mark.asyncio()
+async def test_discovery_follows_tools_list_pagination() -> None:
+    """
+    A paginated ``tools/list`` response is followed to the last page.
+
+    Agents must receive every tool the server exposes, not only the
+    first page (issue #19995).
+    """
+    pages = [
+        [_make_mcp_tool_def("search_issues"), _make_mcp_tool_def("read_issue")],
+        [_make_mcp_tool_def("delete_issue")],
+    ]
+    session = _mock_paged_tools_session(pages)
+    conn = McpServerConnection(config=_make_http_config())
+    with _mock_paged_transport(session):
+        try:
+            tools = await conn.connect()
+        finally:
+            await conn.close()
+
+    assert [tool.name for tool in tools] == [
+        "search_issues",
+        "read_issue",
+        "delete_issue",
+    ]
+    assert session.list_tools.await_count == 2
+    assert session.list_tools.await_args_list[0].kwargs == {}
+    assert session.list_tools.await_args_list[1].kwargs == {"cursor": "1"}
+
+
+@pytest.mark.asyncio()
+async def test_discovery_pagination_populates_cache_with_all_pages() -> None:
+    """
+    The shared cache stores tools from every page, so a cached connect
+    serves the full tool surface too.
+    """
+    config = _make_http_config()
+    pages = [
+        [_make_mcp_tool_def("first_page_tool")],
+        [_make_mcp_tool_def("second_page_tool")],
+    ]
+    session = _mock_paged_tools_session(pages)
+
+    conn = McpServerConnection(config=config)
+    with _mock_paged_transport(session):
+        try:
+            await conn.connect()
+        finally:
+            await conn.close()
+
+    cached = _discovery_cache.get(_cache_key(config))
+    assert cached is not None
+    assert [tool.name for tool in cached] == ["first_page_tool", "second_page_tool"]
+
+
+@pytest.mark.asyncio()
+async def test_bounded_discovery_truncates_across_pages_without_populating_cache() -> None:
+    """
+    Bounded discovery keeps paging until the limit is reached and does
+    not write the partial list into the shared cache.
+    """
+    config = _make_http_config()
+    pages = [
+        [_make_mcp_tool_def("a"), _make_mcp_tool_def("b")],
+        [_make_mcp_tool_def("c"), _make_mcp_tool_def("d")],
+    ]
+    session = _mock_paged_tools_session(pages)
+
+    conn = McpServerConnection(config=config, discovery_limit=3)
+    with _mock_paged_transport(session):
+        try:
+            tools = await conn.connect()
+        finally:
+            await conn.close()
+
+    assert [tool.name for tool in tools] == ["a", "b", "c"]
+    assert session.list_tools.await_count == 2
+    assert _cache_key(config) not in _discovery_cache
+
+
+@pytest.mark.asyncio()
+async def test_unbounded_discovery_rejects_repeated_cursor() -> None:
+    with _mock_mcp_transport() as session:
+        session.list_tools.return_value.nextCursor = "same-page"
+        conn = McpServerConnection(config=_make_http_config())
+        try:
+            with pytest.raises(ValueError, match="repeated a cursor"):
+                await conn.connect()
+            assert session.list_tools.await_count == 2
+        finally:
+            await conn.close()
+
+
+@pytest.mark.asyncio()
+async def test_unbounded_discovery_rejects_runaway_pagination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A server that keeps returning fresh cursors is cut off at the page
+    bound with an error instead of looping forever.
+    """
+    monkeypatch.setattr("omnigent.tools.mcp._MAX_DISCOVERY_PAGES", 3)
+    with _mock_mcp_transport() as session:
+        page_numbers = iter(range(1000))
+
+        async def _fresh_cursor(*args: Any, **kwargs: Any) -> MagicMock:
+            page = next(page_numbers)
+            result = MagicMock()
+            result.tools = [_make_mcp_tool_def(f"tool_{page}")]
+            result.nextCursor = f"cursor-{page + 1}"
+            return result
+
+        session.list_tools.side_effect = _fresh_cursor
+        conn = McpServerConnection(config=_make_http_config())
+        try:
+            with pytest.raises(ValueError, match="pagination limit"):
+                await conn.connect()
+            assert session.list_tools.await_count == 3
+        finally:
+            await conn.close()
+
+
+@pytest.mark.asyncio()
+async def test_discovery_keeps_first_page_when_later_page_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    If a later ``tools/list`` page fails, the tools listed so far are
+    kept and a warning is logged; the partial list is not cached.
+
+    A server dropping a pagination request must not take away the
+    tools the agent could already see (PR #20170 review).
+    """
+    config = _make_http_config(name="paged-flaky")
+    page_one = MagicMock()
+    page_one.tools = [_make_mcp_tool_def("search_issues"), _make_mcp_tool_def("read_issue")]
+    page_one.nextCursor = "page-2"
+    session = AsyncMock()
+    session.list_tools.side_effect = [page_one, httpx.ReadError("connection reset")]
+    session.initialize = AsyncMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+
+    conn = McpServerConnection(config=config)
+    with caplog.at_level(logging.WARNING, logger="omnigent.tools.mcp"):
+        with _mock_paged_transport(session):
+            try:
+                tools = await conn.connect()
+            finally:
+                await conn.close()
+
+    assert [tool.name for tool in tools] == ["search_issues", "read_issue"]
+    # The partial list is not cached: the next connect must discover
+    # again once the server is healthy.
+    assert _cache_key(config) not in _discovery_cache
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "tools/list failed" in record.message
+    ]
+    assert len(warnings) == 1, f"expected one tools/list warning, got {caplog.messages!r}"
+    assert "paged-flaky" in warnings[0].message
+    assert "page-2" in warnings[0].message
+    assert "2 tool(s)" in warnings[0].message
+
+
+@pytest.mark.asyncio()
+async def test_discovery_reopens_session_after_transport_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    When a later page fails in a way that kills the transport (the
+    streamable-HTTP task group surfaces it as a cancel-scope
+    cancellation), a fresh session is opened for the kept tools so
+    the agent can still call them.
+    """
+    page_one = MagicMock()
+    page_one.tools = [_make_mcp_tool_def("search_issues"), _make_mcp_tool_def("read_issue")]
+    page_one.nextCursor = "page-2"
+    first_session = AsyncMock()
+    first_session.initialize = AsyncMock()
+    first_session.__aenter__ = AsyncMock(return_value=first_session)
+    first_session.__aexit__ = AsyncMock(return_value=False)
+    first_session.list_tools.side_effect = [page_one, ClosedResourceError()]
+
+    fresh_session = AsyncMock()
+    fresh_session.initialize = AsyncMock()
+    fresh_session.__aenter__ = AsyncMock(return_value=fresh_session)
+    fresh_session.__aexit__ = AsyncMock(return_value=False)
+    fresh_session.call_tool.return_value = CallToolResult.model_validate(
+        {"content": [{"type": "text", "text": "called search_issues"}], "isError": False}
+    )
+
+    conn = McpServerConnection(config=_make_http_config(name="paged-http"))
+    with caplog.at_level(logging.WARNING, logger="omnigent.tools.mcp"):
+        with _mock_paged_transport([first_session, fresh_session]):
+            try:
+                tools = await conn.connect()
+                result = await conn.call_tool("search_issues", {"query": "x"})
+                assert result == "called search_issues"
+            finally:
+                await conn.close()
+
+    assert [tool.name for tool in tools] == ["search_issues", "read_issue"]
+    # The fresh session is opened for calling tools, not re-listing them.
+    fresh_session.list_tools.assert_not_awaited()
+    fresh_session.call_tool.assert_awaited_once()
+    assert any("reopening a session" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio()
+async def test_discovery_keeps_partial_tools_when_reopen_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """
+    If the session cannot be reopened after a later page failed, the
+    tools listed so far are still returned instead of raising.
+    """
+    page_one = MagicMock()
+    page_one.tools = [_make_mcp_tool_def("search_issues")]
+    page_one.nextCursor = "page-2"
+    first_session = AsyncMock()
+    first_session.initialize = AsyncMock()
+    first_session.__aenter__ = AsyncMock(return_value=first_session)
+    first_session.__aexit__ = AsyncMock(return_value=False)
+    first_session.list_tools.side_effect = [page_one, ClosedResourceError()]
+
+    conn = McpServerConnection(config=_make_http_config(name="paged-http"))
+    with caplog.at_level(logging.WARNING, logger="omnigent.tools.mcp"):
+        with _mock_paged_transport([first_session, ConnectionError("server down")]):
+            try:
+                tools = await conn.connect()
+            finally:
+                await conn.close()
+
+    assert [tool.name for tool in tools] == ["search_issues"]
+    assert any("could not reopen a session" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio()
+async def test_discovery_first_page_failure_still_raises() -> None:
+    """
+    A failure on the first page has no partial result to keep, so
+    ``connect()`` still raises.
+    """
+    session = AsyncMock()
+    session.list_tools.side_effect = httpx.ReadError("connection reset")
+    session.initialize = AsyncMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+
+    conn = McpServerConnection(config=_make_http_config())
+    with _mock_paged_transport(session):
+        try:
+            with pytest.raises(httpx.ReadError, match="connection reset"):
+                await conn.connect()
+        finally:
+            await conn.close()
+
+
+@pytest.mark.asyncio()
+async def test_bounded_discovery_later_page_failure_still_raises() -> None:
+    """
+    Bounded discovery (the Settings server check) surfaces a failed
+    later page instead of reporting a partial tool list as healthy.
+    """
+    page_one = MagicMock()
+    page_one.tools = [_make_mcp_tool_def("search_issues")]
+    page_one.nextCursor = "page-2"
+    session = AsyncMock()
+    session.list_tools.side_effect = [page_one, httpx.ReadError("connection reset")]
+    session.initialize = AsyncMock()
+    session.__aenter__ = AsyncMock(return_value=session)
+    session.__aexit__ = AsyncMock(return_value=False)
+
+    conn = McpServerConnection(config=_make_http_config(), discovery_limit=10)
+    with _mock_paged_transport(session):
+        try:
+            with pytest.raises(httpx.ReadError, match="connection reset"):
+                await conn.connect()
         finally:
             await conn.close()

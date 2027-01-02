@@ -336,6 +336,13 @@ _DEFAULT_CACHE_TTL_SECONDS = 300
 # is generous for any realistic deployment.
 _DEFAULT_CACHE_MAX_SIZE = 64
 
+# Upper bound on ``tools/list`` pages followed for one discovery.
+# A paginated server is normally expected to terminate; a server that
+# keeps handing back fresh cursors is cut off here with an error rather
+# than looping forever. Bounded discovery (which stops at its tool
+# target) is widened to its ``discovery_limit`` when that is larger.
+_MAX_DISCOVERY_PAGES = 1000
+
 # Module-level discovery cache: bounded LRU with TTL expiration
 # (via cachetools.TTLCache). Keyed by a stable server identity
 # string (see _cache_key). Survives across ToolManager instances
@@ -572,6 +579,11 @@ class McpServerConnection:
         default=None, init=False, repr=False
     )
     _discovered_tools: list[McpToolDef] = field(default_factory=list, init=False, repr=False)
+    # Set by ``_discover_or_use_cache`` when a later ``tools/list`` page
+    # failed because an anyio cancel scope killed the request: the
+    # transport died with that page, so the lifecycle replaces the
+    # session before handing the kept tools to the caller.
+    _reopen_after_partial: bool = field(default=False, init=False, repr=False)
     _breaker: _CircuitBreaker = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -596,10 +608,12 @@ class McpServerConnection:
         check.
 
         :returns: List of MCP tool definitions exposed by this
-            server (cached or freshly discovered).
+            server (cached or freshly discovered). For unbounded
+            discovery, a failure on a later ``tools/list`` page keeps
+            the tools collected so far instead of raising.
         :raises Exception: Any failure during transport open,
-            session initialize, or tool discovery is propagated
-            here via the ready future.
+            session initialize, or first-page tool discovery is
+            propagated here via the ready future.
         """
         loop = asyncio.get_running_loop()
         self._ready_future = loop.create_future()
@@ -855,51 +869,114 @@ class McpServerConnection:
         # than branch so a regression there fails loud here.
         assert ready is not None, "ready future not initialized before lifecycle start"
         assert close_event is not None, "close event not initialized before lifecycle start"
+        self._reopen_after_partial = False
+        discover = True
+        partial_tools: list[McpToolDef] | None = None
         try:
-            async with AsyncExitStack() as stack:
-                read_stream, write_stream = await self._open_transport(stack)
-                # Session-level read timeout applies to initialize(),
-                # list_tools(), and any call_tool() that doesn't pass
-                # its own per-call timeout. Falls back to the MCP SDK
-                # default (no timeout) when config.timeout is None.
-                session_timeout = (
-                    timedelta(seconds=self.config.timeout)
-                    if self.config.timeout is not None
-                    else None
+            while True:
+                reopen = False
+                try:
+                    async with AsyncExitStack() as stack:
+                        read_stream, write_stream = await self._open_transport(stack)
+                        # Session-level read timeout applies to initialize(),
+                        # list_tools(), and any call_tool() that doesn't pass
+                        # its own per-call timeout. Falls back to the MCP SDK
+                        # default (no timeout) when config.timeout is None.
+                        session_timeout = (
+                            timedelta(seconds=self.config.timeout)
+                            if self.config.timeout is not None
+                            else None
+                        )
+                        session = ClientSession(
+                            read_stream,
+                            write_stream,
+                            read_timeout_seconds=session_timeout,
+                            elicitation_callback=(
+                                self._elicitation_handler
+                                if self.elicitation_callback is not None
+                                else None
+                            ),
+                        )
+                        await stack.enter_async_context(session)
+                        await session.initialize()
+                        self._session = session
+                        # Fresh transport — drop any unhealthy-transport
+                        # signal recorded on the previous connection.
+                        self._transport_error = None
+                        discovered = (
+                            await self._discover_or_use_cache()
+                            if discover
+                            else self._discovered_tools
+                        )
+                        if self._reopen_after_partial and not close_event.is_set():
+                            # A later tools/list page failed and took the
+                            # transport with it. Leave this stack behind and
+                            # open a fresh session for the tools that were
+                            # kept; they are not listed again.
+                            partial_tools = discovered
+                            reopen = True
+                        else:
+                            if not ready.done():
+                                ready.set_result(discovered)
+                            # Hold transport + session open until close() signals.
+                            # All call_tool() invocations during this window run
+                            # on sibling tasks, but they only send/receive on
+                            # already-open anyio streams — that does not touch
+                            # the cancel scopes opened above.
+                            await close_event.wait()
+                    # ``async with`` exits HERE on this task → cancel scopes
+                    # opened by stdio_client / sse_client / ClientSession are
+                    # torn down by the same task that entered them. ✓
+                    if not reopen:
+                        return
+                except BaseException as exc:
+                    # A real cancellation of this task is honored (shutdown
+                    # cancels in-flight connects). A cancel-scope
+                    # cancellation is how the SDK's streamable-HTTP task
+                    # group reports a failed POST. Anything other than an
+                    # Exception (KeyboardInterrupt, SystemExit) propagates.
+                    if isinstance(exc, asyncio.CancelledError):
+                        if not _is_anyio_cancel_scope_error(exc):
+                            raise
+                    elif not isinstance(exc, Exception):
+                        raise
+                    # The crashed transport's stack teardown raises here
+                    # (the streamable-HTTP client fails its whole task
+                    # group when a POST fails). Only the partial-discovery
+                    # reopen may swallow it; anything else propagates.
+                    if close_event.is_set() or not (reopen or self._reopen_after_partial):
+                        raise
+                    reopen = True
+                self._reopen_after_partial = False
+                self._session = None
+                discover = False
+                _logger.warning(
+                    "MCP server %r: transport failed while listing a later "
+                    "tools/list page — reopening a session for the %d tool(s) "
+                    "already discovered",
+                    self.config.name,
+                    len(self._discovered_tools),
                 )
-                session = ClientSession(
-                    read_stream,
-                    write_stream,
-                    read_timeout_seconds=session_timeout,
-                    elicitation_callback=(
-                        self._elicitation_handler
-                        if self.elicitation_callback is not None
-                        else None
-                    ),
-                )
-                await stack.enter_async_context(session)
-                await session.initialize()
-                self._session = session
-                # Fresh transport — drop any unhealthy-transport
-                # signal recorded on the previous connection.
-                self._transport_error = None
-                discovered = await self._discover_or_use_cache()
-                ready.set_result(discovered)
-                # Hold transport + session open until close() signals.
-                # All call_tool() invocations during this window run
-                # on sibling tasks, but they only send/receive on
-                # already-open anyio streams — that does not touch
-                # the cancel scopes opened above.
-                await close_event.wait()
-            # ``async with`` exits HERE on this task → cancel scopes
-            # opened by stdio_client / sse_client / ClientSession are
-            # torn down by the same task that entered them. ✓
         # Lifecycle task: any failure routes to the ready future on
         # startup, or to the logger on steady state. Letting an
         # exception bubble out of the task would leave the ready
         # future never resolved and connect() would hang forever.
         except Exception as exc:
             if not ready.done():
+                if partial_tools:
+                    # The session could not be reopened, but the tools
+                    # listed before the failed page are still the server's
+                    # tools. Hand them to the caller and let call_tool
+                    # surface the missing session.
+                    _logger.warning(
+                        "MCP server %r: could not reopen a session after the "
+                        "failed tools/list page — keeping the %d tool(s) "
+                        "discovered so far",
+                        self.config.name,
+                        len(partial_tools),
+                    )
+                    ready.set_result(partial_tools)
+                    return
                 ready.set_exception(exc)
                 return
             _logger.exception(
@@ -917,12 +994,32 @@ class McpServerConnection:
 
         If the cache is fresh, returns cached definitions without
         calling ``tools/list``. Otherwise performs a live
-        ``tools/list`` call and updates the cache.
+        ``tools/list`` call and updates the cache. Paginated
+        ``tools/list`` responses are followed to the last page, so
+        callers see every tool the server exposes, not just the
+        first page.
+
+        When ``discovery_limit`` is set, pagination stops as soon
+        as that many tools have been collected and the result is
+        truncated to the limit; the shared cache is left untouched.
+
+        For unbounded discovery, a failure on a page after the first
+        (transport or protocol error) does not discard the server:
+        the tools collected so far are kept, a warning is logged, and
+        the incomplete list is not cached. A failure on the first page
+        still raises, since there is nothing to keep. Bounded
+        discovery always raises on a failed page, because its caller
+        (the server check in Settings) must not report a partial tool
+        list as a healthy server. The pagination loop guards (a
+        repeated cursor or exceeding the page bound) still raise in
+        both modes.
 
         Must be called after ``_open_session()`` so that
         ``self._session`` is live.
 
         :returns: List of MCP tool definitions.
+        :raises ValueError: If the server repeats a cursor or keeps
+            returning new cursors past the pagination bound.
         """
         cached = self._check_cache() if self.discovery_limit is None else None
         if cached is not None:
@@ -936,19 +1033,72 @@ class McpServerConnection:
 
         if self._session is None:
             raise RuntimeError("MCP session not initialized — call connect() first")
-        tools_result = await self._session.list_tools()
-        tools = list(tools_result.tools)
-        if self.discovery_limit is not None:
-            seen_cursors: set[str] = set()
-            while tools_result.nextCursor and len(tools) < self.discovery_limit:
-                cursor = tools_result.nextCursor
-                if cursor in seen_cursors:
-                    raise ValueError("MCP discovery repeated a cursor")
-                seen_cursors.add(cursor)
-                tools_result = await self._session.list_tools(cursor=cursor)
-                tools.extend(tools_result.tools)
-            tools = tools[: self.discovery_limit]
+        # Bounded discovery stops as soon as the tool target is met, so
+        # the page bound is only reached by a misbehaving server. It is
+        # widened for a large explicit limit so the bound never cuts
+        # discovery short before the requested tool count.
+        max_pages = max(_MAX_DISCOVERY_PAGES, self.discovery_limit or 0)
+        tools: list[McpToolDef] = []
+        seen_cursors: set[str] = set()
+        cursor: str | None = None
+        partial = False
+        for _ in range(max_pages):
+            try:
+                if cursor is None:
+                    tools_result = await self._session.list_tools()
+                else:
+                    tools_result = await self._session.list_tools(cursor=cursor)
+                page_tools = list(tools_result.tools)
+                next_cursor = tools_result.nextCursor
+            except BaseException as exc:
+                # A real cancellation of this task is honored (shutdown
+                # cancels in-flight connects). A cancel-scope
+                # cancellation is not: it is how the SDK's streamable
+                # HTTP task group reports a failed POST (see
+                # _is_anyio_cancel_scope_error), i.e. a failed page.
+                # Exceptions outside the Exception hierarchy propagate.
+                if isinstance(exc, asyncio.CancelledError):
+                    if not _is_anyio_cancel_scope_error(exc):
+                        raise
+                elif not isinstance(exc, Exception):
+                    raise
+                if cursor is None or not tools or self.discovery_limit is not None:
+                    # The first page has nothing to fall back to, an
+                    # empty partial list is worth no more than the
+                    # error, and bounded discovery (the Settings
+                    # server check) must surface the failure rather
+                    # than report a partial tool list as a healthy
+                    # server.
+                    raise
+                partial = True
+                if _is_dead_transport_failure(exc):
+                    # The page failure killed the transport. The
+                    # lifecycle task sees this flag, replaces the
+                    # session, and hands the kept tools to the caller.
+                    self._reopen_after_partial = True
+                _logger.warning(
+                    "MCP server %r: tools/list failed after cursor %r — keeping "
+                    "the %d tool(s) discovered so far",
+                    self.config.name,
+                    cursor,
+                    len(tools),
+                    exc_info=exc,
+                )
+                break
+            tools.extend(page_tools)
+            if self.discovery_limit is not None and len(tools) >= self.discovery_limit:
+                break
+            cursor = next_cursor
+            if not cursor:
+                break
+            if cursor in seen_cursors:
+                raise ValueError("MCP discovery repeated a cursor")
+            seen_cursors.add(cursor)
         else:
+            raise ValueError(f"MCP discovery exceeded the pagination limit ({max_pages} pages)")
+        if self.discovery_limit is not None:
+            tools = tools[: self.discovery_limit]
+        elif not partial:
             self._update_cache(tools)
         self._discovered_tools = tools
         _logger.info(
@@ -1572,6 +1722,62 @@ def _is_connection_error(exc: BaseException) -> bool:
 # dead connection surfaces as this timeout while the underlying
 # network error is swallowed by the lifecycle task.
 _REQUEST_TIMEOUT_CODE = int(httpx.codes.REQUEST_TIMEOUT)
+
+
+# The message anyio gives the ``CancelledError`` it delivers to a task
+# in a cancelled cancel scope. ``mcp`` only requires anyio>=4.5, and
+# the wording changed between anyio releases, so both spellings are
+# matched. A task cancelled by its owner carries no such message.
+_ANYIO_CANCEL_SCOPE_PREFIXES = (
+    "Cancelled via cancel scope ",
+    "Cancelled by cancel scope ",
+)
+
+
+def _is_anyio_cancel_scope_error(exc: BaseException) -> bool:
+    """
+    Whether *exc* is anyio's cancel-scope cancellation rather than a
+    real cancellation of the task.
+
+    anyio delivers a cancelled cancel scope as ``CancelledError``
+    whose args message names the scope (sometimes wrapped, with the
+    original in ``__context__``). A task cancelled by its owner (the
+    runner shutting down an in-flight connect) gets the same class
+    with no message. anyio itself uses this message when deciding
+    whether a cancellation may be swallowed, so the same check is
+    applied here.
+
+    :param exc: The cancellation to classify.
+    :returns: ``True`` for an anyio cancel-scope cancellation.
+    """
+    current: BaseException | None = exc
+    while isinstance(current, asyncio.CancelledError):
+        if current.args and isinstance(current.args[0], str):
+            message = current.args[0]
+            if message.startswith(_ANYIO_CANCEL_SCOPE_PREFIXES):
+                return True
+        current = current.__context__
+    return False
+
+
+def _is_dead_transport_failure(exc: BaseException) -> bool:
+    """
+    Whether a failed ``tools/list`` page likely took the transport
+    down with it.
+
+    A JSON-RPC error response (an ``McpError`` that is not a
+    connection error) arrives on a live session and leaves it usable.
+    Everything else — an anyio cancel-scope cancellation from the
+    streamable-HTTP client's task group, a transport exception, a
+    malformed response — can leave the session dead, so the lifecycle
+    opens a fresh session for the tools collected so far.
+
+    :param exc: The exception a later ``tools/list`` page raised.
+    :returns: ``True`` when the session should be reopened.
+    """
+    if isinstance(exc, McpError):
+        return _is_connection_error(exc) or exc.error.code == _REQUEST_TIMEOUT_CODE
+    return True
 
 
 def _is_dead_session_timeout(exc: BaseException, conn: McpServerConnection) -> bool:
