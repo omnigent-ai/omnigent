@@ -924,6 +924,35 @@ def test_failure_report_projects_and_caps_runner_status_publications(
     assert "private-content" not in markdown
 
 
+def test_codex_steps_keep_only_recognized_parts_of_the_runner_log(tmp_path: Path) -> None:
+    turn = "01a2cf1b-6a94-7fb1-9dc2-b3a13e191530"
+    secret = "private-content-must-stay-local"
+    messages = [
+        f"codex_native_delivery_attempt {secret}",
+        f"Codex native started turn: turn_id={turn} {secret}",
+        f"Codex native started turn: turn_id={secret}",
+        "Codex forwarder publishing turn status: source=turn/completed "
+        f"turn_id={turn} status=idle",
+        f"Codex forwarder observed completed item: turn_id={turn} item_type={secret}",
+        f"Codex native turn injection failed: {secret}",
+        f"HTTP Request: POST http://example.test/{secret}",
+    ]
+    lab = Lab.__new__(Lab)
+    lab.root = tmp_path
+    log = tmp_path / "data" / "logs" / "runner" / "runner-test.log"
+    log.parent.mkdir(parents=True)
+    stamp = "01-01 02:36:50.197"
+    log.write_text("".join(f"INFO  {stamp} a.logger  a_function | {text}\n" for text in messages))
+    assert lab.codex_steps() == [
+        f"{stamp} codex_native_delivery_attempt",
+        f"{stamp} Codex native started turn {turn}",
+        f"{stamp} Codex native started turn",
+        f"{stamp} Codex forwarder publishing turn status {turn} status=idle",
+        f"{stamp} Codex forwarder observed completed item {turn}",
+        f"{stamp} Codex native turn injection failed",
+    ]
+
+
 @pytest.mark.parametrize("stop_available", [True, False])
 @pytest.mark.parametrize("year_boundary", [True, False])
 def test_status_publications_include_bounded_history_before_completion(

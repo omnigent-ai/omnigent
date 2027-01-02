@@ -26,6 +26,7 @@ import json
 import re
 
 import pytest
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import Route, async_playwright, expect
 
 from tests._helpers.polling import poll_until_async
@@ -40,6 +41,30 @@ from tests.e2e_ui.start_session.test_start_session import (
 )
 
 _DEVIN_AGENT_ID = "ag_devin_e2e"
+
+# Records what the agent menu did, as named keys, test ids and states only (no page text).
+_MENU_RECORDER = """() => {
+  const triggerId = 'new-chat-landing-agent-select';
+  const describe = (node) =>
+    node?.getAttribute?.('data-testid') || node?.getAttribute?.('role') || node?.nodeName;
+  const record = (event, target) => {
+    const trigger = document.querySelector(`[data-testid="${triggerId}"]`);
+    const menus = [...document.querySelectorAll('[role="menu"]')];
+    window.__menuLog.push([
+      Math.round(performance.now()), event, describe(target),
+      `expanded=${trigger?.getAttribute('aria-expanded')}`,
+      `menus=${menus.map((menu) => menu.dataset.state)}`,
+    ].join(' '));
+  };
+  window.__menuLog = [];
+  document.addEventListener('keydown', (event) =>
+    record(event.key.length > 1 ? event.key : 'character', event.target), true);
+  document.addEventListener('focusin', (event) => record('focus', event.target), true);
+  new MutationObserver((changes) => {
+    if (changes.some(({ target }) => describe(target) === triggerId))
+      record('trigger changed', document.body);
+  }).observe(document, { subtree: true, attributes: true, attributeFilter: ['aria-expanded'] });
+}"""
 
 # Devin's Fusion option, as `list_devin_cli_model_options` emits it: a `fusion`
 # descriptor pairing a lead (family + effort) with a sidekick. Only real combos
@@ -299,12 +324,18 @@ async def _drive(base_url: str, session_id: str, *, initially_ready: bool) -> No
                 page.get_by_test_id("new-chat-landing-agent-effort-xhigh")
             ).to_have_attribute("data-state", "checked")
 
+            await page.evaluate(_MENU_RECORDER)
             await _close_entry_models(page)
             await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
                 "aria-expanded", "false"
             )
             await page.get_by_test_id("new-chat-landing-agent-select").press("ArrowDown")
-            await page.get_by_test_id("new-chat-landing-agent-ag_claude_e2e").click()
+            try:
+                await page.get_by_test_id("new-chat-landing-agent-ag_claude_e2e").click()
+            except PlaywrightError as error:
+                menu_log = await page.evaluate("window.__menuLog.slice(0, 80)")
+                error.add_note("Agent menu events:\n" + "\n".join(menu_log))
+                raise
             await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
                 "aria-label", re.compile(r"^Claude Code,")
             )
