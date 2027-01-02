@@ -54,6 +54,7 @@ from omnigent.server.scheduled.source_session import run_prompt_text
 from omnigent.spec.types import MCPServerConfig
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 from omnigent.stores.host_store import HostStore
+from tests._helpers.factory_team import team_hook
 from tests._helpers.statements import recorded_statements
 from tests.server.scheduled.test_fire import FakeHostRegistry, _task
 from tests.server.test_factory_beta_slack_forwarding import _fake_runner
@@ -156,19 +157,6 @@ def _real_registry(app: Any, monkeypatch: pytest.MonkeyPatch, host_id: str) -> _
     monkeypatch.setattr(_workspace_validation, "_ask_host_stat", _HOST_STAT)
     app.state.host_registry = app.state.runner_router._host_registry = registry
     return tunnel
-
-
-def _team_hook(factory: Any, team: FactoryTeam | None, project_id: str | None = None) -> list[str]:
-    """Set the deployment's team hook to answer *team* for every project, or only for
-    *project_id*; returns the ids of the projects it's asked about."""
-    calls: list[str] = []
-
-    def hook(project: Any) -> FactoryTeam | None:
-        calls.append(project.id)
-        return team if project_id in (None, project.id) else None
-
-    factory.factory_team = hook
-    return calls
 
 
 def _deps(
@@ -439,12 +427,13 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
                 .values(sandbox_provider="example")
             )
     tunnel = _real_registry(app, monkeypatch, host)
-    calls = _team_hook(factory, FactoryTeam("team-a", PRINCIPAL, host) if team else None)
+    calls = team_hook(factory, FactoryTeam("team-a", PRINCIPAL, host) if team else None)
     factory.slack_bot_in_channel = lambda _project, _channel: True
     if kind == "slack_link":
         saved = await _link(client, project)
         assert saved.status_code == 200, saved.text
-        assert saved.json()["manager_state"] == "active"
+        # Until it runs as its team, a team's watcher reads as needing repair.
+        assert saved.json()["manager_state"] == ("needs_repair" if team else "active")
         task = app.state.scheduled_task_store.get(saved.json()["manager_task_id"])
         # A team's watcher uses no person's own Slack account; a personal one keeps it.
         assert task.mcp_services == (() if team else ("slack",))
@@ -454,8 +443,9 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
         assert saved.json()["desired_state"] == "active"
         [task] = watchers(app)
     owner_team = "team-a" if team else None
+    # Its watcher stays paused, since this server never runs a team's watcher.
     assert (task.state, task.host_id, task.user_id, task.owner_team) == (
-        "active",
+        "paused" if team else "active",
         host,
         ALICE,
         owner_team,
@@ -467,6 +457,9 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
     prompts: list[str] = []
     tunnel.stats.clear()
     calls.clear()
+    if team:
+        # Even made active by hand, a team task's fire is refused.
+        task = app.state.scheduled_task_store.update(task.id, state="active")
     delivered, run = await _fire(app, task, prompts=prompts)
     if team:
         # A team task's fire stops before it reads its team or asks its host anything.
@@ -528,7 +521,7 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
     if team:
         # Filed into its owner's personal project, a team watcher's session stays its team's.
         personal = (await client.post("/v1/projects", json={"name": "Personal"})).json()["id"]
-        calls = _team_hook(factory, FactoryTeam("team-a", PRINCIPAL, host), project)
+        calls = team_hook(factory, FactoryTeam("team-a", PRINCIPAL, host), project)
         filed = await client.patch(
             f"/v1/sessions/{task.session_id}", json={"project_id": personal}
         )
@@ -541,7 +534,7 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
     assert (app.state.mcp_gateway_backend.asked == []) is team
     if not team:
         # With a team hook set, a deleted automation's kept session stays its owner's.
-        _team_hook(factory, None)
+        team_hook(factory, None)
         app.state.scheduled_task_store.delete(task.id)
         assert app.state.scheduled_task_store.get(task.id) is None
         text = {"type": "input_text", "text": "Summarize the channel."}
@@ -645,7 +638,7 @@ async def test_a_team_projects_lead_uses_no_personal_mcp_service(
     service lists its tools without asking for its team."""
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     factory = app.state.factory
-    calls = _team_hook(factory, FactoryTeam("team-a", PRINCIPAL, TEAM_HOST) if team else None)
+    calls = team_hook(factory, FactoryTeam("team-a", PRINCIPAL, TEAM_HOST) if team else None)
     app.state.mcp_registry = _slack_registry()
     app.state.mcp_gateway_backend = _OneTool()
     lead = factory.live_router_session(factory.project(project))
@@ -728,7 +721,7 @@ async def test_team_checks_read_no_session_twice(
     conversations = factory.conversation_store
     app.state.mcp_registry = _slack_registry()
     app.state.mcp_gateway_backend = _OneTool()
-    _team_hook(factory, None)
+    team_hook(factory, None)
     hook = factory.factory_team
     lead = factory.live_router_session(factory.project(project))
     task = app.state.scheduled_task_store.create(
