@@ -15648,3 +15648,238 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("row_count", [0, 1, 499, 500, 501, 1050])
+def test_sum_daily_cost_page_boundaries_and_isolation(
+    conversation_store: SqlAlchemyConversationStore, row_count: int
+) -> None:
+    from datetime import date, timedelta
+
+    from omnigent.db.db_models import SqlUserDailyCost, current_workspace_id, workspace_scope
+
+    store = conversation_store
+    user = "alice@example.test"
+    ws = current_workspace_id()
+    # Rows 499 and 500 are rollups, so the first continuation must start at January 1.
+    start = date(2026, 1, 1) - timedelta(days=498)
+    since = start.isoformat()
+    daily = {(start + timedelta(days=i)).isoformat(): (i + 1) / 100 for i in range(row_count)}
+    rollups = {"2026": 10000.0, "2026-01": 20000.0, "2026-Q2": 30000.0, "2026-W42": 40000.0}
+    costs = daily | rollups
+    keys = sorted(costs)[:row_count]
+    expected = sum(daily[key] for key in keys if key in daily)
+    if keys:
+        with store._engine.begin() as conn:
+            conn.execute(
+                SqlUserDailyCost.__table__.insert(),
+                [
+                    {"user_id": user, "day_utc": key, "cost_usd": costs[key], "updated_at": 1}
+                    for key in reversed(keys)
+                ],
+            )
+        store.add_daily_cost(user, (start - timedelta(days=1)).isoformat(), 50000.0)
+        store.add_daily_cost("bob@example.test", since, 60000.0)
+        with workspace_scope(ws + 1):
+            store.add_daily_cost(user, since, 70000.0)
+
+    with serving_features(set()) as active:
+        off = store.sum_daily_cost(user, since)
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        with _capture_sql_with_params(store._engine) as captured:
+            on = store.sum_daily_cost(user, since)
+
+    assert off == pytest.approx(expected)
+    assert on == pytest.approx(off)
+    pages = [(sql, params) for sql, params in captured if "user_daily_cost" in sql]
+    assert len(pages) == row_count // 500 + 1
+    for sql, params in pages:
+        assert _extract_sql_limits(sql, params) == [500]
+
+
+def test_sum_daily_cost_sql_budget_mysql_hint_and_sqlite_plan(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import SqlUserDailyCost
+
+    store = split_db_conversation_store
+    user = "alice@example.test"
+    since = "1980-01-01"
+    # A page containing only monthly rollups still has a continuation.
+    with store._engine.begin() as conn:
+        conn.execute(
+            SqlUserDailyCost.__table__.insert(),
+            [
+                {
+                    "user_id": user,
+                    "day_utc": f"{1980 + i // 12}-{i % 12 + 1:02d}",
+                    "cost_usd": 99.0,
+                    "updated_at": 1,
+                }
+                for i in range(1, 501)
+            ],
+        )
+    store.add_daily_cost(user, "2026-01-01", 1.25)
+
+    mysql_sql: list[str] = []
+
+    def compile_mysql(_conn: Any, statement: Any, *_args: Any) -> None:
+        if statement.is_select:
+            mysql_sql.append(str(statement.compile(dialect=mysql.dialect())))
+
+    engines = [store._engine, store._conv_engine]
+    event.listen(store._engine, "before_execute", compile_mysql)
+    try:
+        with serving_features(set()) as active:
+            with recorded_statements(engines=engines) as recorded:
+                off = store.sum_daily_cost(user, since)
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            with _capture_sql_with_params(store._engine) as captured:
+                on = store.sum_daily_cost(user, since)
+    finally:
+        event.remove(store._engine, "before_execute", compile_mysql)
+
+    assert off == pytest.approx(1.25)
+    assert on == pytest.approx(off)
+    # SQLite sets foreign_keys and busy_timeout on each checkout.
+    off_sql = [sql for sql in recorded if not sql.lstrip().upper().startswith("PRAGMA")]
+    pages = [(sql, params) for sql, params in captured if not sql.startswith("PRAGMA")]
+    assert len(off_sql) == 1
+    assert len(pages) == 2
+    assert len(mysql_sql) == 3
+    for sql in (off_sql[0], mysql_sql[0]):
+        assert "sum(" in sql.lower() and "length(" in sql.lower()
+        assert "LIMIT" not in sql.upper() and "FORCE INDEX" not in sql.upper()
+    for sql in [sql for sql, _ in pages] + mysql_sql[1:]:
+        assert "sum(" not in sql.lower()
+        assert "length(" not in sql.lower().split("where", 1)[1]
+        assert "LIMIT" in sql.upper()
+    assert all("FORCE INDEX (PRIMARY)" in sql for sql in mysql_sql[1:])
+    assert "day_utc >= " in mysql_sql[1]
+    assert "day_utc > " in mysql_sql[2] or "day_utc) > (" in mysql_sql[2]
+    with store._engine.connect() as conn:
+        for sql, params in pages:
+            plan = conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all()
+            assert "SEARCH user_daily_cost" in str(plan)
+            assert "TEMP B-TREE" not in str(plan)
+
+
+def test_sum_daily_cost_releases_warmed_single_connection_pool(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import date, timedelta
+
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlUserDailyCost
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patcher:
+            patcher.setitem(
+                db_utils._engine_cache, db_utils.normalize_database_url(db_uri), engine
+            )
+            store = SqlAlchemyConversationStore(db_uri)
+        assert store._engine is engine
+        pool = engine.pool
+        assert isinstance(pool, QueuePool)
+        user = "alice@example.test"
+        start = date(2024, 1, 1)
+        with engine.begin() as conn:
+            conn.execute(
+                SqlUserDailyCost.__table__.insert(),
+                [
+                    {
+                        "user_id": user,
+                        "day_utc": (start + timedelta(days=i)).isoformat(),
+                        "cost_usd": 0.25,
+                        "updated_at": 1,
+                    }
+                    for i in range(501)
+                ],
+            )
+        with serving_features(set()) as active, shared_read_scope():
+            off = store.sum_daily_cost(user, start.isoformat())
+            assert off == pytest.approx(501 * 0.25)
+            assert pool.checkedout() == 1
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            checkouts, detach = _count_checkouts(engine)
+            try:
+                assert store.sum_daily_cost(user, start.isoformat()) == pytest.approx(off)
+            finally:
+                detach()
+            assert checkouts[0] == 2
+            assert pool.checkedout() == 0
+            assert store.get_daily_cost(user, start.isoformat()) == 0.25
+        assert pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_sum_daily_cost_cloudflare_d1_multi_page_bind_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    from datetime import date, timedelta
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlUserDailyCost, current_workspace_id
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    user = "alice@example.test"
+    start = date(2024, 1, 1)
+    page_sizes: list[int] = []
+
+    def handle_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        rows = cursor.fetchall()
+        if columns and "user_daily_cost" in sql:
+            page_sizes.append(len(rows))
+        return httpx.Response(200, json=_d1_response(columns, rows))
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            monkeypatch.setitem(db_utils._engine_cache, uri, engine)
+            store = SqlAlchemyConversationStore(uri)
+            SqlUserDailyCost.__table__.create(engine)
+            # Seed directly so the bind budget applies to the actual D1 reads.
+            days = [(start + timedelta(days=i)).isoformat() for i in range(1050)]
+            backing.executemany(
+                "INSERT INTO user_daily_cost "
+                "(workspace_id, user_id, day_utc, cost_usd, updated_at) "
+                "VALUES (?, ?, ?, ?, 1)",
+                [(current_workspace_id(), user, day, 0.1) for day in days]
+                + [(current_workspace_id(), user, "2025-01", 999.0)],
+            )
+            with serving_features(set()) as active:
+                off = store.sum_daily_cost(user, start.isoformat())
+                assert page_sizes == [1]
+                page_sizes.clear()
+                active.add(Feature.BOUNDED_STORE_READS_P2)
+                on = store.sum_daily_cost(user, start.isoformat())
+            assert off == pytest.approx(105.0)
+            assert on == pytest.approx(off)
+            assert page_sizes == [500, 500, 51]
+        finally:
+            engine.dispose()
