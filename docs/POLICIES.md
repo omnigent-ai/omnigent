@@ -597,11 +597,14 @@ Limits reading Slack messages to listed public channels, through a Slack MCP ser
 
 A channel listed by name becomes readable once a `conversations.info`, `conversations.list` or `users.conversations` result has shown which ID has that name. Without `allow_private`, a channel listed by ID waits for such a result too, and the result must say the channel is public (`is_private: false`): private channels, direct messages and group direct messages stay unread, and so does a channel whose lookup result does not say. The session keeps each looked-up channel's name and ID with whether the result said it is public, so taking the channel off the list makes it unreadable again, and a later result showing it has turned private does the same. Every Slack policy on a session shares those entries, and one that reads only public channels trusts an entry only when it says public, so adding a policy with `allow_private` does not loosen another one. Like the Google policies, it enforces only at the MCP tool-call boundary: it does not cover a shell that calls the Slack API with a token.
 
+With `allow_direct_messages`, the same message reads are also allowed in the caller's direct messages, whichever channels are listed: a one-to-one direct message, whose ID starts with `D`, and a group direct message once a `conversations.info`, `conversations.list`, `users.conversations` or `conversations.open` result has shown the ID is one (`is_mpim: true`). The option names no people, so every direct message the caller is in is readable; channels and search stay as above. A lookup result larger than 256,000 characters teaches no group direct message; look the conversation up on its own with `conversations.info`. No automation gets the option by default: an owner adds it under **Policies**, for example on an automation whose Slack trigger watches direct messages, which starts with no Slack policy.
+
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `read_channels` | string[] | none | Channels whose messages may be read, by ID or name. Empty allows none |
 | `allow_post` | boolean | `true` | Allow posting, editing and reacting |
 | `allow_private` | boolean | `false` | Allow reading listed private channels and direct messages |
+| `allow_direct_messages` | boolean | `false` | Allow reading the caller's direct messages and group direct messages, whichever channels are listed |
 | `tool_prefixes` | string[] | `["mcp__slack__", "slack__"]` | Tool-name prefixes |
 
 ### Containment
