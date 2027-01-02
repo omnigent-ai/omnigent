@@ -48,6 +48,7 @@ from typing import Any, Final
 import psutil
 
 from omnigent.host.chrome_browser_host import (
+    PROFILE_KEY_STORE_SWITCHES,
     ChromeBrowserHost,
     ChromeBrowserMode,
     find_chrome_binary,
@@ -174,6 +175,7 @@ def setup_chrome_command(
         f"--user-data-dir={profile_dir}",
         "--no-first-run",
         "--no-default-browser-check",
+        *PROFILE_KEY_STORE_SWITCHES,
     ]
     if profile_directory:
         command.append(f"--profile-directory={profile_directory}")
