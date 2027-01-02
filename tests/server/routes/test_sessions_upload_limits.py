@@ -678,7 +678,7 @@ def test_upload_quota_counts_only_filesystem_types(
     response = _upload(client, session_id, "bundle.zip")
     assert response.status_code == status, response.text
     if status == 413:
-        assert "file attachments" in response.text
+        assert "(limit 2). Start a new session to attach more." in response.text
 
 
 async def test_parallel_uploads_cannot_overspend_the_filesystem_quota(

@@ -29,6 +29,7 @@ from omnigent.server.server_config import (
     branding_config,
     branding_logo_asset,
     config_str_list,
+    filesystem_attachment_file_limit,
     load_branding_snapshot,
     load_picker_curation,
     load_server_config,
@@ -309,6 +310,19 @@ def test_load_server_config_does_not_cache_a_recent_file_that_parses_slowly(
     assert load_server_config() == {"copy_max_files": 3}
     config.write_text("copy_max_files: 1\n")
     assert load_server_config() == {"copy_max_files": 1}
+
+
+@pytest.mark.parametrize(
+    "config_text,limit", [(None, 100), ("filesystem_attachment_max_files: 7\n", 7)]
+)
+def test_filesystem_attachment_file_limit_reads_the_config_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, config_text: str | None, limit: int
+) -> None:
+    """A session holds 100 filesystem attachments unless the config file sets another count."""
+    _pin_data_dir(monkeypatch, tmp_path)
+    if config_text is not None:
+        (tmp_path / "config.yaml").write_text(config_text)
+    assert filesystem_attachment_file_limit() == limit
 
 
 # ── config_str_list ───────────────────────────────────────────────
