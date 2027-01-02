@@ -23,6 +23,7 @@ import pytest
 from omnigent._platform import stable_user_id
 from omnigent.harnesses.claude_native import hook as claude_native_hook
 from omnigent.harnesses.claude_native.bridge import (
+    _CLAUDE_POLICY_HOOK_TIMEOUT_S,
     OBSERVER_HOOK_STDERR_FILE,
     ClaudeNativeHookInterpreterMismatchError,
     approval_wait_is_fresh,
@@ -1898,6 +1899,19 @@ def test_build_hook_settings_registers_policy_hooks_when_omnigent_server_url_set
     )
     # The forwarder's status hook must survive (the policy hook is appended).
     assert any("evaluate-policy" not in cmd for cmd in user_prompt_cmds)
+    # Claude runs the tool when a hook times out, so an unanswered ASK needs the day-long wait.
+    policy_timeouts = {
+        event: [
+            policy_hook.get("timeout")
+            for entry in hooks[event]
+            for policy_hook in entry["hooks"]
+            if "evaluate-policy" in policy_hook["command"]
+        ]
+        for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit")
+    }
+    assert policy_timeouts == {event: [86400] for event in policy_timeouts}
+    # The hook must answer before Claude's timer, but not give up on the approval early.
+    assert "--max-time 86340 " in pre_tool_use_cmd
 
 
 def test_build_hook_settings_captures_observer_stderr(tmp_path: Path) -> None:
@@ -2954,7 +2968,13 @@ def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
             clock_dir = tmp_path / "clock"
             clock_dir.mkdir()
             date = clock_dir / "date"
-            date.write_text(f"#!/bin/sh\necho {int(time.time()) - 539}\n")
+            # Leave only a second of the hook's deadline for the fallback's retries.
+            elapsed_s = int(
+                _CLAUDE_POLICY_HOOK_TIMEOUT_S
+                - native_policy_hook.POLICY_HOOK_DEADLINE_MARGIN_S
+                - 1
+            )
+            date.write_text(f"#!/bin/sh\necho {int(time.time()) - elapsed_s}\n")
             date.chmod(0o755)
             env["PATH"] = str(clock_dir) + os.pathsep + env["PATH"]
         process = subprocess.Popen(

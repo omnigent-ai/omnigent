@@ -1711,6 +1711,9 @@ async def test_policy_hook_absolute_deadline(
         clock = SimpleNamespace(monotonic=lambda: now, time=lambda: 10000.0 + now, sleep=sleep)
         for module in (native_policy_hook, bridge, hook, kimi_hook):
             monkeypatch.setattr(module, "time", clock)
+        # The simulated 504s span a 600-second timeout, not Claude's day-long one.
+        monkeypatch.setattr(bridge, "_CLAUDE_POLICY_HOOK_TIMEOUT_S", 600.0)
+        monkeypatch.setattr(hook, "_CLAUDE_POLICY_HOOK_TIMEOUT_S", 600.0)
     else:
         # Scale the hook's answer window to 0.3 seconds; keep the real transport clock.
         monkeypatch.setattr(bridge, "_CLAUDE_POLICY_HOOK_TIMEOUT_S", 60.3, raising=False)

@@ -83,7 +83,7 @@ from omnigent.harnesses.claude_native.bridge import (
     write_tmux_target,
 )
 from omnigent.inner.native_attachments import materialize_attachment
-from omnigent.native import native_cost_popup, policy_allow_cache
+from omnigent.native import native_cost_popup, native_policy_hook, policy_allow_cache
 from omnigent.runtime.tool_call_deadline import cover_tool_call_deadline
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 from tests._helpers.live_server import terminate_process
@@ -17836,7 +17836,12 @@ async def test_curl_evaluate_policy_command_round_trips(
     clock_dir = tmp_path / "clock"
     clock_dir.mkdir()
     date = clock_dir / "date"
-    date.write_text(f"#!/bin/sh\necho {int(time.time()) - 539}\n", encoding="utf-8")
+    elapsed_s = int(
+        claude_native_bridge._CLAUDE_POLICY_HOOK_TIMEOUT_S
+        - native_policy_hook.POLICY_HOOK_DEADLINE_MARGIN_S
+        - 1
+    )
+    date.write_text(f"#!/bin/sh\necho {int(time.time()) - elapsed_s}\n", encoding="utf-8")
     date.chmod(0o755)
     result = subprocess.run(
         ["/bin/sh", "-c", pre_entries[0]["hooks"][0]["command"]],
