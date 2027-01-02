@@ -158,6 +158,42 @@ describe("usePendingApprovalItems — unsettled snapshot re-reads", () => {
   });
 });
 
+describe("usePendingApprovalItems — a session deleted after the list call", () => {
+  const rows = ["sess_gone", "sess_live"].map((id) => ({ ...conversation(), id }) as Conversation);
+
+  it("skips the 404 row and still loads the others", async () => {
+    network.mockImplementation(async (input) =>
+      String(input).includes("sess_gone")
+        ? new Response(JSON.stringify({ error: { message: "Not found" } }), { status: 404 })
+        : sessionResponse([
+            {
+              elicitation_id: "eli_1",
+              params: { message: "Run it", mode: "form", requested_schema: {} },
+            },
+          ]),
+    );
+    const { result } = renderHook(() => usePendingApprovalItems(rows), { wrapper });
+    await waitFor(() =>
+      expect(result.current.snapshotQueries.every((query) => query.isSuccess)).toBe(true),
+    );
+    expect(result.current.items.map((item) => item.row.id)).toEqual(["sess_live"]);
+  });
+
+  it("still surfaces other errors", async () => {
+    network.mockImplementation(async () => new Response("{}", { status: 403 }));
+    const { result } = renderHook(() => usePendingApprovalItems(rows.slice(0, 1)), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider
+          client={new QueryClient({ defaultOptions: { queries: { retryDelay: 0 } } })}
+        >
+          {children}
+        </QueryClientProvider>
+      ),
+    });
+    await waitFor(() => expect(result.current.snapshotQueries[0]?.isError).toBe(true));
+  });
+});
+
 describe("useApprovalVerdicts — send failures belong to their request", () => {
   it("keeps the inbox row, sidebar count and question draft pending after a competing 409", async () => {
     const rows = [conversation()];

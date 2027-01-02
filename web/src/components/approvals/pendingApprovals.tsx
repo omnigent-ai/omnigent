@@ -16,7 +16,7 @@ import {
   cancelLocalElicitationResolution,
 } from "@/lib/localElicitationResolutions";
 import { isEditorLevel } from "@/lib/permissionsApi";
-import { approve, getSession } from "@/lib/sessionsApi";
+import { ApiError, approve, getSession } from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
 
 /**
@@ -28,6 +28,16 @@ function refetchPendingSnapshot(queryClient: QueryClient, sessionId: string): vo
   void queryClient
     .cancelQueries({ queryKey })
     .then(() => queryClient.invalidateQueries({ queryKey }));
+}
+
+/** A session's snapshot, or null when it was deleted after the list call (its row drops out). */
+async function getSessionUnlessGone(sessionId: string): Promise<Session | null> {
+  try {
+    return await getSession(sessionId);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
 }
 
 const PENDING_SNAPSHOT_FIRST_REFETCH_MS = 1000;
@@ -73,7 +83,7 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
         row.pending_elicitations_revision ?? null,
         row.updated_at,
       ],
-      queryFn: () => getSession(row.id),
+      queryFn: () => getSessionUnlessGone(row.id),
       retry: 1,
       // A row that leaves the waiting set drops its snapshot at once: its next prompt can repeat
       // this key, and a cached snapshot would show the answered prompt again.
@@ -81,7 +91,7 @@ export function usePendingApprovalItems(rows: Conversation[], { enabled = true }
       // The count and snapshot can disagree briefly while a native request re-parks. Re-reads
       // back off; a row change gives a new key, so its query starts again at the first delay.
       // Interval reads already pause while the tab is hidden.
-      refetchInterval: (query: Query<Session>) =>
+      refetchInterval: (query: Query<Session | null>) =>
         query.state.data?.pendingElicitations?.length === 0 ||
         query.state.data?.pendingElicitations?.some((event) => {
           const params = event.params as Record<string, unknown> | undefined;
