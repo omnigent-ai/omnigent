@@ -9,7 +9,7 @@ import textwrap
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from itertools import pairwise
 from pathlib import Path
 from unittest.mock import Mock
@@ -28,8 +28,16 @@ To fix it and access the new version of auto mode, ask your gateway to implement
 https://code.claude.com/docs/en/auto-mode-classifier-billing
 Enter to continue · Esc to cancel
 """
+_FALLBACK_REMOVAL_BODY = _BODY.replace(
+    "Nothing breaks: auto mode keeps working, and its classifier requests are billed as before.",
+    "Auto mode works for now, and its classifier requests are billed as before. "
+    "An upcoming release removes this fallback. In sessions like this one, "
+    "each checked action will then be asked about or denied.",
+)
 _NOTICE = f"Earlier tool output\n{_RULE}\n{_BODY}"
+_FALLBACK_REMOVAL_NOTICE = f"Earlier tool output\n{_RULE}\n{_FALLBACK_REMOVAL_BODY}"
 _CONSENT = _NOTICE.replace("Enter to continue · Esc to cancel", "y to continue · n to cancel")
+_CLIPPED_NOTICE = _NOTICE.split("To fix it", 1)[0]
 _COMPOSER = f"{_RULE}\n❯ draft message\n{_RULE}\n? for shortcuts\n"
 _PERMISSION = f"{_RULE}\nDo you want to run this command?\nEnter to select · Esc to cancel\n"
 
@@ -75,6 +83,7 @@ def _terminal(monkeypatch: pytest.MonkeyPatch, frames: list[str]) -> Mock:
     return sends
 
 
+@pytest.mark.parametrize("body", [_BODY, _FALLBACK_REMOVAL_BODY])
 @pytest.mark.parametrize("width", [25, 80, 160])
 @pytest.mark.parametrize(
     "gateway",
@@ -85,8 +94,8 @@ def _terminal(monkeypatch: pytest.MonkeyPatch, frames: list[str]) -> Mock:
         ("a" * 63 + ".gateway.example.com")[:79] + "…",
     ],
 )
-def test_notice_matches_wrapped_text_and_gateway(width: int, gateway: str) -> None:
-    body = _BODY.replace("gateway.example.com", gateway)
+def test_notice_matches_wrapped_text_and_gateway(width: int, gateway: str, body: str) -> None:
+    body = body.replace("gateway.example.com", gateway)
     pane = f"{_RULE}\n{textwrap.fill(body, width=width)}\n"
     assert bridge.auto_mode_billing_notice_visible(pane)
 
@@ -97,6 +106,7 @@ def test_notice_matches_wrapped_text_and_gateway(width: int, gateway: str) -> No
         "",
         _BODY,
         _NOTICE.replace("billed as before", "billed at a new rate"),
+        _FALLBACK_REMOVAL_NOTICE.replace("billed as before", "billed at a new rate"),
         _NOTICE.replace("Enter to continue", "Enter to approve"),
         _NOTICE.replace("https://code.claude.com/docs/en/auto-mode-classifier-billing", ""),
         _NOTICE.replace("Esc to cancel", ""),
@@ -111,9 +121,13 @@ def test_other_surfaces_and_transcript_quotes_do_not_match(pane: str) -> None:
     assert not bridge.auto_mode_billing_notice_visible(pane)
 
 
+@pytest.mark.parametrize("notice", [_NOTICE, _FALLBACK_REMOVAL_NOTICE])
 @pytest.mark.parametrize("width", [25, 80, 160])
-def test_billing_consent_is_pending_instead_of_an_informational_notice(width: int) -> None:
-    pane = f"{_RULE}\n{textwrap.fill(_CONSENT.split(_RULE, 1)[1], width=width)}\n"
+def test_billing_consent_is_pending_instead_of_an_informational_notice(
+    width: int, notice: str
+) -> None:
+    consent = notice.replace("Enter to continue · Esc to cancel", "y to continue · n to cancel")
+    pane = f"{_RULE}\n{textwrap.fill(consent.split(_RULE, 1)[1], width=width)}\n"
     assert bridge._user_prompt_visible(pane)
     assert not bridge.auto_mode_billing_notice_visible(pane)
 
@@ -157,13 +171,79 @@ def test_billing_consent_refuses_input_without_answering(
     assert clock.now < 1
 
 
+@pytest.mark.parametrize("notice", [_NOTICE, _FALLBACK_REMOVAL_NOTICE])
 def test_acknowledges_notice_once_then_leaves_draft_untouched(
-    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, clock: _Clock
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, clock: _Clock, notice: str
 ) -> None:
-    sends = _terminal(monkeypatch, [_NOTICE, _NOTICE, _COMPOSER])
+    sends = _terminal(monkeypatch, [notice, notice, _COMPOSER])
     assert bridge.acknowledge_auto_mode_billing_notice(bridge_dir)
     sends.assert_called_once_with("/tmp/test.sock", "send-keys", "-t", "claude:0.0", "Enter")
     assert clock.now >= bridge._CLAUDE_READY_POLL_INTERVAL_S
+
+
+@pytest.mark.parametrize(
+    ("revealed", "acknowledged"),
+    [
+        (_NOTICE, True),
+        (_FALLBACK_REMOVAL_NOTICE, True),
+        (
+            _FALLBACK_REMOVAL_NOTICE.replace(
+                "Enter to continue · Esc to cancel", "y to continue · n to cancel"
+            ),
+            False,
+        ),
+        (_FALLBACK_REMOVAL_NOTICE.replace("billed as before", "billed at a new rate"), False),
+        (_CONSENT, False),
+        (_PERMISSION, False),
+        (_COMPOSER, False),
+        ("", False),
+        (_CLIPPED_NOTICE, False),
+        (_NOTICE.replace("billed as before", "billed at a new rate"), False),
+    ],
+)
+def test_clipped_notice_requires_full_verification_after_resize(
+    monkeypatch: pytest.MonkeyPatch,
+    bridge_dir: Path,
+    clock: _Clock,
+    revealed: str,
+    acknowledged: bool,
+) -> None:
+    sends = _terminal(
+        monkeypatch,
+        [_CLIPPED_NOTICE, revealed, revealed, _COMPOSER if acknowledged else revealed],
+    )
+    sizes: list[str] = []
+
+    @contextmanager
+    def resize(socket_path: str, target: str, *, minimum_height: int) -> Iterator[bool]:
+        assert (socket_path, target, minimum_height) == ("/tmp/test.sock", "claude:0.0", 45)
+        sizes.append("grown")
+        try:
+            yield True
+        finally:
+            sizes.append("restored")
+
+    monkeypatch.setattr(bridge, "_usable_composer_height", resize)
+
+    assert bridge.acknowledge_auto_mode_billing_notice(bridge_dir) is acknowledged
+    assert sizes == ["grown", "restored"]
+    if acknowledged:
+        sends.assert_called_once_with("/tmp/test.sock", "send-keys", "-t", "claude:0.0", "Enter")
+    else:
+        sends.assert_not_called()
+
+
+def test_clipped_notice_does_not_acknowledge_when_size_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch, bridge_dir: Path, clock: _Clock
+) -> None:
+    sends = _terminal(monkeypatch, [_CLIPPED_NOTICE])
+    monkeypatch.setattr(
+        bridge, "_usable_composer_height", lambda *_args, **_kwargs: nullcontext(False)
+    )
+
+    assert not bridge.acknowledge_auto_mode_billing_notice(bridge_dir)
+    sends.assert_not_called()
+    assert clock.now < 1
 
 
 @pytest.mark.parametrize("replacement", ["", _COMPOSER, _PERMISSION])
