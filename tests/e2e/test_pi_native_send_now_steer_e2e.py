@@ -148,7 +148,7 @@ global.clearInterval = () => {};
     },
   };
 
-  require(extensionPath)(pi);
+  (await import(extensionPath)).default(pi);
 
   const ctx = {
     sessionManager: { getSessionId: () => "native-session-1" },

@@ -113,7 +113,7 @@ const pi = {
   },
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 (async () => {
   assert.equal(typeof handlers.session_start, "function");
@@ -218,9 +218,8 @@ global.fetch = async (_url, request) => {
 };
 global.setInterval = () => ({ fakeInterval: true });
 function launchExtension() {
-  delete require.cache[require.resolve(extensionPath)];
   const handlers = {};
-  require(extensionPath)({
+  require(extensionPath).default({
     registerCommand() {},
     on(name, handler) { handlers[name] = handler; },
   });
@@ -767,7 +766,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 const ctx = { isIdle: () => false, ui: { setTitle() {}, setStatus() {}, notify() {} } };
 
@@ -1081,7 +1080,7 @@ const pi = {
   registerCommand() {},
   on(name, handler) { handlers[name] = handler; },
 };
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 const notices = [];
 const ctx = { ui: { setTitle() {}, setStatus() {}, notify(text) { notices.push(text); } } };
 const settleHistory = () => new Promise(setImmediate);
@@ -2102,7 +2101,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 (async () => {
   // Both configured tools must be registered with their schema.
@@ -2286,7 +2285,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 (async () => {
   const ctx = { isIdle: () => false, abort() {} };
@@ -2427,7 +2426,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 (async () => {
   const result = await registered.sys_os_shell.execute("call-1", {});
@@ -2523,7 +2522,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 (async () => {
   const thrown = await registered.sys_os_shell.execute("call-1", {});
@@ -2710,7 +2709,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 function soleText(result) {
   assert.ok(result && Array.isArray(result.content), JSON.stringify(result));
@@ -2903,7 +2902,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 (async () => {
   const result = await registered.sys_os_shell.execute("call-1", {});
@@ -3014,7 +3013,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 // The resident context the poller compacts. compact() is fire-and-forget; we
 // simulate Pi finishing successfully by invoking the onComplete callback.
@@ -3150,7 +3149,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 const ctx = {
   sessionManager: { getSessionId: () => "native-session-1" },
@@ -3261,7 +3260,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 // Resident context WITHOUT a compact() function: triggerCompaction must
 // short-circuit and post nothing.
@@ -3392,7 +3391,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 const ctx = {
   sessionManager: { getSessionId: () => "native-session-1" },
@@ -3507,7 +3506,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 const ctx = {
   sessionManager: { getSessionId: () => "native-session-1" },
@@ -3679,7 +3678,7 @@ const pi = {
   sendUserMessage() {},
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 const ctx = {
   sessionManager: { getSessionId: () => "native-session-1" },
@@ -4283,7 +4282,7 @@ global.setInterval = () => ({ fakeInterval: true });
 
 const handlers = {};
 const pi = { registerCommand() {}, on(name, handler) { handlers[name] = handler; } };
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 const ctx = { ui: { setTitle() {}, setStatus() {}, notify() {} } };
 
 function usage(id) {
@@ -4357,7 +4356,7 @@ const pi = {
   },
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 const handlers = pi.__handlers;
 
 const ctx = {
@@ -5020,7 +5019,7 @@ const pi = {
   },
 };
 
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 
 let seq = 0;
 function enqueue(content) {
@@ -5179,7 +5178,7 @@ global.fetch = async (_url, request) => {
   }
   return { ok: true };
 };
-require(extensionPath)(pi);
+require(extensionPath).default(pi);
 let callbacks;
 const ctx = {
   isIdle: () => true,
