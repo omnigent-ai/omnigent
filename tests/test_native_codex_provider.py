@@ -1035,6 +1035,99 @@ def test_unknown_profile_does_not_pin_ambient_builtin(_isolated: Path) -> None:
     assert launch.login_required is True
 
 
+_ENV_KEY_GATEWAY_PROVIDER = (
+    '[model_providers.gateway]\nname = "Gateway"\n'
+    'base_url = "https://gateway.example.com/openai/v1"\n'
+    'env_key = "DATABRICKS_CODEX_TOKEN"\nwire_api = "responses"\n'
+)
+
+
+@pytest.mark.parametrize("token_exported", [True, False])
+def test_env_key_config_provider_is_not_login_required(
+    _isolated: Path, monkeypatch: pytest.MonkeyPatch, token_exported: bool
+) -> None:
+    """Codex never shows its sign-in screen for an ``env_key`` provider, so the launch proceeds."""
+    _write_ambient_codex_config(
+        _isolated, f'model_provider = "gateway"\n\n{_ENV_KEY_GATEWAY_PROVIDER}'
+    )
+    if token_exported:
+        monkeypatch.setenv("DATABRICKS_CODEX_TOKEN", "test-token")
+    else:
+        monkeypatch.delenv("DATABRICKS_CODEX_TOKEN", raising=False)
+
+    launch = resolve_native_codex_launch(model=None)
+
+    assert launch.config_overrides == []
+    assert launch.profile is None
+    assert launch.login_required is False
+    assert "'gateway'" in launch.summary
+    assert "no provider configured" not in launch.summary
+    assert ("DATABRICKS_CODEX_TOKEN" in launch.summary) is (not token_exported)
+
+
+def test_env_key_provider_selected_by_profile_is_not_login_required(
+    _isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``--profile`` layer selecting an ``env_key`` provider is judged like the base config."""
+    monkeypatch.setenv("DATABRICKS_CODEX_TOKEN", "test-token")
+    _write_ambient_codex_config(_isolated, _ENV_KEY_GATEWAY_PROVIDER)
+    _write_ambient_codex_profile(_isolated, "gateway", 'model_provider = "gateway"\n')
+
+    unprofiled = resolve_native_codex_launch(model=None)
+    profiled = resolve_native_codex_launch(model=None, terminal_launch_args=["-p", "gateway"])
+
+    assert unprofiled.login_required is True
+    assert profiled.login_required is False
+    assert "'gateway'" in profiled.summary
+
+
+def test_config_provider_requiring_openai_auth_still_marks_login_required(
+    _isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A custom provider that requires OpenAI auth still needs Codex's own login."""
+    monkeypatch.setenv("DATABRICKS_CODEX_TOKEN", "test-token")
+    _write_ambient_codex_config(
+        _isolated,
+        f'model_provider = "gateway"\n\n{_ENV_KEY_GATEWAY_PROVIDER}requires_openai_auth = true\n',
+    )
+
+    launch = resolve_native_codex_launch(model=None)
+
+    assert "no provider configured" in launch.summary
+    assert launch.login_required is True
+
+
+def test_unroutable_default_provider_defers_to_env_key_config_provider(
+    _isolated: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Omnigent default that cannot route leaves Codex on its config provider, not its login."""
+    monkeypatch.setenv("DATABRICKS_CODEX_TOKEN", "test-token")
+    monkeypatch.delenv("MISSING_CODEX_TEST_KEY", raising=False)
+    _write_ambient_codex_config(
+        _isolated, f'model_provider = "gateway"\n\n{_ENV_KEY_GATEWAY_PROVIDER}'
+    )
+    _seed(
+        _isolated,
+        {
+            "broken": {
+                "kind": "key",
+                "default": True,
+                "openai": {
+                    "base_url": "https://broken.example.com/v1",
+                    "api_key_ref": "env:MISSING_CODEX_TEST_KEY",
+                },
+            }
+        },
+    )
+
+    launch = resolve_native_codex_launch(model=None)
+
+    assert launch.config_overrides == []
+    assert launch.login_required is False
+    assert "'broken'" in launch.summary
+    assert "'gateway'" in launch.summary
+
+
 @pytest.mark.parametrize(
     ("args", "error"),
     [
