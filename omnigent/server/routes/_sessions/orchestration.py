@@ -3799,20 +3799,21 @@ async def _resolve_elicitation(
             await to_thread_joined(claim.__exit__, None, None, None)
 
 
-async def _claude_picker_refused_answer(
-    session_id: str,
-    elicitation_id: str,
-    data: dict[str, Any],
-    pending_event: dict[str, Any] | None,
-    runner_router: RunnerRouter | None,
-) -> bool:
+#: ``AskUserQuestion`` asks at most four questions; Claude's picker takes one digit per answer.
+_PICKER_ANSWER_MAX_QUESTIONS = 4
+_PICKER_ANSWER_MAX_OPTIONS = 9
+_PICKER_ANSWER_MAX_CHARS = 4096
+
+
+def _claude_picker_answer_event(
+    elicitation_id: str, data: dict[str, Any], pending_event: dict[str, Any] | None
+) -> dict[str, Any] | None:
     """
-    Enter an ``AskUserQuestion`` answer in Claude Code's picker when no hook took it.
+    Build the runner event that enters an ``AskUserQuestion`` answer in Claude Code's picker.
 
-    The runner types only into the picker for this exact question, and only
-    while no permission hook is parked to receive the verdict itself.
+    Only the text the picker shows travels, so the encoded event stays a few kilobytes.
 
-    :returns: Whether the runner reported that the picker cannot take this answer.
+    :returns: The event, or ``None`` for a decline or input beyond ``AskUserQuestion``'s limits.
     """
     params = pending_event.get("params") if pending_event is not None else None
     ask = params.get("ask_user_question") if isinstance(params, dict) else None
@@ -3822,23 +3823,75 @@ async def _claude_picker_refused_answer(
         not _PER_PROMPT_ELICITATION_ID_RE.fullmatch(elicitation_id)
         or data.get("action") != "accept"
         or not isinstance(questions, list)
+        or not 0 < len(questions) <= _PICKER_ANSWER_MAX_QUESTIONS
         or not isinstance(answers, dict)
-        or not answers
+        or not 0 < len(answers) <= _PICKER_ANSWER_MAX_QUESTIONS
     ):
-        return False
-    event = {
+        return None
+    texts: list[Any] = list(answers)
+    for answer in answers.values():
+        texts.extend(answer if isinstance(answer, list) else [answer])
+    shown: list[dict[str, Any]] = []
+    for question in questions:
+        options = question.get("options") if isinstance(question, dict) else None
+        if not isinstance(options, list) or len(options) > _PICKER_ANSWER_MAX_OPTIONS:
+            return None
+        labels = [option.get("label") if isinstance(option, dict) else None for option in options]
+        texts += [question.get("question"), *labels]
+        shown.append(
+            {
+                "question": question.get("question"),
+                "multiSelect": question.get("multiSelect") is True,
+                "options": [{"label": label} for label in labels],
+            }
+        )
+    if (
+        not all(isinstance(text, str) for text in texts)
+        or sum(map(len, texts)) > _PICKER_ANSWER_MAX_CHARS
+    ):
+        return None
+    return {
         "type": "claude_native_question_answer",
         "elicitation_id": elicitation_id,
-        "questions": questions,
+        "questions": shown,
         "answers": answers,
     }
-    try:
-        result = await _forward_session_change_to_runner(
-            session_id, runner_router, event, timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S
-        )
-    except OmnigentError:
+
+
+async def _claude_picker_refused_answer(
+    session_id: str,
+    elicitation_id: str,
+    data: dict[str, Any],
+    pending_event: dict[str, Any] | None,
+    runner_router: RunnerRouter | None,
+    conversation: Conversation | None,
+) -> bool:
+    """
+    Enter an ``AskUserQuestion`` answer in Claude Code's picker when no hook took it.
+
+    The runner types only into the picker for this exact question, and only
+    while no permission hook is parked to receive the verdict itself.
+
+    :returns: Whether the runner reported that the picker cannot take this answer.
+    """
+    event = _claude_picker_answer_event(elicitation_id, data, pending_event)
+    if event is None:
         return False
-    if result is None or result.status_code != 409:
+    try:
+        # Tunnel transports ignore HTTPX timeouts; the runner stops typing before this.
+        result = await asyncio.wait_for(
+            _forward_session_change_to_runner(
+                session_id,
+                runner_router,
+                event,
+                timeout_s=_TUI_INJECT_FORWARD_TIMEOUT_S,
+                conversation=conversation,
+            ),
+            timeout=_TUI_INJECT_FORWARD_TIMEOUT_S,
+        )
+    except (OmnigentError, TimeoutError):
+        return False
+    if result is None or result.status_code != 409 or len(result.body) > 256:
         return False
     try:
         body = json.loads(result.body)
@@ -4125,7 +4178,7 @@ async def _resolve_elicitation_impl(
                 if (
                     question_claim is None
                     and await _claude_picker_refused_answer(
-                        session_id, elicitation_id, data, gap_event, runner_router
+                        session_id, elicitation_id, data, gap_event, runner_router, conversation
                     )
                     # A hook that re-parked meanwhile already took the verdict.
                     and _harness_pre_resolved_elicitations.get(elicitation_id) is written_tombstone

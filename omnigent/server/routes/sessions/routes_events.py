@@ -3567,6 +3567,7 @@ def register_events_routes(
                 runner_router,
                 conversation_store,
                 resolved_by=created_by,
+                conversation=conv,
             )
             if resolution == "in_flight":
                 return {"queued": False, "already_answered": True}

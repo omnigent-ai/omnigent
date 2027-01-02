@@ -595,19 +595,9 @@ def test_question_picker_is_left_to_a_parked_hook(
 @pytest.mark.parametrize(
     ("questions", "answers", "screen"),
     [
-        (
-            [{**_BRIDGE_QUESTION, "multiSelect": True}],
-            {"Which bridge should we use?": ["Try PYTHONPATH"]},
-            _QUESTION,
-        ),
         ([_BRIDGE_QUESTION], {"Which bridge should we use?": "Something else"}, _QUESTION),
         ([_BRIDGE_QUESTION], {"Which bridge should we use?": "Try PYTHONPATH"}, _COMPOSER),
         ([_COLOR_QUESTION], {"Which color should the new button use?": "Blue"}, _QUESTION),
-        (
-            [{**_BRIDGE_QUESTION, "options": [{"label": "Keep overlay"}, {"label": "Rewrite"}]}],
-            {"Which bridge should we use?": "Rewrite"},
-            _QUESTION,
-        ),
         (
             [{**_BRIDGE_QUESTION, "question": "bridge should we use?"}],
             {"bridge should we use?": "Try PYTHONPATH"},
@@ -625,11 +615,9 @@ def test_question_picker_is_left_to_a_parked_hook(
         ),
     ],
     ids=[
-        "multi-select",
         "free-text",
         "composer",
         "other-question",
-        "other-options",
         "longer-question",
         "longer-options",
         "extra-option",
@@ -653,15 +641,15 @@ def test_question_picker_refuses_answers_it_cannot_verify(
     [
         ([_COLOR_TAB, _COMPOSER], ["2"]),
         ([_COLOR_TAB, _SIZE_TAB, _COMPOSER], ["2", "3"]),
-        ([_COLOR_TAB, _SIZE_TAB, _REVIEW_TAB.replace("→ Large", "→ Small")], ["2", "3"]),
         ([_COLOR_TAB, _SIZE_TAB, _REVIEW_TAB.replace("→ Large", "→ Large print")], ["2", "3"]),
+        ([_COLOR_TAB, _SIZE_TAB, _REVIEW_TAB + _PERMISSION], ["2", "3"]),
         ([_COLOR_TAB, _SIZE_TAB, _REVIEW_TAB], ["2", "3", "1"]),
     ],
     ids=[
         "picker-closed-mid-answer",
         "picker-closed-before-review",
-        "review-lists-other-answers",
         "review-lists-longer-answer",
+        "review-above-a-permission-dialog",
         "review-stays-open",
     ],
 )

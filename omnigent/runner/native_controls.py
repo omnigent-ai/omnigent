@@ -1271,12 +1271,14 @@ def build_native_controls(
             bridge_dir_for_bridge_id,
         )
 
+        deadline = _ClaudeControlDeadline()
         bridge_id = await _claude_native_bridge_id_for_session(
             server_client=server_client,
             session_id=conv_id,
         )
         try:
-            outcome = await asyncio.to_thread(
+            outcome = await _drive_claude_pane(
+                deadline,
                 answer_question_dialog,
                 bridge_dir_for_bridge_id(bridge_id),
                 questions=questions,

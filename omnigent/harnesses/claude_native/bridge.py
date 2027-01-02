@@ -14076,20 +14076,29 @@ def _question_dialog_shows(pane: str, question: str, labels: Sequence[str]) -> b
 
 
 def _question_review_shows(pane: str, answered: Sequence[tuple[str, str]]) -> bool:
-    """Whether a multi-question picker's review step lists exactly *answered*, in order."""
+    """Whether the bottom dialog is the multi-question review listing exactly *answered*."""
     if _composer_row(pane) is not None:
         return False
     _, found, review = pane.rpartition(_QUESTION_REVIEW_HINT)
+    rows = [line for line in review.splitlines() if line.strip()]
+    choices = [
+        (index, match)
+        for index, line in enumerate(rows)
+        if (match := _QUESTION_OPTION_ROW.match(line))
+    ]
+    # Submit and Cancel must be the only choices and end the pane, so no other dialog follows.
+    if (
+        not found
+        or [(match[1], _single_line(match[2])) for _, match in choices]
+        != [("1", "Submit answers"), ("2", "Cancel")]
+        or choices[-1][0] != len(rows) - 1
+    ):
+        return False
     listed: list[tuple[str, str]] = []
     question_rows: list[str] | None = None
-    submit_offered = False
-    for line in review.splitlines():
+    for line in rows[: choices[0][0]]:
         row = line.strip()
-        option = _QUESTION_OPTION_ROW.match(line)
-        if option is not None:
-            if (option[1], _single_line(option[2])) == ("1", "Submit answers"):
-                submit_offered = True
-        elif row.startswith("●"):
+        if row.startswith("●"):
             question_rows = [row[1:]]
         elif row.startswith("→") and question_rows is not None:
             listed.append((_single_line(" ".join(question_rows)), _single_line(row[1:])))
@@ -14097,7 +14106,7 @@ def _question_review_shows(pane: str, answered: Sequence[tuple[str, str]]) -> bo
         elif question_rows is not None:
             question_rows.append(row)
     expected = [(_single_line(question), _single_line(answer)) for question, answer in answered]
-    return bool(found) and submit_offered and listed == expected
+    return listed == expected
 
 
 def _wait_for_pane(

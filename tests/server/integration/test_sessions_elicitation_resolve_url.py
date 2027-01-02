@@ -1039,12 +1039,13 @@ async def test_child_mcp_input_required_bubbles_to_parent_stream(
 
     runner_stub = _InputRequiredRunnerClient()
 
-    async def _fake_get_runner_client(session_id: str, runner_router: Any) -> Any:
+    async def _fake_get_runner_client(session_id: str, runner_router: Any, **_routing: Any) -> Any:
         """
         Hand the route the stub in place of a WS-tunnel runner client.
 
         :param session_id: Session the route wants a runner for.
         :param runner_router: Ignored.
+        :param _routing: Ignored routing context, e.g. the loaded conversation.
         :returns: The scripted stub client.
         """
         return runner_stub
