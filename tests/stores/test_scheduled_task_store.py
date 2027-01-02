@@ -5818,3 +5818,257 @@ def test_a_failure_is_recorded_even_if_its_wait_cannot_be_worked_out(
     monkeypatch.setattr(sqlalchemy_store, "next_scheduled_time", out_of_time)
     assert _start(store, task.id, run=run).status == "failed"
     assert store.get(task.id).next_run_at == run.scheduled_at + 120
+
+
+@pytest.mark.parametrize("kind", [None, "schedule", "manual", "retry"])
+def test_has_active_run_p2_status_and_scope_parity(
+    store: SqlAlchemyScheduledTaskStore, kind: str | None
+) -> None:
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import (
+        encode_scheduled_task_run_status,
+        encode_scheduled_task_run_trigger_kind,
+    )
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    task_id = _uid("active_task")
+    workspace = current_workspace_id()
+    trigger_kind = None if kind is None else encode_scheduled_task_run_trigger_kind(kind)
+
+    def assert_parity(conversation_id: str, expected: bool, task: str = task_id) -> None:
+        with serving_features(set()) as active:
+            assert store.has_active_run(task, conversation_id) is expected
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            assert store.has_active_run(task, conversation_id) is expected
+
+    assert_parity(_uid("empty"), False)
+    statuses = ("starting", "running", "scheduled", "succeeded", "failed", "skipped")
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlScheduledTaskRun),
+            [
+                {
+                    "id": _uid(f"run_{status}"),
+                    "scheduled_task_id": task_id,
+                    "conversation_id": _uid(status),
+                    "status": encode_scheduled_task_run_status(status),
+                    "trigger_kind": trigger_kind,
+                    "scheduled_at": 100,
+                }
+                for status in statuses
+            ],
+        )
+    for status in statuses:
+        assert_parity(_uid(status), status in ("starting", "running"))
+    assert_parity(_uid("other_conversation"), False)
+    for status in ("starting", "running"):
+        assert_parity(_uid(status), False, task=_uid("peer_task"))
+    with workspace_scope(workspace + 1):
+        assert_parity(_uid("starting"), False)
+        assert_parity(_uid("running"), False)
+        store.create_run(
+            _uid("foreign_run"), task_id, "starting", 100, conversation_id=_uid("foreign")
+        )
+        assert_parity(_uid("foreign"), True)
+    assert_parity(_uid("foreign"), False)
+
+
+@pytest.mark.parametrize("kind", [None, "manual"])
+def test_has_active_run_p2_pages_tied_runs_in_one_connection(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, kind: str | None
+) -> None:
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import (
+        encode_scheduled_task_run_status,
+        encode_scheduled_task_run_trigger_kind,
+    )
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    task_id, target = _uid("dense_task"), _uid("last_conversation")
+    trigger_kind = None if kind is None else encode_scheduled_task_run_trigger_kind(kind)
+    reads: list[tuple[str, Any]] = []
+    mysql_reads: list[str] = []
+
+    def capture(_conn, _cursor, statement, parameters, context, _many):
+        if "FROM scheduled_task_runs" in statement:
+            reads.append((statement, parameters))
+            mysql_reads.append(str(context.compiled.statement.compile(dialect=mysql.dialect())))
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setitem(db_utils._engine_cache, db_utils.normalize_database_url(db_uri), engine)
+            store = SqlAlchemyScheduledTaskStore(db_uri)
+        with engine.begin() as connection:
+            connection.execute(
+                sa.insert(SqlScheduledTaskRun),
+                [
+                    {
+                        "id": f"{index:032x}",
+                        "scheduled_task_id": task_id,
+                        "conversation_id": target if index == 510 else _uid(f"other_{index}"),
+                        "status": encode_scheduled_task_run_status("running"),
+                        "trigger_kind": trigger_kind,
+                        "scheduled_at": 100,
+                    }
+                    for index in range(511)
+                ],
+            )
+        sa.event.listen(engine, "before_cursor_execute", capture)
+        try:
+            with serving_features(set()) as active, shared_read_scope():
+                assert store.get(task_id) is None
+                with recorded_statements(engines=[engine]) as statements:
+                    assert store.has_active_run(task_id, target) is True
+                [legacy] = statements
+                assert legacy.lstrip().startswith("SELECT") and "LIMIT" in legacy
+                assert "scheduled_task_runs.conversation_id =" in legacy
+                [legacy_mysql] = mysql_reads
+                assert "FORCE INDEX" not in legacy and "FORCE INDEX" not in legacy_mysql
+                if engine.dialect.name == "sqlite":
+                    assert reads[0][1][-2:] == (1, 0)
+                reads.clear()
+                mysql_reads.clear()
+                assert engine.pool.checkedout() == 1
+                active.add(Feature.BOUNDED_STORE_READS_P2)
+                assert store.has_active_run(task_id, target) is True
+                assert engine.pool.checkedout() == 0
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", capture)
+
+        assert len(reads) == (4 if kind is None else 5)
+        for sql in mysql_reads:
+            assert "FORCE INDEX (ix_scheduled_task_runs_task_status)" in sql
+            assert "ix_scheduled_task_runs_conversation_status" not in sql
+            projection, predicates = sql.split("WHERE", 1)
+            assert "scheduled_task_runs.conversation_id =" in projection
+            assert "conversation_id" not in predicates
+        if engine.dialect.name == "sqlite":
+            assert all(params[-2:] == (500, 0) for _, params in reads)
+            assert ") > (" in reads[-1][0]
+        _assert_sqlite_seeks(store, reads, "ix_scheduled_task_runs_task_status")
+    finally:
+        engine.dispose()
+
+
+def test_has_active_run_p2_d1_parity_and_bind_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import (
+        encode_scheduled_task_run_status,
+        encode_scheduled_task_run_trigger_kind,
+    )
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    base = "http://d1.test/db"
+    uri = "cloudflare_d1://acct:token@db"
+    monkeypatch.setenv("CF_D1_BASE_URL", base)
+    task_id, target = _uid("d1_task"), _uid("d1_target")
+    bind_counts: list[int] = []
+
+    def execute(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        bind_counts.append(len(params))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        results = {"columns": columns, "rows": cursor.fetchall()}
+        return httpx.Response(
+            200,
+            json={"success": True, "result": [{"success": True, "meta": {}, "results": results}]},
+        )
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{base}/raw").mock(side_effect=execute)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            with monkeypatch.context() as patch:
+                patch.setitem(db_utils._engine_cache, uri, engine)
+                store = SqlAlchemyScheduledTaskStore(uri)
+            SqlScheduledTaskRun.__table__.create(engine)
+            with engine.begin() as connection:
+                connection.execute(
+                    sa.insert(SqlScheduledTaskRun),
+                    [
+                        {
+                            "id": _uid(f"d1_run_{index}"),
+                            "scheduled_task_id": task_id,
+                            "conversation_id": target if index == 500 else _uid(f"d1_{index}"),
+                            "status": encode_scheduled_task_run_status("running"),
+                            "trigger_kind": encode_scheduled_task_run_trigger_kind(
+                                "retry" if index == 500 else "schedule"
+                            ),
+                            "scheduled_at": 500 - index,
+                        }
+                        for index in range(501)
+                    ],
+                )
+            for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+                with serving_features(features):
+                    bind_counts.clear()
+                    assert store.has_active_run(task_id, target) is True
+                    assert store.has_active_run(task_id, _uid("d1_missing")) is False
+                    assert bind_counts and max(bind_counts) <= 100
+        finally:
+            engine.dispose()
+
+
+def test_has_active_run_p2_conversation_uuid_spelling_parity(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    _seed_running_run(store, "uuid_spelling")
+    task_id = _uid("task_uuid_spelling")
+    for conversation_id, expected in (
+        (_uid("conv_uuid_spelling"), True),
+        (_uid("conv_unrelated"), False),
+    ):
+        dashed = str(uuid.UUID(conversation_id))
+        for spelling in (
+            dashed,
+            conversation_id.upper(),
+            dashed.upper(),
+            f"conv_{conversation_id}",
+        ):
+            with serving_features(set()) as active:
+                assert store.has_active_run(task_id, spelling) is expected
+                active.add(Feature.BOUNDED_STORE_READS_P2)
+                assert store.has_active_run(task_id, spelling) is expected
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["empty", "running"])
+def test_has_active_run_p2_invalid_conversation_uuid_parity(
+    store: SqlAlchemyScheduledTaskStore, populated: bool
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from omnigent.util.uuid import InvalidUuidError
+    from tests._helpers.import_host_harness import serving_features
+
+    if populated:
+        _seed_running_run(store, "invalid_uuid")
+    task_id = _uid("task_invalid_uuid")
+    for invalid in ("not-a-uuid", "z" * 32, f"unknown_{_uid('conv_invalid_uuid')}"):
+        for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+            with serving_features(features), pytest.raises(sa.exc.StatementError) as error:
+                store.has_active_run(task_id, invalid)
+            assert isinstance(error.value.orig, InvalidUuidError)
