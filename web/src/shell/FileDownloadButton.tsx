@@ -7,10 +7,12 @@
 // single provider wrapping the entire list).
 
 import { DownloadIcon } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { downloadWorkspaceFile } from "@/hooks/useFileContent";
+import { joinBrowseLocation } from "@/hooks/useWorkspaceChangedFiles";
 import { cn } from "@/lib/utils";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { RevealBaseContext } from "./RevealInFileManager";
 
 interface FileDownloadButtonProps {
   /** Session ID used to fetch file content. */
@@ -36,6 +38,9 @@ export function FileDownloadButton({ conversationId, path }: FileDownloadButtonP
   const [downloading, setDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState(false);
   const errorTimerRef = useRef<number>(0);
+  // Files-tree rows name paths relative to the browsed folder, but the server
+  // resolves them against the workspace root: re-attach the folder.
+  const base = useContext(RevealBaseContext);
 
   useEffect(
     () => () => {
@@ -50,7 +55,7 @@ export function FileDownloadButton({ conversationId, path }: FileDownloadButtonP
     setDownloading(true);
     setDownloadError(false);
     try {
-      await downloadWorkspaceFile(conversationId, path);
+      await downloadWorkspaceFile(conversationId, joinBrowseLocation(base, path));
     } catch {
       setDownloadError(true);
       window.clearTimeout(errorTimerRef.current);
