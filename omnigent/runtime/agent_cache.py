@@ -233,10 +233,7 @@ class AgentCache:
         self, agent_id: str, bundle_location: str, *, expand_env: bool
     ) -> LoadedAgent:
         """Recheck and rebuild under a shared lock so late failures cannot evict repairs."""
-        lock_path = self._staging_root() / "repair.lock"
-        if lock_path.resolve(strict=False) != lock_path:
-            raise ValueError(f"unsafe cache repair lock: {lock_path}")
-        with FileLock(lock_path, timeout=30):
+        with self._repair_lock():
             workdir = self._cache_path(agent_id)
             try:
                 if _published_location(workdir) != bundle_location:
@@ -295,8 +292,8 @@ class AgentCache:
         replacing the disk directory and updating the in-memory spec.
         Restores the previous directory if publication fails; if rollback
         also fails, retains the backup path in the error's notes.
-        Callers must coordinate replacement with concurrent use of
-        this agent; the disk swap and memory update are not atomic.
+        A concurrent :meth:`load` that rebuilds this agent can't break the swap, but
+        callers must coordinate replacement with other use of the working directory.
 
         :param agent_id: Unique agent identifier,
             e.g. ``"ag_abc123"``.
@@ -320,35 +317,43 @@ class AgentCache:
                 expand_env=expand_env,
             )
             (staging_dir / _LOCATION_MARKER).write_text(bundle_location, encoding="utf-8")
-            workdir = self._cache_path(agent_id)
-            backup_dir: Path | None = None
-            published = False
-            try:
-                if workdir.is_dir():
-                    backup_dir = Path(tempfile.mkdtemp(prefix="backup-", dir=staging_dir.parent))
-                    workdir.rename(backup_dir / "previous")
+            with self._repair_lock():
+                workdir = self._cache_path(agent_id)
+                backup_dir: Path | None = None
+                published = False
                 try:
-                    staging_dir.rename(workdir)
-                except OSError as publish_error:
-                    if backup_dir is not None:
-                        try:
-                            (backup_dir / "previous").rename(workdir)
-                        except OSError as restore_error:
-                            self._specs.pop(agent_id, None)
-                            restore_error.add_note(
-                                f"Previous cached bundle retained at {backup_dir / 'previous'}"
-                            )
-                            # Surface failed recovery, preserving the publish error as its cause.
-                            raise restore_error from publish_error
-                    raise
-                published = True
-            finally:
-                # A failed rollback retains its backup for manual recovery/cleanup.
-                # Crash remnants also need manual cleanup; no automatic reaper runs.
-                if backup_dir is not None and (
-                    published or not (backup_dir / "previous").exists()
-                ):
-                    _cleanup_staging_dir(backup_dir)
+                    if workdir.is_dir():
+                        backup_dir = Path(
+                            tempfile.mkdtemp(prefix="backup-", dir=staging_dir.parent)
+                        )
+                        workdir.rename(backup_dir / "previous")
+                    try:
+                        staging_dir.rename(workdir)
+                    except OSError as publish_error:
+                        if _published_location(workdir) == bundle_location:
+                            # A reader of the new revision published it first; use its bundle.
+                            spec = self._load_spec(workdir, expand_env=expand_env)
+                        elif backup_dir is not None:
+                            try:
+                                (backup_dir / "previous").rename(workdir)
+                            except OSError as restore_error:
+                                self._specs.pop(agent_id, None)
+                                restore_error.add_note(
+                                    f"Previous cached bundle retained at {backup_dir / 'previous'}"
+                                )
+                                # Surface failed recovery, keeping the publish error as its cause.
+                                raise restore_error from publish_error
+                            raise
+                        else:
+                            raise
+                    published = True
+                finally:
+                    # A failed rollback retains its backup for manual recovery/cleanup.
+                    # Crash remnants also need manual cleanup; no automatic reaper runs.
+                    if backup_dir is not None and (
+                        published or not (backup_dir / "previous").exists()
+                    ):
+                        _cleanup_staging_dir(backup_dir)
         self._specs[agent_id] = (bundle_location, spec)
         return LoadedAgent(spec=spec, workdir=workdir)
 
@@ -376,6 +381,13 @@ class AgentCache:
             raise ValueError(f"unsafe staging root: {staging_root}")
         staging_root.mkdir(mode=0o700, exist_ok=True)
         return staging_root
+
+    def _repair_lock(self) -> FileLock:
+        """Return the lock held while an agent's published directory changes."""
+        lock_path = self._staging_root() / "repair.lock"
+        if lock_path.resolve(strict=False) != lock_path:
+            raise ValueError(f"unsafe cache repair lock: {lock_path}")
+        return FileLock(lock_path, timeout=30)
 
     @contextlib.contextmanager
     def _staging_dir(self) -> Iterator[Path]:
