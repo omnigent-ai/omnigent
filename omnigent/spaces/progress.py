@@ -565,9 +565,8 @@ class SessionStateReader:
             # Children run in their parent's runner and may carry no stamp of their own. A
             # tree with no stamp is online only when nothing in it is bound to a runner or
             # host, which means it runs in-process; the silent-running limit still applies.
-            # Only the parent link is followed: an independent session started by a child has
-            # its own runner, so its creator's heartbeat says nothing about it. A native child
-            # whose owner is unresolved, or failed on another runner, keeps its own evidence.
+            # Only the parent link is followed: a session another one started (the creation
+            # label) runs on its own runner, so its creator's heartbeat says nothing about it.
             if session_id in native_runner_owners and session_id not in inherits_owner_liveness:
                 if session_id in own_liveness:
                     return own_liveness[session_id]
