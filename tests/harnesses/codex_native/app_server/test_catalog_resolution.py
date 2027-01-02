@@ -392,17 +392,10 @@ def test_resolve_databricks_codex_model_matches_servable_ids(
         )
 
 
-@pytest.mark.parametrize(
-    ("requested", "expected"),
-    [
-        pytest.param(None, "system.ai.gpt-6-sol", id="default"),
-        pytest.param("gpt-6-astra", "system.ai.gpt-6-astra", id="explicit"),
-    ],
-)
 def test_unpinned_profile_launch_uses_the_configured_codex_model_when_served(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requested: str | None, expected: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A Default launch keeps the served ``config.toml`` model; an explicit pick still wins."""
+    """A Default launch keeps the user's ``config.toml`` model over Codex's top-ranked id."""
     from types import SimpleNamespace
 
     from omnigent.harnesses.codex_native import app_server
@@ -432,10 +425,42 @@ def test_unpinned_profile_launch_uses_the_configured_codex_model_when_served(
         Mock(return_value=("system.ai.gpt-6-sol", "system.ai.gpt-6-astra")),
     )
 
-    launch = app_server._databricks_launch_materialization(model=requested, profile="prof")
+    launch = app_server._databricks_launch_materialization(model=None, profile="prof")
 
-    assert launch.model == expected
-    assert f'model="{expected}"' in launch.config_overrides
+    assert launch.model == "system.ai.gpt-6-sol"
+    assert 'model="system.ai.gpt-6-sol"' in launch.config_overrides
+
+
+def test_explicit_profile_launch_model_wins_over_the_configured_codex_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit pick launches even when ``config.toml`` names another served model."""
+    from types import SimpleNamespace
+
+    from omnigent.harnesses.codex_native import app_server
+
+    cfg_path = tmp_path / "databrickscfg"
+    cfg_path.write_text("[prof]\nhost = https://h.example.com/\n")
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg_path))
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text('model = "system.ai.gpt-6-sol"\n')
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(app_server, "_codex_catalog_models", list)
+    monkeypatch.setattr(
+        "omnigent.runtime.credentials.databricks.resolve_databricks_workspace",
+        Mock(return_value=SimpleNamespace(token="tok")),
+    )
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_codex_models",
+        Mock(return_value=("system.ai.gpt-6-sol", "system.ai.gpt-6-astra")),
+    )
+
+    launch = app_server._databricks_launch_materialization(model="gpt-6-astra", profile="prof")
+
+    assert launch.model == "system.ai.gpt-6-astra"
+    assert 'model="system.ai.gpt-6-astra"' in launch.config_overrides
 
 
 def test_resolve_databricks_codex_model_discovery_failure_warns_without_traceback(
