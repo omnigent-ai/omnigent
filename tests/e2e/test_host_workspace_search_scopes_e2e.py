@@ -14,6 +14,7 @@ import yaml
 
 from omnigent.api.workspace.v1alpha1.workspace_connect import WorkspaceServiceClientSync
 from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
+    FILE_SEARCH_MODE_FUZZY,
     FILE_SEARCH_MODE_SUBSTRING,
     FILE_SEARCH_SOURCE_GIT_INDEX,
     SearchFilesRequest,
@@ -92,6 +93,16 @@ def test_search_scopes_over_the_host_tunnel(tmp_path: Path) -> None:
                 assert response.source == FILE_SEARCH_SOURCE_GIT_INDEX
                 assert not response.truncated
                 assert not response.index_incomplete
+
+            request.mode = FILE_SEARCH_MODE_FUZZY
+            request.query = "ht"
+            request.maximum_results = 1
+            ranked = workspace.search_files(request)
+            assert ranked.truncated
+            (best,) = ranked.results
+            assert best.entry.path == "src/hit.txt"
+            assert best.score > 0
+            assert "".join(best.entry.path[i] for i in best.matched_indices) == request.query
         print(
             json.dumps(
                 {
