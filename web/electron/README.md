@@ -130,6 +130,9 @@ clears the saved URL and returns the focused window to the setup page.
 Open another view with **Server → New Window** (`Cmd/Ctrl+N`). It clones the
 focused window's current URL onto a new window against the same server, so two
 conversations can be watched at once.
+On macOS the Dock icon's right-click menu also has **New Window**, so you don't
+need to switch to Omnigent first. It clones the most recently used window, or
+opens the saved server when no window is open.
 
 ## Databricks sign-in and embedded-auth rollback
 
