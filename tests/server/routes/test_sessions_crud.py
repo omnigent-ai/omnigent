@@ -1937,6 +1937,64 @@ async def test_native_clear_replacement_drops_the_send_time_label(
     assert SENT_AT_LABEL not in stale_replacement.labels
 
 
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "started_by_session",
+        "automation_run",
+        "pending_automation_run",
+        "turn_actor",
+        "managed_sandbox",
+    ],
+)
+async def test_native_clear_replacement_of_a_session_started_elsewhere(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    origin: str,
+) -> None:
+    """``/clear`` replaces a session whose snapshot shows labels the server records itself."""
+    from omnigent.native._native_supersession import clear_replacement_create_body
+    from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+        SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+        SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
+        SCHEDULED_TASK_RUN_LABEL_KEY,
+    )
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name=f"clear-{origin}")
+    source_id = agent["_session_id"]
+    if origin == "started_by_session":
+        starter = await create_test_agent(client, name="clear-starter")
+        copied = {CREATED_BY_SESSION_LABEL_KEY: starter["_session_id"]}
+    else:
+        copied = {
+            "automation_run": {
+                SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task_1",
+                SCHEDULED_TASK_RUN_LABEL_KEY: "run_1",
+                SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run_1",
+            },
+            "pending_automation_run": {f"{SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX}run_1": "1"},
+            "turn_actor": {_TURN_ACTOR_LABEL: "alice@example.com"},
+            "managed_sandbox": {REQUESTED_HOST_ID_LABEL_KEY: "host_1"},
+        }[origin]
+    store.set_labels(source_id, {**copied, "team": "platform"})
+    old = (await client.get(f"/v1/sessions/{source_id}")).json()
+    assert copied.items() <= old["labels"].items()
+
+    body = clear_replacement_create_body(old, agent_id=agent["id"], labels=dict(old["labels"]))
+    response = await client.post("/v1/sessions", json=body)
+
+    assert response.status_code == 201, response.text
+    replacement = store.get_conversation(response.json()["id"])
+    assert replacement is not None
+    assert replacement.labels["team"] == "platform"
+    assert copied.keys().isdisjoint(replacement.labels)
+
+
 async def test_create_rejects_client_supplied_per_user_mute_key(
     client: httpx.AsyncClient,
 ) -> None:

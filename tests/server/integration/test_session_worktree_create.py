@@ -813,18 +813,22 @@ async def test_create_preserves_selected_subdirectory(
     "label_key",
     ["omnigent.git.worktree_root_sha256", "omnigent.scheduled_task_worktree_source_sha256"],
 )
-async def test_create_rejects_forged_worktree_identity(
+async def test_create_discards_forged_worktree_identity(
     client: httpx.AsyncClient,
+    db_uri: str,
     label_key: str,
 ) -> None:
     """Clients cannot redirect the server-owned cleanup identity."""
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
     agent = await create_test_agent(client, name="forged-root-agent")
     response = await client.post(
         "/v1/sessions",
         json={"agent_id": agent["id"], "labels": {label_key: "forged"}},
     )
-    assert response.status_code == 400, response.text
+    assert response.status_code == 201, response.text
+    created = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    assert label_key not in created.labels
 
 
 async def test_registry_create_persists_overrides_and_worktree_atomically(
