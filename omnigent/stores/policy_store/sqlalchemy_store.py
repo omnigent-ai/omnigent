@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -22,15 +23,18 @@ from omnigent.db.enum_codecs import (
     encode_policy_scope,
     encode_policy_type,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
 from omnigent.entities import Policy
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.stores import policy_store as policy_store_module
 from omnigent.stores.policy_store import (
     ManagedSessionPolicy,
@@ -38,6 +42,9 @@ from omnigent.stores.policy_store import (
     SessionPolicyLimitExceeded,
     SessionPolicyNameConflict,
 )
+
+# Keyset page size for bounded ``list_defaults`` reads over ``ix_policies_scope_session``.
+_LIST_DEFAULT_POLICIES_PAGE_SIZE = 500
 
 
 def _to_entity(row: SqlPolicy) -> Policy:
@@ -142,6 +149,11 @@ class SqlAlchemyPolicyStore(PolicyStore):
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.policy_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.policy_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
@@ -444,6 +456,88 @@ class SqlAlchemyPolicyStore(PolicyStore):
 
     def list_defaults(self) -> list[Policy]:
         """List all default policies ordered by ``created_at ASC``."""
+        if bounded_store_reads_p1_enabled():
+            workspace_id = current_workspace_id()
+            default_scope = encode_policy_scope("default")
+            dialect_name = self._engine.dialect.name
+            release_shared_read_session(self._engine)
+            policies: list[Policy] = []
+            # Walk the NULL session_id slice first, then any legacy non-NULL session_id
+            # rows under default scope, preserving full parity over ix_policies_scope_session.
+            after_id: str | None = None
+            while True:
+                null_stmt = (
+                    select(SqlPolicy)
+                    .with_hint(SqlPolicy, "FORCE INDEX (ix_policies_scope_session)", "mysql")
+                    .where(
+                        SqlPolicy.workspace_id == workspace_id,
+                        SqlPolicy.scope == default_scope,
+                        SqlPolicy.session_id.is_(None),
+                    )
+                )
+                if after_id is not None:
+                    null_stmt = null_stmt.where(
+                        keyset_after(dialect_name, (SqlPolicy.id,), (after_id,))
+                    )
+                # Ordering by (session_id, id) lets PostgreSQL satisfy the NULL slice
+                # directly from ix_policies_scope_session without residual filtering.
+                null_stmt = null_stmt.order_by(asc(SqlPolicy.session_id), asc(SqlPolicy.id)).limit(
+                    _LIST_DEFAULT_POLICIES_PAGE_SIZE
+                )
+                with self._unshared_session("list_default_policies") as session:
+                    page = list(session.execute(null_stmt).scalars().all())
+                policies.extend(_to_entity(row) for row in page)
+                if len(page) < _LIST_DEFAULT_POLICIES_PAGE_SIZE:
+                    break
+                after_id = page[-1].id
+
+            after_non_null: tuple[str, str] | None = None
+            while True:
+                non_null_stmt = (
+                    select(SqlPolicy)
+                    .with_hint(SqlPolicy, "FORCE INDEX (ix_policies_scope_session)", "mysql")
+                    .where(
+                        SqlPolicy.workspace_id == workspace_id,
+                        SqlPolicy.scope == default_scope,
+                        SqlPolicy.session_id.is_not(None),
+                    )
+                )
+                if after_non_null is not None:
+                    non_null_stmt = non_null_stmt.where(
+                        keyset_after(
+                            dialect_name,
+                            (SqlPolicy.session_id, SqlPolicy.id),
+                            after_non_null,
+                        )
+                    )
+                non_null_stmt = non_null_stmt.order_by(
+                    asc(SqlPolicy.session_id), asc(SqlPolicy.id)
+                ).limit(_LIST_DEFAULT_POLICIES_PAGE_SIZE)
+                with self._unshared_session("list_default_policies") as session:
+                    page = list(session.execute(non_null_stmt).scalars().all())
+                policies.extend(_to_entity(row) for row in page)
+                if len(page) < _LIST_DEFAULT_POLICIES_PAGE_SIZE:
+                    break
+                last = page[-1]
+                assert last.session_id is not None
+                after_non_null = (last.session_id, last.id)
+
+            # Preserve each dialect's exact SQL ``ORDER BY created_at, id`` tie-break order:
+            # Cloudflare D1 stores Uuid16 as standard base64 text, whereas binary dialects
+            # order raw 16-byte UUIDs identically to lowercase hex.
+            if dialect_name == "cloudflare_d1":
+                policies.sort(
+                    key=lambda policy: (
+                        policy.created_at,
+                        base64.b64encode(bytes.fromhex(policy.id)).decode("ascii"),
+                    )
+                )
+            elif after_non_null is None and all(p.session_id is None for p in policies):
+                policies.sort(key=lambda policy: policy.created_at)
+            else:
+                policies.sort(key=lambda policy: (policy.created_at, policy.id))
+            return policies
+
         with self._session("list_default_policies") as session:
             stmt = (
                 select(SqlPolicy)
