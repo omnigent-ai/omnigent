@@ -17,6 +17,7 @@ from omnigent.runner.subagent_work import (
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result
 from omnigent.runtime.prompt import (
     EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
+    SIDE_REFERENCE_ONLY_INSTRUCTIONS,
     SUBAGENT_WAKE_NOTICE_INSTRUCTION,
     SUBAGENT_WAKE_NOTICE_SHAPE,
     WORKSPACE_IMAGE_INSTRUCTION,
@@ -725,3 +726,14 @@ def test_delivered_instructions_report_the_skill_listing_only_when_injected() ->
     # A startup channel carries no listing whatever the turn's tools.
     startup = compose_delivered_instructions(spec, "claude-native", tool_schemas=load_skill)
     assert startup.skill_listing is None
+
+
+def test_side_chat_boundary_leaves_the_parents_running_work_to_it() -> None:
+    """A mid-turn side chat leaves the parent's unanswered request and edits to the parent."""
+    assert "not your current task" in SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    assert "tool calls" in SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    assert "had not finished answering" in SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    assert "same workspace" in SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    assert "do not investigate or finish them unless the user asks" in (
+        SIDE_REFERENCE_ONLY_INSTRUCTIONS
+    )
