@@ -1289,6 +1289,49 @@ describe("ForkSessionDialog", () => {
       });
     });
 
+    // Native agy is a switch target; an ACP row (Grok Build) forks only into its own agent.
+    it.each([
+      ["native Antigravity", "antigravity-native", "gemini-3.1-pro-low", "Gemini 3.1 Pro (Low)"],
+      ["Grok Build", "grok", "grok-4.5", "grok-4.5"],
+    ])("lists the host's %s models and sends the pick", async (_label, harness, id, name) => {
+      const agy = testAgent("ag_agy_native", "antigravity-native-ui", {
+        display_name: "Antigravity",
+        harness: "antigravity-native",
+      });
+      const grokSource = testAgent("ag_source", "source", {
+        harness: "grok",
+        acpHarness: true,
+        acpModelPicker: true,
+      });
+      setAgents([...AVAILABLE_AGENTS, agy, grokSource], harness === "grok" ? "grok" : "claude-sdk");
+      catalogs({
+        host_1: {
+          data: [
+            { id, displayName: name },
+            { id: "other-model", displayName: "Other" },
+          ],
+        },
+      });
+      renderDialog(CURSOR_SOURCE);
+      if (harness !== "grok") {
+        openAgentSelect();
+        fireEvent.click(screen.getByTestId("fork-session-agent-option-ag_agy_native"));
+      }
+
+      expect(useHostModelOptionsMock).toHaveBeenCalledWith("host_1", harness, true);
+      expect(screen.queryByLabelText("Reasoning effort")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("fork-session-config-model"));
+      fireEvent.click(screen.getByRole("option", { name }));
+      fireEvent.click(screen.getByTestId("fork-session-submit"));
+
+      await waitFor(() => expect(forkSessionMock).toHaveBeenCalledTimes(1));
+      // A model pick also settles effort, which these harnesses don't offer.
+      expect(forkSessionMock.mock.calls[0]![1]?.config).toEqual({
+        modelOverride: id,
+        reasoningEffort: "default",
+      });
+    });
+
     it("sends no model when the host's Cursor lookup failed and only the mode was touched", async () => {
       catalogs({ host_1: { error: new Error("cursor-agent models exited with status 1") } });
       renderDialog(CURSOR_SOURCE);
@@ -1305,7 +1348,7 @@ describe("ForkSessionDialog", () => {
     });
 
     // A same-agent fork copies the source's model unless the request names one, so a
-    // Cursor fork names Default exactly when the new host lacks the model it would carry.
+    // host-catalog fork names Default exactly when the new host lacks the model it would carry.
     it.each([
       {
         name: "a pick the new host lacks",
@@ -1328,6 +1371,14 @@ describe("ForkSessionDialog", () => {
         host2: [...CURSOR_MODELS, { id: "gpt-5.3-codex", displayName: "GPT 5.3 Codex" }],
         label: "GPT 5.3 Codex",
         config: {},
+      },
+      {
+        // agy ids aren't Cursor variants, so the host's base id doesn't offer the source's.
+        name: "a native agy source model the new host lacks",
+        source: ["antigravity-native", "gemini-3.1-pro-low"],
+        host2: [{ id: "gemini-3.1-pro", displayName: "Gemini 3.1 Pro" }],
+        label: "Default",
+        config: { modelOverride: "default" },
       },
       {
         // A Claude row's picker id ("opus") differs from the wire id a session persists.
