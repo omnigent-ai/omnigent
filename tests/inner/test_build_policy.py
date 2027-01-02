@@ -150,7 +150,16 @@ def test_oci_guard_files(case: str, tmp_path: Path) -> None:
     state.mkdir(mode=0o700)
     bundle = state / "bundle"
     bundle.mkdir()
-    process = {"args": ["/bin/true"], "capabilities": {"ambient": ["CAP_SYS_ADMIN"]}}
+    process = {
+        "args": ["/bin/true"],
+        "capabilities": {"ambient": ["CAP_SYS_ADMIN"]},
+        # A Dockerfile's own proxy settings must not route around the relay.
+        "env": [
+            "PATH=/usr/bin",
+            "HTTPS_PROXY=http://user:pass@proxy.example.com:3128",
+            "NO_PROXY=*",
+        ],
+    }
     spec = {
         "process": process,
         "linux": {
@@ -163,7 +172,8 @@ def test_oci_guard_files(case: str, tmp_path: Path) -> None:
     arguments = ["run", "--bundle", str(bundle), "build-step"]
     limits = [{"type": "RLIMIT_NPROC", "soft": 128, "hard": 128}]
     profile = harden_oci_spec(spec, limits)["linux"]["seccomp"]
-    policy = {"state": str(state), "limits": limits, "seccomp": profile}
+    egress = {"proxy": "http://127.0.0.1:40000", "ca": str(tmp_path / "ca.pem")}
+    policy = {"state": str(state), "limits": limits, "seccomp": profile, "egress": egress}
     if case in {"exec", "cap-option"}:
         target = state / "process.json"
         target.write_text(json.dumps(process))
@@ -227,9 +237,35 @@ def test_oci_guard_files(case: str, tmp_path: Path) -> None:
     assert payload["noNewPrivileges"] is True
     assert all(not entry for entry in payload["capabilities"].values())
     assert payload["rlimits"] == limits
+    environment = dict(entry.split("=", 1) for entry in payload["env"])
+    assert environment.pop("PATH") == "/usr/bin"
+    assert environment == {
+        **dict.fromkeys(
+            ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"), egress["proxy"]
+        ),
+        **dict.fromkeys(
+            (
+                "SSL_CERT_FILE",
+                "REQUESTS_CA_BUNDLE",
+                "CURL_CA_BUNDLE",
+                "NODE_EXTRA_CA_CERTS",
+                "PIP_CERT",
+                "GIT_SSL_CAINFO",
+            ),
+            "/dev/omnigent-build-ca.pem",
+        ),
+    }
     if case != "exec":
         assert "SCMP_ARCH_X32" in updated["linux"]["seccomp"]["architectures"]
         assert any("unshare" in row["names"] for row in updated["linux"]["seccomp"]["syscalls"])
+        assert updated["mounts"] == [
+            {
+                "destination": "/dev/omnigent-build-ca.pem",
+                "type": "bind",
+                "source": egress["ca"],
+                "options": ["rbind", "ro", "nosuid", "nodev", "noexec"],
+            }
+        ]
 
 
 # The standalone guard must not drift from the separately reviewed tool manifest.

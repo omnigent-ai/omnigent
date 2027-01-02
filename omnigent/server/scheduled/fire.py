@@ -100,6 +100,8 @@ from omnigent.factory.slack_manager_fire import (
     skip_disabled_manager_fire,
 )
 from omnigent.factory.slack_trigger import manager_marker_policy
+from omnigent.factory.team import TEAM_EXECUTION_UNAVAILABLE, is_team_host
+from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.mcp_selection import mcp_selection_revision
 from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
@@ -246,15 +248,17 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     STARTUP_SETTLED_BY_LABEL,
+    TIMER_WAKE_FAILURE_LABEL_PREFIX,
     ConversationNotFoundError,
     failed_unbound_startup,
     muted_labels,
     runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.session_lifecycle import blocked_on_asks_person, is_session_closed
 
 if TYPE_CHECKING:
+    from omnigent.factory.team import FactoryTeam
     from omnigent.server.managed_hosts import ManagedLaunch, ManagedLaunchTracker
     from omnigent.server.routes._sessions.orchestration import ObservedManagedHost
     from omnigent.spec import ExecutorSpec
@@ -604,7 +608,7 @@ def format_run_time(epoch_seconds: float, timezone: ZoneInfo) -> str:
 # the sent message carries it: the task keeps the prompt its owner wrote, so the
 # automation pages never show it. The chat hides it by exact text, so a change
 # here or to its run-time line also goes in web/src/lib/systemMessage.ts.
-UNATTENDED_RUN_NOTE = (
+_AUTOMATION_NOTE_PREFIX = (
     "<omnigent-automation-context>\n"
     "Note: an Omnigent automation sent this message, and no one is watching this run. "
     "No one can answer questions, approve requests or give input, so work toward the "
@@ -617,28 +621,44 @@ UNATTENDED_RUN_NOTE = (
     "independent work that does not depend on those decisions. If an action is denied or "
     "requires unavailable approval, skip that action and explain the blocker. Continue "
     "independent work and permitted alternatives. Do not change permission settings to "
-    "get past the restriction. If you have the sys_journal tools, start by reading your "
+    "get past the restriction. "
+)
+_JOURNAL_STEPS = (
+    "If you have the sys_journal tools, start by reading your "
     "journal with sys_journal_read; if the session has no plan, write one with "
     "sys_journal_write_plan (one step is fine); and before your final reply, write a "
-    "status for each step you worked on with sys_journal_write_status. Lead your final "
+    "status for each step you worked on with sys_journal_write_status. "
+)
+_AUTOMATION_NOTE_SUFFIX = (
+    "Lead your final "
     "reply with unresolved decisions and assumptions, prioritizing those the user is most "
     "likely to want to change, then summarize what you did and anything you couldn't do.\n"
     "</omnigent-automation-context>"
 )
 
+UNATTENDED_RUN_NOTE = _AUTOMATION_NOTE_PREFIX + _JOURNAL_STEPS + _AUTOMATION_NOTE_SUFFIX
+
+# A trigger check runs every couple of minutes and usually finds nothing, so it keeps
+# no journal. The chat hides this text as the first EARLIER_AUTOMATION_CONTEXT_NOTES.
+TRIGGER_UNATTENDED_RUN_NOTE = _AUTOMATION_NOTE_PREFIX + _AUTOMATION_NOTE_SUFFIX
+
 
 _AUTOMATION_CONTEXT_OPEN = "<omnigent-automation-context>\n"
 
 
-def unattended_run_note(sent_at: float, *, scheduled: bool = False) -> str:
+def unattended_run_note(
+    sent_at: float, *, scheduled: bool = False, trigger_check: bool = False
+) -> str:
     """:data:`UNATTENDED_RUN_NOTE`, opening with the labeled occurrence or send time.
 
     The run time saves the agent a clock lookup; the chat hides this line with the note.
+    A trigger check passes ``trigger_check`` for the variant without the journal steps.
     """
     seconds = int(sent_at)
     run_time = f"{datetime.fromtimestamp(seconds, UTC):%Y-%m-%dT%H:%M:%SZ}"
     label = "Scheduled occurrence time" if scheduled else "Run time"
-    return UNATTENDED_RUN_NOTE.replace(
+    note = TRIGGER_UNATTENDED_RUN_NOTE if trigger_check else UNATTENDED_RUN_NOTE
+    return note.replace(
         _AUTOMATION_CONTEXT_OPEN,
         f"{_AUTOMATION_CONTEXT_OPEN}{label}: {run_time} (Unix time {seconds}).\n",
         1,
@@ -654,11 +674,11 @@ def _scheduled_input_identity() -> dict[str, str]:
     return {"stable_id": uuid.uuid5(uuid.NAMESPACE_URL, key).hex}
 
 
-def _prompt_event(prompt: str) -> SessionEventInput:
+def _prompt_event(prompt: str, *, trigger_check: bool = False) -> SessionEventInput:
     """Build the user-message event that carries a task's prompt to the runner."""
     run = current_scheduled_run()
     at = run.scheduled_at if run is not None else time.time()
-    note = unattended_run_note(at, scheduled=run is not None)
+    note = unattended_run_note(at, scheduled=run is not None, trigger_check=trigger_check)
     text = f"{strip_trigger_header(prompt).rstrip()}\n\n{note}"
     return SessionEventInput(
         type="message",
@@ -673,7 +693,7 @@ def _prompt_event(prompt: str) -> SessionEventInput:
 def _task_event(task: ScheduledTask) -> SessionEventInput:
     """The message a firing sends: a loop's or task's prompt, or a timer's hidden wake."""
     if task.kind != "timer":
-        return _prompt_event(run_prompt_text(task))
+        return _prompt_event(run_prompt_text(task), trigger_check=is_trigger_automation(task))
     if timer_origin(task.name) == "loop":
         # A /loop tick is the prompt itself, shown in the transcript and tagged so
         # the web can label it as the loop's rather than the user's.
@@ -804,7 +824,7 @@ async def _continued_session_activity(deps: FireDeps, task: ScheduledTask) -> An
     return activity.get(session_id)
 
 
-def _session_is_busy(session_id: str, session: Any) -> bool:
+def session_is_busy(session_id: str, session: Any) -> bool:
     """Whether a session shows a turn in progress, or waits on an approval or a question."""
     from omnigent.server.routes._sessions.helpers import _session_status_from_cache
 
@@ -812,11 +832,6 @@ def _session_is_busy(session_id: str, session: Any) -> bool:
     # A native session can report idle while it waits on an approval or a question.
     waiting = session.runner_id is not None and bool(session.pending_elicitation_count)
     return running or waiting
-
-
-# How an OpenCode provider retry starts its ``blocked_on`` label (``_post_retry_status`` in
-# the OpenCode forwarder): the turn is still working, and no person is asked anything.
-_PROVIDER_RETRY_BLOCKED_ON_PREFIX = "Retrying"
 
 
 def _session_awaits_answer(session: Any) -> bool:
@@ -832,8 +847,7 @@ def _session_awaits_answer(session: Any) -> bool:
         return False
     if session.pending_elicitation_count:
         return True
-    blocked_on = getattr(session, "blocked_on", None)
-    return bool(blocked_on) and not blocked_on.startswith(_PROVIDER_RETRY_BLOCKED_ON_PREFIX)
+    return blocked_on_asks_person(getattr(session, "blocked_on", None))
 
 
 def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bool]]:
@@ -845,7 +859,7 @@ def build_session_busy(deps: FireDeps) -> Callable[[ScheduledTask], Awaitable[bo
 
     async def session_busy(task: ScheduledTask) -> bool:
         session = await _continued_session_activity(deps, task)
-        return session is not None and _session_is_busy(task.session_id or "", session)
+        return session is not None and session_is_busy(task.session_id or "", session)
 
     return session_busy
 
@@ -888,7 +902,7 @@ def build_busy_until(deps: FireDeps) -> Callable[[ScheduledTask, int, int], Awai
         latest = runs[0] if runs else None
         # The previous poll may still be on its way in, e.g. while a sandbox starts.
         delivering = latest is not None and latest.status in ("scheduled", "starting")
-        if _session_is_busy(task.session_id or "", session) or delivering:
+        if session_is_busy(task.session_id or "", session) or delivering:
             until = now + recheck_s
         else:
             until = session.updated_at + BUSY_QUIET_SECONDS
@@ -1088,6 +1102,16 @@ async def _run_fire(
             recorder.release()
 
 
+async def _refused_team_task(task: ScheduledTask, recorder: _FireRecorder) -> bool:
+    """Refuse team runs before entering the owner's identity or using credentials."""
+    if not task.owner_team:
+        return False
+    await recorder.finish(
+        "failed", error=TEAM_EXECUTION_UNAVAILABLE, error_code="team_execution_unavailable"
+    )
+    return True
+
+
 async def _run_fire_for_task(
     deps: FireDeps,
     task: ScheduledTask,
@@ -1105,6 +1129,8 @@ async def _run_fire_for_task(
     for recovery.
     """
     if await skip_disabled_manager_fire(deps.app_state, task, recorder.finish):
+        return
+    if await _refused_team_task(task, recorder):
         return
     # A deleted / rotated owner registration fires nothing — managed or
     # connected — and disables the task.
@@ -1449,7 +1475,9 @@ async def _disable_for_deleted_owner(
     )
 
 
-async def _pause_for_revoked_identity(deps: FireDeps, task: ScheduledTask) -> bool:
+async def _pause_for_revoked_identity(
+    deps: FireDeps, task: ScheduledTask, *, why: str = "owner can no longer be acted for"
+) -> bool:
     """Pause an active task whose owner can no longer be acted for; return whether it paused.
 
     Unlike disabling a deleted owner's task, pausing keeps the task, its run history
@@ -1478,9 +1506,7 @@ async def _pause_for_revoked_identity(deps: FireDeps, task: ScheduledTask) -> bo
             _logger.warning("scheduled fire: could not pause task %s", task.id, exc_info=True)
         return False
     if paused is not None:
-        _logger.warning(
-            "scheduled fire: task %s owner can no longer be acted for; paused task", task.id
-        )
+        _logger.warning("scheduled fire: task %s %s; paused task", task.id, why)
     return paused is not None
 
 
@@ -2322,7 +2348,10 @@ def continued_session_placement_problem(
                 "the session runs in a sandbox the automation's owner does not own",
                 "host_not_owned",
             )
-        in_sandbox = host.sandbox_provider is not None
+        # A team task's pinned host that its owner doesn't own is its team's lasting host.
+        in_sandbox = host.sandbox_provider is not None and (
+            task.owner_team is None or _task_owns_host(task, host)
+        )
         if in_sandbox != (task.execution_target == "managed_sandbox"):
             where = "in a sandbox" if in_sandbox else "on a connected host"
             return (
@@ -2517,7 +2546,9 @@ async def _owner_is_deleted(deps: FireDeps, task: ScheduledTask) -> bool:
     return owner.account_generation != task.account_generation
 
 
-async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> ScheduledTask:
+async def _resolve_effective_task(
+    deps: FireDeps, task: ScheduledTask, pinned: _PinnedHost | None = None
+) -> ScheduledTask:
     """Resolve the host/workspace the fire actually launches against.
 
     A managed-sandbox task starts hostless, even if a legacy row has a stale
@@ -2536,6 +2567,7 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
     A pinned ``host_id`` is left untouched — not re-resolved — and its liveness is
     enforced by the existing preflight, not here. The resolved values are never
     written back to the stored row; the next fire re-resolves the live host.
+    *pinned* is that host's authorization, if the caller already has it.
     """
     if task.execution_target == "managed_sandbox":
         if deps.sandbox_config is None or not deps.sandbox_config.managed_launch_supported:
@@ -2568,14 +2600,16 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
         # a stat to a host it doesn't own before being rejected. A host resolved
         # above (``task.host_id`` was None) is by construction the owner's own, so
         # only the pinned case needs this pre-RPC check.
+        scope: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
         if task.host_id is not None:
-            await _authorize_pinned_host(deps, task.user_id, task.account_generation, host_id)
+            scope = (pinned or await _authorize_task_host(deps, task, host_id)).scope()
         # Canonicalize the host's home dir to an ABSOLUTE realpath rather than
         # persisting the literal ``~``. ``conv.workspace`` is contracted to be an
         # already-resolved absolute path (many consumers do plain ``Path`` math /
         # ``startswith('/')`` on it without expanding ``~``), so a stat round-trip
         # here mirrors how the normal session-create path stores canonical_path.
-        workspace = await _resolve_default_workspace(deps, host_id)
+        with scope:
+            workspace = await _resolve_default_workspace(deps, host_id)
     if host_id is task.host_id and workspace is task.workspace:
         return task
     return replace(task, host_id=host_id, workspace=workspace)
@@ -2629,7 +2663,13 @@ async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> str | No
     if host_id is not None:
         return host_id
     if task.host_id is not None:
-        await _authorize_pinned_host(deps, task.user_id, task.account_generation, task.host_id)
+        await _authorize_pinned_host(
+            deps,
+            task.user_id,
+            task.account_generation,
+            task.host_id,
+            team=await _task_team(deps, task),
+        )
     _logger.info("scheduled fire: task %s waiting up to %.0fs for its host", task.id, grace_s)
     before_wait = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
     deadline = time.monotonic() + grace_s
@@ -3561,8 +3601,13 @@ async def _validate_fire_session_inputs(
     task: ScheduledTask,
     *,
     validate_workspace: bool,
+    pinned: _PinnedHost | None = None,
 ) -> Agent | tuple[str, str]:
-    """Return the validated agent or a failure reason and code."""
+    """Return the validated agent or a failure reason and code. *pinned* is the task's host
+    authorization, if the caller already has it.
+
+    :raises _CannotLaunchScheduledFire: When a team task's host isn't its team's.
+    """
     try:
         owner = task.user_id
         agent = await validate_session_agent(
@@ -3588,17 +3633,28 @@ async def _validate_fire_session_inputs(
                     "scheduled tasks connected-host execution requires host_id and workspace",
                     "missing_execution_input",
                 )
-            await validate_existing_host_workspace(
-                user_id=owner,
-                host_id=task.host_id,
-                workspace=task.workspace,
-                agent=agent,
-                agent_cache=deps.agent_cache,
-                host_store=deps.host_store,
-                host_registry=deps.host_registry,
-            )
+            host_owner = owner
+            scope: contextlib.AbstractContextManager[None] = contextlib.nullcontext()
+            if task.owner_team is not None:
+                # A team task's host is its team's, checked here, not its owner's.
+                pinned = pinned or await _authorize_task_host(deps, task, task.host_id)
+                scope = pinned.scope()
+                host_owner = None
+            with scope:
+                await validate_existing_host_workspace(
+                    user_id=host_owner,
+                    host_id=task.host_id,
+                    workspace=task.workspace,
+                    agent=agent,
+                    agent_cache=deps.agent_cache,
+                    host_store=deps.host_store,
+                    host_registry=deps.host_registry,
+                    host=pinned.host if pinned is not None else None,
+                )
     except OmnigentError as exc:
         return exc.message, exc.code
+    except _CannotLaunchScheduledFire:
+        raise
     except Exception:
         _logger.exception("scheduled fire: unexpected validation failure for task %s", task.id)
         return "scheduled task validation failed", ErrorCode.INTERNAL_ERROR
@@ -3644,6 +3700,7 @@ async def _authorize_pinned_host(
     host_id: str,
     *,
     allow_sandbox: bool = False,
+    team: FactoryTeam | None = None,
 ) -> Host:
     """Verify a host belongs to the task owner (local store read, no host RPC).
 
@@ -3659,7 +3716,66 @@ async def _authorize_pinned_host(
             error_code="host_registry_unavailable",
         )
     host = await asyncio.to_thread(deps.host_store.get_host, host_id)
-    return _require_pinned_host(host, owner, generation, host_id, allow_sandbox=allow_sandbox)
+    return _require_pinned_host(
+        host, owner, generation, host_id, allow_sandbox=allow_sandbox, team=team
+    )
+
+
+async def _task_team(deps: FireDeps, task: ScheduledTask) -> FactoryTeam | None:
+    """The verified team a team task runs for, read through its project, or None for a
+    personal task.
+
+    :raises _CannotLaunchScheduledFire: When the task's team isn't its project's team now.
+    """
+    if task.owner_team is None:
+        return None
+    from omnigent.factory.managed_tasks import watcher_target
+    from omnigent.factory.team import factory_team
+
+    target = watcher_target(task.prompt)
+    factory = getattr(deps.app_state, "factory", None)
+    team = None
+    if factory is not None and target is not None:
+        project = await asyncio.to_thread(factory.project, target.project_id, refresh_gate=False)
+        if project is not None:
+            team = await asyncio.to_thread(factory_team, factory, project)
+    if team is None or team.owner_team != task.owner_team:
+        raise _CannotLaunchScheduledFire(
+            "the automation's team is not its project's verified team",
+            error_code="host_not_owned",
+        )
+    return team
+
+
+@dataclass(frozen=True)
+class _PinnedHost:
+    """A task's authorized pinned host, and the verified team it runs for, if any."""
+
+    host: Host
+    team: FactoryTeam | None
+
+    def scope(self) -> contextlib.AbstractContextManager[None]:
+        """Scope team RPCs to the team's verified registration; preserve personal callers'."""
+        if self.team is None:
+            return contextlib.nullcontext()
+        return host_owner_scope(self.team.principal_id, self.host.account_generation)
+
+
+async def _authorize_task_host(deps: FireDeps, task: ScheduledTask, host_id: str) -> _PinnedHost:
+    """Authorize *task*'s pinned host, with the verified team it runs for, once a request."""
+    team = await _task_team(deps, task)
+    host = await _authorize_pinned_host(
+        deps, task.user_id, task.account_generation, host_id, team=team
+    )
+    return _PinnedHost(host, team)
+
+
+def _owner_may_use_host(host: Host, owner: str | None, team: FactoryTeam | None) -> bool:
+    """Whether *owner*'s work may run on *host*: a project's verified *team* host for a team
+    project, never the owner's own, and the owner's own host for any other."""
+    if team is not None:
+        return is_team_host(team, host.host_id, host.user_id)
+    return owner is None or host.user_id == owner
 
 
 def _require_pinned_host(
@@ -3669,24 +3785,32 @@ def _require_pinned_host(
     host_id: str,
     *,
     allow_sandbox: bool = False,
+    team: FactoryTeam | None = None,
 ) -> Host:
-    """Apply the same authorization to a host already read by its primary key."""
+    """Apply the same authorization to a host already read by its primary key.
+
+    Only a caller that resolved a project's verified *team* passes it. *generation* is the
+    owner's registration, which the owner's own host must carry. A team host must carry no
+    account registration at all.
+    """
     if host is None:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} was not found",
             error_code="host_not_found",
         )
-    if owner is not None and host.user_id != owner:
+    if not _owner_may_use_host(host, owner, team):
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} is not owned by the scheduled task owner",
             error_code="host_not_owned",
         )
-    if owner is not None and host.account_generation != generation:
+    expected = None if team is not None else generation
+    if owner is not None and host.account_generation != expected:
         raise _CannotLaunchScheduledFire(
             f"connected host {host_id!r} belongs to a different account registration",
             error_code="host_authority_revoked",
         )
-    if host.sandbox_provider is not None and not allow_sandbox:
+    # A team's verified host, checked above, is its project's lasting host, not a sandbox run.
+    if host.sandbox_provider is not None and not allow_sandbox and team is None:
         raise _CannotLaunchScheduledFire(
             "automations cannot use an existing sandbox; select a new sandbox for each run",
             error_code="existing_sandbox_not_allowed",
@@ -4281,7 +4405,7 @@ def _make_managed_sandbox_dispatch(deps: FireDeps) -> LaunchDispatch:
             # No browser preference applies to a fire; keep the server default.
             await deps.startup_inputs.enqueue(
                 conv.id,
-                _prompt_event(run_prompt_text(task)),
+                _prompt_event(run_prompt_text(task), trigger_check=is_trigger_automation(task)),
                 user_id=task.user_id or RESERVED_USER_LOCAL,
                 headers=Headers({BACKGROUND_SESSION_TITLES_HEADER: "on"}),
                 user_authored=False,
@@ -4900,6 +5024,12 @@ def _timer_host_retries_enabled(deps: FireDeps) -> bool:
     return flags is not None and flags.enabled(Feature.TIMER_HOST_RETRIES)
 
 
+def _timer_wake_failure_pause_enabled(deps: FireDeps) -> bool:
+    """Whether a repeating timer whose wakes keep reaching no runner is paused."""
+    flags = getattr(deps.app_state, "feature_flags", None)
+    return flags is not None and flags.enabled(Feature.TIMER_WAKE_FAILURE_PAUSE)
+
+
 def _timer_identity_retries_enabled(deps: FireDeps) -> bool:
     """Whether a one-shot timer whose owner couldn't be acted for fires again later."""
     flags = getattr(deps.app_state, "feature_flags", None)
@@ -5141,6 +5271,65 @@ async def _check_timer_wake(deps: FireDeps, task: ScheduledTask, conv: Conversat
     raise TimerWakeRefused(reason)
 
 
+# Failed wakes in a row before a repeating timer is paused, and the least time they span.
+# One failed sandbox launch holds off unattended retries for 15 minutes or more, so a
+# frequent timer would otherwise reach the count on a single real failure.
+_TIMER_WAKE_FAILURE_LIMIT = 5
+_TIMER_WAKE_FAILURE_MIN_SPAN_S = 60 * 60
+
+
+async def _count_failed_timer_wake(
+    deps: FireDeps, task: ScheduledTask, conv: Conversation, now: float
+) -> str | None:
+    """Count a wake that reached no runner; return why to pause the timer, or ``None``.
+
+    The count is a label on the timer's session, since a timer keeps only its newest run.
+    If it can't be read or saved, the firing just fails as before.
+    """
+    key = TIMER_WAKE_FAILURE_LABEL_PREFIX + task.id
+    count, first_at = 0, int(now)
+    try:
+        # A deployment's gate may read a remote flag service, so it's read off the loop.
+        if not await asyncio.to_thread(_timer_wake_failure_pause_enabled, deps):
+            return None
+        with contextlib.suppress(ValueError):
+            count, first_at = map(int, conv.labels.get(key, "").split(":"))
+        count += 1
+        if count < _TIMER_WAKE_FAILURE_LIMIT or now - first_at < _TIMER_WAKE_FAILURE_MIN_SPAN_S:
+            await asyncio.to_thread(
+                deps.conversation_store.set_labels,
+                conv.id,
+                {key: f"{count}:{first_at}"},
+                require_conversation=True,
+            )
+            return None
+        # Cleared before the pause, so a timer made active again starts a new count.
+        await asyncio.to_thread(deps.conversation_store.delete_label, conv.id, key)
+    except Exception:
+        _logger.warning(
+            "scheduled fire: could not count a failed wake of timer %s", task.id, exc_info=True
+        )
+        return None
+    backoff = deps.managed_launches.unattended_backoff(conv.id) if deps.managed_launches else None
+    cause = f" Last error: {backoff[0].error.rstrip('.')}." if backoff else ""
+    return (
+        f"Paused: {count} wakes in a row reached no runner.{cause} "
+        "Once the session can run again, cancel this timer and set a new one."
+    )
+
+
+async def _pause_unreachable_timer(
+    deps: FireDeps, task: ScheduledTask, recorder: _ClaimedRunRecorder, session_id: str, why: str
+) -> bool:
+    """Pause the timer and record *why* on its run; return whether it paused."""
+    if not await _pause_for_revoked_identity(deps, task, why="kept reaching no runner"):
+        return False
+    await recorder.finish(
+        "failed", conversation_id=session_id, error=why, error_code="timer_wake_paused"
+    )
+    return True
+
+
 async def _fire_timer(
     deps: FireDeps,
     task: ScheduledTask,
@@ -5161,7 +5350,8 @@ async def _fire_timer(
     unless it may have reached the runner. The session's input policies check the wake as
     they would a message. A cancel stops later firings; one already on its way may still
     arrive. A wake that finds its host's tunnel on another replica's route, before its
-    prompt is sent, gets the firing back the same way.
+    prompt is sent, gets the firing back the same way. With ``timer_wake_failure_pause``
+    on, a repeating timer whose wakes keep reaching no runner is paused.
     """
     session_id = task.session_id
     assert session_id is not None  # a timer always names its session
@@ -5261,6 +5451,14 @@ async def _fire_timer(
         ):
             return
         _logger.exception("scheduled fire: timer %s could not wake session %s", task.id, conv.id)
+        # A one-time timer has no later firing to stop.
+        if not is_one_time_rule(task.rrule) and _is_unreachable_session(exc):
+            why = await _count_failed_timer_wake(deps, task, conv, now())
+            # Joined, so a cancelled firing can't pause the timer without recording why.
+            if why is not None and await await_joined(
+                _pause_unreachable_timer(deps, task, recorder, conv.id, why)
+            ):
+                return
         await recorder.finish(
             "failed",
             conversation_id=conv.id,
@@ -5268,6 +5466,15 @@ async def _fire_timer(
             error_code="launch_failed",
         )
         return
+    failures_key = TIMER_WAKE_FAILURE_LABEL_PREFIX + task.id
+    # Cleared with the feature off too, so turning it on never resumes an old count.
+    if failures_key in conv.labels:
+        try:
+            await asyncio.to_thread(deps.conversation_store.delete_label, conv.id, failures_key)
+        except Exception:
+            _logger.warning(
+                "scheduled fire: could not clear timer %s's failed wakes", task.id, exc_info=True
+            )
     await recorder.finish("succeeded", conversation_id=conv.id)
 
 
@@ -5309,6 +5516,9 @@ class ClaimedRunExecutor:
             progress_token = _PROMPT_SEND_PROGRESS.set(_PromptSendProgress(recorder.dispatching))
             stack.callback(_PROMPT_SEND_PROGRESS.reset, progress_token)
             stack.enter_context(scheduled_run_scope(run_log_context(task, lease.run)))
+            # Before acting as the owner or reading an event as them.
+            if await _refused_team_task(task, recorder):
+                return
             try:
                 with fire_stage("owner_identity"):
                     await self._enter_owner_identity(stack, task)
@@ -5448,6 +5658,9 @@ class ClaimedRunExecutor:
         propagates, so a later sweep checks the run again.
         """
         task = await asyncio.to_thread(self._deps.scheduled_task_store.get, run.scheduled_task_id)
+        if task is not None and task.owner_team:
+            # This server never runs a team task, so it has no startup of its own to inspect.
+            return "failed"
         if task is not None and task.kind == "timer":
             # A timer's wake is never resent; an interrupted firing is lost, and the
             # finished run removes a spent one-shot timer.
