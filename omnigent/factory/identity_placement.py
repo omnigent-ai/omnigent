@@ -509,7 +509,9 @@ class PlacementChoices:
                 harness, _ = role_agents.launch(
                     agent.id, overrides, self.identity.name, has_own_agent=has_own_agent
                 )
-            if harness is not None or preserve_mode:
+            if harness is not None or (
+                preserve_mode and "permission_mode" not in self.identity.session_overrides
+            ):
                 try:
                     role_create_permission_args(harness, mode)
                 except OmnigentError as exc:

@@ -28,6 +28,50 @@ pytestmark = pytest.mark.asyncio
 client_for = sessions.client_for
 
 
+async def test_placement_keeps_explicit_mode_with_smart_routing(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Manager can keep an explicit role mode while Smart Routing defers the harness."""
+    agent_id = uuid.uuid4().hex
+    monkeypatch.setitem(
+        sessions.AGENT_SPECS,
+        agent_id,
+        ("routing-agent", "harness: claude-native\n    smart_routing_harness: auto"),
+    )
+    client = client_for("factory")
+    project_id, identity_id = await sessions._project_with_identity(
+        client, db_uri, factory_on=True
+    )
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    host_id = uuid.uuid4().hex
+    client._transport.app.state.host_store.upsert_on_connect(host_id, "Computer", ALICE)
+    SqlAlchemyProjectStore(db_uri).update(
+        project_id,
+        user_id=ALICE,
+        config={"host_id": host_id, "workspace": "/project"},
+    )
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=sessions.NATIVE_AGENT_ID,
+        session_overrides={"permission_mode": "plan", "cost_control": "on"},
+    )
+    url = f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement"
+    expected = (await client.get(url, headers=AS_BOB)).json()["expected"]
+    changed = await client.put(
+        url,
+        headers=AS_BOB,
+        json={"agent": {"from": "server", "agent_id": agent_id}, "expected": expected},
+    )
+    assert changed.status_code == 200, changed.text
+    stored = identities.get_identity(project_id, identity_id)
+    assert stored is not None and stored.agent_id == agent_id
+    assert stored.session_overrides == {"permission_mode": "plan", "cost_control": "on"}
+    assert "harness" not in stored.session_overrides
+
+
 @pytest.mark.parametrize("replacement_harness", ["codex-native", "claude-native"])
 async def test_placement_preserves_owner_permission_mode(
     client_for: Any, db_uri: str, tmp_path: Path, replacement_harness: str
