@@ -204,8 +204,14 @@ export function frameForTab(
         (frame.type === "changed" || (watched.size > 0 && !snapshotCoversWatched))
       )
         return null;
-      if (items.length === frame.items.length) return frame;
-      return { ...frame, items };
+      if (frame.type === "changed" || frame.watched === undefined) {
+        return items.length === frame.items.length ? frame : { ...frame, items };
+      }
+      const tabWatched = frame.watched.filter((id) => watched.has(id));
+      if (items.length === frame.items.length && tabWatched.length === frame.watched.length) {
+        return frame;
+      }
+      return { ...frame, items, watched: tabWatched };
     }
     case "removed": {
       const ids = frame.ids.filter((id) => watched.has(id));

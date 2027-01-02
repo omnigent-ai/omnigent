@@ -1,11 +1,15 @@
-// The runner and host liveness each session last reported over the updates stream,
+import type { SessionListWireItem } from "@/lib/sessionListCache";
+
+// The row, runner and host liveness each session last reported over the updates stream,
 // tagged with arrival order. `GET /v1/sessions` omits `runner_online` and
 // `host_online`, so HTTP list reads fill omitted fields from here instead of wiping
 // them back to `undefined`. If an HTTP response does include a field, a stream
 // report that arrived after the read started still supersedes the in-flight read.
 
 export interface StreamLivenessState {
+  readonly row: SessionListWireItem;
   readonly runnerOnline?: boolean;
+  readonly runnerObservedAt?: number | null;
   readonly hasHostOnline: boolean;
   readonly hostOnline: boolean | null;
   /** Bound runner id observed with this report (`null` = unbound, `undefined` = absent). */
@@ -27,30 +31,23 @@ export function currentLivenessOrder(): number {
 }
 
 /**
- * Record runner/host liveness from stream rows. Rows carrying neither field
- * (e.g. an older server or a router without liveness wired) are ignored.
+ * Record stream rows and their runner/host liveness. Rows carrying neither liveness
+ * field (e.g. an older server or a router without liveness wired) keep the prior liveness.
  *
  * @param items - Raw wire rows from a snapshot or changed frame (before null stripping).
  */
-export function noteStreamLiveness(
-  items: readonly {
-    id: string;
-    runner_online?: boolean | null;
-    host_online?: boolean | null;
-    runner_id?: string | null;
-    host_id?: string | null;
-  }[],
-): void {
+export function noteStreamLiveness(items: readonly SessionListWireItem[]): void {
   for (const item of items) {
     const hasRunner = typeof item.runner_online === "boolean";
     const hasHost =
       item.host_online === true || item.host_online === false || item.host_online === null;
-    if (!hasRunner && !hasHost) continue;
     const prev = latest.get(item.id);
     order += 1;
     latest.delete(item.id);
     latest.set(item.id, {
+      row: item,
       runnerOnline: hasRunner ? (item.runner_online as boolean) : prev?.runnerOnline,
+      runnerObservedAt: hasRunner ? item.runner_observed_at : prev?.runnerObservedAt,
       hasHostOnline: hasHost || (prev?.hasHostOnline ?? false),
       hostOnline: hasHost ? (item.host_online as boolean | null) : (prev?.hostOnline ?? null),
       runnerId: "runner_id" in item ? (item.runner_id ?? null) : prev?.runnerId,

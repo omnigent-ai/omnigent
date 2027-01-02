@@ -12,6 +12,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SessionUpdatesProvider } from "@/hooks/SessionUpdatesProvider";
 import { factoryKeys, type IdentityPage, type ProjectIdentity } from "@/lib/factoryApi";
+import { findCachedListRow } from "@/lib/sessionListCache";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { wireListRow, WIRE_STREAMED_ROW } from "@/test/sessionListWire";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
@@ -608,7 +609,13 @@ it.each(["shared", "owned"] as const)(
     };
     act(() => {
       for (const watch of socket.sent) {
-        socket.emit({ type: "snapshot", items: watch.session_ids.includes(row.id) ? [row] : [] });
+        socket.emit({
+          type: "snapshot",
+          items: watch.session_ids.flatMap((id: string) => {
+            const cached = id === row.id ? row : findCachedListRow(client, id);
+            return cached ? [cached] : [];
+          }),
+        });
       }
     });
     expect(within(folder).queryByText(row.title)).toBeNull();
