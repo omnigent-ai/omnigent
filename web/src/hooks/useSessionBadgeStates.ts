@@ -57,9 +57,16 @@ export function useSessionBadgeStates(
 ): (SessionState | null)[] {
   const subscribe = useCallback(
     (notify: () => void) => {
-      const ids = new Set(conversations.map((conversation) => conversation.id));
+      // Only the live error can change between list updates. Check that session
+      // before asking React to read and serialize the whole folder again.
+      const watched = new Map(conversations.map((row) => [row.id, { row, error: liveError(row) }]));
       const changed = (id: string) => {
-        if (ids.has(id)) notify();
+        const previous = watched.get(id);
+        if (!previous) return;
+        const error = liveError(previous.row);
+        if (error === previous.error) return;
+        previous.error = error;
+        notify();
       };
       const unsubscribe = conversationRegistry.subscribe(changed);
       const unsubscribeDisposed = conversationRegistry.subscribeDisposed(changed);
