@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -3064,6 +3067,107 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not conversation_ids:
             return {}
+        if bounded_store_reads_p1_enabled():
+            workspace_id = current_workspace_id()
+            seen_bytes: set[bytes] = set()
+            canonical_ids: list[str] = []
+            passthrough_ids: list[str] = []
+            for cid in dict.fromkeys(conversation_ids):
+                try:
+                    decoded = uuid_to_bytes(cid)
+                except ValueError:
+                    passthrough_ids.append(cid)
+                    continue
+                if decoded in seen_bytes:
+                    continue
+                seen_bytes.add(decoded)
+                if len(decoded) == 16:
+                    canonical_ids.append(decoded.hex())
+                else:
+                    passthrough_ids.append(cid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            meta_chunk = 99 if self._engine.dialect.name == "cloudflare_d1" else 200
+            # Two fixed label keys + workspace_id = 3 fixed binds (<=97 IDs on D1; <=100
+            # IDs elsewhere so each statement probes <=200 primary keys).
+            label_chunk = 97 if self._conv_engine.dialect.name == "cloudflare_d1" else 100
+            multi_meta = len(query_ids) > meta_chunk
+            if multi_meta:
+                release_shared_read_session(self._engine)
+            meta_session_maker = self._unshared_session if multi_meta else self._session
+            meta_rows_list: list[Any] = []
+            for start in range(0, len(query_ids), meta_chunk):
+                chunk = query_ids[start : start + meta_chunk]
+                with meta_session_maker("get_session_connectivity") as session:
+                    meta_rows_list.extend(
+                        session.execute(
+                            select(
+                                SqlConversationMetadata.id,
+                                SqlConversationMetadata.runner_id,
+                                SqlConversationMetadata.host_id,
+                                SqlConversationMetadata.runner_last_seen,
+                            )
+                            .with_hint(
+                                SqlConversationMetadata,
+                                "FORCE INDEX (PRIMARY)",
+                                dialect_name="mysql",
+                            )
+                            .where(
+                                SqlConversationMetadata.workspace_id == workspace_id,
+                                SqlConversationMetadata.id.in_(chunk),
+                            )
+                        ).all()
+                    )
+            if not meta_rows_list:
+                return {}
+            found_ids = sorted({row.id for row in meta_rows_list})
+            multi_label = len(found_ids) > label_chunk
+            if multi_label:
+                release_shared_read_session(self._conv_engine)
+            conv_session_maker = self._conv_unshared_session if multi_label else self._conv_session
+            label_rows_list: list[Any] = []
+            for start in range(0, len(found_ids), label_chunk):
+                chunk = found_ids[start : start + label_chunk]
+                with conv_session_maker("get_session_connectivity") as ap_sess:
+                    label_rows_list.extend(
+                        ap_sess.execute(
+                            select(
+                                SqlConversationLabel.conversation_id,
+                                SqlConversationLabel.key,
+                                SqlConversationLabel.value,
+                            )
+                            .with_hint(
+                                SqlConversationLabel,
+                                "FORCE INDEX (PRIMARY)",
+                                dialect_name="mysql",
+                            )
+                            .where(
+                                SqlConversationLabel.workspace_id == workspace_id,
+                                SqlConversationLabel.conversation_id.in_(chunk),
+                                SqlConversationLabel.key.in_(
+                                    [FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY]
+                                ),
+                            )
+                        ).all()
+                    )
+            needs_workspace_ids = {
+                row.conversation_id for row in label_rows_list if row.key == FORK_SOURCE_LABEL_KEY
+            }
+            imported_ids = {
+                row.conversation_id
+                for row in label_rows_list
+                if row.key == IMPORT_SOURCE_LABEL_KEY
+            }
+            return {
+                row.id: SessionConnectivity(
+                    runner_id=row.runner_id,
+                    host_id=row.host_id,
+                    needs_workspace=row.id in needs_workspace_ids,
+                    imported=row.id in imported_ids,
+                    runner_last_seen=row.runner_last_seen,
+                )
+                for row in meta_rows_list
+            }
+
         unique_ids = list(set(conversation_ids))
         # runner_id and host_id are in the Omnigent DB (metadata).
         with self._session("get_session_connectivity") as session:
