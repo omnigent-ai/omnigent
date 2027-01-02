@@ -224,4 +224,4 @@ def test_codex_mcp_approval_question_remembers_session_approval(
     outputs = _tool_outputs(mock_llm_server_url, marker)
     for turn in project_list_turns:
         call_id = turn["tool_calls"][0]["call_id"]
-        assert '"projects"' in outputs.get(call_id, ""), outputs
+        assert "projects_next_cursor" in outputs.get(call_id, ""), outputs
