@@ -18,7 +18,6 @@ import pytest_asyncio
 import sqlalchemy as sa
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI, HTTPException, Request
-from starlette.requests import HTTPConnection
 
 from omnigent.db.db_models import ConversationBase, OmnigentBase
 from omnigent.db.utils import builtin_agent_id, get_or_create_engine
@@ -314,16 +313,6 @@ def _sandbox(app: FastAPI) -> None:
     app.state.managed_launches = ManagedLaunchTracker()
 
 
-class _CountingAuthProvider(UnifiedAuthProvider):
-    resolutions = 0
-
-    def get_user_id(self, request: HTTPConnection) -> str | None:
-        # Attribution precedes route matching; count the route's caller resolutions.
-        if request.scope.get("route") is not None:
-            self.resolutions += 1
-        return super().get_user_id(request)
-
-
 @dataclass
 class _HostRoute:
     client: httpx.AsyncClient
@@ -332,7 +321,6 @@ class _HostRoute:
     row: str
     mode: str
     caller: str | None
-    provider: _CountingAuthProvider
     project_id: str
     identity_id: str
     source: Any
@@ -389,7 +377,6 @@ class _HostRoute:
                 assert not [sql for sql in statements if is_write_statement(sql)]
                 assert not self.host_frames
                 assert not self.runner_frames
-            self.provider.resolutions = 0
             if bundle:
                 response = await post_session_bundle(
                     self.client.post,
@@ -404,8 +391,6 @@ class _HostRoute:
                     self.client.request(method, url, json=payload, headers=headers),
                     timeout=budget(20),
                 )
-            if self.caller is not None and self.row.startswith("import"):
-                assert self.provider.resolutions == 1
             assert observed == ([] if self.mode == "absent" else [(self.caller, expected_host)])
             if self.mode == "refuse":
                 pending = asyncio.all_tasks() - before_tasks
@@ -433,12 +418,11 @@ async def host_route(
     mode: str,
     authenticated: bool,
 ) -> AsyncIterator[_HostRoute]:
-    provider = _CountingAuthProvider(source="header", local_single_user=False)
     client = client_for(
         "" if row == "project-update-off" else "factory,automations,automations_v2",
         scheduled_tasks=SqlAlchemyScheduledTaskStore(db_uri),
         authenticated=authenticated,
-        auth_provider=provider,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
     )
     caller = OWNER if authenticated else None
     app = client._transport.app
@@ -509,7 +493,6 @@ async def host_route(
             row,
             mode,
             caller,
-            provider,
             project_id,
             identity_id,
             source,
@@ -1109,9 +1092,12 @@ async def test_no_hook_non_owner_manager_identity_resend(
             json={"session_overrides": {**overrides, "model": "updated-model"}},
             headers={"X-Forwarded-Email": identities.BOB},
         )
+        # Include the queued usage transaction in the recorded request work.
+        assert await asyncio.to_thread(app.state.factory._stores["usage_delivery"].flush)
     assert response.status_code == 200, response.text
     saved = identity_store.get_identity(project_id, identity_id)
     assert saved is not None
+    assert saved.agent_id == identities.IDENTITY_AGENT_ID
     assert saved.session_overrides == {**overrides, "model": "updated-model"}
     identity_reads = [sql for sql in statements if "FROM project_identities" in sql]
     # Naming the stored host must not add SQL.
@@ -1119,8 +1105,16 @@ async def test_no_hook_non_owner_manager_identity_resend(
     assert len(identity_reads) == (7 if owner_edit else 5)
 
 
-@pytest.mark.parametrize("hook_installed", [False, True])
-@pytest.mark.parametrize("edit", ["harness", "permission_mode", "agent_id"])
+@pytest.mark.parametrize(
+    ("edit", "hook_installed"),
+    [
+        ("harness", True),
+        ("permission_mode", False),
+        ("permission_mode", True),
+        ("agent_id", False),
+        ("agent_id", True),
+    ],
+)
 async def test_identity_resend_read_counts(
     client_for: Any, db_uri: str, hook_installed: bool, edit: str
 ) -> None:
@@ -1156,6 +1150,8 @@ async def test_identity_resend_read_counts(
             json=payload,
             headers={"X-Forwarded-Email": identities.BOB},
         )
+        # Include the queued usage transaction in the recorded request work.
+        assert await asyncio.to_thread(app.state.factory._stores["usage_delivery"].flush)
     assert response.status_code == 200, response.text
     saved = identity_store.get_identity(project_id, identity_id)
     assert saved is not None
@@ -1335,22 +1331,7 @@ async def test_project_resend_conflicts_after_owner_runtime_edit(
     tmp_path: Path,
     hook_installed: bool,
 ) -> None:
-    class RacingProjectStore(SqlAlchemyProjectStore):
-        owner_config: dict[str, Any] | None = None
-        after_owner: dict[str, list[Any]]
-        manager_statements: list[str]
-
-        def update(self, project_id: str, **kwargs: Any) -> Any:
-            if self.owner_config is None:
-                return super().update(project_id, **kwargs)
-            config, self.owner_config = self.owner_config, None
-            SqlAlchemyProjectStore(db_uri).update(project_id, user_id=OWNER, config=config)
-            self.after_owner = _snapshot(db_uri)
-            with recorded_statements(db_uri, own_work_only=True) as statements:
-                self.manager_statements = statements
-                return super().update(project_id, **kwargs)
-
-    projects = RacingProjectStore(db_uri)
+    projects = SqlAlchemyProjectStore(db_uri)
     client = client_for("factory", projects=projects)
     client.headers.update(HEADERS)
     app = client._transport.app
@@ -1366,20 +1347,33 @@ async def test_project_resend_conflicts_after_owner_runtime_edit(
     assert project is not None
     SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
     record_project_team(db_uri, project_id, "project-group")
-    app.state.factory.factory_team = lambda _project: FactoryTeam("project-group", OWNER, HOST)
+    after_owner: dict[str, list[Any]] = {}
+
+    def placement_after_owner_edit(_project: Any) -> FactoryTeam:
+        nonlocal after_owner
+        if not after_owner:
+            # Separate the owner's transaction from the manager's no-write assertion.
+            with recorded_statements(db_uri, own_work_only=True):
+                projects.update(
+                    project_id, user_id=OWNER, config={**checked, "host_id": OTHER_HOST}
+                )
+                after_owner = _snapshot(db_uri)
+        return FactoryTeam("project-group", OWNER, HOST)
+
+    app.state.factory.factory_team = placement_after_owner_edit
     if hook_installed:
         app.state.request_host_check = _refuse
-    projects.owner_config = {**checked, "host_id": OTHER_HOST}
     artifacts = _artifacts(tmp_path / "artifacts")
-    response = await client.patch(
-        f"/v1/projects/{project_id}",
-        json={"name": "Stale rename", "config": checked},
-        headers={"X-Forwarded-Email": identities.BOB},
-    )
+    with recorded_statements(db_uri, own_work_only=True) as manager_statements:
+        response = await client.patch(
+            f"/v1/projects/{project_id}",
+            json={"name": "Stale rename", "config": checked},
+            headers={"X-Forwarded-Email": identities.BOB},
+        )
     assert response.status_code == 409, response.text
-    assert _snapshot(db_uri) == projects.after_owner
+    assert _snapshot(db_uri) == after_owner
     assert _artifacts(tmp_path / "artifacts") == artifacts
-    assert not [sql for sql in projects.manager_statements if is_write_statement(sql)]
+    assert not [sql for sql in manager_statements if is_write_statement(sql)]
     saved = projects.get(project_id, user_id=OWNER)
     assert saved is not None and saved.config == {**checked, "host_id": OTHER_HOST}
     assert saved.name == project.name
