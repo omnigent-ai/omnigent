@@ -1,25 +1,36 @@
 """Name a Codex model-egress failure that Codex itself reports only as a retry.
 
-An expired or untrusted TLS certificate makes Codex retry indefinitely
+Any connection-level failure, such as an expired or untrusted TLS certificate
+or an egress proxy refusing the model route, makes Codex retry indefinitely
 ("Reconnecting... waiting for network") with no terminal turn event and no
-cause in the notification. The launcher that started ``codex`` prints the
-cause to stderr; pairing the two lets a turn fail fast with the real reason.
+cause in the notification. The launcher that started ``codex`` prints a
+certificate cause to stderr; pairing the two lets a turn fail fast with the
+real reason. Without one, a turn that only reconnects fails once it has done
+so for :data:`CONNECTION_STALL_TIMEOUT_S`.
 """
 
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from omnigent.harnesses.diagnostics import sanitize_diagnostic_text
 
 CERTIFICATE_FAILURE_CODE = "model_endpoint_certificate_rejected"
-CERTIFICATE_FAILURE_TITLE = "Codex can't reach its model endpoint"
+MODEL_ENDPOINT_FAILURE_TITLE = "Codex can't reach its model endpoint"
 CERTIFICATE_REMEDIATION = (
     "Renew the TLS certificate used to reach the model endpoint (on a Databricks "
     "laptop, run dbcert), then send your message again."
 )
+UNREACHABLE_FAILURE_CODE = "model_endpoint_unreachable"
+UNREACHABLE_REMEDIATION = (
+    "Check that this host can reach the model endpoint (network, proxy or egress "
+    "rules), then send your message again."
+)
+# Long enough for a dropped VPN or Wi-Fi handoff to recover on Codex's own retries.
+CONNECTION_STALL_TIMEOUT_S = 120.0
 _EVIDENCE_LIMIT = 300
 
 _CERTIFICATE_EXPIRED = re.compile(
@@ -148,6 +159,17 @@ def is_connection_failure_text(text: str | None) -> bool:
     return any(fragment in lowered for fragment in _CONNECTION_FAILURE_FRAGMENTS)
 
 
+def _connection_retry_text(params: Mapping[str, object]) -> str:
+    """:returns: e.g. ``"Reconnecting... waiting for network: Connection failed"``."""
+    error = params.get("error")
+    message = details = ""
+    if isinstance(error, Mapping):
+        message = str(error.get("message") or "").strip()
+        details = str(error.get("additionalDetails") or "").strip()
+    text = ": ".join(part for part in (message, details) if part) or "no detail reported"
+    return " ".join(sanitize_diagnostic_text(text).split())[:_EVIDENCE_LIMIT]
+
+
 def connection_retry_detail(params: Mapping[str, object]) -> str:
     """Describe a connection retry for the idle-watchdog failure reason.
 
@@ -155,14 +177,74 @@ def connection_retry_detail(params: Mapping[str, object]) -> str:
     :returns: e.g. ``"Codex is reconnecting to its model endpoint (Reconnecting...
         waiting for network: Connection failed: error sending request)"``.
     """
-    error = params.get("error")
-    message = details = ""
-    if isinstance(error, Mapping):
-        message = str(error.get("message") or "").strip()
-        details = str(error.get("additionalDetails") or "").strip()
-    text = ": ".join(part for part in (message, details) if part) or "no detail reported"
-    text = " ".join(sanitize_diagnostic_text(text).split())[:_EVIDENCE_LIMIT]
-    return f"Codex is reconnecting to its model endpoint ({text})"
+    return f"Codex is reconnecting to its model endpoint ({_connection_retry_text(params)})"
+
+
+def connection_stall_message(params: Mapping[str, object], *, model: str | None = None) -> str:
+    """The user-facing cause for a turn that only reconnected until the stall timeout.
+
+    :param params: The latest ``error`` retry notification params.
+    :param model: The model the turn ran with, e.g. ``"gpt-5"``, or ``None``.
+    :returns: e.g. ``"Codex could not connect to its model endpoint for gpt-5
+        after retrying for 2 minutes (Reconnecting... waiting for network: ...)."``
+    """
+    target = f" for {model}" if model else ""
+    minutes = round(CONNECTION_STALL_TIMEOUT_S / 60)
+    window = f"{minutes} minute{'s' if minutes != 1 else ''}"
+    return (
+        f"Codex could not connect to its model endpoint{target} after retrying for {window} "
+        f"({_connection_retry_text(params)})."
+    )
+
+
+def _event_turn_id(params: object) -> str | None:
+    """:returns: The turn a notification belongs to, e.g. ``"turn_123"``, or ``None``."""
+    if not isinstance(params, Mapping):
+        return None
+    turn = params.get("turn")
+    turn_id = params.get("turnId") or (turn.get("id") if isinstance(turn, Mapping) else None)
+    return turn_id if isinstance(turn_id, str) and turn_id else None
+
+
+class ConnectionRetryStall:
+    """How long one Codex turn has done nothing but retry connection failures.
+
+    Only another event of that turn shows its endpoint answered; thread- or
+    account-scoped notifications and other turns' events leave the run going.
+    """
+
+    def __init__(self) -> None:
+        self._since: tuple[str | None, float] | None = None
+
+    def reset(self) -> None:
+        """Forget the current run of connection retries."""
+        self._since = None
+
+    def note_event(self, method: str | None, params: object) -> None:
+        """Forget the run when the retrying turn sends anything but another connection retry.
+
+        :param method: The notification method, e.g. ``"item/agentMessage/delta"``.
+        :param params: Its params, e.g. ``{"turnId": "turn_123", "delta": "Hel"}``.
+        """
+        if self._since is None or _event_turn_id(params) != self._since[0]:
+            return
+        if method == "error" and isinstance(params, Mapping) and is_connection_retry(params):
+            return
+        self._since = None
+
+    def outlasted(self, turn_id: str | None) -> bool:
+        """Record a connection retry; return whether the run reached the timeout.
+
+        :param turn_id: The retrying turn, e.g. ``"turn_123"``; a different turn
+            starts a new run.
+        :returns: ``True`` once this turn has only been reconnecting for
+            :data:`CONNECTION_STALL_TIMEOUT_S`.
+        """
+        now = time.monotonic()
+        if self._since is None or self._since[0] != turn_id:
+            self._since = (turn_id, now)
+            return False
+        return now - self._since[1] >= CONNECTION_STALL_TIMEOUT_S
 
 
 def certificate_failure_message(
