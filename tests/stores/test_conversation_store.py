@@ -2050,8 +2050,10 @@ def test_bounded_list_latest_message_items_uses_per_conversation_limit_and_match
         # 7 unique DB conversations (equivalent UUID spellings queried once):
         # c1(1) + c0(3: 4+4+2) + c2(1) + c3(2: 4+2) + c4(1) + unknown(1) + other_ws(1) = 10 reads.
         assert len(selects) == 10
-        # Row budget 8 splits across 5 isolated DB transactions (mid-conversation on c0 and c3).
-        assert multi_txns == [5, 5]
+        # Row budget 8 splits across 5 isolated DB transactions (mid-conversation on c0 and c3),
+        # plus 1 close releasing the pre-existing ambient shared_read_scope() transaction so
+        # pool_size=1 pools cannot self-deadlock.
+        assert multi_txns == [5, 6]
         assert not any("row_number()" in s.lower() for s, _ in selects)
         cursor_pages = [s for s, _ in selects if "<" in s]
         assert len(cursor_pages) == 3  # c0 pages 2 & 3 + c3 page 2
@@ -15648,3 +15650,259 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_latest_message_empty_and_singleton_parity(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = conversation_store
+    cid = store.create_conversation().id
+    items = store.append(cid, [_message("old"), _reasoning(), _message("new"), _reasoning()])
+    read = store.list_latest_message_items_for_conversations
+    for features in (set(), {Feature.BOUNDED_STORE_READS}):
+        with serving_features(features):
+            with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+                assert read([]) == {}
+                assert read([cid, cid], -1) == {cid: []}
+                assert read(["invalid"], 0) == {"invalid": []}
+            assert statements == []
+            assert read([cid], 1) == {cid: [items[2]]}
+            assert read([cid]) == {cid: [items[2], items[0]]}
+
+
+def test_latest_message_workspace_and_uuid_parity_with_off_sql_budget(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    store = split_db_conversation_store
+    ws = current_workspace_id()
+    ids = [store.create_conversation(conversation_id=f"ab{i:030x}").id for i in range(25)]
+    empty, reasoning, *mixed = ids
+    store.append(reasoning, [_reasoning(), _reasoning()])
+    expected = {empty: [], reasoning: []}
+    for cid in mixed:
+        items = store.append(
+            cid,
+            [_message("old"), _message(cid), _reasoning(), _message("latest"), _reasoning()],
+        )
+        expected[cid] = [items[3], items[1]]
+
+    # Identical conversation and position keys must still resolve to different payloads.
+    shared = mixed[0]
+    with workspace_scope(ws + 1):
+        store.create_conversation(conversation_id=shared)
+        other = store.append(shared, [_reasoning(), _message("other workspace")])
+        other_only = store.create_conversation().id
+        store.append(other_only, [_message("private")])
+
+    upper = shared.upper()
+    dashed = str(uuid.UUID(mixed[-1]))
+    requested = [upper, *ids, dashed, shared, other_only, upper, empty]
+    expected.update({upper: [], dashed: [], other_only: []})
+    read = store.list_latest_message_items_for_conversations
+    with serving_features(set()) as active:
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+            off = read(requested, 2)
+        [query] = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+        assert "row_number()" in query.lower()
+        assert all("FORCE INDEX" not in sql.upper() for sql in statements)
+        active.add(Feature.BOUNDED_STORE_READS)
+        on = read(requested, 2)
+        assert on == off == expected
+        assert list(on) == list(off) == list(dict.fromkeys(requested))
+
+    with workspace_scope(ws + 1), serving_features(set()) as active:
+        off = read(ids, 2)
+        active.add(Feature.BOUNDED_STORE_READS)
+        assert read(ids, 2) == off == {cid: other[1:] if cid == shared else [] for cid in ids}
+
+
+@pytest.mark.parametrize("invalid", ["bad-uuid", "z" * 32, "x" * 16])
+def test_latest_message_invalid_uuid_parity(
+    conversation_store: SqlAlchemyConversationStore, invalid: str
+) -> None:
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.util.uuid import InvalidUuidError
+
+    # A malformed 16-byte string can equal the raw bytes of a preceding valid UUID.
+    cid = conversation_store.create_conversation(conversation_id=("x" * 16).encode().hex()).id
+    conversation_store.append(cid, [_message("valid")])
+    read = conversation_store.list_latest_message_items_for_conversations
+    with serving_features(set()) as active:
+        with pytest.raises(StatementError) as off:
+            read([cid, invalid])
+        active.add(Feature.BOUNDED_STORE_READS)
+        with pytest.raises(StatementError) as on:
+            read([cid, invalid])
+    assert type(on.value.orig) is type(off.value.orig) is InvalidUuidError
+    assert on.value.orig.args == off.value.orig.args
+
+
+@pytest.mark.parametrize("warm", [False, True])
+def test_latest_message_single_connection_transaction_parity(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, warm: bool
+) -> None:
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.entities import ConversationItem
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    monkeypatch.setattr(store_mod, "_LATEST_MESSAGES_MAX_STATEMENTS_PER_TRANSACTION", 10)
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patcher:
+            patcher.setitem(db_utils._engine_cache, db_uri, engine)
+            store = SqlAlchemyConversationStore(db_uri)
+        assert store._conv_engine is engine
+        ids = [store.create_conversation().id for _ in range(25)]
+        expected = {cid: store.append(cid, [_message(cid)]) for cid in ids}
+
+        def read(expected_transactions: int) -> dict[str, list[ConversationItem]]:
+            transactions = set()
+
+            def record(conn: Any, _cursor: Any, sql: str, *_: Any) -> None:
+                if "FROM conversation_items" in sql:
+                    transactions.add(conn.get_transaction())
+
+            pool = engine.pool
+            assert isinstance(pool, QueuePool)
+            with shared_read_scope():
+                if warm:
+                    assert store.get_conversation(ids[0]) is not None
+                    assert pool.checkedout() == 1
+                event.listen(engine, "before_cursor_execute", record)
+                try:
+                    result = store.list_latest_message_items_for_conversations(ids, 1)
+                finally:
+                    event.remove(engine, "before_cursor_execute", record)
+                assert len(transactions) == expected_transactions
+                assert store.get_conversation(ids[-1]) is not None
+            assert pool.checkedout() == 0
+            return result
+
+        with serving_features(set()) as active:
+            off = read(expected_transactions=1)
+            active.add(Feature.BOUNDED_STORE_READS)
+            on = read(expected_transactions=3)
+        assert on == off == expected
+        assert list(on) == list(off) == ids
+    finally:
+        engine.dispose()
+
+
+def test_latest_message_mysql_hints_and_sqlite_plans(
+    split_db_conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.stores.conversation_store import sqlalchemy_store as store_mod
+
+    store = split_db_conversation_store
+    engine = store._conv_engine
+    cid = store.create_conversation().id
+    items = _append_n_messages(store, cid, 4)
+    monkeypatch.setattr(store_mod, "_LIST_ITEMS_MAX_ROWS_PER_STATEMENT", 2)
+    mysql_queries: list[str] = []
+
+    def compile_mysql(_conn: Any, clause: Any, *_: Any) -> None:
+        if getattr(clause, "is_select", False):
+            mysql_queries.append(str(clause.compile(dialect=mysql.dialect())))
+
+    event.listen(engine, "before_execute", compile_mysql)
+    try:
+        with serving_features(set()) as active:
+            off = store.list_latest_message_items_for_conversations([cid], 3)
+            [legacy] = mysql_queries
+            assert "FORCE INDEX" not in legacy
+            mysql_queries.clear()
+            active.add(Feature.BOUNDED_STORE_READS)
+            with _capture_sql_with_params(engine) as executed:
+                on = store.list_latest_message_items_for_conversations([cid], 3)
+    finally:
+        event.remove(engine, "before_execute", compile_mysql)
+
+    assert on == off == {cid: list(reversed(items[-3:]))}
+    index = "ix_conversation_items_conv_type_position"
+    assert len(mysql_queries) == 2
+    assert all(f"FORCE INDEX ({index})" in query for query in mysql_queries)
+    reads = [(sql, params) for sql, params in executed if "FROM conversation_items" in sql]
+    assert len(reads) == 2
+    for sql, params in reads:
+        plan = _explain_driver(store, sql, params)
+        assert f"SEARCH conversation_items USING INDEX {index}" in plan, plan
+        assert "TEMP B-TREE" not in plan and "SCAN conversation_items" not in plan, plan
+
+
+def test_latest_message_d1_raw_bind_budget_and_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    reads: list[str] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params") or []
+        assert len(params) <= 100, (sql, len(params))
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if "FROM conversation_items" in sql:
+            reads.append(sql)
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+        monkeypatch.context() as patcher,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            patcher.setitem(db_utils._engine_cache, uri, engine)
+            store = SqlAlchemyConversationStore(uri)
+            table = SqlConversationItem.__table__
+            table.create(engine)
+            ids = [uuid.uuid4().hex for _ in range(25)]
+            with engine.begin() as connection:
+                for cid in ids:
+                    connection.execute(
+                        table.insert().values(
+                            conversation_id=cid,
+                            id=uuid.uuid4().hex,
+                            response_id="resp_latest",
+                            created_at=1,
+                            position=0,
+                            type=encode_item_type("message"),
+                            data=_message(cid).data.model_dump_json(),
+                            search_text="",
+                        )
+                    )
+
+            with serving_features(set()) as active:
+                off = store.list_latest_message_items_for_conversations(ids, 1)
+                assert len(reads) == 1 and "row_number()" in reads[0].lower()
+                reads.clear()
+                active.add(Feature.BOUNDED_STORE_READS)
+                on = store.list_latest_message_items_for_conversations(ids, 1)
+            assert len(reads) > 1
+            assert on == off
+            assert list(on) == list(off) == ids
+            for cid in ids:
+                [item] = on[cid]
+                assert item.data == _message(cid).data
+        finally:
+            engine.dispose()

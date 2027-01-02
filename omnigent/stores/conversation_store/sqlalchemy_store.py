@@ -6767,14 +6767,22 @@ class SqlAlchemyConversationStore(ConversationStore):
             # conversation is queried once while keeping the exact caller keys in ``result``.
             query_ids: list[str] = []
             seen_canonical: set[bytes] = set()
+            seen_invalid: set[str] = set()
             for cid in unique_ids:
                 try:
                     canonical = uuid_to_bytes(cid)
                 except ValueError:
-                    canonical = cid.encode()
+                    if cid not in seen_invalid:
+                        seen_invalid.add(cid)
+                        query_ids.append(cid)
+                    continue
                 if canonical not in seen_canonical:
                     seen_canonical.add(canonical)
                     query_ids.append(cid)
+
+            # Release any ambient shared_read_scope() checkout before opening unshared
+            # transactions so pool_size=1, max_overflow=0 pools cannot self-deadlock.
+            release_shared_read_session(self._conv_engine)
 
             # Roll over a fresh unshared transaction at the page-budget boundary, carrying
             # ``last_position`` across transactions so even a large ``per_conversation_limit``
