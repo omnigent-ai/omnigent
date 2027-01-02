@@ -1074,9 +1074,12 @@ class AcpExecutor(Executor):
         self._tool_owners: dict[str, str] = {}
         self._tool_owner_collisions: set[str] = set()
 
-        # Context-window size (tokens) reported via ``usage_update``; surfaced by
-        # :meth:`max_context_tokens` so the UI context meter fills.
+        # Context-window size and fill (tokens) reported via ``usage_update``;
+        # surfaced by :meth:`max_context_tokens` and ``TurnComplete.usage`` so
+        # the UI context meter fills.
         self._context_window: int | None = None
+        self._context_tokens: int | None = None
+        self._turn_context_tokens: int | None = None
 
         # Bridges the ExecutorAdapter installs (by attribute) so the agent's
         # mid-turn ``session/request_permission`` routes through Omnigent's
@@ -2139,6 +2142,17 @@ class AcpExecutor(Executor):
         """Return the agent's reported context-window size, if observed yet."""
         return self._context_window
 
+    def _note_usage_update(self, update: _AcpJsonObject, *, in_turn: bool = False) -> None:
+        """Record ``size`` (context window) and ``used`` (context fill) from ``usage_update``."""
+        size = update.get("size")
+        if type(size) is int and size > 0:
+            self._context_window = size
+        used = update.get("used")
+        if type(used) is int and used >= 0:
+            self._context_tokens = used
+            if in_turn:
+                self._turn_context_tokens = used
+
     @staticmethod
     def _usage_from_result(result: _AcpJsonObject) -> dict[str, Any] | None:
         """Map an agent's final ``result.usage`` to Omnigent's usage keys.
@@ -2188,6 +2202,15 @@ class AcpExecutor(Executor):
         :returns: The usage dict (with ``model`` when known), or ``None``.
         """
         usage = self._usage_from_result(result)
+        context_tokens = (
+            self._turn_context_tokens
+            if self._turn_context_tokens is not None
+            else self._context_tokens
+        )
+        if context_tokens is not None:
+            merged_usage: dict[str, Any] = dict(usage) if usage is not None else {}
+            merged_usage.setdefault("context_tokens", context_tokens)
+            usage = merged_usage
         if usage is not None and self._active_model and "model" not in usage:
             usage["model"] = self._active_model
         return usage
@@ -2225,6 +2248,9 @@ class AcpExecutor(Executor):
         self._initial_model = None
         self._system_prompt_sent = False
         self._advertised_models = None
+        self._context_window = None
+        self._context_tokens = None
+        self._turn_context_tokens = None
         self._tool_names.clear()
         self._tool_inputs.clear()
         self._tool_identities.clear()
@@ -2440,9 +2466,7 @@ class AcpExecutor(Executor):
                     )
                 )
         elif update_type == _UPDATE_USAGE:
-            size = update.get("size")
-            if isinstance(size, int) and size > 0:
-                self._context_window = size
+            self._note_usage_update(update, in_turn=True)
 
         elif update_type == _UPDATE_CONFIG_OPTION:
             self._note_config_options(update.get("configOptions"))
@@ -2798,6 +2822,7 @@ class AcpExecutor(Executor):
         self._pending[req_id] = fut
         self._active_prompt_request_id = req_id
         self._cancel_grace_deadline = None
+        self._turn_context_tokens = None
 
         await self._send(
             {

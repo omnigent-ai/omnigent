@@ -689,6 +689,31 @@ def test_usage_update_sets_context_window() -> None:
     assert ex.max_context_tokens() == 200000
 
 
+def test_usage_update_surfaces_context_tokens_and_rejects_bools() -> None:
+    ex = AcpExecutor(AcpAgentConfig(command="x"))
+    ex._active_model = "model-a"
+    ex._handle_session_update({"sessionUpdate": "usage_update", "used": True, "size": True})
+    assert ex.max_context_tokens() is None
+    assert ex._usage_with_active_model({}) is None
+
+    ex._handle_session_update({"sessionUpdate": "usage_update", "used": 12345, "size": 200000})
+    assert ex.max_context_tokens() == 200000
+    assert ex._usage_with_active_model({}) == {"context_tokens": 12345, "model": "model-a"}
+    assert ex._usage_with_active_model(
+        {"usage": {"inputTokens": 100, "outputTokens": 20, "totalTokens": 120}}
+    ) == {
+        "input_tokens": 100,
+        "output_tokens": 20,
+        "total_tokens": 120,
+        "context_tokens": 12345,
+        "model": "model-a",
+    }
+
+    ex._reset_session_state()
+    assert ex.max_context_tokens() is None
+    assert ex._usage_with_active_model({}) is None
+
+
 def test_usage_maps_cached_reads_to_the_canonical_key() -> None:
     """
     ``cachedReadTokens`` surfaces as its own ``cache_read_input_tokens``.

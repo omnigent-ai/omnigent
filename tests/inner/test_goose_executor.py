@@ -1357,8 +1357,26 @@ async def test_run_turn_tracks_context_window_from_usage_update() -> None:
             )
 
     executor._send = fake_send  # type: ignore[method-assign]
-    [e async for e in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
+    events = [e async for e in executor.run_turn([{"role": "user", "content": "hi"}], [], "")]
     assert executor.max_context_tokens() == 200000
+    complete = [e for e in events if isinstance(e, TurnComplete)]
+    assert len(complete) == 1
+    assert complete[0].usage == {"context_tokens": 5}
+
+    executor._reset_process_state()
+    assert executor.max_context_tokens() is None
+    assert executor._usage_with_context_tokens({}) is None
+
+
+@pytest.mark.asyncio
+async def test_run_turn_ignores_bool_usage_update_fields() -> None:
+    executor = GooseExecutor()
+    executor._note_usage_update({"used": True, "size": True}, in_turn=True)
+    assert executor.max_context_tokens() is None
+    assert executor._usage_with_context_tokens({}) is None
+    assert executor._usage_from_result({"usage": {"inputTokens": True, "outputTokens": 7}}) == {
+        "output_tokens": 7
+    }
 
 
 # ---------------------------------------------------------------------------
