@@ -534,17 +534,27 @@ class _ZygoteServer:
     def _reap(self) -> None:
         """Non-blocking reap of any exited children into ``exit_codes``.
 
+        Runs on every select wake and every ``poll``, so it asks the kernel
+        only for children that have actually exited (``waitpid(-1)``): one
+        syscall when none has, however many children are live.
+
         Orphaned pids (a dropped runner's harness children) are reaped to avoid
         zombies but their exit code is discarded rather than stored, since no
-        client remains to poll it.
+        client remains to poll it. A reaped pid this zygote never forked is
+        dropped: nothing can poll for it.
         """
-        for pid in list(self._live):
+        while self._live:
             try:
-                waited, status = os.waitpid(pid, os.WNOHANG)
+                pid, status = os.waitpid(-1, os.WNOHANG)
             except ChildProcessError:
-                self._forget_pid(pid)
-                continue
-            if waited == 0:
+                # No children at all: every tracked pid was already reaped
+                # elsewhere, so no exit code can be recovered for it.
+                for gone in list(self._live):
+                    self._forget_pid(gone)
+                return
+            if pid == 0:
+                return  # children remain, none has exited
+            if pid not in self._live:
                 continue
             self._live.discard(pid)
             if pid in self._orphaned:

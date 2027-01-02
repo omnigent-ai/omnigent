@@ -38,6 +38,7 @@ from omnigent.host.runner_zygote import (
     ZygoteUnavailable,
 )
 from omnigent.inner import _proc
+from omnigent.inner._exit_notify import ExitNotifier
 from omnigent.runner import _zygote
 from omnigent.runner._zygote import (
     _ZYGOTE_TEST_CHILD_EXIT_ENV_VAR,
@@ -658,6 +659,33 @@ def test_stop_forked_runner_does_not_wait_for_control_lock(
                 assert not _proc.process_alive(proc.pid)
                 assert proc.returncode is None
         assert _wait_exit(proc) == -signal.SIGTERM
+    finally:
+        proc.kill()
+        _wait_exit(proc)
+
+
+def test_live_runner_poll_does_not_wait_for_control_lock(
+    manager: ZygoteManager, tmp_path: Path
+) -> None:
+    """The host's exit watcher must not queue behind launches for a live runner.
+
+    Once the first poll has confirmed the pid with the zygote, a live runner's
+    poll answers from the kernel's exit notification, so a fork exchange
+    holding the control lock cannot stall it. Its exit is still reported with
+    the real code, from the zygote.
+    """
+    probe = ExitNotifier.open(os.getpid())
+    if probe is None:
+        pytest.skip("no exit notification on this platform; poll() keeps asking the zygote")
+    probe.close()
+    proc = manager.fork_runner(_sleep_env(30), str(tmp_path / "runner.log"), str(tmp_path))
+    try:
+        assert proc.poll() is None  # confirms the pid with the zygote
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            with manager._lock:
+                assert workers.submit(proc.poll).result(timeout=2) is None
+        proc.kill()
+        assert _wait_exit(proc) == -signal.SIGKILL
     finally:
         proc.kill()
         _wait_exit(proc)
