@@ -695,8 +695,8 @@ def register_resource_routes(
         prepare_settings = None
         settings_start = body.get("claude_settings_args_start")
         settings_command = body.get("claude_settings_command")
-        if body.get("bridge_inject_dir") and settings_start is not None:
-            if (
+        if body.get("bridge_inject_dir"):
+            if settings_start is not None and (
                 type(settings_start) is not int
                 or not 0 <= settings_start <= len(env_spec.args)
                 or list(env_spec.args) != spec.get("args", [])
@@ -713,12 +713,16 @@ def register_resource_routes(
             async def prepare_settings(instance: TerminalInstance) -> None:
                 from omnigent.harnesses.claude_native.bridge import bridge_dir_for_bridge_id
                 from omnigent.harnesses.claude_native.caller_settings import (
+                    capture_claude_user_settings_path,
                     prepare_claude_caller_settings,
                 )
                 from omnigent.runner.identity import (
                     runner_mcp_disabled_servers_active_harnesses,
                 )
 
+                capture_claude_user_settings_path(instance)
+                if settings_start is None:
+                    return
                 await prepare_claude_caller_settings(
                     instance,
                     bridge_dir=bridge_dir_for_bridge_id(bridge_id),
