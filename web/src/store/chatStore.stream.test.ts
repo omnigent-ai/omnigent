@@ -600,6 +600,119 @@ describe("chatStore — pumpStreamEvents frame batching", () => {
     controller.abort();
   });
 
+  it("replaces streamed text with the persisted segment when the stream missed its start", async () => {
+    useChatStore.setState({ conversationId: "conv_stamp3", blocks: [] });
+    const sink = pushableStream();
+    const controller = new AbortController();
+    const manual = manualScheduler();
+    void pumpStreamEvents(
+      "conv_stamp3",
+      sink.stream,
+      controller,
+      setState,
+      getState,
+      manual.scheduler,
+    );
+
+    sink.push(sse("response.output_text.delta", { delta: " the rest of the reply." }));
+    sink.push(
+      sse("response.output_item.done", {
+        item: {
+          type: "function_call",
+          id: "fc_s3",
+          call_id: "call_s3",
+          name: "sys_os_shell",
+          arguments: "{}",
+          response_id: "resp_s3",
+        },
+      }),
+    );
+    sink.push(
+      sse("response.output_item.done", {
+        item: {
+          id: "msg_seg3",
+          response_id: "resp_s3",
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Start of the rest of the reply." }],
+          model: "polly",
+        },
+      }),
+    );
+    await tick();
+    manual.fire();
+
+    const dones = useChatStore.getState().blocks.filter((b) => b.type === "text_done");
+    expect(dones).toHaveLength(1);
+    expect(dones[0]!.type === "text_done" && dones[0]!.fullText).toBe(
+      "Start of the rest of the reply.",
+    );
+    expect(dones[0]!.ctx.itemId).toBe("msg_seg3");
+
+    controller.abort();
+  });
+
+  it("stamps the matching segment, not an earlier turn's text that is its suffix", async () => {
+    useChatStore.setState({ conversationId: "conv_stamp4", blocks: [] });
+    const sink = pushableStream();
+    const controller = new AbortController();
+    const manual = manualScheduler();
+    void pumpStreamEvents(
+      "conv_stamp4",
+      sink.stream,
+      controller,
+      setState,
+      getState,
+      manual.scheduler,
+    );
+
+    sink.push(sse("response.created", { id: "resp_t1", status: "in_progress", output: [] }));
+    sink.push(sse("response.output_text.delta", { delta: "OK." }));
+    sink.push(sse("response.completed", { id: "resp_t1", status: "completed", output: [] }));
+    sink.push(sse("response.created", { id: "resp_t2", status: "in_progress", output: [] }));
+    sink.push(sse("response.output_text.delta", { delta: "Result OK." }));
+    sink.push(
+      sse("response.output_item.done", {
+        item: {
+          type: "function_call",
+          id: "fc_s4",
+          call_id: "call_s4",
+          name: "sys_os_shell",
+          arguments: "{}",
+          response_id: "resp_t2",
+        },
+      }),
+    );
+    await tick();
+    manual.fire();
+    sink.push(
+      sse("response.output_item.done", {
+        item: {
+          id: "msg_seg4",
+          response_id: "resp_t2",
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Result OK." }],
+          model: "polly",
+        },
+      }),
+    );
+    await tick();
+    manual.fire();
+
+    const dones = useChatStore
+      .getState()
+      .blocks.flatMap((b) => (b.type === "text_done" ? [[b.fullText, b.ctx.itemId]] : []));
+    expect(dones).toEqual([
+      ["OK.", null],
+      ["Result OK.", "msg_seg4"],
+    ]);
+
+    controller.abort();
+  });
+
   it("appends a persisted message whose text never streamed (non-streamed harness)", async () => {
     // The stamp path must not swallow real content: a message item
     // whose text has no streamed counterpart (no matching id-less
