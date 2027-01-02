@@ -4,7 +4,6 @@ many times, recording when the page starts listening for Escape."""
 from __future__ import annotations
 
 import json
-import time
 
 import pytest
 from playwright.sync_api import Page, expect
@@ -57,44 +56,41 @@ _LAYERS = """() => [...document.querySelectorAll(
 """
 
 
+# The click lands right after the tooltip is asked to open, before it is drawn.
+_CLICK_AS_THE_TOOLTIP_OPENS = """(button) => {
+  const box = button.getBoundingClientRect();
+  button.dispatchEvent(new PointerEvent("pointermove", {
+    bubbles: true, pointerType: "mouse", clientX: box.x + 5, clientY: box.y + 5,
+  }));
+  setTimeout(() => button.click(), 0);
+}"""
+
+
 @pytest.mark.timeout(290)
-@pytest.mark.parametrize("slowdown", [1, 4])
-def test_escape_right_after_the_picker_takes_focus(
+def test_escape_after_a_click_as_the_tooltip_opens(
     page: Page,
     unlinked_pull_request_session: PullRequestSession,  # noqa: F811
-    slowdown: int,
 ) -> None:
     page.add_init_script(_RECORD)
-    page.context.new_cdp_session(page).send("Emulation.setCPUThrottlingRate", {"rate": slowdown})
     picker = page.get_by_role("combobox", name="Link a pull request")
-    lost, kept = [], []
-    began = time.monotonic()
-    while time.monotonic() - began < 220:
+    results = []
+    for _ in range(15):
         sidebar = _open_pull_request_list(page, unlinked_pull_request_session)
         button = sidebar.get_by_role("button", name="Link a PR", exact=True).first
         expect(button).to_be_enabled(timeout=60_000)
-        button.click()
+        page.mouse.move(2, 2)
+        button.evaluate(_CLICK_AS_THE_TOOLTIP_OPENS)
         expect(picker).to_be_focused(timeout=10_000)
         picker.press("Escape")
         page.wait_for_timeout(1_500)
-        open_still = picker.count() > 0
-        log = page.evaluate("window.__log")
-        start = next(entry["at"] for entry in log if entry["kind"] == "focus")
-        shown = [
-            f"{e['kind']}{round(e['at'] - start)}"
-            + "".join(f" {k}={e[k]}" for k in ("live", "tips", "what") if k in e)
-            for e in log
-            if e["at"] > start - 1500
-        ]
-        if open_still:
-            shown.append(page.evaluate(_LAYERS))
+        entry = {"lost": picker.count() > 0, "layers": page.evaluate(_LAYERS)}
+        if entry["lost"]:
             picker.press("Escape")
             page.wait_for_timeout(1_000)
-            shown.append(f"second Escape closed it: {picker.count() == 0}")
-        (lost if open_still else kept).append(shown)
+            entry["second_closed"] = picker.count() == 0
+        results.append(entry)
+    lost = [entry for entry in results if entry["lost"]]
     pytest.fail(
-        f"ESC slowdown={slowdown} lost={len(lost)} kept={len(kept)}\n"
-        + "\n".join(f"ESC lost {json.dumps(entry)}" for entry in lost[:6])
-        + "\n"
-        + "\n".join(f"ESC kept {json.dumps(entry)}" for entry in kept[:3])
+        f"ESC lost={len(lost)} of {len(results)}\n"
+        + "\n".join(f"ESC {json.dumps(entry)}" for entry in (lost or results)[:4])
     )
