@@ -8600,6 +8600,44 @@ async def test_accumulate_session_usage_prices_from_usage_model(
     assert usage.get("total_cost_usd") == pytest.approx(0.002)
 
 
+@pytest.mark.parametrize(
+    ("cache_key", "provider_cost", "expected"),
+    [
+        ("cache_read_input_tokens", None, 0.1),
+        ("cache_creation_input_tokens", None, 1.25),
+        ("cache_read_input_tokens", 0.0, 0.0),
+        ("cache_creation_input_tokens", 0.3, 0.3),
+    ],
+)
+async def test_accumulate_session_usage_prices_cache_only_turn(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    cache_key: str,
+    provider_cost: float | None,
+    expected: float,
+) -> None:
+    from omnigent.server.routes import sessions as sessions_routes
+
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing",
+        lambda model: ModelPricing(input_per_token=0.001, output_per_token=0.002),
+    )
+    agent = await create_test_agent(client)
+    session = await _create_session(client, agent["id"])
+    report = {"model": "harness-model", cache_key: 1000, "cost_usd": provider_cost}
+
+    sessions_routes._accumulate_session_usage(
+        {"usage": report}, session["id"], SqlAlchemyConversationStore(db_uri)
+    )
+
+    usage = _read_session_usage(db_uri, session["id"])
+    assert usage[cache_key] == 1000
+    assert usage["total_cost_usd"] == pytest.approx(expected)
+    assert usage["by_model"]["harness-model"][cache_key] == 1000
+    assert usage["by_model"]["harness-model"]["total_cost_usd"] == pytest.approx(expected)
+
+
 @pytest.mark.parametrize("provider_cost", [0.01827875, 0.0])
 async def test_accumulate_session_usage_prefers_provider_cost(
     client: httpx.AsyncClient,
