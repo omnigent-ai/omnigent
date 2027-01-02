@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import * as capabilities from "./capabilities";
 import {
   createProject,
+  isFilteredProjectConfig,
   projectAfterCreateConflict,
   deleteProjectTickets,
   clearProjectTickets,
@@ -35,6 +36,15 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+it.each([
+  { shared: true, config: {}, filtered: true },
+  { shared: true, config: { factory: { enabled: true } }, filtered: false },
+  { shared: false, config: {}, filtered: false },
+  { shared: undefined, config: {}, filtered: false },
+])("recognizes filtered shared config ($shared, $config)", ({ shared, config, filtered }) => {
+  expect(isFilteredProjectConfig({ id: "p_1", name: "Work", shared, config })).toBe(filtered);
 });
 
 describe("listProjects", () => {

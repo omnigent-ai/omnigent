@@ -11176,8 +11176,13 @@ async def test_a_failed_read_after_creation_still_publishes_its_events(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("by_agent", [False, True], ids=["person", "agent"])
-async def test_priority_updates_preserve_router_wake_policy(board: _Board, by_agent: bool) -> None:
+async def test_priority_updates_preserve_router_wake_policy(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, by_agent: bool
+) -> None:
     """Guard human priority digests while an agent's priority-only update stays routine."""
+    # One clock value keeps the updates in one digest window.
+    now = 1_800_000_000
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: now)
     project = board.project()
     lead = board.lead(project)
     worker = board.session(project)
@@ -11185,7 +11190,7 @@ async def test_priority_updates_preserve_router_wake_policy(board: _Board, by_ag
     caller = board.agent(project, worker) if by_agent else board.person(project)
     for level in (1, 2, 3, 4, 0):
         tickets.update_ticket(board.factory, caller, ticket, priority=level)
-    board.worker._clock = lambda: time.time() + 600
+    board.worker._clock = lambda: now + notifications.BACKGROUND_DIGEST_SECONDS
     await board.worker.run_pass()
     assert board.sent.to() == ([] if by_agent else [lead])
     assert (

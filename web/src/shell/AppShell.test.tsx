@@ -2,7 +2,7 @@ vi.mock("@/lib/fetchSessionHostId", () => ({
   fetchSessionHostId: vi.fn().mockResolvedValue("local-host"),
 }));
 import type { ReactNode } from "react";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 // Counts renders of ⌘K's Mark all as read and Resume sandbox, which render nothing themselves.
 const paletteCommandMounts = vi.hoisted(() => ({ markAllRead: 0, resumeSandbox: 0 }));
@@ -3168,6 +3168,8 @@ describe("space full screen contract", () => {
     features: { spaces: true, workspace_sidebar_v2: true },
   });
 
+  // Its first import takes seconds, which would count against one test's time limit.
+  beforeAll(() => import("./workspaceTabs/WorkspaceTabsHost"));
   beforeEach(() => {
     mockConversations([{ id: "conv_abc", permission_level: null }]);
     vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
@@ -3365,6 +3367,34 @@ describe("space full screen contract", () => {
     fireEvent.click(screen.getByRole("button", { name: "switch to /c/conv_abc" }));
     await expectSpaceFullScreen();
     expect(sidebar()).toHaveAttribute("data-open", "true");
+  });
+
+  it("runs the phone journey: the header opens the last-shown space, the drawer returns to the chat, and the header reopens it", async () => {
+    // A phone viewport: below the md breakpoint, where the header button shows.
+    const baseMatchMedia = window.matchMedia;
+    const matchMedia = vi.spyOn(window, "matchMedia").mockImplementation((query: string) => ({
+      ...baseMatchMedia(query),
+      matches: query === `(max-width: ${MOBILE_BREAKPOINT_PX - 0.02}px)`,
+    }));
+    onTestFinished(() => matchMedia.mockRestore());
+    const REPORT = spaceFixture({ id: "report", name: "Report" });
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD, REPORT]);
+    writeSessionWorkspaceState("conv_abc", { selectedSpaceKey: "space:report" });
+    renderSession("/c/conv_abc");
+
+    fireEvent.click(await screen.findByRole("button", { name: "Open space Report" }));
+    const drawer = screen.getByTestId("space-panel-drawer");
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByRole("heading", { name: "Report" })).toBeInTheDocument();
+    expect(within(drawer).getByText("shows Report")).toBeInTheDocument();
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Show chat" }));
+    expect(drawer).toHaveAttribute("data-state", "closed");
+
+    fireEvent.click(screen.getByRole("button", { name: "Open space Report" }));
+    await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+    expect(within(drawer).getByRole("heading", { name: "Report" })).toBeInTheDocument();
+    expect(within(drawer).getByText("shows Report")).toBeInTheDocument();
   });
 
   it("keeps a session's saved space tab through a failed load of its spaces, then applies its remembered full screen", async () => {
@@ -6786,7 +6816,7 @@ describe("Mobile session menu", () => {
 
     const drawer = screen.getByTestId("github-panel-drawer");
     expect(drawer).toHaveAttribute("data-state", "open");
-    expect(within(drawer).getByTestId("pull-request-panel")).toHaveAttribute(
+    expect(await within(drawer).findByTestId("pull-request-panel")).toHaveAttribute(
       "data-conversation-id",
       "conv_abc",
     );
