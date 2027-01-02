@@ -172,7 +172,10 @@ all = [
     "opentelemetry-instrumentation-httpx>=0,<1",
     "opentelemetry-instrumentation-logging>=0.61b0,<1",
     "opentelemetry-instrumentation-sqlalchemy>=0,<1",
+    "pypdfium2>=4.30,<6",
 ]
+# Renders PDF pages to text and images for the agent file-read tool; imported lazily.
+pdf = ["pypdfium2>=4.30,<6"]
 # From omnigent.
 bedrock = ["boto3>=1.30,<2", "botocore>=1.30,<2"]
 # The credential store's AWS KMS backend (omnigent/stores/credential_store/secret_cipher.py)
