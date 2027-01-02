@@ -13,10 +13,20 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, ClassVar, Literal, Self, cast
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    StrictBool,
+    ValidationError,
+    model_validator,
+)
+from pydantic_core import InitErrorDetails
 
 from omnigent.factory import gitlab_status, inbox, sign_off_actions, tickets
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, require_project
@@ -31,6 +41,7 @@ from omnigent.factory.ticket_store import (
     OWNER_ID_MAX_CHARS,
     RELATED_IDS_MAX,
     TICKET_PAGE_MAX,
+    priority_levels,
 )
 from omnigent.factory.work_rules import approval_id_input
 from omnigent.inner._subprocess_lifecycle import to_thread_joined
@@ -53,6 +64,8 @@ _CURSOR_MAX_CHARS = 200
 _LANE_CURSOR_MAX_CHARS = 1_400
 _QUERY_MAX_CHARS = 500
 OWNER_FILTER_MAX = 100
+#: One value per priority level, 0 through 4.
+PRIORITY_FILTER_MAX = 5
 _AUDIENCE = (
     "Who it's for. Left out, a person's comment is for the human and an agent's for "
     "agents; a final update is always for the human."
@@ -268,6 +281,25 @@ OwnerFilter = Annotated[
 ]
 
 
+def _bound_priorities(levels: list[Any] | None) -> list[Any] | None:
+    if levels is not None and len(levels) > PRIORITY_FILTER_MAX:
+        raise HTTPException(400, f"Select at most {PRIORITY_FILTER_MAX} priority values")
+    return levels
+
+
+PriorityFilter = Annotated[
+    list[int] | None,
+    Query(description="Priority levels 0 through 4; repeat to match any selected level"),
+    BeforeValidator(_bound_priorities),
+]
+
+
+def _priority_echo(levels: list[int] | None) -> dict[str, Any]:
+    return (
+        {"applied_priorities": sorted(priority_levels(levels) or ())} if levels is not None else {}
+    )
+
+
 def _owners(values: list[str] | None) -> str | tuple[str, ...] | None:
     selected = sorted(set(values or []))
     if len(selected) > OWNER_FILTER_MAX:
@@ -277,9 +309,82 @@ def _owners(values: list[str] | None) -> str | tuple[str, ...] | None:
 
 Group = Literal["owner", "kind"]
 LaneValues = Annotated[
-    list[Annotated[str, Field(max_length=OWNER_ID_MAX_CHARS)]],
+    list[Annotated[str, Field(max_length=OWNER_ID_MAX_CHARS)]] | None,
     Query(alias="value", min_length=1, max_length=FILTER_COUNT_LANES_MAX),
 ]
+
+
+class PriorityModeQuery(BaseModel):
+    """Validate new filters only when their board mode uses them."""
+
+    legacy_ignored: ClassVar[tuple[str, ...]] = ()
+
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_inactive_filters(cls, data: dict[str, Any]) -> dict[str, Any]:
+        if data.get("priority") is None and (
+            "order" not in cls.model_fields or data.get("order", "newest") == "newest"
+        ):
+            return {name: value for name, value in data.items() if name not in cls.legacy_ignored}
+        return data
+
+
+class ReadStateQuery(PriorityModeQuery):
+    """Preserve legacy marker pages unless a filtered board mode is selected."""
+
+    legacy_ignored = ("needs", "owner", "kind", "q")
+
+    stage_id: StageFilter = None
+    priority: PriorityFilter = None
+    order: Literal["newest", "priority"] = "newest"
+    needs: NeedsFilter | None = None
+    owner: OwnerFilter = None
+    kind: str | None = Field(default=None, max_length=64)
+    q: str | None = None
+    after: Cursor = None
+    limit: int = Field(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX)
+
+
+class TicketCountsQuery(PriorityModeQuery):
+    """Keep lane validation ordered while allowing priority totals without lanes."""
+
+    legacy_ignored = ("kind",)
+
+    group: Group | None = None
+    values: LaneValues = None
+    needs: NeedsFilter | None = None
+    owner: OwnerFilter = None
+    q: str | None = Field(default=None, max_length=_QUERY_MAX_CHARS)
+    priority: PriorityFilter = None
+    kind: str | None = None
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def validate_lanes(
+        cls, data: dict[str, Any], handler: ModelWrapValidatorHandler[Self]
+    ) -> Self:
+        if data.get("priority") is not None:
+            return handler(data)
+        errors: list[InitErrorDetails] = [
+            {"type": "missing", "loc": (name,), "input": None}
+            for name in ("group", "value")
+            if name not in data
+        ]
+        try:
+            query = handler(data)
+        except ValidationError as exc:
+            if not errors:
+                raise
+            errors.extend(cast(list[InitErrorDetails], exc.errors(include_url=False)))
+        else:
+            if not errors:
+                return query
+        order = {
+            field.alias or name: index
+            for index, (name, field) in enumerate(cls.model_fields.items())
+        }
+        errors.sort(key=lambda error: order[error["loc"][0]])
+        raise ValidationError.from_exception_data(cls.__name__, errors)
 
 
 _logger = logging.getLogger(__name__)
@@ -290,12 +395,15 @@ def _owner_echo(values: list[str] | None) -> dict[str, Any]:
     return {"applied_owners": selected} if len(selected) > 1 else {}
 
 
-def _listing(page: dict[str, Any], owner: list[str] | None = None) -> dict[str, Any]:
+def _listing(
+    page: dict[str, Any], owner: list[str] | None = None, priority: list[int] | None = None
+) -> dict[str, Any]:
     return {
         "object": "list",
         "data": page["data"],
         "next_cursor": page["next_cursor"],
         **_owner_echo(owner),
+        **_priority_echo(priority),
     }
 
 
@@ -447,6 +555,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         stage_id: StageFilter = None,
         order: Literal["newest", "priority"] = "newest",
         owner: OwnerFilter = None,
+        priority: PriorityFilter = None,
+        q: str | None = None,
         kind: Annotated[
             str | None, Query(max_length=64, description="The indexed kind ID" + _EMPTY_HINT)
         ] = None,
@@ -457,7 +567,9 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """The project's tickets, newest first, optionally in one stage.
 
-        ``order=priority`` requires a stage and no other filters (400 otherwise).
+        ``priority`` repeats integer levels 0 through 4; it requires a stage and
+        excludes Owner, Kind and search. Applied levels are echoed in the response.
+        ``order=priority`` requires a stage and no filters except priority levels.
         Levels 1 through 4 precede 0, newest first within each level. Cursors cannot
         cross between orders.
 
@@ -474,6 +586,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         Reads examine at most 500 candidates; an empty page can still have a continuation
         cursor. Action cursors bind the viewer, filters and endpoint.
         """
+        if priority is not None and q is not None:
+            raise HTTPException(400, "Clear search to filter by priority")
         page = await run(
             request,
             caller,
@@ -482,6 +596,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             order=order,
             owner=_owners(owner),
             kind=kind,
+            priority=priority,
             after=after,
             limit=limit,
             completed_since=completed_since,
@@ -489,7 +604,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         )
         factory = factory_for(request, caller.project.user_id)
         page = await asyncio.to_thread(enrich_ticket_page, factory, caller, access, page)
-        listing = _listing(page, owner)
+        listing = _listing(page, owner, priority)
         if kind is not None:
             listing.update(group="kind", value=kind)
         return listing
@@ -534,6 +649,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         q: str = Query(min_length=1, max_length=_QUERY_MAX_CHARS),
         needs: NeedsFilter | None = None,
         owner: OwnerFilter = None,
+        priority: PriorityFilter = None,
         stage_id: StageFilter = None,
         after: Cursor = None,
         limit: int = Query(default=tickets.SEARCH_PAGE_DEFAULT, ge=1, le=TICKET_PAGE_MAX),
@@ -542,6 +658,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
         Each call reads a bounded window of tickets; ``next_cursor`` continues the search.
         """
+        if priority is not None:
+            raise HTTPException(400, "Clear search to filter by priority")
         page = await run(
             request,
             caller,
@@ -561,6 +679,9 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         caller: reader,
         needs: NeedsFilter | None = None,
         owner: OwnerFilter = None,
+        priority: PriorityFilter = None,
+        kind: str | None = None,
+        group: str | None = None,
         q: str | None = Query(default=None, max_length=_QUERY_MAX_CHARS),
     ) -> dict[str, Any]:
         """How many tickets each stage holds, counted up to a bound per stage, with the
@@ -571,10 +692,18 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         at least 101 matches. Otherwise ``count=null, complete=false`` means unknown.
         Unfiltered summaries retain their existing 500 cap per stage.
         """
+        if priority is not None and (kind is not None or group is not None):
+            raise HTTPException(400, "Clear Kind and Group by to filter by priority")
         page = await run(
-            request, caller, tickets.ticket_summary, needs=needs, owner=_owners(owner), query=q
+            request,
+            caller,
+            tickets.ticket_summary,
+            needs=needs,
+            owner=_owners(owner),
+            query=q,
+            priority=priority,
         )
-        return {**page, **_owner_echo(owner)}
+        return {**page, **_owner_echo(owner), **_priority_echo(priority)}
 
     @router.get(tickets_path + "/lanes")
     async def ticket_lanes(
@@ -599,31 +728,43 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     async def ticket_counts(
         request: Request,
         caller: reader,
-        group: Group,
-        values: LaneValues,
-        needs: NeedsFilter | None = None,
-        owner: OwnerFilter = None,
-        q: str | None = Query(default=None, max_length=_QUERY_MAX_CHARS),
+        filters: Annotated[TicketCountsQuery, Query()],
     ) -> dict[str, Any]:
         """How many tickets each ``value`` lane of ``group`` holds in each stage, counted
-        up to a bound per cell; an empty ``value`` counts tickets without one. Owner counts
+        up to a bound per cell; an empty ``value`` counts tickets without one.
+        With ``priority`` instead of ``group`` and ``value``, returns stage totals for
+        those levels, capped at 100, and echoes ``applied_priorities``. Owner counts
         are refused (409) where the database doesn't compare owner ids exactly.
 
         ``needs``, ``owner`` and ``q`` use the same predicates as listing and search.
         All requested cells share 500 candidates: counts are exact when complete,
         capped at 100 only after 101 matches, or null when the total is unknown.
         """
+        if filters.priority is not None:
+            if filters.group is not None or filters.values is not None or filters.kind is not None:
+                raise HTTPException(400, "Clear Group by to filter by priority")
+            page = await run(
+                request,
+                caller,
+                tickets.ticket_summary,
+                needs=filters.needs,
+                owner=_owners(filters.owner),
+                query=filters.q,
+                priority=filters.priority,
+                cap=tickets.FILTER_COUNT_MAX,
+            )
+            return {**page, **_priority_echo(filters.priority)}
         page = await run(
             request,
             caller,
             tickets.ticket_counts,
-            group,
-            values,
-            needs=needs,
-            owner=_owners(owner),
-            query=q,
+            filters.group,
+            filters.values,
+            needs=filters.needs,
+            owner=_owners(filters.owner),
+            query=filters.q,
         )
-        return {**page, **_owner_echo(owner)}
+        return {**page, **_owner_echo(filters.owner)}
 
     @router.get(tickets_path + "/owner-candidates")
     async def list_owner_candidates(
@@ -883,14 +1024,24 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
     async def read_state(
         request: Request,
         caller: reader,
-        stage_id: StageFilter = None,
-        after: Cursor = None,
-        limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
+        filters: Annotated[ReadStateQuery, Query()],
     ) -> dict[str, Any]:
         """Which of a page of the board's tickets have activity the caller hasn't read."""
+        if filters.priority is not None and filters.q is not None:
+            raise HTTPException(400, "Clear search to filter by priority")
         page = await run(
-            request, caller, inbox.read_state, stage_id=stage_id, after=after, limit=limit
+            request,
+            caller,
+            inbox.read_state,
+            stage_id=filters.stage_id,
+            priority=filters.priority,
+            order=filters.order,
+            needs=filters.needs,
+            owner=_owners(filters.owner),
+            kind=filters.kind,
+            after=filters.after,
+            limit=filters.limit,
         )
-        return _listing(page)
+        return _listing(page, priority=filters.priority)
 
     return router
