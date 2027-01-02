@@ -72,6 +72,30 @@ def test_router_factory_builds_for_oidc_mode(tmp_path: Path) -> None:
     app.include_router(router)
 
 
+@pytest.mark.parametrize(
+    ("base_url", "base_path", "expected"),
+    [
+        ("https://app.example.com/", "", "https://app.example.com"),
+        ("https://app.example.com", "/omnigent", "https://app.example.com/omnigent"),
+        ("https://app.example.com/omnigent/", "/omnigent", "https://app.example.com/omnigent"),
+        (
+            "https://app.example.com/team/omnigent",
+            "/omnigent",
+            "https://app.example.com/team/omnigent",
+        ),
+        # A host named like the mount does not carry it.
+        ("http://omnigent", "/omnigent", "http://omnigent/omnigent"),
+    ],
+)
+def test_public_url_under_base_path_adds_the_mount_once(
+    base_url: str, base_path: str, expected: str
+) -> None:
+    """The base path is appended unless the URL's path already ends with it."""
+    from omnigent.server.routes.device_auth import public_url_under_base_path
+
+    assert public_url_under_base_path(base_url, base_path) == expected
+
+
 def test_router_factory_rejects_github_oauth_oidc(tmp_path: Path) -> None:
     """GitHub OAuth runs under _source=oidc but does not honour prompt=login.
 
@@ -474,6 +498,33 @@ def test_device_authorize_verification_uri_carries_base_path(
         assert "/proxy/6767/oauth/device?user_code=" in data["verification_uri_complete"]
     finally:
         gen.close()
+
+
+def test_oidc_device_authorize_verification_uri_keeps_redirect_mount(tmp_path: Path) -> None:
+    """Behind a prefix-stripping proxy, the OIDC redirect URI's mount reaches verification_uri."""
+    from dataclasses import replace
+
+    from fastapi import FastAPI
+
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.server.routes.device_auth import create_device_auth_router
+    from tests.server.integration.oidc_fixtures import make_oidc_config
+
+    config = replace(
+        make_oidc_config(),
+        redirect_uri="https://app.example.com/omnigent/auth/callback",
+        provider_type="oidc",
+    )
+    provider = UnifiedAuthProvider(source="oidc", oidc_config=config)
+    app = FastAPI()
+    app.include_router(
+        create_device_auth_router(provider, DeviceGrantStore(f"sqlite:///{tmp_path}/dg.db"))
+    )
+    app.state.base_path = ""
+    with TestClient(app) as client:
+        r = client.post("/oauth/device/authorize", json={"client_id": "slack"})
+    assert r.status_code == 200, r.text
+    assert r.json()["verification_uri"] == "https://app.example.com/omnigent/oauth/device"
 
 
 def test_consent_html_prefixes_form_actions_under_base_path() -> None:

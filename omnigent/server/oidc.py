@@ -28,6 +28,9 @@ REAUTH_MAX_AGE_ENV = "OMNIGENT_OIDC_REAUTH_MAX_AGE"
 # Nonzero: Entra caps id_token exp at auth_time + max_age. Freshness is
 # enforced by the callback's auth_time >= reauth_at check.
 DEFAULT_REAUTH_MAX_AGE_SECONDS = 300
+# Where the auth router serves the OIDC callback; ``redirect_uri`` is this path
+# under the deployment's public mount.
+_CALLBACK_ROUTE_PATH = "/auth/callback"
 
 
 def parse_reauth_max_age(raw: str | None) -> int:
@@ -267,18 +270,23 @@ class OIDCConfig:
     def base_url(self) -> str:
         """Public base URL of the deployment, derived from ``redirect_uri``.
 
-        The redirect URI is the full callback
-        (``https://app.example.com/auth/callback``); the base URL is its
-        scheme + host (+ port). Used to build OIDC invite links
+        The redirect URI is the full public callback, so any path in front
+        of its ``/auth/callback`` is the subpath mount the deployment is
+        served under. Used to build OIDC invite and device-login links
         (``<base_url>/auth/login?invite=...``).
 
-        :returns: The scheme://host[:port] prefix, e.g.
-            ``"https://app.example.com"``.
+        :returns: scheme://host[:port] plus that mount, e.g.
+            ``"https://app.example.com/omnigent"``; just scheme://host[:port]
+            when the callback path doesn't end in ``/auth/callback``.
         """
         from urllib.parse import urlsplit, urlunsplit
 
         parts = urlsplit(self.redirect_uri)
-        return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
+        callback_path = parts.path.rstrip("/")
+        mount = ""
+        if callback_path.endswith(_CALLBACK_ROUTE_PATH):
+            mount = callback_path.removesuffix(_CALLBACK_ROUTE_PATH).rstrip("/")
+        return urlunsplit((parts.scheme, parts.netloc, mount, "", ""))
 
     @property
     def secure_cookies(self) -> bool:
@@ -360,7 +368,7 @@ class OIDCConfig:
                     "Missing required environment variable OMNIGENT_OIDC_REDIRECT_URI "
                     "(or set OMNIGENT_DOMAIN to derive https://<domain>/auth/callback)"
                 )
-            redirect_uri = f"https://{domain}/auth/callback"
+            redirect_uri = f"https://{domain}{_CALLBACK_ROUTE_PATH}"
 
         cookie_secret_hex = _require("OMNIGENT_OIDC_COOKIE_SECRET")
         try:

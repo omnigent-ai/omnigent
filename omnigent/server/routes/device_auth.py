@@ -56,6 +56,7 @@ import os
 import secrets
 import time
 from collections.abc import Callable
+from urllib.parse import urlsplit
 
 import jwt
 from fastapi import APIRouter, HTTPException, Request
@@ -100,6 +101,16 @@ DELEGATED_SCOPE = "sessions"
 # to treat as first-party. See :func:`issue_login_grant`,
 # ``_is_login_grant``, and the reservation guard in ``device_authorize``.
 LOGIN_GRANT_CLIENT_ID = "omnigent-cli"
+
+
+def public_url_under_base_path(base_url: str, base_path: str) -> str:
+    """Return ``base_url`` without a trailing slash, under the deployment's ``base_path``.
+
+    The URL may already carry the mount, so ``base_path`` is added only when its path lacks it."""
+    public_base = base_url.rstrip("/")
+    if base_path and not urlsplit(public_base).path.endswith(base_path):
+        public_base = f"{public_base}{base_path}"
+    return public_base
 
 
 def _is_login_grant(client_id: str | None) -> bool:
@@ -787,13 +798,9 @@ def create_device_auth_router(
             created_at=now,
             expires_at=now + _DEVICE_CODE_TTL_SECONDS,
         )
-        # Advertise the verification URL under the deployment base path so a
-        # subpath-only proxy can route the user to the consent page. Skip when
-        # base_url already carries it (accounts mode's public base_url may).
-        base_path: str = getattr(request.app.state, "base_path", "")
-        public_base = base_url.rstrip("/")
-        if base_path and not public_base.endswith(base_path):
-            public_base = f"{public_base}{base_path}"
+        public_base = public_url_under_base_path(
+            base_url, getattr(request.app.state, "base_path", "")
+        )
         verification_uri = f"{public_base}/oauth/device"
         verification_uri_complete = f"{verification_uri}?user_code={user_code}"
         _logger.info("device/authorize: issued grant for client=%s", client_id)

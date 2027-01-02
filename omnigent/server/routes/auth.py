@@ -63,6 +63,7 @@ from omnigent.server.routes._oauth import NO_STORE_HEADERS, oauth_error
 from omnigent.server.routes.device_auth import (
     _generate_user_code,
     issue_login_grant,
+    public_url_under_base_path,
 )
 from omnigent.stores.permission_store import PermissionStore
 
@@ -720,7 +721,10 @@ def create_auth_router(
                 created_at=now,
                 expires_at=now + _OIDC_INVITE_TTL_SECONDS,
             )
-            invite_url = f"{config.base_url}/auth/login?invite={token_id}"
+            public_base = public_url_under_base_path(
+                config.base_url, getattr(request.app.state, "base_path", "")
+            )
+            invite_url = f"{public_base}/auth/login?invite={token_id}"
             return JSONResponse(
                 status_code=200,
                 content={
