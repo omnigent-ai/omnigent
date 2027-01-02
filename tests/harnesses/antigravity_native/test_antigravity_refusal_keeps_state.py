@@ -20,6 +20,10 @@ from omnigent.server.routes._sessions.common import (
     _LAST_TASK_ERROR_AT_LABEL_KEY,
     _LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY,
 )
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+)
 
 PROC_WITHOUT_HIDEPID = (
     "22 28 0:21 / /proc rw,nosuid,nodev,noexec,relatime shared:12 - proc proc rw\n"
@@ -410,6 +414,35 @@ def test_a_runner_failure_that_is_not_the_refusal_keeps_the_fallback(
 
     assert prepared.reattached is False
     assert calls[-1] == "launch"
+
+
+@pytest.mark.parametrize("label", [PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY])
+@pytest.mark.parametrize(
+    "prepare", [lambda: _prepare_local(runner_id=None), _prepare_daemon], ids=["local", "daemon"]
+)
+def test_a_role_session_never_falls_back_to_a_cli_launch(prepare, label, monkeypatch) -> None:
+    """The CLI's args and a non-TTY bypass never reach a role's agy; only its runner starts it."""
+    calls: list[str] = []
+    _stub_resume_calls(monkeypatch, None, calls)
+
+    async def fetch(client, session_id):
+        return {
+            "labels": {
+                antigravity_main._WRAPPER_LABEL_KEY: antigravity_main._WRAPPER_LABEL_VALUE,
+                label: "1",
+            }
+        }
+
+    async def no_runner_terminal(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(antigravity_main, "_fetch_antigravity_session", fetch)
+    monkeypatch.setattr(antigravity_main, "_await_runner_antigravity_terminal", no_runner_terminal)
+
+    with pytest.raises(click.ClickException, match="starts on its runner"):
+        asyncio.run(prepare())
+
+    assert "launch" not in calls
 
 
 def test_the_runner_reports_the_refusal_with_its_title_only() -> None:

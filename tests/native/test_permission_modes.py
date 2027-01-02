@@ -73,10 +73,11 @@ def test_harness_without_modes_is_refused(harness: str | None) -> None:
         ("codex-native", "approve-for-me", "claude-native", "auto"),
         ("claude-native", "acceptEdits", "claude-native", "acceptEdits"),
         ("codex-native", "ask-for-approval", "codex-native", "ask-for-approval"),
+        ("codex-native", "ask-for-approval", "antigravity-native", "request-review"),
+        ("claude-native", "auto", "antigravity-native", "auto"),
         # No mode of the child's harness has the same meaning.
         ("claude-native", "acceptEdits", "codex-native", None),
         ("codex-native", "ask-for-approval", "claude-native", None),
-        ("claude-native", "auto", "antigravity-native", None),
         ("claude-native", "auto", "claude-sdk", None),
         ("claude-native", "auto", None, None),
         # A child starts at its own default rather than a parent's.
@@ -127,7 +128,7 @@ def test_a_mode_that_skips_approval_is_not_inherited(
         ),
         ("cursor-native", ["--auto-review"]),
         ("devin-native", ["--permission-mode", "smart"]),
-        # Antigravity's only other mode skips approval, so it keeps its default.
+        # Antigravity has no automatic-review mode, so it keeps its default.
         ("antigravity-native", None),
         ("claude-sdk", None),
     ],
@@ -141,6 +142,10 @@ def test_automatic_review_launch_args(harness: str, expected: list[str] | None) 
     [
         ("claude-native", ["--permission-mode", "default"]),
         ("codex-native", PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"]),
+        (
+            "antigravity-native",
+            PERMISSION_LAUNCH_ARGS["antigravity-native"]["request-review"],
+        ),
         # No flag names their prompting default, so they keep it.
         ("cursor-native", None),
         ("devin-native", None),
