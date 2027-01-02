@@ -23,7 +23,8 @@ export const DEFAULT_BASE_BRANCH_ENTRY = settingsEntry({
   id: "default-base-branch",
   section: "git",
   label: "Default base branch",
-  description: "Prefill the base branch for new worktree branches. Leave blank for no prefill.",
+  description:
+    "Prefill the base branch for new worktree branches. A remote branch such as origin/main is fetched first. Leave blank for no prefill.",
   keywords: ["branch", "main", "base", "worktree", "git"],
 });
 

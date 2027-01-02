@@ -2718,7 +2718,7 @@ function DefaultBaseBranchControl() {
         {...settingsControlProps(DEFAULT_BASE_BRANCH_ENTRY)}
         type="text"
         data-testid="settings-default-base-branch-input"
-        placeholder="e.g. main"
+        placeholder="e.g. origin/main"
         spellCheck={false}
         autoCapitalize="off"
         autoCorrect="off"
