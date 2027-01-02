@@ -4,6 +4,8 @@ import asyncio
 import functools
 import json
 import logging
+import socket
+from asyncio.proactor_events import _ProactorBasePipeTransport
 
 import pytest
 from websockets.exceptions import ConnectionClosedOK
@@ -143,6 +145,85 @@ async def test_expected_teardown_stays_at_debug(
     assert caplog.records[-1].levelno == logging.DEBUG
     row = record_to_row(caplog.records[-1], source="runner")
     assert row["attributes"]["exception_type"] == type(error).__name__
+
+
+class _ResetSocket(socket.socket):
+    """A socket whose peer already reset, so shutting it down raises *winerror*."""
+
+    winerror: int | None = 10054
+
+    def shutdown(self, how: int) -> None:
+        error = ConnectionResetError(10054, "An existing connection was forcibly closed")
+        error.winerror = self.winerror
+        raise error
+
+
+class _FailingProtocol(asyncio.Protocol):
+    def connection_lost(self, exc: Exception | None) -> None:
+        raise RuntimeError("synthetic protocol failure")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("peer", "winerror", "protocol", "level"),
+    [
+        pytest.param(("127.0.0.1", 6767), 10054, asyncio.Protocol, logging.DEBUG, id="ipv4"),
+        pytest.param(("::1", 6767, 0, 0), 10054, asyncio.Protocol, logging.DEBUG, id="ipv6"),
+        pytest.param(("192.0.2.1", 443), 10054, asyncio.Protocol, logging.ERROR, id="remote"),
+        pytest.param(None, 10054, asyncio.Protocol, logging.ERROR, id="unknown-peer"),
+        pytest.param(("127.0.0.1", 6767), 10053, asyncio.Protocol, logging.ERROR, id="winerror"),
+        pytest.param(("127.0.0.1", 6767), None, asyncio.Protocol, logging.ERROR, id="no-winerror"),
+        pytest.param(
+            ("127.0.0.1", 6767), 10054, _FailingProtocol, logging.ERROR, id="protocol-failure"
+        ),
+    ],
+)
+async def test_only_loopback_reset_during_proactor_teardown_stays_at_debug(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    peer: tuple[str | int, ...] | None,
+    winerror: int | None,
+    protocol: type[asyncio.Protocol],
+    level: int,
+) -> None:
+    loop = asyncio.get_running_loop()
+    monkeypatch.setattr(_ResetSocket, "winerror", winerror)
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(_entry._handle_loop_exception)
+    try:
+        with _ResetSocket() as sock, caplog.at_level(logging.DEBUG, logger=_entry.__name__):
+            transport = _ProactorBasePipeTransport(
+                loop, sock, protocol(), extra={"peername": peer}
+            )
+            transport.close()
+            await asyncio.sleep(0)
+            transport._sock = None  # The failed shutdown leaves it set, which warns on collection.
+    finally:
+        loop.set_exception_handler(previous_handler)
+
+    [record] = [record for record in caplog.records if record.name == _entry.__name__]
+    assert record.levelno == level
+    row = record_to_row(record, source="runner")
+    assert row["attributes"]["exception_type"] == "ConnectionResetError"
+    assert row["attributes"]["callback_name"].endswith("._call_connection_lost")
+
+
+@pytest.mark.asyncio
+async def test_loopback_reset_outside_connection_teardown_stays_at_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    loop = asyncio.get_running_loop()
+    error = ConnectionResetError(10054, "An existing connection was forcibly closed")
+    error.winerror = 10054
+    with socket.socket() as sock, caplog.at_level(logging.DEBUG, logger=_entry.__name__):
+        transport = _ProactorBasePipeTransport(
+            loop, sock, asyncio.Protocol(), extra={"peername": ("127.0.0.1", 6767)}
+        )
+        handle = asyncio.Handle(transport.close, (), loop)
+        _entry._handle_loop_exception(loop, {"exception": error, "handle": handle})
+        transport._sock = None
+
+    assert caplog.records[-1].levelno == logging.ERROR
 
 
 @pytest.mark.asyncio
