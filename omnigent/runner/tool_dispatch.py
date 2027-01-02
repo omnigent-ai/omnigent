@@ -7301,6 +7301,10 @@ async def _execute_session_query_tool(
         return json.dumps({"error": f"{tool_name}: malformed JSON arguments"})
 
     if tool_name == "sys_session_list":
+        if not isinstance(args.get("siblings_only", False), bool):
+            return json.dumps({"error": "siblings_only must be a boolean"})
+        if args.get("siblings_only"):
+            return await _list_sibling_agents(args, conversation_id, server_client)
         project = args.get("project")
         if project is not None and not isinstance(project, str):
             return json.dumps({"error": "project must be a project name string"})
@@ -8695,7 +8699,7 @@ async def _session_list_via_rest(
                 limit=page_limit,
             )
         sections = {
-            "sub_agents": cast(list[_JsonObject], sub_agents),
+            "sub_agents": sub_agents,
             "sessions": sessions_page.rows,
         }
         return sections, {"sessions": sessions_page}
@@ -9065,10 +9069,89 @@ async def _report_scheduled_run_via_rest(
     return json.dumps(payload)
 
 
+async def _list_sibling_agents(
+    args: _JsonObject, conversation_id: str, server_client: httpx.AsyncClient
+) -> str:
+    """Page just the caller's siblings without reading any global sessions or runner status."""
+    if args.keys() - {"siblings_only", "limit", "cursor"}:
+        return json.dumps({"error": "siblings_only can only be combined with limit and cursor"})
+    filters: _JsonObject = {"siblings_only": True, "conversation_id": conversation_id}
+    window = _discovery_list_window(args, "sys_session_list", ("sub_agents",), filters)
+    if isinstance(window, str):
+        return window
+    limit, cursor_state, continued = window
+    _, after = cursor_state["sub_agents"]
+    try:
+        page = await _sibling_agent_page(
+            conversation_id, server_client, after=after, limit=limit or _SESSION_LIST_DEFAULT_LIMIT
+        )
+    except httpx.HTTPStatusError as exc:
+        return json.dumps(
+            {"error": f"Could not list sibling agents (HTTP {exc.response.status_code})"}
+        )
+    except (httpx.HTTPError, ValueError):
+        return json.dumps({"error": "Could not list sibling agents"})
+    return _bounded_discovery_result(
+        {"sub_agents": page.rows, "sessions": []},
+        limit=limit,
+        cursor_state=cursor_state,
+        continued=continued,
+        source_pages={"sub_agents": page},
+        page_sections=("sub_agents",),
+        default_limit=_SESSION_LIST_DEFAULT_LIMIT,
+        tool_name="sys_session_list",
+        filters=filters,
+    )
+
+
+async def _sibling_agent_page(
+    conversation_id: str, server_client: httpx.AsyncClient, *, after: str | None, limit: int
+) -> _DiscoveryPage:
+    """Resolve the parent from the caller on every page, never from tool input."""
+    headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id}
+    snapshot = await _get_session_metadata(
+        server_client, conversation_id, headers=headers, timeout=30.0
+    )
+    snapshot.raise_for_status()
+    caller = _string_object_dict(snapshot.json())
+    if caller is None or not isinstance(caller.get("id"), str):
+        raise ValueError("Invalid session metadata")
+    parent_id = caller.get("parent_session_id")
+    if parent_id is None:
+        return _DiscoveryPage([], False)
+    # Leave room for the caller itself on the parent's page.
+    params: dict[str, str | int] = {"limit": limit + 1}
+    if after is not None:
+        params["after"] = after
+    response = await server_client.get(
+        f"{_session_url(parent_id)}/child_sessions", params=params, headers=headers, timeout=30.0
+    )
+    response.raise_for_status()
+    page = _parse_discovery_page(response.json())
+    if page.failed:
+        raise ValueError("Invalid child session listing")
+    siblings = _child_rows_to_entries(
+        [
+            row
+            for row in page.rows
+            if row["id"] != caller["id"] and row.get("parent_session_id") == parent_id
+        ],
+        siblings_only=True,
+    )
+    # Child listings accept a child ID as 'after', even if only part of the page fits.
+    return _DiscoveryPage(
+        siblings,
+        page.has_more,
+        page.next_after,
+        row_cursors=True,
+        row_positions=tuple(str(row["conversation_id"]) for row in siblings),
+    )
+
+
 async def _collect_sub_agents(
     conversation_id: str,
     server_client: httpx.AsyncClient,
-) -> list[dict[str, str | None]]:
+) -> list[_JsonObject]:
     """
     Collect the caller's named-sub-agent view via ``GET .../child_sessions``.
 
@@ -9379,34 +9462,37 @@ def _session_row_in_scope(row: _JsonObject, viewer_id: str | None, visibility: s
 
 def _child_rows_to_entries(
     rows: list[_JsonObject],
-) -> list[dict[str, str | None]]:
+    *,
+    siblings_only: bool = False,
+) -> list[_JsonObject]:
     """
     Map ``child_sessions`` rows to ``sys_session_list`` entries.
 
-    Skips closed and titleless/colonless rows. The server already
-    parses ``tool``/``session_name`` from the title (including the
-    ``"ui:<agent>:<label>"`` form), so those are reused.
+    The default view needs named handles for child dispatch. Siblings can
+    exchange context by ID even if they have no handle.
 
     :param rows: ``data`` rows from ``GET .../child_sessions``.
-    :returns: ``[{"agent", "title", "conversation_id"}, ...]``.
+    :param siblings_only: Include unnamed peers and their work summaries.
+    :returns: Entries for open children.
     """
-    entries: list[dict[str, str | None]] = []
+    entries: list[_JsonObject] = []
     for row in rows:
         title = _optional_string(row.get("title"))
-        labels = _string_mapping(row.get("labels"))
-        if (
-            not title
-            or ":" not in title
-            or is_session_closed(labels, title, conversation_id=_optional_string(row.get("id")))
-        ):
+        named = title is not None and ":" in title
+        if not named and not siblings_only:
             continue
-        entries.append(
-            {
-                "agent": _optional_string(row.get("tool")),
-                "title": _optional_string(row.get("session_name")),
-                "conversation_id": _optional_string(row.get("id")),
-            }
-        )
+        labels = _string_mapping(row.get("labels"))
+        if is_session_closed(labels, title, conversation_id=_optional_string(row.get("id"))):
+            continue
+        entry: _JsonObject = {
+            "agent": _optional_string(row.get("tool" if named else "agent_name")),
+            "title": _optional_string(row.get("session_name")) if named else title,
+            "conversation_id": _optional_string(row.get("id")),
+        }
+        if siblings_only:
+            entry["busy"] = row.get("busy")
+            entry["task_summary"] = _optional_string(row.get("task_summary"))
+        entries.append(entry)
     return entries
 
 

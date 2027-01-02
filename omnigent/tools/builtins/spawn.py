@@ -510,8 +510,10 @@ class SysSessionListTool(Tool):
     Returns two views:
 
     - ``sub_agents`` — the named ``(agent, title)`` children (and, for
-      a child caller, its parent/siblings) under this conversation. The
-      LLM uses these to decide which pairs already exist (so a follow-up
+      a child caller, its parent/siblings) under this conversation.
+      With ``siblings_only`` the runner lists just the other children of
+      the caller's parent, including those without names, and skips the
+      global view. The default view shows which pairs already exist (so a follow-up
       ``sys_session_send`` continues rather than spawns) and to grab each
       child's ``conversation_id`` for ``sys_session_get_history`` /
       ``sys_session_get_info`` / ``sys_session_close``.
@@ -541,8 +543,10 @@ class SysSessionListTool(Tool):
         return (
             "List sessions in two views. 'sub_agents': the named "
             "(agent, title) children under this conversation (and your "
-            "parent/siblings) — use their conversation_id to read "
-            "history, get info, or close. 'sessions': a global list of "
+            "parent/siblings). As a subagent, pass siblings_only true to find "
+            "the other workers under your immediate parent. Send relevant findings "
+            "directly with sys_session_message using a sibling's conversation_id "
+            "as session_id when permitted. 'sessions': a global list of "
             "the sessions you own (visibility 'mine', the default), each "
             "with status, runner connectivity, created_at and last_activity_at "
             "(Unix seconds), and created_by_session_id (creation origin for "
@@ -558,7 +562,7 @@ class SysSessionListTool(Tool):
             "sessions running that agent, and include_archived to also list "
             "archived sessions (marked archived). 'sessions' returns the newest 50 by "
             "default; when more remain, pass page.next_cursor as cursor to continue. "
-            "sub_agents stays complete. "
+            "With siblings_only, pagination applies to sub_agents instead. "
             "Pass needs_user true to find every session that needs the user, however old: "
             "an unanswered question or approval (waiting_for says what it asks), a prompt "
             "only its terminal shows (blocked_on), or a turn that failed in the last 7 "
@@ -581,6 +585,15 @@ class SysSessionListTool(Tool):
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "siblings_only": {
+                            "type": "boolean",
+                            "description": (
+                                "List only other subagents of your immediate parent in "
+                                "sub_agents, with task_summary and busy when available. "
+                                "Includes unnamed workers. Empty for top-level sessions. "
+                                "Skips global sessions. Combine only with limit and cursor."
+                            ),
+                        },
                         "project": {
                             "type": "string",
                             "description": (
@@ -637,7 +650,8 @@ class SysSessionListTool(Tool):
                             "minimum": 1,
                             "maximum": 100,
                             "description": (
-                                "Optional maximum rows returned from 'sessions'. Defaults to 50."
+                                "Maximum rows from sessions (sub_agents with siblings_only). "
+                                "Defaults to 50."
                             ),
                         },
                         "cursor": {
@@ -663,16 +677,18 @@ class SysSessionListTool(Tool):
         empty ``sessions`` list — the global, permission-bounded session
         listing is only available on the runner (REST) path, which has
         the caller's identity and the server's permission checks (this
-        path has neither). ``arguments`` is ignored here.
+        path has neither). Sibling discovery needs the same access checks.
 
-        :param arguments: Ignored on the in-process path (the global
-            ``agent_name`` filter only applies to the REST ``sessions``
-            view).
+        :param arguments: Only checked for a runner-only sibling lookup.
         :param ctx: Server-side execution context.
         :returns: JSON ``{"sub_agents": [{"agent": ..., "title": ...,
             "conversation_id": ...}, ...], "sessions": []}``.
         """
-        del arguments
+        args = _parse_session_args(arguments.strip(), required=(), tool_name=self.name())
+        if isinstance(args, str):
+            return args
+        if args.get("siblings_only"):
+            return json.dumps({"error": "siblings_only requires runner access"})
         from omnigent.runtime import get_conversation_store
 
         parent_conversation_id = _resolve_parent_conversation_id(ctx)
