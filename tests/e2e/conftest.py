@@ -50,6 +50,7 @@ from tests._helpers.compat import (
     apply_runner_env,
     apply_server_env,
     compat_runner_cwd,
+    compat_runner_python,
     compat_server_cwd,
     compat_server_python,
     meets_min_runner_version,
@@ -694,6 +695,11 @@ def live_server(
     # comment above). Dropped in compat mode so the pinned older server in
     # the compat venv resolves instead of being shadowed by main.
     apply_server_env(env, _REPO_ROOT)
+    if compat_server_python() is None and compat_runner_python() is None:
+        # An older pinned server or runner would refuse to start on a feature it doesn't know.
+        env["OMNIGENT_FEATURES"] = ",".join(
+            filter(None, (env.get("OMNIGENT_FEATURES"), "interrupt_sub_agents"))
+        )
     if using_mock_llm and mock_llm_server_url is not None:
         # Mock mode: point all LLM calls at the mock server.
         # The OpenAI SDK appends /responses to the base URL, so

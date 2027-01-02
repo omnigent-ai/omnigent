@@ -2387,7 +2387,7 @@ class _ChildTurnHarnessClient(_BlockingHarnessClient):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "followup",
+    "scenario",
     [
         "second-child",
         "message-to-own-child",
@@ -2411,10 +2411,12 @@ class _ChildTurnHarnessClient(_BlockingHarnessClient):
         "refused-message",
         "unconfirmed-message",
         "rejected-message",
+        "message-turn-ends-before-registering-after-interrupt",
+        "rejected-message-after-interrupt",
     ],
 )
 async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
-    followup: str, monkeypatch: pytest.MonkeyPatch
+    scenario: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """
     A child finishing during the parent's wake turn posts the next wake.
@@ -2441,9 +2443,12 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
     main: the running turn ending, which may have taken the message, or a native report
     naming no response id, which can't be told from a repeat. A refused message changes
     nothing, beside another message or ``sys_session_send`` or alone, and a report it held
-    stays dropped; an unconfirmed or rejected one tracks no turn.
+    stays dropped; an unconfirmed or rejected one tracks no turn. After an interrupt, only
+    an accepted message reopens the parent to wakes, including one its reply already held.
     """
 
+    followup = scenario.removesuffix("-after-interrupt")
+    after_interrupt = followup != scenario
     parent_id = "44026e683bcf8dd047e509d974196bf9"
     first_child_id = "1a9cf84a190d53d5e9b6ec4e9c534f31"
     second_child_id = "e3099fa95ced5bb8786b79a131429c78"
@@ -2562,6 +2567,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
             assert parent_resp.status_code == 202, parent_resp.text
             await asyncio.wait_for(harness_client.post_seen.wait(), timeout=5.0)
             assert harness_client.posted_bodies, "parent wake turn must reach the harness"
+            if after_interrupt:
+                subagent_work.fence_subagent_wakes(parent_id)
 
             async def hold_next_message(*, refuse: bool) -> asyncio.Future[dict[str, Any]]:
                 # The next message waits for ``held_release``, then is refused or accepted.
@@ -2647,6 +2654,7 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
                     assert answer.get("delivery", answer.get("rejected")) in ("unconfirmed", True)
                     assert subagent_work.get_subagent_work(first_child_id) is first
                     assert server_client.patched == []
+                    assert subagent_work.subagent_wakes_fenced(parent_id) is after_interrupt
                 twice = ("repeated-report-two-messages", "repeated-report-live-dispatch")
                 repeats = (
                     "repeat-report-during-message",
@@ -2803,6 +2811,8 @@ async def test_subagent_completion_during_parent_wake_turn_posts_followup_wake(
         subagent_work.note_subagent_child_turn_settled(first_child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
         subagent_work._subagent_recovery_done.discard(parent_id)
+        subagent_work._subagent_wake_fences.pop(parent_id, None)
+        subagent_work._fenced_subagent_wakes.pop(parent_id, None)
 
     assert session_inbox.qsize() == len(expected), (
         f"Expected {expected} in the parent inbox, got {session_inbox.qsize()} items."

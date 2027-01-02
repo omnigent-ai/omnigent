@@ -257,7 +257,9 @@ from omnigent.runner.subagent_work import (
     _truncate_child_preview,
     arm_subagent_child_start_timeout,
     deliver_refused_retry,
+    fence_subagent_wakes,
     get_subagent_work,
+    hold_fenced_subagent_wake,
     hold_turn_report,
     latest_wake_eligible_subagent_work,
     list_subagent_work,
@@ -275,6 +277,7 @@ from omnigent.runner.subagent_work import (
     settle_refused_retry,
     stale_message_turn_ack,
     subagent_needs_inbox_wake,
+    subagent_wakes_fenced,
     undrained_refused_retries,
     unregister_child_session,
     unregister_subagent_work_for_session,
@@ -6087,13 +6090,9 @@ def create_runner_app(
                 # An intermediate idle lets headless clients stop the runner early.
                 _rewake_parent_if_inbox_stranded(conv_id)
                 inbox_recovery_checked = True
-                children = _subagent_work_by_parent.get(conv_id, set())
-                has_running_children = any(
-                    (entry := _subagent_work_by_child.get(child_id)) is not None
-                    and entry.status in ("launching", "running", "waiting")
-                    for child_id in children
+                waiting = (
+                    _parent_awaits_running_children(conv_id) or conv_id in _subagent_wake_pending
                 )
-                waiting = has_running_children or conv_id in _subagent_wake_pending
                 _publish_turn_status(conv_id, "waiting" if waiting else "idle")
         if was_interrupted or cancelled:
             if conv_id in _desynced_sessions and not has_buffered:
@@ -6887,7 +6886,8 @@ def create_runner_app(
             _schedule_latest_inbox_wake(parent_id)
             if parent_id not in _active_turns:
                 waiting = (
-                    _parent_has_running_children(parent_id) or parent_id in _subagent_wake_pending
+                    _parent_awaits_running_children(parent_id)
+                    or parent_id in _subagent_wake_pending
                 )
                 _publish_turn_status(parent_id, "waiting" if waiting else "idle")
         elif outcome is not WakeOutcome.FAILED:
@@ -6998,6 +6998,12 @@ def create_runner_app(
             return
         if not subagent_needs_inbox_wake(entry):
             return
+        if subagent_wakes_fenced(entry.parent_session_id):
+            hold_fenced_subagent_wake(
+                entry.parent_session_id,
+                functools.partial(_schedule_latest_inbox_wake, entry.parent_session_id),
+            )
+            return
         _schedule_inbox_wake(
             entry.parent_session_id,
             lambda _pending: _format_subagent_wake_notice(
@@ -7049,8 +7055,9 @@ def create_runner_app(
             )
         }
 
-    def _parent_has_running_children(session_id: str) -> bool:
-        return any(
+    def _parent_awaits_running_children(session_id: str) -> bool:
+        # A fenced parent is not woken by its children, so it is not waiting on them.
+        return not subagent_wakes_fenced(session_id) and any(
             (entry := _subagent_work_by_child.get(child_id)) is not None
             and entry.status in ("launching", "running", "waiting")
             for child_id in _subagent_work_by_parent.get(session_id, set())
@@ -7090,7 +7097,9 @@ def create_runner_app(
             if latest_async is not None:
                 _latest_async_results[session_id] = latest_async
         latest_work = latest_wake_eligible_subagent_work(
-            [
+            []
+            if subagent_wakes_fenced(session_id)
+            else [
                 entry
                 for entry in [
                     *list_subagent_work(session_id),
@@ -10440,7 +10449,7 @@ def create_runner_app(
                     _ingest_now_serving[conversation_id] = _seq + 1
                     _cond.notify_all()
 
-        if body_type == "interrupt":
+        async def _interrupt_turn() -> Response:
             _interrupt_began = time.monotonic()
             with _interrupting_compaction(conversation_id):
                 await _cancel_session_compaction(conversation_id)
@@ -10503,6 +10512,23 @@ def create_runner_app(
             else:
                 await _settle_codex_native_stop(conversation_id)
             return Response(status_code=204)
+
+        if body_type == "interrupt":
+            # Fenced before the turn is cancelled, so no result arriving meanwhile wakes it.
+            withdraw_wake_fence = (
+                fence_subagent_wakes(conversation_id)
+                if body.get("fence_subagent_wakes") is True
+                else None
+            )
+            try:
+                interrupt_response = await _interrupt_turn()
+            except BaseException:
+                if withdraw_wake_fence is not None:
+                    withdraw_wake_fence()
+                raise
+            if withdraw_wake_fence is not None and interrupt_response.status_code >= 400:
+                withdraw_wake_fence()
+            return interrupt_response
 
         if body_type == "factory_input_receipt":
             input_id, source_id = body.get("input_stable_id"), body.get("source_id")

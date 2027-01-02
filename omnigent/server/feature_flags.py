@@ -139,6 +139,7 @@ class Feature(StrEnum):
     ROTATION_MOVES_SCHEDULED_TASKS = "rotation_moves_scheduled_tasks"
     WORKER_TASK_CHAIN_REVIEW = "worker_task_chain_review"
     DEFAULT_SYSTEM_PROMPT = "default_system_prompt"
+    INTERRUPT_SUB_AGENTS = "interrupt_sub_agents"
 
 
 class FeatureIntent(StrEnum):
@@ -1086,6 +1087,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.34.0",
     ),
+    FeatureDefinition(
+        feature=Feature.INTERRUPT_SUB_AGENTS,
+        description=(
+            "When a person interrupts a session, also interrupt the running sub-agents "
+            "this server observes, up to 64"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
 )
 
 
@@ -1341,6 +1353,15 @@ def worker_task_chain_review_enabled() -> bool:
     Read at each such change before any chain query, so off asks as before and adds none.
     """
     return _serving_feature_enabled(Feature.WORKER_TASK_CHAIN_REVIEW)
+
+
+def interrupt_sub_agents_enabled() -> bool:
+    """
+    Whether a person's interrupt also interrupts the session's running sub-agents.
+
+    Read at each such interrupt before any sub-agent lookup, so off adds none.
+    """
+    return _serving_feature_enabled(Feature.INTERRUPT_SUB_AGENTS)
 
 
 def factory_ticket_activity_forward_enabled() -> bool:

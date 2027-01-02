@@ -133,7 +133,7 @@ from omnigent.server.failed_status_diagnostics import (
     bound_runner_connection,
     failed_status_intake_attributes,
 )
-from omnigent.server.feature_flags import Feature
+from omnigent.server.feature_flags import Feature, interrupt_sub_agents_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.message_sender import session_sender_context
 from omnigent.server.project_session_cleanup import guarded_launch_read
@@ -363,6 +363,7 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_live_state import (
+    active_sub_agent_ids,
     forget_live_status,
     handoff_count,
     last_liveness_stamp,
@@ -475,6 +476,14 @@ _METADATA_OBSERVATION_EVENT_TYPES = frozenset(
 
 # Bounds the side-chat source walk; nested side chats rarely go past a few levels.
 _MAX_SIDE_CHAT_SOURCE_DEPTH = 16
+# Bound the running sub-agents one interrupt stops, how many it stops at once, and
+# how long Stop waits for them before answering.
+_MAX_CASCADED_INTERRUPTS = 64
+_CASCADED_INTERRUPT_CONCURRENCY = 8
+_CASCADED_INTERRUPT_WAIT_S = 5.0
+# Cascades still running after their Stop answered.
+# custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
+_cascaded_interrupt_tasks: set[asyncio.Task[None]] = set()
 
 
 def _relaunch_connect_timeout_s(*, acknowledged: bool) -> float:
@@ -1959,6 +1968,62 @@ def register_events_routes(
                     extra={"session_id": target_id},
                 )
 
+    async def _interrupt_running_descendants(
+        request: Request | _RunnerEventContext | StartupInputContext, session_id: str
+    ) -> None:
+        """Interrupt the running sub-agents of an interrupted session, best-effort.
+
+        Parents are interrupted before their own sub-agents, so each is fenced off
+        from wakes before its sub-agents' cancelled results report to it. Only the
+        sub-agents this replica observes running are reached, from memory.
+        """
+
+        async def _interrupt(descendant_id: str) -> None:
+            try:
+                await _post_event_impl(
+                    request,
+                    descendant_id,
+                    SessionEventInput(type=_INTERRUPT_TYPE, data={}),
+                    cascade_subagents=False,
+                )
+            except Exception:
+                _logger.warning(
+                    "Couldn't interrupt sub-agent %s of interrupted session %s",
+                    descendant_id,
+                    session_id,
+                    exc_info=True,
+                )
+
+        seen = {session_id}
+        frontier = [session_id]
+        remaining = _MAX_CASCADED_INTERRUPTS
+        while frontier:
+            level: list[str] = []
+            for parent_id in frontier:
+                # One past the bound shows whether a running sub-agent is left out.
+                child_ids = await asyncio.to_thread(
+                    active_sub_agent_ids, parent_id, limit=remaining - len(level) + 1
+                )
+                for child_id in child_ids:
+                    if child_id not in seen:
+                        seen.add(child_id)
+                        level.append(child_id)
+                if len(level) > remaining:
+                    break
+            truncated = len(level) > remaining
+            if truncated:
+                _logger.warning(
+                    "Interrupted session %s stops only its first %d running sub-agents",
+                    session_id,
+                    _MAX_CASCADED_INTERRUPTS,
+                )
+                del level[remaining:]
+            for start in range(0, len(level), _CASCADED_INTERRUPT_CONCURRENCY):
+                chunk = level[start : start + _CASCADED_INTERRUPT_CONCURRENCY]
+                await asyncio.gather(*(_interrupt(descendant_id) for descendant_id in chunk))
+            remaining -= len(level)
+            frontier = [] if truncated else level
+
     async def _post_event_impl(
         request: Request | _RunnerEventContext | StartupInputContext,
         session_id: str,
@@ -1994,6 +2059,7 @@ def register_events_routes(
         require_confirmed_stop: bool = False,
         interrupt_target: Conversation | None = None,
         before_stop: Callable[[], Awaitable[None]] | None = None,
+        cascade_subagents: bool = True,
         activity: ActivityLog,
     ) -> dict[str, bool | str]:
         """
@@ -2003,7 +2069,9 @@ def register_events_routes(
         Dispatches on ``body.type``:
 
         - ``"interrupt"`` cancels any active task and publishes a
-          ``session.interrupted`` event. Bypasses item persistence.
+          ``session.interrupted`` event. Bypasses item persistence. A user's
+          interrupt also interrupts the session's running sub-agents, whose
+          results then no longer wake it.
         - ``"approval"`` resolves an outstanding elicitation
           in-band (see :func:`_dispatch_approval`).
         - ``"external_assistant_message"`` appends and streams an
@@ -2084,6 +2152,9 @@ def register_events_routes(
         :param in_flight: When given, the session is marked as having a
             dispatch in flight once the caller is authorized, for the rest
             of the request.
+        :param cascade_subagents: Whether a user's interrupt also interrupts the
+            session's running sub-agents. ``False`` for each sub-agent the
+            cascade interrupts, since the cascade already walks every depth.
         :returns: ``{"queued": True, "item_id": "..."}`` for
             item-typed events, where ``item_id`` is the persisted
             conversation item id also emitted by
@@ -3240,6 +3311,8 @@ def register_events_routes(
                     codex_side_turn_id=response_id.removeprefix("codex_"),
                 )
             else:
+                if not internal_interrupt:
+                    interrupt_payload["fence_subagent_wakes"] = True
                 # Fence the cancelled turn (see _interrupt_fenced_sessions).
                 _interrupt_fence_runners.pop(session_id, None)
                 _interrupt_fenced_sessions.add(session_id)
@@ -3323,6 +3396,17 @@ def register_events_routes(
                 # Fence left as is: it was set for this Stop and nothing has lifted it.
                 _publish_interrupted(session_id, response_id=stopped_turn_id)
                 pending_inputs.mark_interrupted(session_id, queued_pending_ids)
+                if cascade_subagents and not internal_interrupt and interrupt_sub_agents_enabled():
+                    cascade = asyncio.create_task(
+                        _interrupt_running_descendants(request, session_id)
+                    )
+                    _cascaded_interrupt_tasks.add(cascade)
+                    cascade.add_done_callback(_cascaded_interrupt_tasks.discard)
+                    # A slow or cancelled Stop request leaves the cascade running.
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(
+                            asyncio.shield(cascade), timeout=_CASCADED_INTERRUPT_WAIT_S
+                        )
             if stop_codex_side_chat:
                 await asyncio.to_thread(
                     conversation_store.set_labels,

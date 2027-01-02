@@ -9732,6 +9732,35 @@ async def _fetch_peek_meta(
     return _PeekMeta(agent=parsed.agent, title=parsed.title, pending_elicitations=pending)
 
 
+def _hands_own_subagent_work(
+    tool_name: str, args: _JsonObject, conversation_id: str | None
+) -> bool:
+    """Whether a call can give the caller's own sub-agent work whose result wakes the caller."""
+    if tool_name == SysSessionMessageTool.name():
+        return _own_child_message_target(args.get("session_id"), conversation_id) is not None
+    if tool_name in _SESSION_CREATE_TOOLS:
+        return args.get("placement", "child") == "child"
+    return tool_name in _SUBAGENT_TOOLS
+
+
+def _tool_call_succeeded(output: str) -> bool:
+    """
+    Whether a sub-agent work tool's result reports success.
+
+    :param output: Tool result, e.g. ``"Error: ..."`` or ``'{"error": "Session message refused"}'``
+        for a failure.
+    :returns: ``False`` for an ``Error:`` result or a JSON object with a truthy ``error``
+        or ``rejected``.
+    """
+    if output.startswith("Error:"):
+        return False
+    try:
+        result = json.loads(output)
+    except ValueError:
+        return True
+    return not (isinstance(result, dict) and (result.get("error") or result.get("rejected")))
+
+
 async def execute_tool(
     *,
     tool_name: str,
@@ -9840,6 +9869,13 @@ async def execute_tool(
                 "use sys_os_* tools and an inherited terminal for filesystem operations"
             }
         )
+    from omnigent.runner.subagent_work import lift_subagent_wake_fence, next_subagent_wake_order
+
+    dispatched_at = (
+        next_subagent_wake_order()
+        if _hands_own_subagent_work(tool_name, args, conversation_id)
+        else None
+    )
     try:
         if mcp_manager is not None:
             # All MCP tool calls are routed through the AP server's
@@ -10197,6 +10233,8 @@ async def execute_tool(
         )
         output = f"Error: {type(exc).__name__}: {exc}"
 
+    if dispatched_at is not None and conversation_id and _tool_call_succeeded(output):
+        lift_subagent_wake_fence(conversation_id, dispatched_at=dispatched_at)
     if conversation_id and tool_name == "sys_os_shell":
         from omnigent.runner.pr_observer import observe_tool_completion
 
