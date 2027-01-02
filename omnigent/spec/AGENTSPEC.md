@@ -161,6 +161,11 @@ by the client, not at runtime by the server — the spec is self-contained).
   URLs, and snippets from Nimble's AI search API. Requires `api_key`; optional
   `max_results` (1-100, default 5) and `search_depth` (`lite` default, or
   `deep`). Works with any non-OpenAI model.
+- **Context.dev** (`search_provider: contextdev`): structured JSON search via
+  [Context.dev](https://docs.context.dev/api-reference/web-scraping/search)
+  (`POST /v1/search`). Works keyless by default (up to 10 web results);
+  optional `api_key` lifts rate limits and enables `max_results` up to 100
+  (default 5). Never reads `CONTEXT_DEV_API_KEY` from the environment at runtime.
 - **WebRouter** (`search_provider: webrouter`): opt-in; install the extra with
   `pip install 'omnigent[webrouter]'`. Runs one search through
   [WebRouter](https://docs.webrouter.net), falling back across search
