@@ -834,6 +834,10 @@ class _CodexForwarderState:
     # Latest turn whose ``running`` edge this connection published, so a turn
     # whose ``turn/started`` was missed publishes it once from its first item.
     running_reported_turn_id: str | None = None
+    # Whether a fresh resume listed its newest turn as ended, or no turn. Codex
+    # also reports a turn that is still starting this way, so the next live user
+    # message can prove that a turn is running.
+    turn_start_unconfirmed: bool = False
     turn_diff_by_turn: dict[str, str] = field(default_factory=dict)
     # Whether model output has already settled the synthesized MCP startup
     # round. The round is seeded once per forwarder connection (never on
@@ -3818,8 +3822,12 @@ async def _finish_subscription(
     # Keep its recovery cursor until an authoritative lifecycle event arrives.
     if not replay_history:
         return
-    if forwarder_state is not None and received_live_items:
-        forwarder_state.resume_echo_thread_ids.add(thread_id)
+    if forwarder_state is not None:
+        forwarder_state.turn_start_unconfirmed = (
+            replay_from_turn_id is None and _latest_resume_turn_status(response) in {None, "idle"}
+        )
+        if received_live_items:
+            forwarder_state.resume_echo_thread_ids.add(thread_id)
     try:
         await _replay_resume_response(
             ap_client,
@@ -5819,6 +5827,8 @@ async def _handle_terminal_turn_boundary(
 ) -> None:
     """Serialize terminal cleanup behind any unfinished authoritative replay."""
     async with _conversation_item_delivery_scope(session_id):
+        if forwarder_state is not None:
+            forwarder_state.turn_start_unconfirmed = False
         await _handle_terminal_turn_boundary_inner(
             client,
             session_id=session_id,
@@ -7543,7 +7553,8 @@ async def _post_missed_turn_start(
     A fresh thread's subscription lands after its first turn started, so the
     turn's first live item (normally its ``userMessage``) is the earliest sign
     this connection gets that Codex began it. Resume replay is excluded: it
-    publishes its own verdict from the resumed turn's status.
+    publishes its own verdict from the resumed turn's status, unless a fresh
+    resume did not list the turn as started yet.
     """
     params = event.get("params")
     if (
@@ -7561,16 +7572,24 @@ async def _post_missed_turn_start(
         if turn_id == forwarder_state.running_reported_turn_id:
             return
         state = read_bridge_state(bridge_dir)
-        if (
-            state is None
-            or state.active_turn_id != turn_id
-            or params.get("threadId") != state.thread_id
-        ):
+        if state is None or params.get("threadId") != state.thread_id:
+            return
+        item = params.get("item")
+        # A background command can finish after its turn; a user message can't.
+        start_confirmed = (
+            state.active_turn_id is None
+            and forwarder_state.turn_start_unconfirmed
+            and isinstance(item, dict)
+            and item.get("type") == "userMessage"
+        )
+        if state.active_turn_id != turn_id and not start_confirmed:
             return
         # A failure already posted for the turn, such as a stopped goal's, stays its status.
         if _turn_failure_already_posted(forwarder_state, turn_id):
             forwarder_state.running_reported_turn_id = turn_id
             return
+        if start_confirmed:
+            update_active_turn_id(bridge_dir, turn_id)
         # Only an accepted publish settles this turn's running; a failed one is retried by
         # the next live item, rather than suppressing recovery for the rest of the turn.
         published = await _post_turn_status_edge(
