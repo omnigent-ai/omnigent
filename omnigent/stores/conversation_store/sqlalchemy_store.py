@@ -3472,7 +3472,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if not parent_rows:
                     continue
                 # Branch-local ORDER BY selects page membership, not compound arrival order.
-                parent_rows.sort(key=lambda row: (row[0], row[1]), reverse=True)
+                # On SQLite/Cloudflare D1, each wrapped branch arrives in exact dialect SQL
+                # ``(created_at DESC, id DESC)`` order (raw bytes on SQLite, base64 text on
+                # real D1), so a stable sort on ``created_at`` preserves the exact SQL cursor.
+                if is_sqlite_family:
+                    parent_rows.sort(key=lambda row: row[0], reverse=True)
+                else:
+                    parent_rows.sort(key=lambda row: (row[0], row[1]), reverse=True)
                 children = [child_id for _, child_id in parent_rows]
                 if len(parent_rows) >= page_rows:
                     created_at, child_id = parent_rows[-1]
