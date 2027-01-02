@@ -57,11 +57,17 @@ def client_ssl_context() -> ssl.SSLContext:
 
     Built once (lazily) so a reconnect loop doesn't re-read the bundle on every
     attempt. Keeps the secure defaults of :func:`ssl.create_default_context`
-    (hostname checking enabled, ``verify_mode == CERT_REQUIRED``).
+    (hostname checking enabled, ``verify_mode == CERT_REQUIRED``) but clears
+    ``VERIFY_X509_STRICT``, which Python 3.13+ enables by default and which
+    rejects trusted TLS-inspection proxy CAs that omit the Key Usage extension.
+    Certificate and hostname verification stay enabled; other default verify
+    flags are preserved.
 
     :returns: A shared :class:`ssl.SSLContext` trusting the resolved CA bundle.
     """
     global _client_ssl_context
     if _client_ssl_context is None:
-        _client_ssl_context = ssl.create_default_context(cafile=resolve_ca_file())
+        context = ssl.create_default_context(cafile=resolve_ca_file())
+        context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        _client_ssl_context = context
     return _client_ssl_context
