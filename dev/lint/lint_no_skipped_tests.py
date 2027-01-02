@@ -110,7 +110,7 @@ def scan(path: Path) -> list[tuple[int, str]]:
     :returns: Hits with line numbers and descriptive messages.
     """
     try:
-        source = path.read_text()
+        source = path.read_text(encoding="utf-8")
         tree = ast.parse(source)
     except (SyntaxError, UnicodeDecodeError):
         return []

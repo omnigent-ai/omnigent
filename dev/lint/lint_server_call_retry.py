@@ -521,7 +521,7 @@ def _scanned(name: str) -> bool:
 
 def _read(name: str) -> str | None:
     try:
-        return Path(name).read_text()
+        return Path(name).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
 

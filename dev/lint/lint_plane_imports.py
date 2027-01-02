@@ -90,7 +90,7 @@ def crossings(root: Path) -> dict[tuple[str, str], tuple[Path, int]]:
     found = {}
     for source, path in sorted(modules.items()):
         package = source if path.name == "__init__.py" else source.rpartition(".")[0]
-        for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"), filename=str(path))):
             if isinstance(node, ast.Import):
                 targets = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom):

@@ -171,7 +171,7 @@ def compare_with_baseline(found: dict[str, list[int]], baseline: dict[str, int])
 
 def _file_lines(name: str) -> tuple[str, list[int]]:
     try:
-        source = Path(name).read_text()
+        source = Path(name).read_text(encoding="utf-8")
         # Most test files never sleep; skip parsing them.
         if "sleep(" not in source and "wait_for_timeout(" not in source:
             return name, []

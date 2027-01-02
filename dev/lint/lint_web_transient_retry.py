@@ -90,7 +90,7 @@ def find(names: list[str]) -> dict[str, list[tuple[int, str]]]:
     candidates = []
     for name in names:
         try:
-            source = Path(name).read_text()
+            source = Path(name).read_text(encoding="utf-8")
         except FileNotFoundError:
             continue  # tracked but deleted in the working tree
         except (OSError, UnicodeDecodeError) as exc:

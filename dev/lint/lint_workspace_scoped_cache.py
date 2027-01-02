@@ -179,7 +179,7 @@ def scan(path: Path) -> list[Hit]:
     if not any(rel.startswith(root) for root in SCANNED_ROOTS):
         return []
     try:
-        source = path.read_text()
+        source = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return []
     disabled = disabled_rules_by_line(source)

@@ -61,7 +61,7 @@ def check() -> list[str]:
     for name in sorted(filter(None, output.decode().split("\0"))):
         if not name.endswith((".yml", ".yaml")):
             continue
-        for lineno, label in floating_labels(Path(name).read_text()):
+        for lineno, label in floating_labels(Path(name).read_text(encoding="utf-8")):
             violations.append(f"{name}:{lineno}: floating runner image `{label}`")
     return violations
 
