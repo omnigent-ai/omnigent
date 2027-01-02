@@ -236,6 +236,7 @@ def _fail_pending_clones(conn: HostConnection) -> None:
 def _fail_pending_harness_rpcs(conn: HostConnection) -> None:
     """Wake account/login route waiters when their tunnel disappears."""
     for pending in (
+        conn.pending_usage_probes,
         conn.pending_harness_account_probes,
         conn.pending_harness_refreshes,
         conn.pending_harness_login_starts,
@@ -669,6 +670,7 @@ class HostConnection:
     pending_harness_refreshes: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )
+    pending_usage_probes: dict[str, asyncio.Future[dict[str, Any]]] = field(default_factory=dict)
     pending_harness_account_probes: dict[str, asyncio.Future[dict[str, Any]]] = field(
         default_factory=dict,
     )

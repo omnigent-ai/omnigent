@@ -160,6 +160,9 @@ class HarnessCapabilities:
         launches in by default, e.g. ``"ask"`` for Pi; ``None`` when the harness has
         none. It describes native launches only: a harness that isn't native, such as
         ``claude-sdk``, takes no launch mode and can still run a role.
+    :param usage_reporting: Supplies session cost, billable tokens for pricing, or plan
+        windows. Context occupancy alone does not qualify.
+    :param idle_usage_provider: Shared CLI login for explicit, sessionless quota reads.
     """
 
     integration_mode: IntegrationMode
@@ -186,6 +189,8 @@ class HarnessCapabilities:
     factory_backlog_notes: bool = False
     connection_delivery_notices: bool = False
     parent_answerable_questions: bool = False
+    usage_reporting: bool | None = None
+    idle_usage_provider: str | None = None
 
     def as_dict(self) -> dict[str, str | bool | None]:
         """Return a JSON-serializable view for the ``/v1/harnesses`` catalog."""
@@ -214,4 +219,6 @@ class HarnessCapabilities:
             "factory_role_mode": self.factory_role_mode,
             **({"factory_backlog_notes": True} if self.factory_backlog_notes else {}),
             **({"connection_delivery_notices": True} if self.connection_delivery_notices else {}),
+            "usage_reporting": self.usage_reporting,
+            "idle_usage_provider": self.idle_usage_provider,
         }

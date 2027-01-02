@@ -394,18 +394,53 @@ async def test_usage_reads_require_session_access(
     load_usage.assert_not_called()
 
 
-async def test_usage_snapshot_accepts_read_only_collaborator(
+async def test_first_rejection_restores_only_valid_quota_on_reconnect(
     usage_app: _UsageApp, usage_client: httpx.AsyncClient
 ) -> None:
+    session_id = usage_app.parent_id
+    store = usage_app.conversations
+    store.set_session_usage(session_id, {})
+    limits = [{"used_percent": 100}]
+    assert (
+        orchestration._accumulate_session_usage(
+            {"usage": {"rate_limits": limits}}, session_id, store
+        )
+        is None
+    )
+    orchestration._accumulate_session_usage(
+        {"usage": {"total_tokens": 0, "rate_limits": [{"used_percent": 101}]}}, session_id, store
+    )
+
+    response = await usage_client.get(f"/v1/sessions/{session_id}", params=_USAGE_SNAPSHOT_PARAMS)
+    assert response.status_code == 200, response.text
+    assert response.json()["rate_limits"] == limits
+    assert store.get_conversation(session_id).session_usage == {"rate_limits": limits}
+
+
+@pytest.mark.parametrize("node, expected_cost", [("parent_id", 7.75), ("child_id", 2.75)])
+async def test_usage_snapshot_accepts_read_only_collaborator(
+    usage_app: _UsageApp, usage_client: httpx.AsyncClient, node: str, expected_cost: float
+) -> None:
+    session_id = getattr(usage_app, node)
     usage_app.permissions.ensure_user(_READER)
     usage_app.permissions.grant(_READER, usage_app.parent_id, LEVEL_READ)
+    usage_app.permissions.grant(_READER, usage_app.child_id, LEVEL_OWNER)
+    usage_app.conversations.increment_session_usage(
+        session_id, {"rate_limits": [{"used_percent": 95}, {"used_percent": 50}]}
+    )
+    usage_app.conversations.increment_session_usage(
+        session_id, {"rate_limits": [{"used_percent": 84}]}
+    )
+    owner = await usage_client.get(f"/v1/sessions/{session_id}", params=_USAGE_SNAPSHOT_PARAMS)
+    assert owner.json()["rate_limits"] == [{"used_percent": 84}]
     response = await usage_client.get(
-        f"/v1/sessions/{usage_app.parent_id}",
+        f"/v1/sessions/{session_id}",
         params=_USAGE_SNAPSHOT_PARAMS,
         headers={"X-Forwarded-Email": _READER},
     )
     assert response.status_code == 200, response.text
-    assert response.json()["total_cost_usd"] == 7.75
+    assert response.json()["total_cost_usd"] == expected_cost
+    assert response.json().get("rate_limits") is None
 
 
 @pytest.mark.parametrize(

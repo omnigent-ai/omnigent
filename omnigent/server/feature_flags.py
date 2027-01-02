@@ -46,6 +46,7 @@ class Feature(StrEnum):
     PEER_SESSION_MESSAGING = "peer_session_messaging"
     CODEX_PLAN_AT_LAUNCH = "codex_plan_at_launch"
     USAGE_PAGE = "usage_page"
+    IDLE_USAGE = "idle_usage"
     HARNESS_INSTALL = "harness_install"
     MCP_DISABLED_SERVERS = "mcp_disabled_servers"
     MCP_DISABLED_SERVERS_CLAUDE = "mcp_disabled_servers_claude"
@@ -514,6 +515,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.27.0",
         frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.IDLE_USAGE,
+        description="Allow owners to refresh subscription usage on one connected host",
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
+        default_enabled=False,
     ),
     FeatureDefinition(
         feature=Feature.USAGE_PAGE,

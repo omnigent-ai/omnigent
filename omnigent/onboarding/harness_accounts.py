@@ -22,25 +22,31 @@ class _CodexTokenExpired(RuntimeError):
     """Codex explicitly reported a revoked or expired credential."""
 
 
+def codex_probe_command() -> tuple[str, ...]:
+    """Use the same app-server launcher for account and usage probes."""
+    from omnigent.harnesses.codex_native.app_server import _configured_app_server_command
+
+    if configured := _configured_app_server_command():
+        return configured
+    codex = shutil.which("codex")
+    return (codex,) if codex else ()
+
+
 class _StdioJsonRpc:
     """Small bounded JSON-RPC client for one Codex app-server probe."""
 
     def __init__(
         self,
+        command: tuple[str, ...],
         timeout_s: float = _PROBE_TIMEOUT_S,
         cancel_event: threading.Event | None = None,
     ) -> None:
-        codex = shutil.which("codex")
-        if codex is None:
-            raise FileNotFoundError("codex is not installed")
         self._deadline = time.monotonic() + timeout_s
         self._cancel_event = cancel_event
         self._next_id = 1
         self._lines: Queue[str | None] = Queue()
-        from omnigent.harnesses.codex_native.app_server import _configured_app_server_command
-
         self._proc = subprocess.Popen(
-            [*(_configured_app_server_command() or (codex,)), "app-server"],
+            [*command, "app-server"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -127,11 +133,13 @@ def _codex_account(
     deadline: float,
     cancel_event: threading.Event | None,
 ) -> HarnessAccount | None:
-    if shutil.which("codex") is None:
-        return None
     rpc: _StdioJsonRpc | None = None
     try:
+        command = codex_probe_command()
+        if not command:
+            return None
         rpc = _StdioJsonRpc(
+            command,
             max(0.0, deadline - time.monotonic()),
             cancel_event=cancel_event,
         )
@@ -222,7 +230,7 @@ def _run_json_command(
 
 
 def _claude_account(
-    *, deadline: float, cancel_event: threading.Event | None
+    *, deadline: float, cancel_event: threading.Event | None, local_usage: bool = False
 ) -> HarnessAccount | None:
     claude = shutil.which("claude")
     if claude is None:
@@ -241,6 +249,8 @@ def _claude_account(
     nested = payload.get("account")
     source = nested if isinstance(nested, dict) else payload
     auth_method = payload.get("authMethod")
+    if local_usage and auth_method != "claudeai":
+        return None
     account: HarnessAccount = {
         "kind": "api_key" if auth_method == "api_key" else "subscription",
     }
@@ -252,6 +262,9 @@ def _claude_account(
         value = next((source.get(key) for key in candidates if source.get(key)), None)
         if isinstance(value, str):
             account[target] = value
+    if local_usage:
+        # A Keychain login can switch organizations without changing email.
+        account["local_org_id"] = source.get("orgId")
     return account
 
 
@@ -304,6 +317,7 @@ def probe_harness_account(
     harness: str,
     *,
     refresh_codex: bool = False,
+    local_usage: bool = False,
     timeout_s: float = _PROBE_TIMEOUT_S,
     cancel_event: threading.Event | None = None,
 ) -> HarnessAccount | None:
@@ -316,6 +330,7 @@ def probe_harness_account(
             cancel_event=cancel_event,
         ),
         "claude": lambda: _claude_account(
+            local_usage=local_usage,
             deadline=deadline,
             cancel_event=cancel_event,
         ),

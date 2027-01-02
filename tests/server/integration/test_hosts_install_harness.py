@@ -18,6 +18,7 @@ happy-path and validation cases can run, and one test asserts the route is 404
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from pathlib import Path
@@ -33,6 +34,7 @@ from omnigent.errors import OmnigentError
 from omnigent.host.frames import (
     CAP_HARNESS_ACCOUNTS,
     CAP_HARNESS_LOGIN,
+    CAP_IDLE_USAGE,
     CAP_REFRESH_HARNESSES,
     HostHarnessLoginCancelFrame,
     HostHarnessLoginCancelResultFrame,
@@ -46,6 +48,8 @@ from omnigent.host.frames import (
     HostInstallHarnessResultFrame,
     HostProbeAccountsFrame,
     HostProbeAccountsResultFrame,
+    HostProbeUsageFrame,
+    HostProbeUsageResultFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
     decode_host_frame,
@@ -53,7 +57,7 @@ from omnigent.host.frames import (
 )
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.feature_flags import FeatureFlags
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HarnessLoginState, HostRegistry
 from omnigent.server.routes import hosts as hosts_module
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
@@ -652,6 +656,67 @@ async def test_refresh_harnesses_returns_fresh_host_maps(
     }
 
 
+async def test_idle_usage_gate_and_tunnel(
+    install_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, registry, host_store, _ = install_app
+    comm = await _connect_mock_host(app, registry)
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    enabled = False
+    monkeypatch.setattr(
+        FeatureFlags, "enabled", lambda self, feature: enabled and feature == Feature.IDLE_USAGE
+    )
+    path = f"/v1/hosts/{_HOST_ID}/harnesses/codex/usage/refresh?connection={conn.connected_at}"
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with monkeypatch.context() as off:
+                off.setattr(host_store, "get_host", lambda *_: pytest.fail("unexpected read"))
+                assert (await client.post(path)).status_code == 404
+            enabled = True
+            assert (await client.post(path)).status_code == 409
+            conn.hello.capabilities.append(CAP_IDLE_USAGE)
+            listing = (await client.get("/v1/hosts")).json()["hosts"]
+            assert listing[0]["idle_usage_connection"] == str(conn.connected_at)
+            assert (await client.post(path + "0")).status_code == 409
+            for change in ("none", "owner", "disabled", "disconnect"):
+                pending = asyncio.create_task(client.post(path))
+                output = await comm.receive_output(timeout=2)
+                frame = decode_host_frame(output["text"])
+                assert isinstance(frame, HostProbeUsageFrame) and frame.provider == "codex"
+                if change == "disconnect":
+                    registry.deregister(_HOST_ID)
+                    assert (await pending).status_code == 502
+                    break
+                if change == "owner":
+                    conn.owner = "other"
+                if change == "disabled":
+                    enabled = False
+                reply = json.loads(
+                    encode_host_frame(
+                        HostProbeUsageResultFrame(frame.request_id, [{"used_percent": 12}], 123)
+                    )
+                )
+                reply["windows"][0]["token"] = "private"
+                reply["email"] = "private"
+                await comm.send_input({"type": "websocket.receive", "text": json.dumps(reply)})
+                response = await pending
+                if change == "none":
+                    assert response.json() == {
+                        "windows": [{"used_percent": 12}],
+                        "observed_at": 123,
+                    }
+                else:
+                    assert response.status_code == 409
+                conn.owner = "local"
+                enabled = True
+            assert not conn.pending_usage_probes
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=2)
+
+
 async def test_refresh_harness_accounts_updates_hosts_and_throttles(
     install_setup: tuple[
         FastAPI,
@@ -988,6 +1053,7 @@ async def test_refresh_harnesses_non_owner_returns_403(
 @pytest.mark.parametrize(
     ("method", "path"),
     [
+        pytest.param("POST", "usage/refresh?connection=1", id="idle-usage"),
         pytest.param("POST", "login", id="start"),
         pytest.param("GET", "login/login-1", id="status"),
         pytest.param("DELETE", "login/login-1", id="cancel"),
@@ -1014,7 +1080,14 @@ async def test_harness_account_routes_non_owner_return_403(
         create_host_tunnel_router(registry, host_store, auth_provider=auth), prefix="/v1"
     )
     auth_app.include_router(
-        create_hosts_router(registry, host_store, conv_store, auth_provider=auth), prefix="/v1"
+        create_hosts_router(
+            registry,
+            host_store,
+            conv_store,
+            auth_provider=auth,
+            feature_flags=FeatureFlags(frozenset({Feature.HARNESS_INSTALL, Feature.IDLE_USAGE})),
+        ),
+        prefix="/v1",
     )
     host_store.upsert_on_connect(
         host_id=_HOST_ID,

@@ -96,6 +96,8 @@ from omnigent.host.frames import (
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
     HostProbeAccountsResultFrame,
+    HostProbeUsageFrame,
+    HostProbeUsageResultFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
     HostRunnerExitedFrame,
@@ -5185,6 +5187,9 @@ async def test_cancelled_account_probe_request_does_not_block_disconnect(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An in-flight vendor probe cannot delay Ctrl-C past event-loop shutdown."""
+    monkeypatch.setattr(
+        "omnigent.runner.pull_request_metadata.start_capability_check", lambda: None
+    )
     probe_started = threading.Event()
     probe_release = threading.Event()
     probe_cancelled = threading.Event()
@@ -5195,10 +5200,11 @@ async def test_cancelled_account_probe_request_does_not_block_disconnect(
         harness: str,
         *,
         refresh_codex: bool = False,
+        local_usage: bool = False,
         timeout_s: float = 5.0,
         cancel_event: threading.Event | None = None,
     ) -> dict[str, str] | None:
-        del refresh_codex, timeout_s
+        del refresh_codex, timeout_s, local_usage
         if harness != "codex":
             return None
         probe_started.set()
@@ -8340,6 +8346,27 @@ async def test_connected_host_never_probes_accounts_without_request(
     hello = decode_host_frame(tunnel.sent[0])
     assert isinstance(hello, HostHelloFrame)
     assert hello.harness_accounts is None
+
+
+async def test_usage_frame_discards_a_result_after_account_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.host.usage_limits import Reading, UsageCache
+
+    monkeypatch.setattr(
+        "omnigent.runner.pull_request_metadata.start_capability_check", lambda: None
+    )
+    host = _make_host_process()
+    tunnel = _FakeTunnel()
+
+    async def read(cache: UsageCache, provider: str) -> Reading:
+        assert provider == "claude"
+        host._replace_capabilities(None, None, {"claude": {"kind": "none"}})
+        return Reading([{"used_percent": 42}], 123)
+
+    monkeypatch.setattr(UsageCache, "read", read)
+    await host._dispatch_host_frame(tunnel, HostProbeUsageFrame("request", "claude"))
+    assert decode_host_frame(tunnel.sent[0]) == HostProbeUsageResultFrame("request", [], None)
 
 
 async def test_probe_accounts_frame_runs_once_and_returns_result(

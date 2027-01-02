@@ -368,6 +368,28 @@ async def _native_app_with_session(conv_id: str, harness: str = "pi-native") -> 
     )
 
 
+@pytest.mark.asyncio
+async def test_plan_windows_require_opt_in_on_each_relay_stream() -> None:
+    from tests.runner.conftest import _runner_client
+
+    session_id = "conv_limits"
+    app = await _native_app_with_session(session_id, harness="claude-sdk")
+    async with _runner_client(app) as client:
+        for accepts in (True, False):
+            queue = app.state.session_event_queues[session_id] = asyncio.Queue()
+            usage = {"input_tokens": 10, "rate_limits": [{"used_percent": 95}]}
+            queue.put_nowait({"type": "response.completed", "response": {"usage": usage}})
+            queue.put_nowait(None)
+            params = {"accepts_owner_rate_limits": "true"} if accepts else None
+            response = await client.get(f"/v1/sessions/{session_id}/stream", params=params)
+            [terminal] = [
+                json.loads(line.removeprefix("data: "))
+                for line in response.text.splitlines()
+                if "response.completed" in line
+            ]
+            assert terminal["response"]["usage"] == (usage if accepts else {"input_tokens": 10})
+
+
 async def _post_status(client: Any, conv_id: str, status: str) -> None:
     """POST one forwarder-style ``external_session_status`` edge.
 

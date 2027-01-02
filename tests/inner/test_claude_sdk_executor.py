@@ -7482,6 +7482,8 @@ def _scripted_usage_sdk(turn_scripts: list[list[object]]):
         class ClaudeSDKClient(_SDKClient):
             async def receive_response(self):
                 for message in turn_scripts.pop(0):
+                    if isinstance(message, Exception):
+                        raise message
                     yield message
 
     return _FakeSDK
@@ -7523,6 +7525,61 @@ async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
             usages.append(turn.usage)
     await executor.close()
     return usages
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_event_reports_plan_window_separately_from_context() -> None:
+    from claude_agent_sdk.types import RateLimitEvent, RateLimitInfo
+
+    info = RateLimitInfo(
+        "allowed_warning", rate_limit_type="five_hour", utilization=0.83, resets_at=2_000_000_000
+    )
+    weekly = RateLimitInfo("allowed", rate_limit_type="seven_day", resets_at=2_000_040_000)
+    (usage,) = await _run_usage_turns(
+        [
+            [
+                RateLimitEvent(info, uuid="event", session_id="session"),
+                RateLimitEvent(weekly, uuid="weekly", session_id="session"),
+                _sdk_result({"input_tokens": 12, "output_tokens": 4}, num_turns=1),
+            ]
+        ]
+    )
+    assert usage["rate_limits"] == [
+        {"window_minutes": 300, "used_percent": 83, "resets_at": 2_000_000_000},
+        {"window_minutes": 10_080, "resets_at": 2_000_040_000},
+    ]
+    assert usage["total_tokens"] == 16
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_event_survives_sdk_stream_exception() -> None:
+    from claude_agent_sdk.types import RateLimitEvent, RateLimitInfo
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    events = [
+        RateLimitEvent(
+            RateLimitInfo("allowed", rate_limit_type=kind, utilization=0.5),
+            uuid=kind,
+            session_id="session",
+        )
+        for kind in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
+    ]
+    sdk = _scripted_usage_sdk([[*events, RuntimeError("stream closed")]])
+    executor = ClaudeSDKExecutor()
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=sdk):
+        result = [
+            event async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")
+        ]
+    await executor.close()
+    error = result[-1]
+    assert isinstance(error, ExecutorError) and "stream closed" in error.message
+    assert error.usage and error.usage["rate_limits"] == [
+        {"window_minutes": 300, "used_percent": 50},
+        {"window_minutes": 10_080, "used_percent": 50},
+        {"model": "Opus", "window_minutes": 10_080, "used_percent": 50},
+        {"model": "Sonnet", "window_minutes": 10_080, "used_percent": 50},
+    ]
 
 
 @pytest.mark.asyncio

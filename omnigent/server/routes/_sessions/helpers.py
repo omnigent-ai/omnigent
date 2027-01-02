@@ -1529,17 +1529,27 @@ class _SharedSseEncodings:
         self._entries: OrderedDict[tuple[int, bool], tuple[dict[str, Any], str]] = OrderedDict()
 
     def encode(
-        self, event: dict[str, Any], event_type: str, *, without_bound_device: bool = False
+        self,
+        event: dict[str, Any],
+        event_type: str,
+        *,
+        without_bound_device: bool = False,
+        without_rate_limits: bool = False,
     ) -> str:
         """Validate and format *event* once; return the cached string after that.
 
         :param event: A published session-stream event dict.
         :param event_type: Its ``type``.
+        :param without_rate_limits: Hide account windows from other session viewers.
         :param without_bound_device: Encode the view of a browser action for viewers who
             don't own the session, without its bound desktop. A browser action naming a
             device is encoded once, without it; the owner's view swaps in just the device.
         :returns: The SSE message for the wire, as :func:`_format_sse` writes it.
         """
+        if without_rate_limits and event_type == "session.usage" and event.get("rate_limits"):
+            return self._cached(
+                event, True, lambda: self._format(event, event_type, rate_limits=None)
+            )
         device = event.get("bound_device") if event_type == "browser.action_request" else None
         if device is None:
             return self._cached(event, False, lambda: self._format(event, event_type))
@@ -11988,9 +11998,8 @@ async def _stream_live_events(
         viewers of different agents/sub-agents in one session see
         each other. Required when *viewer_user_id* is set; ignored
         otherwise.
-    :param viewer_owns_session: Whether this viewer owns the session, asked at most
-        once, when a browser action names its bound desktop. Only the owner sees that
-        device; ``None`` shows it to no one.
+    :param viewer_owns_session: Asked once on the first bound desktop or plan window.
+        Only the session owner sees these fields. ``None`` hides both.
     :param still_readable: Whether the viewer may still read the session, asked before an
         event other than a heartbeat at most once per session-updates rescan interval.
         ``False`` ends the stream without ``[DONE]``, so the reconnect gets the open
@@ -12050,19 +12059,17 @@ async def _stream_live_events(
                     raise ValueError(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
-                # Validated and encoded once per published event, then shared
-                # by every viewer of the session.
-                wire = _shared_sse_encodings.encode(event, event_type)
-                if event_type == "browser.action_request" and event.get("bound_device"):
-                    if owns_session is None:
-                        owns_session = viewer_owns_session is not None and (
-                            await viewer_owns_session()
-                        )
-                    if not owns_session:
-                        # A read-only viewer or an editor doesn't learn the owner's device.
-                        wire = _shared_sse_encodings.encode(
-                            event, event_type, without_bound_device=True
-                        )
+                if owns_session is None and (
+                    (event_type == "browser.action_request" and event.get("bound_device"))
+                    or (event_type == "session.usage" and event.get("rate_limits"))
+                ):
+                    owns_session = viewer_owns_session is not None and await viewer_owns_session()
+                wire = _shared_sse_encodings.encode(
+                    event,
+                    event_type,
+                    without_rate_limits=not owns_session,
+                    without_bound_device=not owns_session,
+                )
                 if event_type == "session.child_session.updated":
                     try:
                         await require_session_scope(

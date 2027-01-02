@@ -1188,7 +1188,10 @@ async def test_flushes_during_a_tree_rollup_share_one_later_rollup(
 
     store.create_background_task = create_background_task  # type: ignore[attr-defined]
 
-    await _flush(store, tree.leaf, {"cumulative_cost_usd": 4.5})
+    await _flush(
+        store, tree.leaf, {"cumulative_cost_usd": 4.5, "rate_limits": [{"used_percent": 80}]}
+    )
+    assert usage_events[0]["rate_limits"] == [{"used_percent": 80}]
     assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
         (tree.leaf, 20.5),
         (tree.mid, 22.5),
@@ -1198,7 +1201,9 @@ async def test_flushes_during_a_tree_rollup_share_one_later_rollup(
 
     with _captured_sql(db_uri) as statements:
         await _flush(store, tree.grandchild, {"cumulative_cost_usd": 20.0, "context_tokens": 77})
-        await _flush(store, tree.leaf, {"cumulative_cost_usd": 5.0})
+        await _flush(
+            store, tree.leaf, {"cumulative_cost_usd": 5.0, "rate_limits": [{"used_percent": 26}]}
+        )
         assert usage_events == [
             {"type": "session.usage", "conversation_id": tree.grandchild, "context_tokens": 77}
         ]
@@ -1217,6 +1222,10 @@ async def test_flushes_during_a_tree_rollup_share_one_later_rollup(
         (tree.root, 36.0),
     ]
     assert all("context_tokens" not in e for e in usage_events[1:])
+    assert [
+        (e["conversation_id"], e["rate_limits"]) for e in usage_events if "rate_limits" in e
+    ] == [(tree.leaf, [{"used_percent": 26}])]
+    assert _usage(store, tree.leaf)["rate_limits"] == [{"used_percent": 26}]
     if usage_read:
         assert store.full_tree_listings == 0
 

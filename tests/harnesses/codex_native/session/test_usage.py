@@ -78,7 +78,16 @@ def test_forwarder_posts_codex_usage_live_per_frame(
                 "conv_123",
             )
             elicitation_tracker = _elicitation_tracker()
-            for event in [_usage_event(100), _usage_event(150)]:
+            limits = {
+                "method": "account/rateLimits/updated",
+                "params": {
+                    "rateLimits": {
+                        "primary": {"usedPercent": 0, "windowDurationMins": 300},
+                        "secondary": {"resetsAt": 2_000_000_000},
+                    }
+                },
+            }
+            for event in [_usage_event(100), limits, _usage_event(150), _usage_event(175)]:
                 await codex_native_forwarder._handle_event(
                     client,
                     session_id="conv_123",
@@ -115,14 +124,8 @@ def test_forwarder_posts_codex_usage_live_per_frame(
 
     asyncio.run(run())
 
-    # Usage now posts LIVE on each frame (so the cost badge moves mid-turn),
-    # latest-only via the coalescer's dedup: 100 then 150. A value of ``[]``
-    # here would mean usage was deferred again and the badge would stay stuck
-    # until the turn boundary (the regression this guards).
-    assert [p["type"] for p in posts_after_usage_updates] == [
-        "external_session_usage",
-        "external_session_usage",
-    ]
+    # Each frame posts immediately, before the turn boundary.
+    assert [p["type"] for p in posts_after_usage_updates] == ["external_session_usage"] * 3
     # The first frame posts every value (nothing posted yet); the second posts
     # only the CHANGED keys — context_window was unchanged, so the coalescer's
     # dedup drops it (proving latest-only diffing, not blind re-posting).
@@ -134,6 +137,11 @@ def test_forwarder_posts_codex_usage_live_per_frame(
     assert posts_after_usage_updates[1]["data"] == {
         "context_tokens": 150,
         "cumulative_input_tokens": 150,
+        "rate_limits": [{"used_percent": 0, "window_minutes": 300}, {"resets_at": 2_000_000_000}],
+    }
+    assert posts_after_usage_updates[2]["data"] == {
+        "context_tokens": 175,
+        "cumulative_input_tokens": 175,
     }
     # Text still streams via its own coalescer — the per-frame usage posts
     # neither swallowed nor blocked it.
@@ -141,9 +149,40 @@ def test_forwarder_posts_codex_usage_live_per_frame(
         "type": "external_output_text_delta",
         "data": _expected_delta_data("visible text", "turn_123", "item_agent"),
     } in posts_after_text_flush
-    # Exactly two usage posts overall: the turn-boundary flush is a no-op
-    # because 150 was already posted (dedup), so no duplicate lands at the end.
-    assert [p["type"] for p in posted].count("external_session_usage") == 2
+    # The turn-boundary flush must not repeat the last frame.
+    assert [p["type"] for p in posted].count("external_session_usage") == 3
+
+
+async def test_limits_after_final_token_update_flush_once_at_turn_end(tmp_path: Path) -> None:
+    _write_forwarder_bridge(tmp_path, active_turn_id="turn_123")
+    posted: list[dict[str, Any]] = []
+    async with _recording_forwarder_client(posted) as client:
+        usage = _usage_coalescer(client)
+        tracker = _elicitation_tracker()
+        limits = {
+            "method": "account/rateLimits/updated",
+            "params": {"rateLimits": {"primary": {"usedPercent": 95}}},
+        }
+        for event in (_usage_event(100), limits, limits, _completed_event("turn_123")):
+            if event["method"] == "turn/completed":
+                assert len(posted) == 1
+            await codex_native_forwarder._handle_event(
+                client,
+                session_id="conv_123",
+                bridge_dir=tmp_path,
+                event=event,
+                usage_coalescer=usage,
+                elicitation_tracker=tracker,
+            )
+        updates = [post["data"] for post in posted if post["type"] == "external_session_usage"]
+        assert len(updates) == 2
+        assert updates[0]["cumulative_input_tokens"] == 100
+        assert updates[1] == {"rate_limits": [{"used_percent": 95}]}
+        await usage.close()
+        await tracker.close()
+        assert [
+            post["data"] for post in posted if post["type"] == "external_session_usage"
+        ] == updates
 
 
 def test_session_usage_data_extracts_cumulative_tokens() -> None:

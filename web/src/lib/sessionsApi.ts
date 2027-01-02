@@ -22,7 +22,7 @@ import { sessionRoutingHostId, setSessionHost, setSessionParent } from "./sessio
 import { backgroundSessionTitlesRequestHeaders } from "./backgroundSessionTitlesPreferences";
 import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentTools/preferences";
 import { timezoneRequestHeaders } from "./timezones";
-import { parseBackgroundTasks } from "./sse";
+import { parseBackgroundTasks, parseRateLimits } from "./sse";
 import { muteReadMarker, reconcileMuteLabel } from "./sessionMute";
 import type {
   BackgroundTaskInfo,
@@ -223,6 +223,7 @@ interface SessionResponseWire {
   context_window?: number | null;
   last_total_tokens?: number | null;
   usage_included?: boolean;
+  rate_limits?: unknown;
   total_cost_usd?: number | null;
   /** `true` when the operator hides USD cost; clients clear any cached cost. */
   cost_hidden?: boolean | null;
@@ -429,6 +430,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     lastTotalTokens: wire.last_total_tokens,
     usageIncluded: wire.usage_included ?? true,
     totalCostUsd: wire.total_cost_usd,
+    rateLimits: parseRateLimits(wire.rate_limits),
     costHidden: wire.cost_hidden === true,
     usageByModel: usageByModelFromWire(wire.usage_by_model),
     lastTaskError: wire.last_task_error,

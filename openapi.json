@@ -8049,6 +8049,36 @@
         "title": "QueuedEvent",
         "type": "object"
       },
+      "RateLimitWindow": {
+        "description": "Provider quota, distinct from the model's token context window.",
+        "properties": {
+          "model": {
+            "enum": [
+              "Opus",
+              "Sonnet"
+            ],
+            "title": "Model",
+            "type": "string"
+          },
+          "resets_at": {
+            "format": "int64",
+            "title": "Resets At",
+            "type": "integer"
+          },
+          "used_percent": {
+            "format": "double",
+            "title": "Used Percent",
+            "type": "number"
+          },
+          "window_minutes": {
+            "format": "int64",
+            "title": "Window Minutes",
+            "type": "integer"
+          }
+        },
+        "title": "RateLimitWindow",
+        "type": "object"
+      },
       "ReadStatePutRequest": {
         "additionalProperties": false,
         "description": "Request body for `PUT /v1/sessions/{session_id}/read-state`.\n\nSets the *calling user's* read tracking for one session. Mirrors the\ntwo values the web client keeps per session: a \"last seen\" wall-clock\nbaseline (seconds since epoch) and an explicit \"marked unread\"\noverride. The unread dot shows when `updated_at > last_seen` and the\nsession is finished; `unread` separately pins the override so the\nthread the user is *viewing* (or a running one) still surfaces the dot\nwhere the automatic \"seen\" logic would otherwise suppress it.",
@@ -14867,6 +14897,20 @@
             ],
             "title": "Project Id"
           },
+          "rate_limits": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/RateLimitWindow"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rate Limits"
+          },
           "reasoning_effort": {
             "anyOf": [
               {
@@ -16317,6 +16361,21 @@
             "default": null,
             "description": "`True` when the operator set `OMNIGENT_HIDE_COST`, telling the client to clear a cached cost rather than keep it.",
             "title": "Cost Hidden"
+          },
+          "rate_limits": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/RateLimitWindow"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Rate Limits"
           },
           "sequence_number": {
             "anyOf": [
@@ -18769,6 +18828,21 @@
           "output_tokens_details": {
             "$ref": "#/components/schemas/UsageDetails",
             "description": "Breakdown of output token usage (e.g. reasoning tokens)."
+          },
+          "rate_limits": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/RateLimitWindow"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Rate Limits"
           },
           "total_tokens": {
             "default": 0,
@@ -21672,6 +21746,73 @@
           }
         },
         "summary": "Get Harness Startup",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
+    "/v1/hosts/{host_id}/harnesses/{provider}/usage/refresh": {
+      "post": {
+        "description": "Refresh one subscription on the owner's selected, connected host.",
+        "operationId": "refresh_idle_usage_v1_hosts__host_id__harnesses__provider__usage_refresh_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "enum": [
+                "claude",
+                "codex"
+              ],
+              "title": "Provider",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "connection",
+            "required": true,
+            "schema": {
+              "title": "Connection",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Refresh Idle Usage V1 Hosts  Host Id  Harnesses  Provider  Usage Refresh Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Refresh Idle Usage",
         "tags": [
           "hosts"
         ]

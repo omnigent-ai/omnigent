@@ -191,7 +191,11 @@ describe("chatStore — lazy subtree usage", () => {
     const pending = new Promise<Response>((resolve) => {
       finishUsage = resolve;
     });
-    routeUsage("conv_usage", () => pending);
+    routeUsage(
+      "conv_usage",
+      () => pending,
+      snapshot("conv_usage", { rate_limits: [{ used_percent: 40 }] }),
+    );
 
     await useChatStore.getState().switchTo("conv_usage");
 
@@ -207,6 +211,7 @@ describe("chatStore — lazy subtree usage", () => {
     await tick();
 
     expect(useChatStore.getState().sessionUsageLoading).toBe(false);
+    expect(useChatStore.getState().sessionRateLimits).toEqual([{ usedPercent: 40 }]);
     expect(useChatStore.getState().sessionCostUsd).toBe(3.5);
     expect(useChatStore.getState().sessionUsageByModel).toEqual({
       "model-a": {

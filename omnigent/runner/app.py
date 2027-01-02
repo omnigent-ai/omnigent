@@ -5053,6 +5053,7 @@ def create_runner_app(
         session_id: str,
         accepts_inferred_status: bool = False,
         accepts_input_only_failures: bool = False,
+        accepts_owner_rate_limits: bool = False,
     ) -> StreamingResponse:
         global _server_accepts_inferred_status, _server_accepts_input_only_failures
         # A reconnecting server reopens every bound session's stream, idle ones included.
@@ -5104,6 +5105,15 @@ def create_runner_app(
                 # Drop inferred edges queued before a reconnect until the new server accepts them.
                 if event.get("inferred") is True and not _server_accepts_inferred_status:
                     continue
+                # Negotiate per connection so a downgraded relay never receives plan windows.
+                if not accepts_owner_rate_limits and isinstance(
+                    response := event.get("response"), dict
+                ):
+                    usage = response.get("usage")
+                    if isinstance(usage, dict) and "rate_limits" in usage:
+                        public_usage = usage.copy()
+                        del public_usage["rate_limits"]
+                        event = {**event, "response": {**response, "usage": public_usage}}
                 frame = "data: " + json.dumps(event) + "\n\n"
                 try:
                     yield frame.encode("utf-8")

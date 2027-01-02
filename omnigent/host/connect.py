@@ -152,6 +152,8 @@ from omnigent.host.frames import (
     HostPluginsResultFrame,
     HostProbeAccountsFrame,
     HostProbeAccountsResultFrame,
+    HostProbeUsageFrame,
+    HostProbeUsageResultFrame,
     HostRecoverSessionsFrame,
     HostRefreshHarnessesFrame,
     HostRefreshHarnessesResultFrame,
@@ -196,6 +198,7 @@ from omnigent.host.maintenance import HostMaintenanceJanitor
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
 from omnigent.host.session_stop_tracking import SessionStopTracking
+from omnigent.host.usage_limits import UsageCache
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
@@ -1727,6 +1730,7 @@ class HostProcess:
         # Account probes have their own generation so metadata refreshes neither
         # discard readiness nor overwrite a newer login/logout result.
         self._account_generation = 0
+        self._usage_cache: UsageCache | None = None
         self._active_harness_logins: dict[str, _ActiveHarnessLogin] = {}
         # Consecutive login-page redirects; reset by a successful upgrade.
         self._login_redirect_streak = 0
@@ -6361,6 +6365,7 @@ class HostProcess:
         harness: str,
         *,
         explicit_refresh: bool,
+        local_usage: bool = False,
     ) -> HarnessAccount | None:
         """Run one cancel-aware account probe without using the default executor."""
         loop = asyncio.get_running_loop()
@@ -6386,6 +6391,7 @@ class HostProcess:
             try:
                 result = probe_harness_account(
                     harness,
+                    local_usage=local_usage,
                     refresh_codex=explicit_refresh,
                     timeout_s=HARNESS_ACCOUNT_PROBE_TIMEOUT_S,
                     cancel_event=cancel_event,
@@ -6463,6 +6469,8 @@ class HostProcess:
         if gateway is not None:
             self._gateway_inference = dict(gateway)
         if accounts is not None:
+            if self._usage_cache is not None and self._harness_accounts != accounts:
+                self._usage_cache = None
             self._harness_accounts = dict(accounts)
             self._account_generation += 1
         if readiness_changed:
@@ -7912,6 +7920,24 @@ class HostProcess:
                     install_result.gateway_inference,
                 )
             await self._send_text(ws, self._encode_frame(install_result))
+        elif isinstance(frame, HostProbeUsageFrame):
+            if self._usage_cache is None:
+                self._usage_cache = UsageCache(
+                    lambda provider: self._run_harness_account_probe(
+                        provider, explicit_refresh=False, local_usage=True
+                    )
+                )
+            generation = self._account_generation
+            with self._host_subprocess_op():
+                reading = await self._usage_cache.read(frame.provider)
+            if generation != self._account_generation:
+                reading = None
+            result = HostProbeUsageResultFrame(
+                request_id=frame.request_id,
+                windows=reading.windows if reading else [],
+                observed_at=reading.observed_at if reading else None,
+            )
+            await self._send_text(ws, self._encode_frame(result))
         elif isinstance(frame, HostProbeAccountsFrame):
             await self._send_text(
                 ws,

@@ -930,6 +930,9 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
                 bucket = by_model.setdefault(model_id, {})
                 for sub_key, sub_value in model_delta.items():
                     _add_usage_increment(bucket, sub_key, sub_value)
+        elif key == "rate_limits":
+            # A plan window is a snapshot, never a counter.
+            current[key] = value
         else:
             _add_usage_increment(current, key, value)
 

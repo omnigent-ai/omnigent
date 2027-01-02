@@ -178,7 +178,7 @@ def test_claude_and_pi_probes_use_supported_json_commands(
         """import json
 print(json.dumps({'loggedIn': True, 'authMethod': 'claudeai',
  'email': 'claude@example.test', 'organization': 'Example',
- 'subscriptionType': 'max'}))
+ 'subscriptionType': 'max', 'orgId': 'local-only'}))
 """,
     )
     _executable(
@@ -201,6 +201,11 @@ else:
         "email": "claude@example.test",
         "org": "Example",
         "plan": "max",
+    }
+    local = harness_accounts.probe_harness_account("claude", local_usage=True)
+    assert local and local["local_org_id"] == "local-only"
+    assert account_types.normalize_harness_accounts({"claude": local}) == {
+        "claude": accounts["claude"]
     }
     assert accounts["pi"] == {
         "kind": "providers",

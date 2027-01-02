@@ -52,6 +52,8 @@ export interface Host {
   harness_accounts?: Record<string, HarnessAccount> | null;
   /** Whether this connected host supports on-demand account probes. */
   harness_accounts_supported?: boolean;
+  /** Present only for an owned, capable tunnel with idle refresh enabled. */
+  idle_usage_connection?: string | null;
   /** Whether this connected host supports the interactive login/logout routes. */
   harness_login_supported?: boolean;
   /**
