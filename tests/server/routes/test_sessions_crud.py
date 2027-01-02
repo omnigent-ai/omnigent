@@ -934,7 +934,7 @@ async def test_delete_session(
         assert resp.status_code == 200
         body = resp.json()
         assert body["deleted"] is True
-        assert sessions_module._read_state_revision.get(session_id) is None
+        assert sessions_module._read_state_by_session.get(session_id) is None
         for viewer in (None, "viewer@example.test"):
             assert sessions_module._read_state_entry(viewer, session_id) == (None, False, None)
         assert sessions_module._read_state_entry(None, other_id) == (200, False, other_revision)
@@ -1741,7 +1741,7 @@ async def test_archiving_clears_the_callers_pin(
         assert conv is not None
         assert conv.archived is True
         assert user_key not in conv.labels
-        assert sessions_module._read_state_revision.get(session_id) is None
+        assert sessions_module._read_state_by_session.get(session_id) is None
         for viewer in (None, "viewer@example.test"):
             assert sessions_module._read_state_entry(viewer, session_id) == (None, False, None)
         assert sessions_module._read_state_entry(None, other_id) == (200, False, other_revision)
