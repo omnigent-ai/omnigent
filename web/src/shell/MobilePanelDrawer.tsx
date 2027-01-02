@@ -12,7 +12,7 @@
 // content there — so even if `open` is left true across a viewport resize it
 // can't collide with the rail.
 
-import { XIcon } from "lucide-react";
+import { XIcon, type LucideIcon } from "lucide-react";
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
 
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
@@ -57,6 +57,9 @@ interface MobilePanelDrawerProps {
   keepMounted?: boolean;
   /** Optional test id applied to the root ``aside`` for assertions. */
   testId?: string;
+  /** Accessible name and icon of the header's dismiss button. */
+  closeLabel?: string;
+  closeIcon?: LucideIcon;
 }
 
 /**
@@ -68,6 +71,8 @@ interface MobilePanelDrawerProps {
  * @param children - The panel body, mounted only while open.
  * @param testId - Optional ``data-testid`` for the root element.
  * @param keepMounted - Keep the body mounted while closed (live content).
+ * @param closeLabel - Accessible name of the dismiss button; defaults to "Close".
+ * @param closeIcon - Icon of the dismiss button; defaults to an X.
  */
 export function MobilePanelDrawer({
   open,
@@ -76,6 +81,8 @@ export function MobilePanelDrawer({
   children,
   testId,
   keepMounted = false,
+  closeLabel = "Close",
+  closeIcon: CloseIcon = XIcon,
 }: MobilePanelDrawerProps) {
   // The iOS shell-lock (useIOSViewportLock) resizes only flow content inside
   // .app-shell, so this fixed overlay must reserve the docked keyboard itself;
@@ -111,8 +118,14 @@ export function MobilePanelDrawer({
         </div>
         <div className="ml-auto flex items-center gap-1">
           <div ref={setHeaderTarget} className="flex items-center gap-1" />
-          <Button type="button" variant="ghost" size="icon-sm" aria-label="Close" onClick={onClose}>
-            <XIcon className="size-4" />
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            aria-label={closeLabel}
+            onClick={onClose}
+          >
+            <CloseIcon className="size-4" />
           </Button>
         </div>
       </header>

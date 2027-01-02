@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
 import os
@@ -12,9 +13,19 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from contextlib import suppress
 from pathlib import Path
+
+_RELAY_HEAD_LIMIT = 65536
+_RELAY_CONNECTION_LIMIT = 64
+_RELAY_HEADER_SECONDS = 30
+_RELAY_CONNECT_SECONDS = 10
+_RELAY_IDLE_SECONDS = 300
+_HEADER_NAME_BYTES = (
+    b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
 
 
 def _call(name: str, *arguments: object) -> None:
@@ -63,6 +74,158 @@ def network_identity() -> list[int]:
 def require_network(actual: list[int], agent: list[int], runner: list[int]) -> None:
     if actual != agent or actual == runner:
         raise ValueError("Builder does not share the isolated agent network")
+
+
+def require_loopback_only(devices: str) -> None:
+    """Refuse any interface besides loopback, so the relay is the only way out."""
+    if {line.partition(":")[0].strip() for line in devices.splitlines()[2:]} != {"lo"}:
+        raise ValueError("Builder network has an interface besides loopback")
+
+
+def _forward(
+    source: socket.socket,
+    target: socket.socket,
+    progress: list[float],
+    *,
+    initial: bytes = b"",
+    ends_connection: bool = False,
+) -> None:
+    pending = memoryview(initial)
+    try:
+        while True:
+            remaining = progress[0] + _RELAY_IDLE_SECONDS - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Build relay idle deadline expired")
+            readable, writable, _ = select.select(
+                [] if pending else [source], [target] if pending else [], [], remaining
+            )
+            try:
+                if writable:
+                    sent = target.send(pending)
+                    if not sent:
+                        break
+                    pending = pending[sent:]
+                elif readable:
+                    data = source.recv(65536)
+                    if not data:
+                        break
+                    pending = memoryview(data)
+                else:
+                    continue
+                progress[0] = time.monotonic()
+            except BlockingIOError:
+                continue
+    except TimeoutError:
+        ends_connection = True
+    except OSError:
+        pass
+    with suppress(OSError):
+        target.shutdown(socket.SHUT_WR)
+    if not ends_connection:
+        # An upload rejection must leave the reply pump alive to deliver the denial.
+        return
+    for side in (source, target):
+        with suppress(OSError):
+            side.shutdown(socket.SHUT_RDWR)
+
+
+def _relay_connection(client: socket.socket, endpoint: str, authorization: bytes) -> None:
+    upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        deadline = time.monotonic() + _RELAY_HEADER_SECONDS
+        head = b""
+        while b"\r\n\r\n" not in head:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            client.settimeout(remaining)
+            chunk = client.recv(4096)
+            if not chunk or len(head) + len(chunk) > _RELAY_HEAD_LIMIT:
+                return
+            head += chunk
+        header, _, rest = head.partition(b"\r\n\r\n")
+        line, *fields = header.split(b"\r\n")
+        if any(byte < 32 or byte == 127 for byte in line):
+            return
+        # Build processes hold only the tokenless URL; this relay alone adds the token.
+        kept = []
+        for field in fields:
+            name, separator, value = field.partition(b":")
+            if (
+                not separator
+                or not name
+                or any(byte not in _HEADER_NAME_BYTES for byte in name)
+                or any((byte < 32 and byte != 9) or byte == 127 for byte in value)
+            ):
+                return
+            if name.lower() != b"proxy-authorization":
+                kept.append(field)
+        upstream.settimeout(_RELAY_CONNECT_SECONDS)
+        upstream.connect(endpoint)
+        upstream.setblocking(False)
+        client.setblocking(False)
+        request = (
+            b"\r\n".join([line, *kept, b"Proxy-Authorization: " + authorization])
+            + b"\r\n\r\n"
+            + rest
+        )
+        progress = [time.monotonic()]
+        reply = threading.Thread(
+            target=_forward,
+            args=(upstream, client, progress),
+            kwargs={"ends_connection": True},
+            daemon=True,
+        )
+        reply.start()
+        _forward(client, upstream, progress, initial=request)
+        reply.join()
+    except (OSError, RuntimeError):
+        pass
+    finally:
+        upstream.close()
+        client.close()
+
+
+def start_egress_relay(port: int, endpoint: str, token: str) -> socket.socket:
+    """Forward the builder's loopback proxy port to the parent's authenticated endpoint."""
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        listener.bind(("127.0.0.1", port))
+        listener.listen(_RELAY_CONNECTION_LIMIT)
+    except BaseException:
+        listener.close()
+        raise
+    authorization = b"Basic " + base64.b64encode(f"omnigent:{token}".encode())
+
+    # Each connection holds a thread and two sockets, so wait for a free slot before accepting.
+    slots = threading.BoundedSemaphore(_RELAY_CONNECTION_LIMIT)
+
+    def serve(client: socket.socket) -> None:
+        try:
+            _relay_connection(client, endpoint, authorization)
+        finally:
+            slots.release()
+
+    def accept() -> None:
+        while True:
+            slots.acquire()
+            try:
+                client, _ = listener.accept()
+            except OSError:
+                slots.release()
+                return
+            try:
+                threading.Thread(target=serve, args=(client,), daemon=True).start()
+            except (OSError, RuntimeError):
+                client.close()
+                slots.release()
+
+    try:
+        threading.Thread(target=accept, daemon=True).start()
+    except BaseException:
+        listener.close()
+        raise
+    return listener
 
 
 def mapping_count(text: str) -> int:
@@ -199,9 +362,20 @@ def _mapped(config: dict) -> None:
 
 def publish_endpoint(root: Path) -> None:
     endpoint = root / "ipc" / "buildkitd.sock"
-    if not stat.S_ISSOCK(endpoint.lstat().st_mode):
-        raise ValueError("Build engine did not create a Unix socket")
-    endpoint.chmod(0o600)
+    descriptor = os.open(endpoint, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISSOCK(info.st_mode):
+            raise ValueError("Build engine did not create a Unix socket")
+        # O_PATH pins the filesystem inode; fchmod on a socket FD does not change it.
+        if endpoint.lstat() != info:
+            raise ValueError("Build engine socket was replaced")
+        os.chmod(f"/proc/self/fd/{descriptor}", 0o600)
+        current = endpoint.lstat()
+        if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+            raise ValueError("Build engine socket was replaced")
+    finally:
+        os.close(descriptor)
 
 
 def _builder(config: dict, control: socket.socket) -> None:
@@ -307,6 +481,7 @@ def _supervise(config: dict, owner: socket.socket) -> None:
     owner.settimeout(30)
     config["agent_network"] = json.loads(owner.recv(1024))["network"]
     require_network(network_identity(), config["agent_network"], config["runner_network"])
+    require_loopback_only(Path("/proc/self/net/dev").read_text())
     owner.settimeout(None)
     count = min(
         mapping_count(Path("/proc/self/uid_map").read_text()),
@@ -343,6 +518,14 @@ def _supervise(config: dict, owner: socket.socket) -> None:
             connection.setblocking(True)
             _call("prctl", 4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
             _restrict_capabilities({5})  # CAP_KILL only, for the owned builder.
+            # Read after the fork so the builder never holds the token, and after the
+            # capability drop because relay threads inherit this thread's capabilities.
+            owner.settimeout(30)
+            token = json.loads(owner.recv(1024))["proxy_token"]
+            owner.settimeout(None)
+            if type(token) is not str or not token:
+                raise ValueError("Builder requires its egress endpoint token")
+            start_egress_relay(config["egress"]["port"], config["egress"]["socket"], token)
             send_descriptor(
                 owner,
                 {

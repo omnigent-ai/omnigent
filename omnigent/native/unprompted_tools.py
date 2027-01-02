@@ -63,6 +63,7 @@ UNPROMPTED_OMNIGENT_TOOLS: tuple[str, ...] = (
     "sys_cancel_task",
     "sys_cancel_async",
     "sys_user_inbox_post",
+    "sys_user_inbox_withdraw",
     "update_comment",
     "ui_open_file",
 )

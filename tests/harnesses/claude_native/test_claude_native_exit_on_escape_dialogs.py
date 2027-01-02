@@ -18,6 +18,7 @@ import pytest
 
 from omnigent.harnesses.claude_native import bridge as claude_native_bridge
 from omnigent.harnesses.claude_native.bridge import (
+    ClaudeAddDirectoryPrompt,
     ClaudeTerminalDialog,
     inject_slash_command,
     inject_user_message,
@@ -62,6 +63,18 @@ _ADDED_DIRECTORY_TRUST = f"""\
  ❯ No, exit
    Yes, add it
  Enter to confirm · Esc to cancel
+"""
+# The variant a session met mid-conversation: "No" keeps Claude Code running.
+_ADDED_DIRECTORY_QUESTION = f"""\
+{_RULE}
+ Adding a new directory:
+ /tmp
+ This session hasn't worked here before. Is this a directory you created or one you trust?
+ Claude Code'll be able to read, edit, and execute files here.
+ Security guide
+ ❯ No, start without it
+   Yes, add it
+ enter to confirm · esc to exit
 """
 _SETTINGS_WARNING = f"""\
 {_RULE}
@@ -162,7 +175,6 @@ def test_a_settings_warning_is_still_dismissed(
     [
         pytest.param(_SETTINGS_ERROR, id="settings-error"),
         pytest.param(_FOLDER_TRUST, id="folder-trust"),
-        pytest.param(_ADDED_DIRECTORY_TRUST, id="added-directory-trust"),
         pytest.param(_short_trust_prompt("folder"), id="short-folder-trust"),
         pytest.param(_short_trust_prompt("repository"), id="repository-trust"),
     ],
@@ -178,10 +190,14 @@ def test_a_message_behind_such_a_dialog_is_reported_not_escaped(
     """
     sent = _show(monkeypatch, pane)
 
-    with pytest.raises(ClaudeTerminalDialog, match="waiting for an answer in its terminal"):
+    with pytest.raises(
+        ClaudeTerminalDialog, match="waiting for an answer in its terminal"
+    ) as refused:
         inject_user_message(bridge_dir, content="hello from the web")
 
     assert sent == []
+    # Only the add-directory question gets its own guidance.
+    assert not isinstance(refused.value, ClaudeAddDirectoryPrompt)
 
 
 def test_a_settings_command_behind_such_a_dialog_is_refused_without_a_key(
@@ -211,3 +227,93 @@ def test_a_settings_command_behind_such_a_dialog_is_refused_without_a_key(
 )
 def test_escape_quits_claude(pane: str, expected: bool) -> None:
     assert claude_native_bridge._escape_quits_claude(pane) is expected
+
+
+@pytest.mark.parametrize(
+    ("pane", "directory", "options", "sent_once_answered"),
+    [
+        pytest.param(
+            _ADDED_DIRECTORY_QUESTION,
+            "/tmp",
+            ("No, start without it", "Yes, add it"),
+            "sent once you answer.",
+            id="start-without-it",
+        ),
+        pytest.param(
+            _ADDED_DIRECTORY_QUESTION.replace(" ❯ No,", "   No,").replace("   Yes,", " ❯ Yes,"),
+            "/tmp",
+            ("No, start without it", "Yes, add it"),
+            "sent once you answer.",
+            id="second-selected",
+        ),
+        pytest.param(
+            _ADDED_DIRECTORY_QUESTION.replace(":\n /tmp\n", ":\t /tmp\n"),
+            "/tmp",
+            ("No, start without it", "Yes, add it"),
+            "sent once you answer.",
+            id="directory-on-headline-row",
+        ),
+        pytest.param(
+            _ADDED_DIRECTORY_TRUST,
+            "/tmp/omnigent-1000/claude-native/0123456789abcdef0123456789abcdef/agent-skills",
+            ("No, exit", "Yes, add it"),
+            'sent once you answer, unless "No, exit" quits Claude Code.',
+            id="added-directory-trust",
+        ),
+    ],
+)
+def test_a_message_behind_the_add_directory_question_names_it(
+    bridge_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pane: str,
+    directory: str,
+    options: tuple[str, ...],
+    sent_once_answered: str,
+) -> None:
+    """The refusal names the directory and choices so the person can answer; no key is sent."""
+    sent = _show(monkeypatch, pane)
+
+    with pytest.raises(ClaudeAddDirectoryPrompt) as refused:
+        inject_user_message(bridge_dir, content="hello from the web")
+
+    assert sent == []
+    refusal = refused.value
+    assert refusal.awaits_answer is True
+    assert refusal.code == "claude_terminal_dialog_open"
+    assert (refusal.directory, refusal.options) == (directory, options)
+    assert refusal.title == f"Claude Code is asking whether to add {directory}"
+    assert f'choose "{options[0]}" or "{options[1]}"' in refusal.remediation
+    assert directory in refusal.waiting_message
+    assert "won't answer for you" in refusal.waiting_message
+    assert refusal.waiting_message.endswith(sent_once_answered)
+    assert "waiting for an answer in its terminal (Adding a new directory:" in str(refusal)
+
+
+def test_an_add_directory_question_handed_back_as_an_overlay_is_named(
+    bridge_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    A frame drawn before the question's selected row still ends in the named refusal.
+
+    The gate reads that frame as a dismissible overlay; the reclaim then sees the
+    question and hands it back without a key, so the gate must not fail the turn
+    with "occupied by an overlay ... dismiss it, then retry".
+    """
+    before_selection = _ADDED_DIRECTORY_QUESTION.replace("❯", " ")
+    frames = iter([before_selection])
+    sent: list[tuple[str, ...]] = []
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_capture_pane",
+        lambda *_args, **_kw: next(frames, _ADDED_DIRECTORY_QUESTION),
+    )
+    monkeypatch.setattr(claude_native_bridge, "_run_tmux", lambda _sock, *args: sent.append(args))
+
+    with pytest.raises(ClaudeAddDirectoryPrompt) as refused:
+        claude_native_bridge._wait_for_claude_prompt_ready(
+            "/tmp/example/tmux.sock", "main", timeout_s=5.0, bridge_dir=bridge_dir
+        )
+
+    assert refused.value.directory == "/tmp"
+    assert refused.value.options == ("No, start without it", "Yes, add it")
+    assert sent == []
