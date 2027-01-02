@@ -1868,6 +1868,8 @@ module.exports = function (pi) {
   let pendingInterruptUntil = 0;
   const postedToolCalls = new Set();
   const postedToolResults = new Set();
+  // Calls streamed by the assistant message still in progress.
+  const streamedToolCallIds = new Set();
   const postedReasoning = new Set();
   const postedAssistantMessages = new Set();
   const streamedReasoningBlocks = new Set();
@@ -2389,6 +2391,23 @@ module.exports = function (pi) {
     );
   }
 
+  // Pi runs no tool call of a message that ended in an error or abort, so
+  // without an output here its calls would look pending forever.
+  async function closeUnrunToolCalls(message, stopReason, responseId) {
+    const callIds = new Set(streamedToolCallIds);
+    streamedToolCallIds.clear();
+    if (stopReason !== "error" && stopReason !== "aborted") return;
+    for (const block of contentBlocks(message)) {
+      if (block?.type === "toolCall" && block.id) callIds.add(String(block.id));
+    }
+    const text = stopReason === "aborted"
+      ? "Tool call not run: the response was interrupted."
+      : "Tool call not run: the model response failed.";
+    for (const toolCallId of callIds) {
+      await postToolResult({ toolCallId, content: [{ type: "text", text }] }, responseId);
+    }
+  }
+
   async function postCompletedReasoning(text, responseId, keyHint, streamed) {
     if (typeof text !== "string" || !text.trim()) return;
     const textKey = `${responseId}:text:${fingerprint(text)}`;
@@ -2643,6 +2662,7 @@ module.exports = function (pi) {
     turnOrdinal = 0;
     postedToolCalls.clear();
     postedToolResults.clear();
+    streamedToolCallIds.clear();
     postedReasoning.clear();
     postedAssistantMessages.clear();
     streamedReasoningBlocks.clear();
@@ -2754,6 +2774,7 @@ module.exports = function (pi) {
       return;
     }
     if (update.type === "toolcall_end") {
+      if (update.toolCall?.id) streamedToolCallIds.add(String(update.toolCall.id));
       await postToolCall(update.toolCall, responseId);
       return;
     }
@@ -2921,6 +2942,11 @@ module.exports = function (pi) {
     // fires message_start.
     await finalizeStreamingMessage(responseId);
     await mirrorAssistantMessage(message, responseId);
+    const stopReason =
+      message && typeof message.stopReason === "string"
+        ? message.stopReason
+        : "";
+    await closeUnrunToolCalls(message, stopReason, responseId);
     streamingMessageOrdinal += 1;
     // ``message_end`` is the primary usage-capture site (one completed
     // assistant message per LLM call); fold its token counts into the
@@ -2929,10 +2955,6 @@ module.exports = function (pi) {
     // Surface Pi-reported errors (e.g. 404 for unknown model ids, 400 for
     // unsupported API types) as visible error items in the web UI so users
     // aren't left staring at an empty turn.
-    const stopReason =
-      message && typeof message.stopReason === "string"
-        ? message.stopReason
-        : "";
     const errorMessage =
       message && typeof message.errorMessage === "string"
         ? message.errorMessage
