@@ -52,6 +52,7 @@ from omnigent.harnesses.claude_native.bridge import (
     _is_box_rule,
     _JsonlRecord,
     _occupying_surface,
+    _unescape_slash_command_text,
     apply_claude_launch_mcp_policy,
     augment_claude_args,
     claude_global_config_path,
@@ -69,6 +70,7 @@ from omnigent.harnesses.claude_native.bridge import (
     prepare_bridge_dir,
     program_status_turn_error,
     read_claude_session_id,
+    read_escaped_prompts,
     read_hook_events_from_offset,
     read_launch_model,
     read_message_deltas_from_offset,
@@ -1429,6 +1431,61 @@ def test_read_transcript_items_since_unwraps_pasted_content_in_list_blocks(
         "role": "user",
         "content": [{"type": "input_text", "text": "hello"}],
     }
+
+
+_PASTED_ESCAPED_PERMISSIONS = (
+    '\n\n<pasted_content id="x">\n\\/permissions\n</pasted_content id="x">\n'
+)
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"type": "user", "message": {"role": "user", "content": _PASTED_ESCAPED_PERMISSIONS}},
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": _PASTED_ESCAPED_PERMISSIONS}],
+            },
+        },
+        {
+            "type": "attachment",
+            "attachment": {
+                "type": "queued_command",
+                "prompt": _PASTED_ESCAPED_PERMISSIONS,
+                "commandMode": "prompt",
+            },
+        },
+    ],
+    ids=["string", "text-block", "queued"],
+)
+@pytest.mark.parametrize(
+    ("escaped_prompts", "mirrored"),
+    [(("\\/permissions",), "/permissions"), ((), "\\/permissions")],
+    ids=["bridge-escaped", "typed-with-backslash"],
+)
+def test_read_transcript_items_mirrors_an_escaped_command_as_sent(
+    tmp_path: Path, record: dict[str, object], escaped_prompts: tuple[str, ...], mirrored: str
+) -> None:
+    """
+    The chat shows a prompt as sent, so it settles its queued message. Only a
+    prompt the bridge escaped loses its backslash; one typed that way keeps it.
+    """
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(json.dumps({"uuid": "user-1", **record}) + "\n", encoding="utf-8")
+
+    result = read_transcript_items_from_offset(
+        transcript_path,
+        0,
+        start_line=0,
+        agent_name="claude-native-ui",
+        escaped_prompts=escaped_prompts,
+    )
+
+    assert [item.data for item in result.items] == [
+        {"role": "user", "content": [{"type": "input_text", "text": mirrored}]}
+    ]
 
 
 def test_read_transcript_items_since_strips_inline_image_data(tmp_path: Path) -> None:
@@ -4664,6 +4721,41 @@ def test_framework_context_hook_consumes_hidden_notice(
     assert not path.exists()
 
 
+@pytest.mark.parametrize(
+    ("sent", "submitted", "delivered"),
+    [
+        ("/permissions", "\\/permissions", True),
+        ("/permissions", "\\/help", False),
+        ("\\/permissions", "\\\\/permissions", True),
+    ],
+    ids=["escaped-prompt", "other-prompt", "literal-backslash-prompt"],
+)
+def test_framework_context_hook_matches_an_escaped_command_to_its_message(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    sent: str,
+    submitted: str,
+    delivered: bool,
+) -> None:
+    """Context written for a message is added to the prompt Claude submits for it."""
+    path = tmp_path / claude_native_bridge.CLAUDE_FRAMEWORK_CONTEXT_FILE
+    path.write_text("sender notice", encoding="utf-8")
+    prompt_path = tmp_path / claude_native_bridge.CLAUDE_FRAMEWORK_CONTEXT_PROMPT_FILE
+    prompt_path.write_text(sent, encoding="utf-8")
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"prompt": submitted})))
+
+    assert claude_native_hook.main(["framework-context", "--bridge-dir", str(tmp_path)]) == 0
+
+    output = capsys.readouterr().out
+    if delivered:
+        assert json.loads(output)["hookSpecificOutput"]["additionalContext"] == "sender notice"
+    else:
+        assert output == ""
+    assert path.exists() is not delivered
+    assert prompt_path.exists() is not delivered
+
+
 def test_session_start_hook_preserves_generated_startup_context(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -6239,10 +6331,12 @@ def test_paste_file_is_removed_when_payload_write_fails(
     ("content", "expected"),
     [
         ("plain text", "plain text"),
-        ("/help", " /help"),
-        ("/exit", " /exit"),
-        ("/quit now", " /quit now"),
-        ("  /help", "   /help"),
+        ("/help", "\\/help"),
+        ("/exit", "\\/exit"),
+        ("/quit now", "\\/quit now"),
+        ("  /help", "  \\/help"),
+        ("\\/help", "\\\\/help"),
+        ("  \\\\/help", "  \\\\\\/help"),
         # Panels that write no transcript record, so their delivery is never confirmed.
         ("/clear", "/clear"),
         ("/compact", "/compact"),
@@ -6262,18 +6356,26 @@ def test_escape_unsupported_slash_command(content: str, expected: str) -> None:
     assert _escape_unsupported_slash_command(content) == expected
 
 
-@pytest.mark.parametrize("content", ["/help", "/exit now", "/not-a-real-skill hello"])
+def test_escaped_permissions_command_survives_leading_whitespace_trim() -> None:
+    """Claude Code 2.1.319+ trims leading whitespace before parsing a command."""
+    escaped = _escape_unsupported_slash_command("/permissions")
+    assert not escaped.lstrip().startswith("/")
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["/help", "/exit now", "  /permissions", "/not-a-real-skill hello", "\\/permissions"],
+)
 def test_escaped_slash_command_survives_invisible_character_removal(content: str) -> None:
     """
-    Claude Code drops invisible characters from a draft before it parses a
-    command, so the escaped text must still not lead with ``/`` after that.
-    Its transcript echo must also still match the queued message once
-    leading whitespace is ignored.
+    Claude Code drops invisible characters and leading whitespace from a
+    draft before it parses a command, so the escaped text must still not
+    lead with ``/`` after that. The mirror restores the text as sent.
     """
     escaped = _escape_slash_command_text(content)
     visible = "".join(ch for ch in escaped if unicodedata.category(ch) != "Cf")
-    assert not visible.startswith("/")
-    assert escaped.lstrip() == content
+    assert not visible.lstrip().startswith("/")
+    assert _unescape_slash_command_text(escaped) == content
 
 
 @pytest.mark.parametrize(
@@ -6305,7 +6407,8 @@ def test_inject_user_message_escapes_unsupported_slash_command_payload(
 ) -> None:
     """
     Unsupported slash commands land in the tmux buffer with a leading
-    space so Claude Code treats them as user text.
+    backslash so Claude Code treats them as user text, and the bridge
+    records each one it escaped for the chat mirror.
     """
     bridge_dir = tmp_path / "bridge"
     write_tmux_target(
@@ -6339,10 +6442,16 @@ def test_inject_user_message_escapes_unsupported_slash_command_payload(
     monkeypatch.setattr("subprocess.run", _fake_run)
 
     inject_user_message(bridge_dir, content="/help")
-    assert loaded_payloads[0].startswith(b" /help")
+    assert loaded_payloads[0].startswith(b"\\/help")
+    assert read_escaped_prompts(bridge_dir) == ("\\/help",)
 
     inject_user_message(bridge_dir, content="/clear")
     assert loaded_payloads[1].startswith(b"/clear")
+    assert read_escaped_prompts(bridge_dir) == ("\\/help",)
+
+    inject_user_message(bridge_dir, content="\\/help")
+    assert loaded_payloads[2].startswith(b"\\\\/help")
+    assert read_escaped_prompts(bridge_dir) == ("\\/help", "\\\\/help")
 
 
 def _rejection_pane(name: str, draft: str = "") -> str:
@@ -6495,7 +6604,7 @@ def test_unknown_command_rejection_redelivers_escaped(
     Claude Code drops a message whose leading ``/name`` it does not
     recognize without ever calling the model — the message would be
     silently swallowed. The bridge must watch for the rejection and paste
-    the message again with the space escape so it reaches the model
+    the message again with the backslash escape so it reaches the model
     as plain user text.
     """
     timeline: list[tuple[str, str]] = []
@@ -6510,12 +6619,13 @@ def test_unknown_command_rejection_redelivers_escaped(
     assert payloads == [
         b"/not-a-real-skill ",
         b"hello world",
-        b" /not-a-real-skill hello world",
+        b"\\/not-a-real-skill hello world",
     ]
     assert _submitted(timeline) == [
         "/not-a-real-skill hello world",
-        " /not-a-real-skill hello world",
+        "\\/not-a-real-skill hello world",
     ]
+    assert read_escaped_prompts(tmp_path / "bridge") == ("\\/not-a-real-skill hello world",)
 
 
 @pytest.mark.parametrize(
@@ -6638,7 +6748,7 @@ def test_a_split_paste_that_never_shows_is_pasted_whole_after_the_budget(
         ("first\nsecond\nthird\nfourth", b"first\rsecond\rthird\rfourth"),
         # Built-ins keep one paste: /model is allowed, /help is escaped to plain text.
         ("/model claude-opus-5-5", b"/model claude-opus-5-5"),
-        ("/help me\nwith\nthis\nplease", b" /help me\rwith\rthis\rplease"),
+        ("/help me\nwith\nthis\nplease", b"\\/help me\rwith\rthis\rplease"),
         # A skill with nothing after its name has nothing to collapse.
         ("/my-real-skill", b"/my-real-skill"),
     ],

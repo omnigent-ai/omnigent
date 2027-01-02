@@ -16,6 +16,7 @@ from omnigent.harnesses.claude_native.bridge import (
 from omnigent.harnesses.claude_native.forwarder import (
     forward_claude_transcript_to_session,
 )
+from omnigent.runtime import pending_inputs
 from tests.harnesses.claude_native.forwarder._support import (
     _get_recorded_item_request,
     _get_recorded_request,
@@ -299,3 +300,82 @@ async def test_forwarder_posts_web_injected_terminal_transcript_items(tmp_path: 
         "agent": "claude-native-ui",
         "content": [{"type": "output_text", "text": "owned by executor"}],
     }
+
+
+@pytest.mark.asyncio
+async def test_forwarder_mirrors_each_bridge_escaped_prompt_as_its_queued_message(
+    tmp_path: Path,
+) -> None:
+    """
+    A literal ``\\/permissions`` and the command ``/permissions`` queued from Chat
+    are both escaped, and each mirror settles its own queued message.
+    """
+    bridge_dir = tmp_path / "bridge"
+    sent = {"alice@example.com": "\\/permissions", "bob@example.com": "/permissions"}
+    pending_inputs.reset_for_tests()
+    pending_ids = {
+        sender: pending_inputs.record(
+            "conv_abc", [{"type": "input_text", "text": text}], created_by=sender
+        )
+        for sender, text in sent.items()
+    }
+    pasted = [bridge._escape_unsupported_slash_command(text) for text in sent.values()]
+    for text in pasted:
+        bridge._record_escaped_prompt(bridge_dir, text)
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text(
+        "".join(
+            json.dumps(
+                {
+                    "type": "user",
+                    "uuid": f"user-{index}",
+                    "message": {"role": "user", "content": text},
+                }
+            )
+            + "\n"
+            for index, text in enumerate(pasted)
+        ),
+        encoding="utf-8",
+    )
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "Stop",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+        },
+    )
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        requests = [await _get_recorded_item_request(server) for _text in pasted]
+        mirrored = [
+            request["body"]["data"]["item_data"]["content"][0]["text"] for request in requests
+        ]
+        drains = [pending_inputs.resolve_matching_text("conv_abc", text) for text in mirrored]
+    finally:
+        pending_inputs.reset_for_tests()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert [
+        (drain.matched and drain.matched.pending_id, drain.matched and drain.matched.created_by)
+        for drain in drains
+    ] == [(pending_ids[sender], sender) for sender in sent]
+    assert [drain.skipped for drain in drains] == [[], []]
+    assert mirrored == list(sent.values())
+    assert pasted == ["\\\\/permissions", "\\/permissions"]

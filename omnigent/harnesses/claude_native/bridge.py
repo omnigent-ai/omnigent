@@ -337,6 +337,9 @@ _PERMISSION_HOOK_FILE = "permission_hook.json"
 _CONTEXT_FILE = "context.json"
 # The cost a cold resume seeded into the next Claude process; see ResumeCostBaseline.
 _RESUME_COST_BASELINE_FILE = "resume_cost_baseline.json"
+# Prompts the bridge escaped, so the mirror unescapes those and no others.
+_ESCAPED_PROMPTS_FILE = "escaped_prompts.json"
+_ESCAPED_PROMPTS_LIMIT = 32
 _USER_CLAUDE_SETTINGS_PATH = Path.home() / ".claude" / "settings.json"
 _MCP_SERVER_NAME = "omnigent"
 # Read by the static relay entry in an enterprise managed-mcp.json; see
@@ -6715,6 +6718,7 @@ def read_transcript_items_since_with_position(
     pending_settled_at: float | None = None,
     settled_at: float | None = None,
     transcript_root: Path | None = None,
+    escaped_prompts: Collection[str] = (),
 ) -> TranscriptReadResult:
     """
     Read transcript items from a line cursor and return byte position.
@@ -6741,6 +6745,8 @@ def read_transcript_items_since_with_position(
     :param settled_at: Stop timestamp of the ``settled_response_id`` turn.
     :param transcript_root: A sandboxed session's transcript root, or ``None``
         when unsandboxed; a path outside it reads as missing.
+    :param escaped_prompts: Prompts the bridge escaped, from
+        :func:`read_escaped_prompts`; only these are mirrored unescaped.
     :returns: Parsed items plus line and byte cursors.
     """
     read_result = _read_complete_jsonl_records(
@@ -6787,6 +6793,7 @@ def read_transcript_items_since_with_position(
             settled_response_id=active_settled_id,
             pending_settled_response_id=active_pending_settled_id,
             pending_settled_at=pending_settled_at,
+            escaped_prompts=escaped_prompts,
         )
         items.extend(parsed)
         # Post-compaction output continues the SAME turn: a batch holding
@@ -6929,6 +6936,7 @@ def read_transcript_items_from_offset(
     legacy_agent_messages: bool = False,
     byte_limit: int | None = None,
     transcript_root: Path | None = None,
+    escaped_prompts: Collection[str] = (),
 ) -> TranscriptReadResult:
     """
     Read transcript items appended after a byte offset.
@@ -6968,6 +6976,8 @@ def read_transcript_items_from_offset(
         partial line. ``None`` reads to the end.
     :param transcript_root: A sandboxed session's transcript root, or ``None``
         when unsandboxed; a path outside it reads as missing.
+    :param escaped_prompts: Prompts the bridge escaped, from
+        :func:`read_escaped_prompts`; only these are mirrored unescaped.
     :returns: Parsed items plus updated line and byte cursors.
     """
     read_result = _read_complete_jsonl_records(
@@ -7027,6 +7037,7 @@ def read_transcript_items_from_offset(
             pending_settled_response_id=active_pending_settled_id,
             pending_settled_at=pending_settled_at,
             include_sidechains=include_sidechains,
+            escaped_prompts=escaped_prompts,
         )
         parsed = [
             replace(
@@ -8091,7 +8102,7 @@ def inject_user_message(
     rejects that guess ("Unknown command: /<name>") it drops the whole
     message without calling the model, so after such a submit the pane
     is watched briefly for the rejection and the message is re-delivered
-    escaped (space prefix) as plain user text — the message is never
+    escaped (backslash prefix) as plain user text — the message is never
     silently swallowed. A recognized skill prints no rejection and runs
     exactly as before. Such a command's arguments are pasted after its
     ``/name `` has rendered: pasted together, arguments that collapse into
@@ -8145,6 +8156,8 @@ def inject_user_message(
     # that Omnigent cannot drive. Allowed commands (``/clear``,
     # ``/model``, ``/fork``, skills, etc.) pass through unchanged.
     injected_text = _escape_unsupported_slash_command(content)
+    if injected_text != content:
+        _record_escaped_prompt(bridge_dir, injected_text)
     needle = _submit_needle(content)
     socket_path = info["socket_path"]
     tmux_target = info["tmux_target"]
@@ -8199,11 +8212,13 @@ def inject_user_message(
         "re-delivering the message escaped as plain text",
         unknown_name,
     )
+    escaped = _escape_slash_command_text(content)
+    _record_escaped_prompt(bridge_dir, escaped)
     _paste_and_submit(
         bridge_dir,
         socket_path,
         tmux_target,
-        text=_escape_slash_command_text(content),
+        text=escaped,
         needle=needle,
     )
 
@@ -14286,6 +14301,7 @@ def _transcript_items_from_entry(
     pending_settled_response_id: str | None = None,
     pending_settled_at: float | None = None,
     include_sidechains: bool = False,
+    escaped_prompts: Collection[str] = (),
 ) -> tuple[str | None, list[ClaudeTranscriptItem]]:
     """
     Convert one Claude transcript entry into Omnigent conversation items.
@@ -14308,6 +14324,8 @@ def _transcript_items_from_entry(
         definition) so the sub-agent's items reach the child AP
         conversation. Caller is responsible for matching the flag to
         the file shape.
+    :param escaped_prompts: Prompts the bridge escaped, from
+        :func:`read_escaped_prompts`; only these are mirrored unescaped.
     :returns: Updated active response id and parsed items.
     """
     if not include_sidechains and entry.get("isSidechain") is True:
@@ -14318,6 +14336,7 @@ def _transcript_items_from_entry(
             line_number=line_number,
             record_offset=record_offset,
             current_response_id=current_response_id,
+            escaped_prompts=escaped_prompts,
         )
         marker = _peer_message_wake_marker(
             entry,
@@ -14359,6 +14378,7 @@ def _transcript_items_from_entry(
             record_offset=record_offset,
             agent_name=agent_name,
             current_response_id=current_response_id,
+            escaped_prompts=escaped_prompts,
         )
         marker = _peer_message_wake_marker(
             entry,
@@ -14388,6 +14408,7 @@ def _attachment_transcript_items_from_entry(
     line_number: int,
     record_offset: int | None,
     current_response_id: str | None,
+    escaped_prompts: Collection[str] = (),
 ) -> tuple[str | None, list[ClaudeTranscriptItem]]:
     """
     Parse user-visible Claude attachment transcript entries.
@@ -14404,6 +14425,8 @@ def _attachment_transcript_items_from_entry(
         starts, or ``None`` for legacy line-cursor reads.
     :param current_response_id: Response id for the active assistant
         turn. Ignored attachment metadata preserves this value.
+    :param escaped_prompts: Prompts the bridge escaped, from
+        :func:`read_escaped_prompts`; only these are mirrored unescaped.
     :returns: Updated active response id and parsed items.
     """
     attachment = entry.get("attachment")
@@ -14445,7 +14468,9 @@ def _attachment_transcript_items_from_entry(
         item_type="message",
         data={
             "role": "user",
-            "content": [{"type": "input_text", "text": _unwrap_pasted_content_markers(prompt)}],
+            "content": [
+                {"type": "input_text", "text": _mirrored_user_text(prompt, escaped_prompts)}
+            ],
         },
         response_id=_response_id_from_source(source_key),
         agent_message_candidate=_is_agent_notification_text(
@@ -14830,27 +14855,84 @@ def _escape_slash_command_text(content: str) -> str:
     """
     Return *content* escaped so it is treated as plain user text.
 
-    Inserts a space immediately before the leading slash. Claude Code sees
-    a non-slash first character, so the input is submitted as a regular
-    message, while the user still sees their original slash. An invisible
-    prefix does not work: Claude Code strips invisible characters before
-    it parses the command.
+    Inserts a backslash before the leading slash, or before backslashes already
+    in front of it, so Claude Code submits the input as a regular message.
+    Whitespace and invisible prefixes do not work: Claude Code strips both
+    before it parses the command. :func:`_unescape_slash_command_text` restores
+    the text for the mirror.
     """
-    match = re.match(r"^(\s*)(/)(.*)$", content, re.DOTALL)
+    match = re.match(r"^(\s*)(\\*/.*)$", content, re.DOTALL)
     if not match:
         return content
-    return f"{match.group(1)} {match.group(2)}{match.group(3)}"
+    return f"{match.group(1)}\\{match.group(2)}"
+
+
+def _unescape_slash_command_text(text: str) -> str:
+    r"""
+    Undo :func:`_escape_slash_command_text` on a prompt Claude Code recorded.
+
+    :param text: User prompt text, e.g. ``"\/permissions"``.
+    :returns: The text as the person typed it, e.g. ``"/permissions"``.
+    """
+    match = re.match(r"^(\s*)\\\\*/\S", text)
+    if match is None:
+        return text
+    return match.group(1) + text[match.end(1) + 1 :]
+
+
+def _record_escaped_prompt(bridge_dir: Path, text: str) -> None:
+    """Remember that the bridge escaped *text*, for :func:`read_escaped_prompts`."""
+    path = bridge_dir / _ESCAPED_PROMPTS_FILE
+    recent = [*read_escaped_prompts(bridge_dir), " ".join(text.split())]
+    try:
+        _write_json_file(path, {"prompts": recent[-_ESCAPED_PROMPTS_LIMIT:]})
+    except (OSError, RuntimeError):
+        _logger.warning("claude-native: could not record an escaped prompt", exc_info=True)
+
+
+def read_escaped_prompts(bridge_dir: Path) -> tuple[str, ...]:
+    r"""
+    Return the prompts the bridge recently escaped, whitespace-collapsed.
+
+    :param bridge_dir: Bridge directory path.
+    :returns: Prompts oldest first, e.g. ``("\/permissions",)``.
+    """
+    try:
+        prompts = _read_json_file(bridge_dir / _ESCAPED_PROMPTS_FILE).get("prompts")
+    except (OSError, ValueError):
+        return ()
+    if not isinstance(prompts, list):
+        return ()
+    return tuple(prompt for prompt in prompts if isinstance(prompt, str))
+
+
+def _mirrored_user_text(text: str, escaped_prompts: Collection[str]) -> str:
+    r"""
+    Return a recorded user prompt as the person sent it, for the chat mirror.
+
+    :param text: User prompt text Claude Code recorded.
+    :param escaped_prompts: Prompts the bridge escaped (see :func:`read_escaped_prompts`).
+        Any other prompt keeps a leading ``\/`` the person typed.
+    :returns: The unwrapped text, unescaped when the bridge escaped it.
+    """
+    unwrapped = _unwrap_pasted_content_markers(text)
+    if escaped_prompts and " ".join(unwrapped.split()) in escaped_prompts:
+        return _unescape_slash_command_text(unwrapped)
+    return unwrapped
 
 
 def _escape_unsupported_slash_command(content: str) -> str:
-    """
+    r"""
     Escape built-in UI slash commands that Omnigent cannot drive.
 
     If the message starts with a known dropped Claude Code command
     (e.g. ``/help``, ``/exit``), escapes it so Claude treats it as
     regular text. Allowed commands (``/clear``, ``/model``, ``/fork``,
-    skills, etc.) pass through unchanged.
+    skills, etc.) pass through unchanged. Text that already starts with ``\/``
+    gets one more backslash, so the mirror never mistakes it for an escape.
     """
+    if re.match(r"\s*\\+/", content):
+        return _escape_slash_command_text(content)
     name = _first_slash_command_name(content)
     if name is None:
         return content
@@ -15370,6 +15452,7 @@ def _user_transcript_items_from_entry(
     record_offset: int | None,
     agent_name: str,
     current_response_id: str | None,
+    escaped_prompts: Collection[str] = (),
 ) -> tuple[str | None, list[ClaudeTranscriptItem]]:
     """
     Parse a Claude ``role=user`` transcript entry.
@@ -15382,6 +15465,8 @@ def _user_transcript_items_from_entry(
         items so the web UI can attribute the invocation.
     :param current_response_id: Response id for the active assistant
         turn; tool results keep this id.
+    :param escaped_prompts: Prompts the bridge escaped, from
+        :func:`read_escaped_prompts`; only these are mirrored unescaped.
     :returns: Updated active response id and parsed user/tool-result
         items.
     """
@@ -15511,7 +15596,10 @@ def _user_transcript_items_from_entry(
                 data={
                     "role": "user",
                     "content": [
-                        {"type": "input_text", "text": _unwrap_pasted_content_markers(content)}
+                        {
+                            "type": "input_text",
+                            "text": _mirrored_user_text(content, escaped_prompts),
+                        }
                     ],
                 },
                 response_id=fallback_response_id,
@@ -15565,7 +15653,7 @@ def _user_transcript_items_from_entry(
             ):
                 continue
             user_blocks.append(
-                {"type": "input_text", "text": _unwrap_pasted_content_markers(text)}
+                {"type": "input_text", "text": _mirrored_user_text(text, escaped_prompts)}
             )
             saw_user_text = True
             continue

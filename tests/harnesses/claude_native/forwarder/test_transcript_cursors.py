@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import threading
+from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -670,6 +671,8 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
             pending_settled_response_id: str | None = None,
             pending_settled_at: float | None = None,
             end_offset: int | None = None,
+            transcript_root: Path | None = None,
+            escaped_prompts: Collection[str] = (),
         ) -> TranscriptReadResult:
             """Relocate after a real read, before its async caller can persist the cursor."""
             result = read_items(
@@ -679,6 +682,8 @@ async def test_relocation_during_batch_preserves_unread_result_without_reposting
                 pending_settled_response_id,
                 pending_settled_at,
                 end_offset,
+                transcript_root,
+                escaped_prompts,
             )
             _relocate()
             return result
