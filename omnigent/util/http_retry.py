@@ -206,26 +206,90 @@ async def wait_out_rate_limits(
     spaces the sends out. A backoff that would end past the budget is cut short, so a
     last send goes out as the budget ends; a ``Retry-After`` past it stops at once.
 
+    With the ``transient_error_retries`` feature on (``OMNIGENT_FEATURES``), a failure
+    :func:`transient_failure` allows for the request's method is waited out the same way:
+    a 502, 503 or 504, a reset or a read timeout on a read or an idempotent write, and a
+    connect failure to another machine on any request. A write without a key, such as a
+    ``POST``, is never sent again after its outcome became unknown. *send* is expected to
+    read the whole response, as ``client.get(path)`` does, so a read failed partway is
+    sent again in full, and not follow redirects: a response that followed one isn't
+    waited out, but a redirect followed inside *send* can't be told apart from a direct
+    request when it fails in transport. The feature is read at each transient failure and
+    again before its resend.
+
     :param send: Builds and sends one attempt, e.g. ``lambda: client.get(path)``.
     :param budget_s: Seconds to keep trying, counted from the first send, e.g. ``60.0``.
     :param base_s: First backoff step in seconds, e.g. ``1.0``.
     :param max_s: Largest backoff step in seconds, e.g. ``60.0``.
-    :returns: The first response that isn't a 429, or the last 429.
+    :returns: The first response that isn't a 429 or a re-sendable failure, else the
+        last one.
+    :raises httpx.TransportError: The last transport failure, once it isn't re-sendable
+        or the budget is spent.
     """
     deadline = _clock() + budget_s
     backoff = base_s
     last_send = False
-    while (response := await send()).status_code == 429 and not last_send:
+    while True:
+        response: httpx.Response | None = None
+        failure: httpx.TransportError | None = None
+        try:
+            response = await send()
+        except httpx.TransportError as error:
+            # A failure that took the whole budget, such as a read timeout, ends it.
+            if last_send or not _transient_send_failure(error=error) or _clock() >= deadline:
+                raise
+            failure = error
+        else:
+            limited = response.status_code == 429
+            if last_send or not (limited or _transient_send_failure(response=response)):
+                return response
+            if not limited and _clock() >= deadline:
+                return response
         remaining = deadline - _clock()
-        if (_retry_after_seconds(response) or 0.0) > remaining:
-            break
+        if response is not None and (_retry_after_seconds(response) or 0.0) > remaining:
+            return response
         wait = retry_wait_seconds(response, backoff=backoff, max_hint=remaining)
         if wait >= remaining:
             wait, last_send = remaining, True
         backoff = min(backoff * 2, max_s)
-        await response.aclose()
+        if response is not None:
+            await response.aclose()
         await _sleep(wait)
-    return response
+        if (response is None or response.status_code != 429) and not transient_retries_enabled():
+            # Turned off during the wait: hand back the failure instead of sending again.
+            if response is None:
+                assert failure is not None
+                raise failure
+            return response
+
+
+def _transient_send_failure(
+    *, response: httpx.Response | None = None, error: httpx.TransportError | None = None
+) -> bool:
+    """Whether :func:`wait_out_rate_limits` sends again after this failure.
+
+    The method comes from the request the response or error carries; without one, the
+    failure isn't re-sent. The feature is read at each failure, so it applies from the
+    moment it is turned on.
+    """
+    status = response.status_code if response is not None else None
+    if response is not None and status not in TRANSIENT_STATUSES:
+        return False
+    carrier = response if response is not None else error
+    if carrier is None:
+        return False
+    try:
+        request = carrier.request
+        # After a redirect the failure is the redirected request's, not the original
+        # write's, so it doesn't say whether that write was taken.
+        if response is not None and response.history:
+            return False
+    except (AttributeError, RuntimeError):  # a stand-in or one built without a request
+        return False
+    return (
+        transient_failure(request.method, status=status, error=error, url=request.url)
+        and transient_retries_enabled()
+    )
 
 
 class RateLimitGate:
