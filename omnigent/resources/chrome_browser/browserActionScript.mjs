@@ -187,6 +187,10 @@ const SNAPSHOT_JS = `(() => {
           .join(' ').trim().replace(/\\s+/g, ' ');
         if (named) return named.slice(0, 80);
       }
+      if (depth === 0 && el.labels && el.labels.length) {
+        const named = Array.from(el.labels, (label) => getName(label, 0, budget)).join(' ').trim().replace(/\\s+/g, ' ');
+        if (named) return named.slice(0, 80);
+      }
       const alt = el.getAttribute('alt');
       if (alt) return alt;
       const ph = el.getAttribute('placeholder');
@@ -195,7 +199,9 @@ const SNAPSHOT_JS = `(() => {
       if (ttl) return ttl;
     }
     const tag = el.tagName && el.tagName.toLowerCase();
-    // A button-like input is named by its value; a field's value is its state (below).
+    // A button-like input is named by its value; a field's value is its state (below), as
+    // is a select's chosen option.
+    if (tag === 'select') return '';
     if (tag === 'input' && el.value && /^(submit|button|reset)$/i.test(el.type)) return String(el.value).slice(0, 80);
     let text = '';
     for (const node of el.childNodes) {
@@ -224,7 +230,8 @@ const SNAPSHOT_JS = `(() => {
   }
 
   // What a control is set to, so the agent can check what it changed: checked state for
-  // checkboxes, radios and switches, and a filled field's value (never a password's).
+  // checkboxes, radios and switches, a filled field's value (never a password's) and a
+  // dropdown's choice.
   function getState(el, role) {
     const tag = el.tagName && el.tagName.toLowerCase();
     if (role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'menuitemcheckbox' || role === 'menuitemradio') {
@@ -239,10 +246,14 @@ const SNAPSHOT_JS = `(() => {
     const field = tag === 'textarea' || (tag === 'input' && !/^(submit|button|reset|checkbox|radio|range|file|image|hidden|password)$/i.test(el.type || 'text'));
     // Whole, unlike a name: the agent compares it with what it typed. A very long one (a
     // pasted document) is cut, and says so. Never a secret's: one masked on screen.
-    if (field && el.value && !masked(el)) {
-      const value = String(el.value);
-      return ' [value=' + JSON.stringify(value.length > 2000 ? value.slice(0, 2000) + '…' : value) + ']';
+    let value = '';
+    if (field) value = el.value && !masked(el) ? String(el.value) : '';
+    else if (tag === 'select') value = Array.from(el.selectedOptions, (option) => option.label || option.value).join(', ');
+    // A custom dropdown's choice is the text it shows (not a field or list it holds).
+    else if (role === 'combobox' && typeof el.innerText === 'string' && !el.querySelector('input, [role="listbox"]')) {
+      value = el.innerText.trim().replace(/\\s+/g, ' ');
     }
+    if (value) return ' [value=' + JSON.stringify(value.length > 2000 ? value.slice(0, 2000) + '…' : value) + ']';
     return '';
   }
 
@@ -314,6 +325,21 @@ const SNAPSHOT_JS = `(() => {
     });
   }
 
+  // A select's options, which show only while it's open: what browser_select_option can set
+  // it to. Read, not acted on, they count as text; at most this many a select.
+  const MAX_OPTIONS = 20;
+  function addOptions(select, depth, parent, side) {
+    const options = Array.from(select.options).filter((option) => !option.hidden);
+    for (const option of options.slice(0, MAX_OPTIONS)) {
+      const label = (option.label || option.value).slice(0, MAX_TEXT_RUN);
+      entries.push({ el: null, parent, side, text: true, chars: label.length, line: '  '.repeat(depth) + '- option ' + JSON.stringify(label) });
+    }
+    if (options.length > MAX_OPTIONS) {
+      const more = '… ' + (options.length - MAX_OPTIONS) + ' more options';
+      entries.push({ el: null, parent, side, text: true, chars: more.length, line: '  '.repeat(depth) + '- text ' + JSON.stringify(more) });
+    }
+  }
+
   // Every element with a line, in page order, with the index of the nearest one above it
   // (-1 for none). Lines and refs are given once it's known which fit (see below).
   const entries = [];
@@ -324,9 +350,17 @@ const SNAPSHOT_JS = `(() => {
     // and it keeps its role (a link styled so is still a link).
     const contents = style.display === 'contents';
     if (!contents && !isVisible(el, style)) return;
-    const role = getRole(el);
-    const listed = role !== null && !UNLISTED.has(role);
-    const name = listed ? nameOf(el, role) : '';
+    const found = getRole(el);
+    // A box the page makes clickable but gives no role (a custom menu's item), where its
+    // pointer cursor starts (what it holds inherits it), unless a named control already says it.
+    const clickable = (found === null || found === 'generic') && style.cursor === 'pointer' &&
+      !(shown && shown.name && !CONTAINERS.has(shown.role)) &&
+      !(el.parentElement && window.getComputedStyle(el.parentElement).cursor === 'pointer');
+    const role = clickable ? 'generic' : found;
+    const listed = clickable || (role !== null && !UNLISTED.has(role));
+    // A clickable box's name cut short leaves what it holds to lines of their own.
+    let name = listed ? nameOf(el, role) : '';
+    if (clickable && name.length >= 80) name = '';
     // Left out though they have a role: a live region with nothing in it now (pages keep
     // visually hidden ones for screen readers), and an image with no name inside a named
     // control or region, which says what it shows ("Night meal, 12,50 €").
@@ -337,9 +371,11 @@ const SNAPSHOT_JS = `(() => {
       let line = '  '.repeat(depth) + '- ' + role;
       if (name) line += ' ' + JSON.stringify(name);
       line += getState(el, role);
+      if (clickable) line += ' [cursor=pointer]';
       const side = sideOf(el, contents);
       if (side) line += ' [' + side + ']';
       entries.push({ el, line, parent, side });
+      if (el.tagName.toLowerCase() === 'select') addOptions(el, depth + 1, index, side);
     }
     const childDepth = picked ? depth + 1 : depth;
     const childNamed = picked ? !!name : namedAbove;

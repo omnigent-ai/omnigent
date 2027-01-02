@@ -68,7 +68,9 @@ describe("the page snapshot", () => {
       '<div role="switch" aria-label="Dark" aria-checked="true"></div>' +
       '<input aria-label="Name" value="Ada">' +
       '<textarea aria-label="Note">Hi</textarea>' +
-      '<input type="password" aria-label="Secret" value="hunter2">';
+      '<input type="password" aria-label="Secret" value="hunter2">' +
+      '<span id="env">Env</span><div role="combobox" aria-labelledby="env" tabindex="0">staging</div>' +
+      '<div role="combobox" aria-label="Search"><input aria-label="Query" value="x"></div>';
     const tree = snapshot();
     expect(tree).toContain('- checkbox "Agree" [checked] [ref=1]');
     expect(tree).toContain('- radio "Small" [unchecked] [ref=2]');
@@ -76,7 +78,72 @@ describe("the page snapshot", () => {
     expect(tree).toContain('- textbox "Name" [value="Ada"] [ref=4]');
     expect(tree).toContain('- textbox "Note" [value="Hi"] [ref=5]');
     expect(tree).toContain('- textbox "Secret" [ref=6]');
+    expect(tree).toContain('- combobox "Env" [value="staging"] [ref=7]');
+    expect(tree).toContain('- combobox "Search" [ref=8]');
     expect(tree).not.toContain("hunter2");
+  });
+
+  it("gives an open menu's items refs, though the page gives them no role", () => {
+    document.body.innerHTML =
+      "<style>.item { cursor: pointer; }</style>" +
+      '<span id="account-label">Account</span>' +
+      '<div role="combobox" aria-labelledby="account-label" aria-expanded="true" tabindex="0">Select an account</div>' +
+      '<div class="menu"><div class="item">dev</div><div class="item">staging</div><div class="item">prod</div></div>';
+    const tree = snapshot();
+    const items = ["dev", "staging", "prod"];
+    expect(items.filter((item) => new RegExp(`"${item}"[^\\n]*\\[ref=\\d+\\]`).test(tree))).toEqual(
+      items,
+    );
+  });
+
+  it("names a select by its label and says which option is chosen", () => {
+    document.body.innerHTML =
+      '<label for="region">Region</label>' +
+      '<select id="region"><option value="">Select a region</option><option>north</option>' +
+      "<option selected>south</option><option>east</option></select>";
+    expect(snapshot()).toMatch(/- combobox "Region" \[value="south"\] \[ref=\d+\]/);
+  });
+
+  it("lists a clickable box with no role once, where its pointer cursor starts", () => {
+    document.body.innerHTML =
+      "<style>.item { cursor: pointer; }</style>" +
+      '<div class="item"><span>Deploy</span> <b>now</b></div>' +
+      '<button><span class="item">Save</span></button>' +
+      `<div class="item"><h3>Canary</h3><span>${"failed at stage canary ".repeat(5)}</span></div>`;
+    expect(snapshot()).toBe(
+      [
+        '- generic "Deploy now" [cursor=pointer] [ref=1]',
+        '- button "Save" [ref=2]',
+        // A name cut short would hide the rest of what it holds.
+        "- generic [cursor=pointer] [ref=3]",
+        '  - heading "Canary" [ref=4]',
+        `  - text "${"failed at stage canary ".repeat(5).trim()}"`,
+      ].join("\n"),
+    );
+  });
+
+  it("names a field by its label, and lists a select's options without refs", () => {
+    const countries = Array.from({ length: 25 }, (_, i) => `<option>Country ${i}</option>`);
+    document.body.innerHTML =
+      '<label for="q">Query</label><input id="q" placeholder="Search">' +
+      "<label>Size <select><option>small</option><option hidden>medium</option><option>large</option></select></label>" +
+      `<select><option value="">Pick one</option></select><select aria-label="Country">${countries.join("")}</select>`;
+    const lines = snapshot().split("\n");
+    expect(lines.slice(0, 9)).toEqual([
+      '- label "Query" [ref=1]',
+      '- textbox "Query" [ref=2]',
+      '- label "Size" [ref=3]',
+      '  - combobox "Size" [value="small"] [ref=4]',
+      '    - option "small"',
+      '    - option "large"',
+      '- combobox [value="Pick one"] [ref=5]',
+      '  - option "Pick one"',
+      '- combobox "Country" [value="Country 0"] [ref=6]',
+    ]);
+    expect(lines.slice(9)).toEqual([
+      ...Array.from({ length: 20 }, (_, i) => `  - option "Country ${i}"`),
+      '  - text "… 5 more options"',
+    ]);
   });
 
   it("never gives the value of a field the page masks as a secret", () => {
