@@ -1089,6 +1089,9 @@ def configure_process_logging(
             handlers.append(stream_handler)
 
     if root:
+        # Keep high-volume runner request URLs out of routine logs, but allow explicit debug logs.
+        if destination == "runner" and resolved_level == logging.INFO:
+            quiet_http_client_loggers()
         root_logger = logging.getLogger()
         root_logger.setLevel(resolved_level)
         if force:

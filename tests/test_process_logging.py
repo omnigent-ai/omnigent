@@ -1294,27 +1294,28 @@ def fresh_root_and_http_client_loggers() -> Iterator[None]:
 
 
 @pytest.mark.usefixtures("fresh_root_and_http_client_loggers")
-def test_server_logging_keeps_http_client_request_urls_out_of_the_log(
+@pytest.mark.parametrize(
+    ("destination", "level"),
+    [("server", logging.INFO), ("runner", logging.INFO), ("runner", logging.DEBUG)],
+)
+def test_process_logging_http_client_verbosity(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    destination: str,
+    level: int,
 ) -> None:
-    """httpx's INFO request line, which carries the full URL, stays out of a server log.
-
-    The server logs the root logger at INFO; httpx warnings must still reach the file.
-
-    :param monkeypatch: Pytest monkeypatch fixture.
-    :param tmp_path: Pytest temp dir holding the log file.
-    """
+    """Keep request URLs out of normal logs while allowing explicit runner diagnostics."""
     monkeypatch.setattr("omnigent.process_logging._current_process_log_path", None)
-    log_path = tmp_path / "server.log"
+    log_path = tmp_path / f"{destination}.log"
     configure_process_logging(
-        "server",
+        destination,
         log_path=log_path,
-        level=logging.INFO,
+        level=level,
         log_to_stderr=False,
         logger_names=(),
     )
-    quiet_http_client_loggers()
+    if destination == "server":
+        quiet_http_client_loggers()
 
     transport = httpx.MockTransport(lambda request: httpx.Response(200))
     with httpx.Client(transport=transport) as client:
@@ -1322,9 +1323,10 @@ def test_server_logging_keeps_http_client_request_urls_out_of_the_log(
     logging.getLogger("httpx").warning("HTTP client warning")
 
     log_text = log_path.read_text(encoding="utf-8")
-    assert "example.com/items/123" not in log_text
+    assert ("example.com/items/123" in log_text) == (level == logging.DEBUG)
     assert "HTTP client warning" in log_text
-    assert logging.getLogger("httpx").getEffectiveLevel() == logging.WARNING
+    if level == logging.INFO:
+        assert logging.getLogger("httpx").getEffectiveLevel() == logging.WARNING
 
 
 def test_unlink_if_empty_sweeps_only_empty_files(tmp_path: Path) -> None:
