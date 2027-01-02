@@ -117,6 +117,20 @@ describe("Codex model-list helpers", () => {
     ]);
   });
 
+  it("offers only the efforts a session accepts", () => {
+    // Codex lists whatever a model advertises, but session create and update
+    // reject any effort outside the server's vocabulary.
+    const astra: NativeModelOption[] = [
+      {
+        id: "gpt-6.3-astra",
+        supportedReasoningEfforts: ["low", "high", "ultra", "persistent"].map(
+          (reasoningEffort) => ({ reasoningEffort }),
+        ),
+      },
+    ];
+    expect(codexEffortLevelsForModel(astra, "gpt-6.3-astra")).toEqual(["low", "high", "ultra"]);
+  });
+
   it("resolves a catalog-spelled session model onto its Codex row", () => {
     // A Databricks launch records `databricks-gpt-5-6-luna` while Codex lists
     // `gpt-5.6-luna`, so comparing the spellings verbatim finds nothing and the
