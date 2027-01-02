@@ -329,7 +329,7 @@ async def _drive(base_url: str, session_id: str, *, initially_ready: bool) -> No
             await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
                 "aria-expanded", "false"
             )
-            await page.get_by_test_id("new-chat-landing-agent-select").press("ArrowDown")
+            await page.get_by_test_id("new-chat-landing-agent-select").press("Shift")
             try:
                 await page.get_by_test_id("new-chat-landing-agent-ag_claude_e2e").click()
             except PlaywrightError as error:
