@@ -13,12 +13,14 @@ from unittest.mock import MagicMock
 import pytest
 from alembic import command
 from sqlalchemy import Engine, create_engine, event, insert, text
+from sqlalchemy.pool import QueuePool
 
 from omnigent.db.db_models import SqlUser
 from omnigent.db.utils import (
     _LAKEBASE_POOL_RECYCLE_SECONDS,
     _SERVER_POOL_RECYCLE_SECONDS,
     _build_alembic_config,
+    _create_engine,
     _get_current_db_revision,
     _get_head_db_revision,
     _initialize_or_verify_schema,
@@ -67,13 +69,13 @@ def test_non_sqlite_engine_has_pool_settings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    Non-SQLite engines must be created with pool_pre_ping=True and
+    Non-SQLite engines ping connections that sat idle and use
     pool_recycle=1800 to prevent stale/dead connections.
     """
     captured_kwargs: dict[str, Any] = {}
-    mock_engine = MagicMock()
+    mock_engine = create_engine("sqlite://", poolclass=QueuePool)
 
-    def _capturing_create_engine(uri: str, **kwargs: Any) -> MagicMock:
+    def _capturing_create_engine(uri: str, **kwargs: Any) -> Engine:
         captured_kwargs.update(kwargs)
         return mock_engine
 
@@ -81,18 +83,11 @@ def test_non_sqlite_engine_has_pool_settings(
         "omnigent.db.utils.create_engine",
         _capturing_create_engine,
     )
-    # Skip migrations -- we only care about engine creation kwargs.
-    monkeypatch.setattr(
-        "omnigent.db.utils._run_migrations",
-        lambda engine, db_uri: None,
-    )
 
-    get_or_create_engine("postgresql://user:pass@localhost/testdb")
+    _create_engine("postgresql://user:pass@localhost/testdb")
 
-    # pool_pre_ping=True prevents "server has gone away" errors
-    # after idle periods. Failure means dead connections won't be
-    # detected before checkout, causing intermittent query failures.
-    assert captured_kwargs.get("pool_pre_ping") is True
+    assert captured_kwargs.get("pool_pre_ping") is False
+    assert len(mock_engine.pool.dispatch.checkout) == 1
 
     # pool_recycle=1800 (30 min) prevents stale connections when
     # the database server restarts or closes idle connections.
@@ -114,9 +109,9 @@ def test_cockroachdb_engine_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     from omnigent.db import utils
 
     captured: dict[str, Any] = {}
-    mock_engine = MagicMock()
+    mock_engine = create_engine("sqlite://", poolclass=QueuePool)
 
-    def capture(uri: str, **kwargs: Any) -> MagicMock:
+    def capture(uri: str, **kwargs: Any) -> Engine:
         captured["uri"] = uri
         captured.update(kwargs)
         return mock_engine
@@ -327,9 +322,9 @@ def test_paas_postgres_scheme_is_normalized_by_the_engine_factory(
 
     captured: dict[str, Any] = {}
 
-    def capture(uri: str, **kwargs: Any) -> MagicMock:
+    def capture(uri: str, **kwargs: Any) -> Engine:
         captured["uri"] = uri
-        return MagicMock()
+        return create_engine("sqlite://", poolclass=QueuePool)
 
     monkeypatch.setattr(utils, "create_engine", capture)
     utils._create_engine("postgres://user:secret@host:5432/db")

@@ -8,7 +8,9 @@ from unittest.mock import MagicMock
 
 import pytest
 from packaging.version import Version
+from sqlalchemy import create_engine
 from sqlalchemy.exc import NoSuchModuleError
+from sqlalchemy.pool import QueuePool
 
 from omnigent.db import cockroachdb, utils
 
@@ -96,7 +98,9 @@ def test_crdb_pool_overrides_treat_blank_as_unset(
     monkeypatch.setattr(
         utils,
         "create_engine",
-        lambda _uri, **kwargs: captured.update(kwargs) or MagicMock(),
+        lambda _uri, **kwargs: (
+            captured.update(kwargs) or create_engine("sqlite://", poolclass=QueuePool)
+        ),
     )
 
     utils._create_engine("cockroachdb://root@localhost/defaultdb")
@@ -116,7 +120,9 @@ def test_crdb_pool_overrides_accept_sqlalchemy_ranges(
     monkeypatch.setattr(
         utils,
         "create_engine",
-        lambda _uri, **kwargs: captured.update(kwargs) or MagicMock(),
+        lambda _uri, **kwargs: (
+            captured.update(kwargs) or create_engine("sqlite://", poolclass=QueuePool)
+        ),
     )
 
     utils._create_engine("cockroachdb://root@localhost/defaultdb")
