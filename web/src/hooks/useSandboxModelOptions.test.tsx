@@ -371,6 +371,17 @@ describe("useSandboxLaunchModelOptions", () => {
     await waitFor(() => expect(result.current?.map((row) => row.id)).toEqual(expected));
   });
 
+  it("uses the caller's approved models instead of a saved launch catalog", async () => {
+    writeModelCatalogCache(
+      sandboxSessionCatalogKey("agent_sandbox", "claude-native", "ag_1"),
+      [{ id: "opus", displayName: "Opus" }],
+      false,
+    );
+    serve({ ...ready, configured: true });
+    const { result } = render();
+    await waitFor(() => expect(result.current).toEqual(previewRows));
+  });
+
   it("offers no saved catalog to an agent the provider's catalog cannot serve", async () => {
     writeModelCatalogCache(
       sandboxSessionCatalogKey("agent_sandbox", "claude-native", "ag_1"),

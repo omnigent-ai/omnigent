@@ -47,7 +47,9 @@ export function useNewSandboxModelCatalog(
   const previewEnabled = previewsOffered && harness !== null;
   const preview = useSandboxModelOptions(provider, harness, agentId, user, previewEnabled);
   // A harness the default catalog cannot serve keeps its ordinary picker.
-  const defaultModelsEnabled = defaultModelsOffered && preview.data?.status !== "unconfigured";
+  const inferenceConfigured = previewEnabled && preview.data?.configured === true;
+  const defaultModelsEnabled =
+    defaultModelsOffered && !inferenceConfigured && preview.data?.status !== "unconfigured";
   // The agent's last sandbox session catalog is more accurate than the gateway preview.
   const savedCatalog = useSavedSandboxSessionCatalog(
     defaultModelsOffered ? provider : null,
@@ -56,7 +58,6 @@ export function useNewSandboxModelCatalog(
   );
   const sessionCatalog =
     defaultModelsEnabled && preview.data?.status !== "unsupported" ? savedCatalog : undefined;
-  const inferenceConfigured = previewEnabled && preview.data?.configured === true;
   const pending = previewEnabled && preview.data === undefined && preview.isLoading;
   // Advisory catalogs never block launch; only a provider's certain "unsupported" does.
   const unsupported = previewEnabled && previewIsUnsupported(preview);

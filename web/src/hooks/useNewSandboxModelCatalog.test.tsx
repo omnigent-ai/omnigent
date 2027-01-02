@@ -101,6 +101,12 @@ describe("useNewSandboxModelCatalog", () => {
       expected: savedRows,
     },
     {
+      name: "ignores it for a caller-specific gateway policy",
+      capabilities: { default_models: true },
+      body: preview({ configured: true }),
+      expected: gatewayRows,
+    },
+    {
       name: "ignores it for a bound profile",
       capabilities: { inference_models: true },
       body: preview({ configured: true }),
@@ -151,6 +157,17 @@ describe("useNewSandboxModelCatalog", () => {
       capabilities: { default_models: true },
       response: () => new Response(JSON.stringify(preview({ models: [], status: "unavailable" }))),
       expected: { defaultCatalogError: "Could not load AI Gateway models.", catalog: [] },
+    },
+    {
+      name: "a configured gateway failure as blocking even when default models are offered",
+      capabilities: { default_models: true },
+      response: () =>
+        new Response(
+          JSON.stringify(
+            preview({ configured: true, models: [], status: "unavailable", error: "Gateway down" }),
+          ),
+        ),
+      expected: { boundCatalogError: "Gateway down", defaultCatalogError: null, catalog: [] },
     },
     {
       name: "a rejected preview request",
