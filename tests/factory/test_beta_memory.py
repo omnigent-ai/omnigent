@@ -10,7 +10,10 @@ import pytest
 import sqlalchemy as sa
 from pydantic import ValidationError
 
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.beta_factory_models import (
+    BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES,
+    SqlBetaFactoryDoc,
+)
 from omnigent.db.db_models import workspace_scope
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.memory import (
@@ -30,7 +33,11 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
 )
 from tests._helpers.statements import recorded_statements
-from tests.factory._beta_helpers import FakeClock
+from tests.factory._beta_helpers import FakeClock, stored_payload_overflow_text
+
+ORDERED_DOCS_QUERY = (
+    "SELECT * FROM beta_factory_docs ORDER BY workspace_id, project_id, kind, doc_key"
+)
 
 
 def test_utf8_text_limit_preserves_existing_memory(
@@ -44,6 +51,37 @@ def test_utf8_text_limit_preserves_existing_memory(
         memory.write("/project/limit", text + "é")
     assert error.value.cap == MAX_TEXT_BYTES
     assert memory.read("/project/limit")["text"] == text
+
+
+@pytest.mark.parametrize(
+    "operation,existing",
+    [("write", False), ("write", True), ("edit", True)],
+    ids=["write-new", "write-existing", "edit-append"],
+)
+def test_stored_payload_limit_preserves_memory(
+    store: SqlAlchemyBetaFactoryStore, project: str, operation: str, existing: bool
+) -> None:
+    """Envelope overflow below the text cap must report the storage cap and roll back."""
+    memory = ProjectMemory(store, project)
+    path, original = "/project/limit", "Saved knowledge."
+    if existing:
+        memory.write(path, original)
+    with store._engine.connect() as connection:
+        before = connection.execute(sa.text(ORDERED_DOCS_QUERY)).all()
+    text = stored_payload_overflow_text()
+    result_text = original + text if operation == "edit" else text
+    assert len(result_text.encode("utf-8")) < MAX_TEXT_BYTES
+    with pytest.raises(
+        MemorySizeError, match=r"^Memory stored payload is at most 16,383 bytes$"
+    ) as error:
+        if operation == "write":
+            memory.write(path, text)
+        else:
+            memory.edit(path, [], text)
+    assert error.value.cap == BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
+    assert memory.read(path) == ({"path": path, "text": original} if existing else None)
+    with store._engine.connect() as connection:
+        assert connection.execute(sa.text(ORDERED_DOCS_QUERY)).all() == before
 
 
 @pytest.mark.parametrize(
@@ -259,11 +297,11 @@ def test_memory_edit_missing_or_damaged_entry_is_not_created(
                     .values(payload=sa.type_coerce(b"damaged", sa.LargeBinary))
                 )
     with store._engine.connect() as connection:
-        before = connection.execute(sa.text("SELECT * FROM beta_factory_docs")).all()
+        before = connection.execute(sa.text(ORDERED_DOCS_QUERY)).all()
     with pytest.raises(MemoryNotFoundError, match="Memory entry not found"):
         memory.edit(path, [], "must not create")
     with store._engine.connect() as connection:
-        assert connection.execute(sa.text("SELECT * FROM beta_factory_docs")).all() == before
+        assert connection.execute(sa.text(ORDERED_DOCS_QUERY)).all() == before
     assert memory.read(path) is None
 
 

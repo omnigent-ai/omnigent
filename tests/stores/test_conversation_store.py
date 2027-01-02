@@ -1461,22 +1461,73 @@ def test_bounded_get_conversations_chunks_pk_lookups_pages_labels_and_isolates_t
             assert set(ws7_res) == set(known_ids[:5])
             assert all(c.title == "other-ws" for c in ws7_res.values())
 
-        # Simulated Cloudflare D1 bind-budget check on SQLite (150 IDs + 300 exact keys):
-        # every SELECT across conversations, labels, and metadata stays <= 100 binds.
+        # Exercise D1-sized reads against the same rows as the plain SQLite path.
         if conv_dialect == "sqlite":
-            with monkeypatch.context() as d1_mp, _observe() as (d1_stmts, _):
-                d1_mp.setattr(conversation_store._conv_engine.dialect, "name", "cloudflare_d1")
-                d1_mp.setattr(conversation_store._engine.dialect, "name", "cloudflare_d1")
-                d1_full = conversation_store.get_conversations(known_ids[:150])
-                d1_exact = conversation_store.get_conversations(
-                    known_ids[:15], label_keys=keys_300
+            from omnigent.server.agent_session_scope import SESSION_SCOPE_LABEL_KEYS
+
+            projection_keys = tuple(f"projection_{index:02d}" for index in range(12))
+            with conversation_store._conv_engine.begin() as conn:
+                conn.execute(
+                    sa_insert(SqlConversationLabel),
+                    [
+                        {
+                            "workspace_id": 0,
+                            "conversation_id": cid,
+                            "key": key,
+                            "value": f"{cid}:{key}",
+                            "updated_at": 1,
+                        }
+                        for cid in known_ids[3:153]
+                        for key in (*SESSION_SCOPE_LABEL_KEYS, *projection_keys)
+                    ],
                 )
-            assert len(d1_full) == 150 and len(d1_exact[known_ids[1]].labels) == 300
-            assert all(
-                len(p) <= 100
-                for s, p in d1_stmts
-                if s.lstrip().upper().startswith(("SELECT", "(SELECT"))
+            receipt_key = f"{store_mod.RECEIPT_LABEL_PREFIX}rcpt1"
+            recovery_key = f"{store_mod.RECOVERY_LABEL_PREFIX}internal"
+            cases = (
+                (known_ids[:150], None),
+                (known_ids[3:153], SESSION_SCOPE_LABEL_KEYS),
+                (known_ids[3:123], projection_keys),
+                (known_ids[:150], ()),
+                ([known_ids[1]], (receipt_key, recovery_key, EXPIRED_AUTOMATIC_LABEL)),
+                (known_ids[:15], keys_300),
             )
+            for ids, label_keys in cases:
+                requested = [*ids, *unknown_ids[:3], ids[0], ids[-1]]
+                active.discard(Feature.BOUNDED_STORE_READS)
+                expected = conversation_store.get_conversations(requested, label_keys=label_keys)
+                active.add(Feature.BOUNDED_STORE_READS)
+                with monkeypatch.context() as d1_mp, _observe() as (d1_stmts, _):
+                    d1_mp.setattr(conversation_store._conv_engine.dialect, "name", "cloudflare_d1")
+                    d1_mp.setattr(conversation_store._engine.dialect, "name", "cloudflare_d1")
+                    actual = conversation_store.get_conversations(requested, label_keys=label_keys)
+                assert actual == expected, label_keys
+                assert set(actual) == set(ids)
+                selects = [
+                    (s, p)
+                    for s, p in d1_stmts
+                    if s.lstrip().upper().startswith(("SELECT", "(SELECT"))
+                ]
+                assert selects and all(len(p) <= 100 for _, p in selects), [
+                    (s, len(p)) for s, p in selects if len(p) > 100
+                ]
+                if label_keys is None:
+                    assert len(actual[known_ids[1]].labels) == 500
+                    assert len(actual[known_ids[2]].labels) == 1_100
+                    assert not {receipt_key, recovery_key, EXPIRED_AUTOMATIC_LABEL}.intersection(
+                        actual[known_ids[1]].labels
+                    )
+                elif label_keys == ():
+                    assert all(conv.labels == {} for conv in actual.values())
+                    assert not any("FROM conversation_labels" in s for s, _ in selects)
+                elif label_keys in (SESSION_SCOPE_LABEL_KEYS, projection_keys):
+                    assert all(
+                        conv.labels == {key: f"{cid}:{key}" for key in label_keys}
+                        for cid, conv in actual.items()
+                    )
+                elif receipt_key in label_keys:
+                    assert actual[known_ids[1]].labels == {EXPIRED_AUTOMATIC_LABEL: "3"}
+                else:
+                    assert len(actual[known_ids[1]].labels) == 300
 
         # Finite-pool regression: register a real 1-connection pool in _engine_cache so
         # SqlAlchemyConversationStore constructs through get_or_create_engine untouched.

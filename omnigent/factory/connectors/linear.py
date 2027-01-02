@@ -3,7 +3,11 @@
 from collections.abc import Mapping
 from typing import Any
 
+from omnigent.factory.connection_ids import EVENT_IDS
+
 from .types import Item, PageResult, SourceOccurrence, check_response, timestamp
+
+_ISSUE_CREATED = EVENT_IDS["linear"]["issue_created"]
 
 
 def issue_source_id(issue: dict[str, Any]) -> str:
@@ -37,7 +41,7 @@ def parse_page(
             provider="linear",
             provider_instance=provider_instance,
             source_id=issue_source_id(issue),
-            item_id=issue["id"],
+            item_id=_ISSUE_CREATED.ids(issue["id"]).item,
             occurrence_id="created",
             event="issue_created",
             occurred_at=timestamp(issue["createdAt"]),
