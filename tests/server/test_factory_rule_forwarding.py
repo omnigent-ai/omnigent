@@ -22,7 +22,6 @@ from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.errors import ErrorCode
 from omnigent.factory.beta.acceptance import (
-    PROJECT_WAKES_PER_HOUR,
     DeliveryReason,
     PendingDelivery,
 )
@@ -344,12 +343,16 @@ async def test_a_repeated_forward_is_refused_as_already_forwarded(watcher: Watch
     assert watcher.lead_turns("Widgets still crash") == []
 
 
-async def test_a_forward_past_the_projects_hourly_wake_limit_is_refused(watcher: Watcher) -> None:
+async def test_a_forward_past_the_projects_hourly_wake_limit_is_refused(
+    watcher: Watcher, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limit = 2
+    monkeypatch.setenv("OMNIGENT_FACTORY_FORWARDED_ITEMS_PER_HOUR", str(limit))
     env, rule = watcher.env, watcher.rule
     held = time.time()
     # One clock for the whole row, so its hour can't turn between the forwards.
     env.beta._clock = lambda: held
-    for number in range(2, PROJECT_WAKES_PER_HOUR + 2):
+    for number in range(2, limit + 2):
         occurrence = parse_first_line(rule, watcher.line(number))
         assert occurrence is not None
         assert env.beta.accept_forwarded(rule, watcher.task_id, occurrence).receipt is not None

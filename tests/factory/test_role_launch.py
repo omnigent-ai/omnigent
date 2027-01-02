@@ -9,6 +9,7 @@ from omnigent.errors import OmnigentError
 from omnigent.factory.role_launch import (
     ROLE_PERMISSION_CONFIG_LABEL_KEY,
     ROLE_PERMISSION_MODE_LABEL_KEY,
+    agent_approval_launch_args,
     require_role_launch_flags,
     role_codex_report_args,
     role_create_permission_args,
@@ -525,3 +526,71 @@ def test_foreign_configured_mode_keeps_validated_args_or_safe_default(
     assert role_session_permission_args(harness, session.labels, args) == (
         role_permission_args(harness, stored if stored_args else None)
     )
+
+
+# Pi's server flag stays first even when another option takes a flag-shaped value.
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (None, ["--omnigent-approval=ask"]),
+        (["--verbose"], ["--omnigent-approval=ask", "--verbose"]),
+        (["--", "prompt"], ["--omnigent-approval=ask", "--", "prompt"]),
+        (["--omnigent-approval=ask"], ["--omnigent-approval=ask"]),
+        (
+            ["--omnigent-approval", "ask"],
+            ["--omnigent-approval=ask", "--omnigent-approval", "ask"],
+        ),
+        (
+            ["--append-system-prompt", "--omnigent-approval=ask"],
+            ["--omnigent-approval=ask", "--append-system-prompt", "--omnigent-approval=ask"],
+        ),
+        (["--append-system-prompt"], ["--omnigent-approval=ask", "--append-system-prompt"]),
+        (
+            ["--omnigent-approval=ask", "--omnigent-approval", "ask"],
+            ["--omnigent-approval=ask", "--omnigent-approval", "ask"],
+        ),
+        (
+            ["--", "--omnigent-approval=never"],
+            ["--omnigent-approval=ask", "--", "--omnigent-approval=never"],
+        ),
+        (["--", "--omnigent-approval"], ["--omnigent-approval=ask", "--", "--omnigent-approval"]),
+        (["--omnigent-appr=x"], ["--omnigent-approval=ask", "--omnigent-appr=x"]),
+        (["-omnigent-approval"], ["--omnigent-approval=ask", "-omnigent-approval"]),
+        (
+            ["prompt --no-omnigent-approval"],
+            ["--omnigent-approval=ask", "prompt --no-omnigent-approval"],
+        ),
+    ],
+)
+def test_agent_approval_launch_args_allowed(args: list[str] | None, expected: list[str]) -> None:
+    """Prompt boundaries and unrelated options preserve Pi's explicit approval flag."""
+    assert agent_approval_launch_args("pi-native", args) == expected
+    for harness in (None, "claude-native", "codex-native", "cursor", "genie"):
+        assert agent_approval_launch_args(harness, args) is args
+
+
+# Values stop at the separator; negation remains refused throughout the argument list.
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--omnigent-approval"],
+        ["--omnigent-approval", "--"],
+        ["--omnigent-approval=never"],
+        ["--omnigent-approval", "never"],
+        ["--omnigent-approval=false"],
+        ["--omnigent-approval="],
+        ["--omnigent-approval=ask", "--omnigent-approval=never"],
+        ["--omnigent-approval=never", "--omnigent-approval=ask"],
+        ["--omnigent-approval=ask", "--omnigent-approval"],
+        ["--no-omnigent-approval"],
+        ["--no-omnigent-approval=x"],
+        ["--append-system-prompt", "--", "--no-omnigent-approval"],
+        ["--", "--no-omnigent-approval"],
+    ],
+)
+def test_agent_approval_launch_args_refused(args: list[str]) -> None:
+    """Conflicting Pi choices are refused even when another occurrence asks."""
+    with pytest.raises(ValueError, match=r"^Pi sessions require --omnigent-approval=ask$"):
+        agent_approval_launch_args("pi-native", args)
+    for harness in (None, "claude-native", "codex-native", "cursor", "genie"):
+        assert agent_approval_launch_args(harness, args) is args
