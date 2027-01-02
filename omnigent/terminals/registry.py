@@ -838,8 +838,7 @@ class TerminalRegistry:
     def active_conversation_ids(self) -> list[str]:
         """Return ids of conversations with at least one registered terminal.
 
-        Used by tests. Snapshot semantics — the list reflects state
-        at call time.
+        Snapshot semantics — the list reflects state at call time.
 
         :returns: List of conversation ids currently in the registry.
         """

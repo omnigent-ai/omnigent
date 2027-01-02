@@ -348,6 +348,10 @@ class _FakeProcessManager:
         """Check if a session was registered via :meth:`get_client`."""
         return conversation_id in self._sessions
 
+    def has_any_session(self) -> bool:
+        """Check if any session is registered."""
+        return bool(self._sessions)
+
     def registered_client(self, conversation_id: str) -> _ScriptedHarnessClient | None:
         """Return the existing scripted client without creating a session."""
         return self._client if conversation_id in self._sessions else None

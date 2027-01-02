@@ -2957,21 +2957,30 @@ async def test_inactivity_monitor_requests_shutdown_when_idle() -> None:
 
 
 @pytest.mark.asyncio
-async def test_inactivity_monitor_waits_for_active_work_to_finish() -> None:
+@pytest.mark.parametrize("released", [False, True], ids=["idle-timeout", "released-runtime"])
+async def test_inactivity_monitor_waits_for_active_work_to_finish(
+    monkeypatch: pytest.MonkeyPatch, released: bool
+) -> None:
     """Expired idle timeout does not stop a running agent turn.
 
+    :param released: Whether a required terminal exit left the runner empty,
+        so the shorter released-runtime window applies.
     :returns: None.
     """
+    import omnigent.runner._entry as entry_mod
+
+    monkeypatch.setattr(entry_mod, "_RELEASED_RUNTIME_IDLE_TIMEOUT_S", 0.01)
     loop = asyncio.get_running_loop()
     active = True
     shutdowns: list[str] = []
 
     task = asyncio.create_task(
         _run_inactivity_monitor(
-            idle_timeout_s=0.01,
+            idle_timeout_s=3600.0 if released else 0.01,
             get_last_activity=lambda: loop.time() - 1.0,
             has_active_work=lambda: active,
             request_shutdown=lambda: shutdowns.append("shutdown"),
+            runtime_released_at=lambda: loop.time() - 1.0 if released else None,
             poll_interval_s=0.005,
         )
     )
@@ -3013,6 +3022,86 @@ async def test_inactivity_monitor_honors_activity_reset() -> None:
     assert not task.done()
 
     await asyncio.wait_for(task, timeout=0.1)
+    assert shutdowns == ["shutdown"]
+
+
+@pytest.mark.asyncio
+async def test_inactivity_monitor_released_runtime_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A runner emptied by its required terminal exits after the short window.
+
+    The window runs from the later of the exit and the last activity, and a
+    reacquired runtime returns to the configured idle timeout.
+
+    :returns: None.
+    """
+    import omnigent.runner._entry as entry_mod
+
+    window_s = 0.5
+    monkeypatch.setattr(entry_mod, "_RELEASED_RUNTIME_IDLE_TIMEOUT_S", window_s)
+    loop = asyncio.get_running_loop()
+    last_activity = loop.time() - 2 * window_s
+    released_at: float | None = loop.time()
+    shutdowns: list[float] = []
+
+    task = asyncio.create_task(
+        _run_inactivity_monitor(
+            idle_timeout_s=3600.0,
+            get_last_activity=lambda: last_activity,
+            has_active_work=lambda: False,
+            request_shutdown=lambda: shutdowns.append(loop.time()),
+            runtime_released_at=lambda: released_at,
+            poll_interval_s=0.005,
+        )
+    )
+    try:
+        await asyncio.sleep(0.05)
+        assert shutdowns == [], "stale activity must not shorten a fresh exit's window"
+
+        released_at = loop.time() - 2 * window_s
+        last_activity = loop.time()
+        await asyncio.sleep(0.05)
+        assert shutdowns == [], "activity after an old exit restarts the window"
+
+        released_at = None
+        last_activity = loop.time() - 2 * window_s
+        await asyncio.sleep(0.05)
+        assert shutdowns == [], "a reacquired runtime keeps the configured idle timeout"
+
+        final_exit_at = loop.time()
+        released_at = final_exit_at
+        await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert len(shutdowns) == 1
+    assert shutdowns[0] - final_exit_at >= window_s
+
+
+@pytest.mark.asyncio
+async def test_inactivity_monitor_keeps_a_shorter_idle_timeout_after_release() -> None:
+    """An idle timeout below the released-runtime window still applies after an exit.
+
+    :returns: None.
+    """
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
+    shutdowns: list[str] = []
+
+    await asyncio.wait_for(
+        _run_inactivity_monitor(
+            idle_timeout_s=0.05,
+            get_last_activity=lambda: started_at,
+            has_active_work=lambda: False,
+            request_shutdown=lambda: shutdowns.append("shutdown"),
+            runtime_released_at=lambda: started_at,
+            poll_interval_s=0.005,
+        ),
+        timeout=1.0,
+    )
+
     assert shutdowns == ["shutdown"]
 
 
