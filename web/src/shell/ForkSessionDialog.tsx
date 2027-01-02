@@ -261,13 +261,9 @@ export interface ForkRunConfigValue {
   modelOverride?: string;
   reasoningEffort?: string;
   terminalLaunchArgs?: string[];
-  /**
-   * DANGEROUS codex full-bypass opt-in. Only emitted (as `true`) when the
-   * user explicitly picks "Bypass approvals & sandbox" for a codex target;
-   * the fork request carries it as `codex_bypass_sandbox` and the server
-   * stamps the bypass label. Absent otherwise — the source's own bypass is
-   * always dropped, so a fork is never silently armed.
-   */
+  /** DANGEROUS codex full-bypass opt-in, sent as `codex_bypass_sandbox` whenever
+   * the Approval row shows bypass behind its danger banner. The server stamps the
+   * bypass label from it and never copies the source's label. */
   codexBypassSandbox?: boolean;
 }
 
@@ -435,9 +431,8 @@ export function useForkRunConfig({
         ? CURSOR_NATIVE_DEFAULT_EXEC_MODE
         : AGY_NATIVE_DEFAULT_SKIP_MODE;
     // Codex bypass rides a LABEL, not launch args, so match it first: a
-    // same-agent fork of a bypass-armed codex source seeds the bypass option.
-    // (The source label is still dropped server-side; re-selecting here is the
-    // explicit opt-in that re-arms it — never automatic.)
+    // same-agent fork of a bypass-armed codex source seeds the bypass option,
+    // and the bannered value is what the fork submits.
     const bypassed = remembered
       ? remembered.codexBypassSandbox === true
       : sameAgentAsSource &&
@@ -591,10 +586,9 @@ export function useForkRunConfig({
     if (!modelOptions.some((m) => m.id === model)) setModel(MODEL_SELECT_DEFAULT);
   }, [cursorTarget, touched.model, modelsLoading, model, modelOptions]);
 
-  // Report the ready-to-send value on every change. Each field is included
-  // ONLY when its control was touched (see `touched` above); an untouched
-  // section therefore emits `{}` and the server inherits/resets as it would
-  // for a fork that sent no run-config at all.
+  // Report the ready-to-send value on every change. Untouched controls are
+  // omitted so the server inherits/resets them, except a shown Codex bypass,
+  // which the server never inherits.
   useEffect(() => {
     const value: ForkRunConfigValue = {};
     if (showModel && (touched.model || reportAll)) {
@@ -612,16 +606,14 @@ export function useForkRunConfig({
             ? []
             : ["--permission-mode", permission];
       }
+    } else if (hasApproval && isCodex && mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE) {
+      // Bypass is a LABEL, not launch args. A pick clears preset flags; an
+      // untouched seed keeps the source's inherited args.
+      if (touched.mode || reportAll) value.terminalLaunchArgs = [];
+      value.codexBypassSandbox = true;
     } else if (hasApproval && (touched.mode || reportAll)) {
-      if (isCodex && mode === CODEX_NATIVE_BYPASS_APPROVAL_VALUE) {
-        // Bypass is a LABEL, not launch args: clear any preset flags and set
-        // the dedicated opt-in the server turns into the bypass label.
-        value.terminalLaunchArgs = [];
-        value.codexBypassSandbox = true;
-      } else {
-        value.terminalLaunchArgs =
-          CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === mode)?.args ?? [];
-      }
+      value.terminalLaunchArgs =
+        CODEX_NATIVE_APPROVAL_MODES.find((m) => m.value === mode)?.args ?? [];
     } else if (hasCursor && (touched.mode || reportAll)) {
       value.terminalLaunchArgs = CURSOR_NATIVE_EXEC_MODES.find((m) => m.value === mode)?.args ?? [];
     } else if (hasAgySkip && (touched.mode || reportAll)) {
@@ -697,6 +689,8 @@ export function useForkRunConfig({
  * inherit / reset-by-family path decides — which is exactly the seeded meaning.
  * This is what keeps the section honest against the async model catalog: a
  * submit before the catalog resolves can't emit a spurious `model_override`.
+ * A shown Codex bypass is the exception: the server never inherits it, so it
+ * is always sent.
  *
  * @param targetHarness - Effective target harness key (e.g. "claude-native"),
  *   or null for a non-native target (the section renders nothing).
@@ -825,8 +819,8 @@ export function ForkRunConfig(props: ForkRunConfigProps) {
             <DescribedSelect
               value={mode}
               onValueChange={changeMode}
-              // Selecting the bypass arms it on the fork (a fresh, deliberate opt-in —
-              // the source's is always dropped).
+              // Codex adds the DANGEROUS full-bypass option; showing it (picked or seeded
+              // from the source) arms bypass on the fork.
               options={approvalOptions}
               testId="fork-session-config-approval"
               ariaLabel="Approval"
