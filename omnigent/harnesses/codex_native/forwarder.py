@@ -10193,6 +10193,8 @@ async def _post_status(
             session_id,
             event_type="external_session_status",
             data=data,
+            # Terminal outcomes survive transient outages; transient status edges stay bounded.
+            max_attempts=None if status in {"idle", "failed"} else _POST_MAX_ATTEMPTS,
         )
     _log_failed_session_event_post("external_session_status", response)
     return response is not None and response.status_code < 400
@@ -11318,9 +11320,9 @@ async def _post_session_event_inner(
             else:
                 response = await client.post(url, json=payload, timeout=timeout)
         except DatabricksAuthError as exc:
-            if max_attempts is not None:
+            if max_attempts is not None or event_type != "external_conversation_item":
                 raise
-            # Keep the durable item's exact source id while credential lookup recovers.
+            # Keep a durable conversation item's exact source id while credential lookup recovers.
             _log_unbounded_post_retry(event_type, session_id, attempt, exc=exc)
             await _sleep(_post_retry_delay(attempt))
             continue
@@ -11493,7 +11495,7 @@ def _log_post_transport_failure(
 def _session_event_is_idempotent(event_type: str, data: _JsonObject) -> bool:
     """Return whether retrying this event cannot append a duplicate item."""
     source_id = data.get("source_id")
-    return (
+    return event_type == "external_session_status" or (
         event_type == "external_conversation_item"
         and isinstance(source_id, str)
         and bool(source_id.strip())
