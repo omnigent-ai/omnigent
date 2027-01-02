@@ -532,6 +532,60 @@ async def test_accounts_auth_checks_once_per_request_without_blocking_loop(setup
         assert checked == [generation, generation, generation]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host_check", [False, True])
+async def test_host_access_accounts_reuses_validation_off_loop(setup_app, host_check):
+    import threading
+
+    import httpx
+    from sqlalchemy import event
+
+    from omnigent.db import current_query_name
+    from omnigent.db.account_authority import account_generation, current_account_user
+
+    admin, alice, stores, _ = setup_app
+    account_store = stores["account_store"]
+    generation = account_store.get_user("alice").account_generation
+    host_id = "1234567890abcdef1234567890abcdef"
+    admin.app.state.host_store.upsert_on_connect(host_id, "host", "alice")
+    loop_thread = threading.get_ident()
+    caller_identity = current_account_user()
+    validation_threads = []
+
+    def observe(_connection, _cursor, _statement, _parameters, context, _executemany):
+        if (
+            current_query_name() == "omnigent.account_store.validate_account_authority"
+            and context.compiled is not None
+            and context.compiled.statement.is_select
+        ):
+            validation_threads.append(threading.get_ident())
+
+    async def check(request: Request, user_id: str, target_host_id: str) -> None:
+        assert user_id == current_account_user() == "alice"
+        assert account_generation(user_id) == generation
+        assert target_host_id == host_id
+
+    if host_check:
+        admin.app.state.host_access_check = check
+
+    event.listen(account_store._engine, "before_cursor_execute", observe)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=admin.app),
+            base_url="http://testserver",
+            cookies=alice.cookies,
+        ) as member:
+            response = await member.get(f"/v1/hosts/{host_id}")
+    finally:
+        event.remove(account_store._engine, "before_cursor_execute", observe)
+    assert response.status_code == 200, response.text
+    assert response.json()["host_id"] == host_id
+    assert response.json()["owner"] == "alice"
+    assert len(validation_threads) == 1
+    assert validation_threads[0] != loop_thread
+    assert current_account_user() == caller_identity
+
+
 def test_cached_auth_identity_does_not_cross_provider_or_workspace(setup_app):
     from omnigent.db.account_authority import current_account_user
     from omnigent.db.db_models import workspace_scope
