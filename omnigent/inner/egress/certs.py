@@ -27,6 +27,7 @@ logger = logging.getLogger(__name__)
 _HOST_KEY_SIZE = 2048
 _HOST_CERT_VALIDITY_HOURS = 24
 _CACHE_MAX_SIZE = 256
+_COMMON_NAME_MAX_LENGTH = 64  # RFC 5280 ub-common-name
 
 
 class HostCertCache:
@@ -70,16 +71,15 @@ class HostCertCache:
         key = rsa.generate_private_key(public_exponent=65537, key_size=_HOST_KEY_SIZE)
 
         now = datetime.datetime.now(datetime.UTC)
+        # Longer DNS names are valid but cannot be a Common Name; clients verify the SAN.
+        has_common_name = len(hostname) <= _COMMON_NAME_MAX_LENGTH
+        subject_attributes = (
+            [x509.NameAttribute(NameOID.COMMON_NAME, hostname)] if has_common_name else []
+        )
 
         builder = (
             x509.CertificateBuilder()
-            .subject_name(
-                x509.Name(
-                    [
-                        x509.NameAttribute(NameOID.COMMON_NAME, hostname),
-                    ]
-                )
-            )
+            .subject_name(x509.Name(subject_attributes))
             .issuer_name(self._ca_cert.subject)
             .public_key(key.public_key())
             .serial_number(x509.random_serial_number())
@@ -87,7 +87,8 @@ class HostCertCache:
             .not_valid_after(now + datetime.timedelta(hours=_HOST_CERT_VALIDITY_HOURS))
             .add_extension(
                 x509.SubjectAlternativeName([x509.DNSName(hostname)]),
-                critical=False,
+                # RFC 5280 4.2.1.6 requires a critical SAN when the subject is empty.
+                critical=not has_common_name,
             )
             .add_extension(
                 x509.BasicConstraints(ca=False, path_length=None),
