@@ -13,6 +13,7 @@
  * endpoint.
  */
 
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ClockIcon,
@@ -55,6 +56,7 @@ import {
   useUpdateScheduledTask,
 } from "@/hooks/useScheduledTasks";
 import { useNow } from "@/hooks/useNow";
+import { runNowErrorMessage, showScheduledTaskActionFailed } from "@/hooks/useFactoryWatcher";
 import { useViewerId } from "@/hooks/useViewerId";
 import {
   automationShareDisabledReason,
@@ -64,7 +66,6 @@ import {
 import {
   cloneCreatedMessage,
   cloneFailedMessage,
-  ScheduledTaskApiError,
   type ScheduledTask,
 } from "@/lib/scheduledTasksApi";
 import { nextRunAtMs } from "@/lib/scheduleText";
@@ -131,12 +132,12 @@ function filterAndSortTasks(
 }
 
 export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }) {
+  useDocumentTitle("Automations");
   const newTaskButtonRef = useRef<HTMLButtonElement>(null);
   const introButtonRef = useRef<HTMLButtonElement>(null);
   // The guide shows once by itself; each click on the info button reopens it.
   const [introOpens, setIntroOpens] = useState(0);
   const [pointerTabInteraction, setPointerTabInteraction] = useState(false);
-  const { data: tasks, isLoading, isError, refetch } = useScheduledTasks();
   const { trackClick, trackValueChange } = useOmnigentAnalytics();
   // A single shared, slowly-ticking clock for the whole list. Passing it down to
   // each row (rather than each row owning a timer) keeps the relative next-run
@@ -180,6 +181,15 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   useOmnigentPageView(
     view === "templates" ? "tasks.templates" : view === "shared" ? "tasks.shared" : "tasks",
   );
+  const {
+    data: tasks,
+    isLoading,
+    isError,
+    refetch,
+  } = useScheduledTasks({
+    active: view === "yours",
+    loadIfMissing: introOpens > 0,
+  });
   const sharedQuery = useSharedScheduledTasks(sharedListAvailable && view === "shared");
   const requestedView = useRef<string>(view);
   useEffect(() => {
@@ -307,30 +317,32 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
             : undefined;
 
   function handlePauseToggle(task: ScheduledTask) {
-    updateMutation.mutate({
-      id: task.id,
-      input: { state: task.state === "paused" ? "active" : "paused" },
-    });
+    const resume = task.state === "paused";
+    updateMutation.mutate(
+      { id: task.id, input: { state: resume ? "active" : "paused" } },
+      {
+        onError: (err) =>
+          showScheduledTaskActionFailed(
+            resume ? "resume the automation" : "pause the automation",
+            err,
+          ),
+      },
+    );
   }
 
   function handleDelete(task: ScheduledTask) {
-    deleteMutation.mutate(task.id);
+    deleteMutation.mutate(task.id, {
+      onError: (err) => showScheduledTaskActionFailed("delete the automation", err),
+    });
   }
 
   function handleRunNow(task: ScheduledTask) {
     runNowMutation.mutate(task.id, {
-      onSuccess: () => {
+      onSuccess: () =>
         showToast(
           "Run triggered, it will start shortly. Open automation details to check run history.",
-        );
-      },
-      onError: (err) => {
-        if (err instanceof ScheduledTaskApiError && err.status === 409) {
-          showToast("This run is already in progress");
-        } else {
-          showToast("Couldn't start the run");
-        }
-      },
+        ),
+      onError: (err) => showToast(runNowErrorMessage(task, err)),
     });
   }
 

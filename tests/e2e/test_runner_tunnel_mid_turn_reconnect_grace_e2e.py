@@ -37,12 +37,12 @@ import httpx
 import pytest
 
 from omnigent.runner.identity import token_bound_runner_id
+from omnigent.server_listener import spawn_server_process
 from tests._helpers.compat import apply_runner_env, apply_server_env
 from tests.e2e.conftest import (
     _REPO_ROOT,
     configure_mock_llm,
     create_runner_bound_session,
-    find_free_port,
     register_inline_agent,
     release_mock_gate,
     reset_mock_llm,
@@ -64,7 +64,8 @@ _HEALTH_TIMEOUT_S = 90.0
 # Only replica A uses this bootstrap. The fault file arms its store outage after
 # the real runner has reconnected to B: scope "conversation" fails every query on
 # the conversation engine (the metadata database stays readable); scope "reads"
-# fails SELECTs on both engines, as on a draining replica. The retire file names a
+# fails SELECTs on both engines, as on a draining replica; scope "none" never
+# faults and only records events. The retire file names a
 # runner whose tunnel A retires through its own registry (close 1001), standing
 # in for a deployment that rebalances runner tunnels across replicas. Debug
 # events (name + attributes) are mirrored to a JSONL file for assertions.
@@ -117,7 +118,7 @@ class BackendUnavailable(grpc.RpcError):
         return f"{self.code()}: {self.details()}"
 
 def faulted(connection, statement):
-    if not fault_file.exists():
+    if fault_scope == "none" or not fault_file.exists():
         return False
     if fault_scope == "conversation":
         return connection.engine.url == conversation_database
@@ -338,7 +339,8 @@ class _ReconnectStack:
     ) -> None:
         self._runner_environment = runner_environment or {}
         self._mock_base = f"{mock_llm_server_url}/v1"
-        self._port = find_free_port()
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self._port = self._listener.getsockname()[1]
         self.base_url = f"http://127.0.0.1:{self._port}"
         self._binding_token = uuid.uuid4().hex + uuid.uuid4().hex
         self.runner_id = token_bound_runner_id(self._binding_token)
@@ -387,26 +389,30 @@ class _ReconnectStack:
                 str(self._retire_request),
                 str(self.events_log),
             ]
-        self._server_proc = subprocess.Popen(
-            [
-                sys.executable,
-                *entrypoint,
-                "server",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self._port),
-                "--database-uri",
-                self._database_uri,
-                "--conversation-database-uri",
-                self._conversation_database_uri,
-                "--artifact-location",
-                str(self._artifact_dir),
-            ],
-            env=self._server_env(),
-            stdout=self._server_handle,
-            stderr=subprocess.STDOUT,
-        )
+        try:
+            self._server_proc = spawn_server_process(
+                [
+                    sys.executable,
+                    *entrypoint,
+                    "server",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(self._port),
+                    "--database-uri",
+                    self._database_uri,
+                    "--conversation-database-uri",
+                    self._conversation_database_uri,
+                    "--artifact-location",
+                    str(self._artifact_dir),
+                ],
+                listener=self._listener,
+                env=self._server_env(),
+                stdout=self._server_handle,
+                stderr=subprocess.STDOUT,
+            )
+        finally:
+            self._listener.close()
         _poll_until(
             self._server_healthy,
             timeout=_HEALTH_TIMEOUT_S,
@@ -486,6 +492,7 @@ class _ReconnectStack:
         if self.proxy is not None:
             self.proxy.close()
         _terminate(self._server_proc)
+        self._listener.close()
         self.client.close()
         self._runner_handle.close()
         self._server_handle.close()
@@ -496,7 +503,8 @@ class _Replica:
 
     def __init__(self, stack: _ReconnectStack, log_dir: Path) -> None:
         self._stack = stack
-        self.port = find_free_port()
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self._listener.getsockname()[1]
         self.base_url = f"http://127.0.0.1:{self.port}"
         self.server_log = log_dir / "server-b.log"
         self.process_log = log_dir / "server-b-process.log"
@@ -505,27 +513,31 @@ class _Replica:
         self.client = httpx.Client(base_url=self.base_url, timeout=30.0, trust_env=False)
 
     def start(self) -> None:
-        self._proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "omnigent.cli",
-                "server",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(self.port),
-                "--database-uri",
-                self._stack._database_uri,
-                "--conversation-database-uri",
-                self._stack._conversation_database_uri,
-                "--artifact-location",
-                str(self._stack._artifact_dir),
-            ],
-            env=self._stack._server_env(process_log=self.process_log),
-            stdout=self._handle,
-            stderr=subprocess.STDOUT,
-        )
+        try:
+            self._proc = spawn_server_process(
+                [
+                    sys.executable,
+                    "-m",
+                    "omnigent.cli",
+                    "server",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(self.port),
+                    "--database-uri",
+                    self._stack._database_uri,
+                    "--conversation-database-uri",
+                    self._stack._conversation_database_uri,
+                    "--artifact-location",
+                    str(self._stack._artifact_dir),
+                ],
+                listener=self._listener,
+                env=self._stack._server_env(process_log=self.process_log),
+                stdout=self._handle,
+                stderr=subprocess.STDOUT,
+            )
+        finally:
+            self._listener.close()
         _poll_until(
             self._healthy,
             timeout=_HEALTH_TIMEOUT_S,
@@ -547,6 +559,7 @@ class _Replica:
 
     def teardown(self) -> None:
         _terminate(self._proc)
+        self._listener.close()
         self.client.close()
         self._handle.close()
 
@@ -994,3 +1007,85 @@ def test_server_retired_tunnel_handoff_does_not_fail_the_turn_when_store_reads_f
         assert not _FAILURE_SIGNATURE.search(replica_b.process_log.read_text())
     finally:
         replica_b.teardown()
+
+
+# Long enough for the relay to retry once; production keeps the 90 s liveness lease.
+_SHORT_DISCONNECT_GRACE_S = 8.0
+
+
+def test_runner_drop_rows_name_the_tunnel_close(
+    mock_llm_server_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mid-turn tunnel cut that outlasts the grace names its close code on the session's rows.
+
+    The relay and the per-runner timer race to fail the turn at the same deadline,
+    so the failure row may come from either; the relay's outcome row is always written.
+    """
+    monkeypatch.setenv("OMNIGENT_TEST_RUNNER_DISCONNECT_GRACE_S", str(_SHORT_DISCONNECT_GRACE_S))
+    stack = _ReconnectStack(mock_llm_server_url, tmp_path, store_fault_scope="none")
+    stack.start()
+    proxy = stack.proxy
+    assert proxy is not None and stack.events_log is not None
+    try:
+        reset_mock_llm(mock_llm_server_url)
+        model = f"runner-close-cause-{uuid.uuid4().hex[:8]}"
+        configure_mock_llm(mock_llm_server_url, [{"text": _ANSWER, "block": True}], key=model)
+        agent_name = register_inline_agent(
+            stack.client,
+            name=model,
+            harness="openai-agents",
+            model=model,
+            profile="",
+            prompt="Return the configured answer.",
+            mock_llm_base_url=f"{mock_llm_server_url}/v1",
+        )
+        session_id = create_runner_bound_session(
+            stack.client, agent_name=agent_name, runner_id=stack.runner_id
+        )
+        _send_user_message(stack.client, session_id)
+        _poll_until(
+            lambda: _gate_pending(mock_llm_server_url),
+            timeout=60.0,
+            what="the real turn to block inside the mock LLM",
+        )
+
+        # Cut the live tunnel without a close frame and keep the runner out past the grace.
+        proxy.begin_blackout()
+
+        def rows(event: str) -> list[dict]:
+            assert stack.events_log is not None
+            return [
+                row
+                for row in map(json.loads, stack.events_log.read_text().splitlines())
+                if row["session_id"] == session_id and row["event"] == event
+            ]
+
+        _poll_until(
+            lambda: bool(rows("runner_stream_disconnected") and rows("session_turn_failed")),
+            timeout=_SHORT_DISCONNECT_GRACE_S + 60.0,
+            what="the server to give up on the lost runner and fail the turn",
+        )
+        [outcome] = rows("runner_stream_disconnected")
+        [failure] = rows("session_turn_failed")
+        assert failure["attributes"]["origin"] in (
+            "runner_disconnected_mid_turn",
+            "runner_offline_sweep",
+        ), failure
+        for row in (outcome, failure):
+            attributes = row["attributes"]
+            assert attributes.get("drop_close_code") == "1006", (
+                f"The {row['event']} row for {session_id} does not name the tunnel's close "
+                f"code, so the failure cannot be attributed to its drop.\nRow: {row}"
+            )
+            assert attributes["drop_close_reason_category"] == "abnormal", row
+            assert float(attributes["drop_connection_age_s"]) > 0, row
+        # Only log fields change: the user still sees the same failure.
+        assert failure["message"].endswith(": Runner disconnected unexpectedly."), failure
+        snapshot = _session_snapshot(stack.client, session_id)
+        assert snapshot.get("status") == "failed", json.dumps(snapshot)[:2000]
+    finally:
+        proxy.end_blackout()
+        release_mock_gate(mock_llm_server_url)
+        stack.teardown()

@@ -25,12 +25,21 @@ from omnigent.runner.session_prs import PullRequestRef
 MAX_REVIEWERS = 20
 MAX_COMPLETIONS = 10
 _SEARCH_OPERATORS = frozenset({"AND", "OR", "NOT"})
-_UNKNOWN_HOST = "Sign in to this GitHub host with gh before searching it"
 _UNREADABLE = "GitHub couldn't answer this search. Try again."
 MAX_BRANCH_PULL_REQUESTS = 20
 # GitHub's owner and repository names; anything else would change the REST path.
 _REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-_UNKNOWN_WORKSPACE_HOST = "The workspace's repository isn't on a GitHub host set up here."
+# An SSH remote's user and host: ``git@alias:o/r`` or ``ssh://git@alias:22/o/r``. Neither may
+# start with ``-``, which ``ssh -G`` would read as an option.
+_SSH_REMOTE = re.compile(
+    r"^(?P<prefix>ssh://(?:(?P<url_user>\w[\w.\-]*)@)?|(?P<scp_user>\w[\w.\-]*)@)"
+    r"(?P<host>\w[\w.\-]*)(?=[:/])"
+)
+# Names no command, like ``unknown_github_host_message``: the host comes from the remote's URL.
+_UNKNOWN_WORKSPACE_HOST = (
+    "Pull requests can't be listed: the workspace's remote is on {host}, which isn't set up for "
+    "GitHub here. If it's your GitHub Enterprise host, sign in to it with gh or set GH_HOST."
+)
 _UNLISTED = "GitHub couldn't list this branch's pull requests. Try again."
 
 
@@ -43,7 +52,7 @@ def _searching(root: str, reference: PullRequestRef) -> Iterator[str | None]:
     search runs as gh's active account, as the reviewer picker's read does.
     """
     if not github._known_github_host(reference.host):
-        raise PullRequestError(_UNKNOWN_HOST)
+        raise PullRequestError(github.unknown_github_host_message(reference.host))
     with github._gh_deadline_scope(time.monotonic() + github._PR_EDIT_REQUEST_SECONDS):
         yield github._pr_token(root, reference)
 
@@ -174,7 +183,11 @@ _REFERENCES_QUERY = """query($q: String!, $first: Int!) {
 }"""
 
 
-def _in_repository(url: Any, reference: PullRequestRef) -> bool:
+def _in_repository(url: Any, host: str, repository: str) -> bool:
+    """Whether ``url`` is a GitHub pull request in ``repository`` on ``host``.
+
+    GitHub names repositories without regard to case, so ``Example-Org/Repo`` matches.
+    """
     if not isinstance(url, str):
         return False
     try:
@@ -183,8 +196,8 @@ def _in_repository(url: Any, reference: PullRequestRef) -> bool:
         return False
     return (
         found.provider == "github"
-        and found.host == reference.host
-        and found.repository.lower() == reference.repository.lower()
+        and found.host == host
+        and found.repository.lower() == repository.lower()
     )
 
 
@@ -206,7 +219,8 @@ def _references(root: str, reference: PullRequestRef, text: str) -> list[dict[st
             "is_draft": node.get("isDraft") is True,
         }
         for node in nodes
-        if isinstance(node, dict) and _in_repository(node.get("url"), reference)
+        if isinstance(node, dict)
+        and _in_repository(node.get("url"), reference.host, reference.repository)
     ]
 
 
@@ -237,16 +251,42 @@ def _config_value(root: str, key: str) -> str | None:
     return value if rc == 0 and value and value != "." else None
 
 
+def _remote_url(root: str, remote: str) -> str | None:
+    """``remote``'s URL, with an SSH host alias swapped for the host it stands for, as gh does.
+
+    ``git@github-work:o/r`` reads as ``git@github.com:o/r`` when ssh's config has ``Host
+    github-work`` with ``HostName github.com``. ssh is asked about the remote's own user too,
+    which its config may match on. A host already set up for GitHub runs no ssh.
+    """
+    rc, output, _ = github._git(["remote", "get-url", remote], cwd=root)
+    if rc != 0:
+        return None
+    url = output.strip()
+    ssh = _SSH_REMOTE.match(url)
+    if ssh is None or github._known_github_host(ssh["host"].lower()):
+        return url
+    user = ssh["url_user"] or ssh["scp_user"]
+    destination = f"{user}@{ssh['host']}" if user else ssh["host"]
+    rc, config, _ = github._run(
+        ["ssh", "-G", destination], cwd=root, timeout=github._git_timeout_seconds()
+    )
+    lines = config.splitlines() if rc == 0 else []
+    hostname = next((line.partition(" ")[2] for line in lines if line.startswith("hostname ")), "")
+    return f"{ssh['prefix']}{hostname}{url[ssh.end() :]}" if hostname else url
+
+
 def _remote_repository(root: str, remote: str) -> tuple[str, str] | None:
     """The host and ``owner/repo`` a remote names, by the provider's port-aware parser.
 
     ``None`` for a missing remote, a path, a host never set up for GitHub, or a name
     GitHub wouldn't give a repository.
     """
-    rc, url, _ = github._git(["remote", "get-url", remote], cwd=root)
-    if rc != 0:
-        return None
-    parsed = GitHubProvider().parse_remote_url(url.strip(), EnvInstances())
+    return _repository_of(_remote_url(root, remote))
+
+
+def _repository_of(url: str | None) -> tuple[str, str] | None:
+    """The host and ``owner/repo`` a remote URL names, as :func:`_remote_repository` reads it."""
+    parsed = GitHubProvider().parse_remote_url(url, EnvInstances()) if url else None
     if parsed is None or not _REPOSITORY_NAME.fullmatch(parsed.repository):
         return None
     return parsed.host, parsed.repository
@@ -288,14 +328,13 @@ def workspace_repository(root: str) -> tuple[str, str] | None:
     :raises PullRequestError: For a remote on a host never set up for GitHub, so that
         isn't reported as a branch with no pull requests.
     """
-    remote = _base_remote(root)
-    found = _remote_repository(root, remote)
+    url = _remote_url(root, _base_remote(root))
+    found = _repository_of(url)
     if found is not None:
         return found
-    rc, url, _ = github._git(["remote", "get-url", remote], cwd=root)
-    host = host_of(url.strip()) if rc == 0 else None
+    host = host_of(url) if url is not None else None
     if host and not github._known_github_host(host):
-        raise PullRequestError(_UNKNOWN_WORKSPACE_HOST)
+        raise PullRequestError(_UNKNOWN_WORKSPACE_HOST.format(host=host))
     return None
 
 
@@ -325,18 +364,6 @@ def _repository_token(root: str, host: str, repository: str) -> str | None:
     # Saved under the repository as a pull request URL names it, which is lower-cased.
     login = github._config.github_account_preference(f"{host}/{repository.lower()}")
     return github._gh_auth_token(root, login, host) if login else None
-
-
-def _same_repository(url: str, host: str, repository: str) -> bool:
-    try:
-        reference = PullRequestRef.from_url(url)
-    except ValueError:
-        return False
-    return (
-        reference.provider == "github"
-        and reference.host == host
-        and reference.repository.lower() == repository.lower()
-    )
 
 
 def branch_pull_requests(root: str, *, branch: str) -> dict[str, Any]:
@@ -405,7 +432,7 @@ def branch_pull_requests(root: str, *, branch: str) -> dict[str, Any]:
         # What GitHub answers is untrusted, so the head filter is checked again here.
         and _head(entry)[0] == branch
         and str(_head(entry)[1] or "").lower() == source.lower()
-        and _same_repository(entry["html_url"], host, repository)
+        and _in_repository(entry["html_url"], host, repository)
     ]
     return {
         "object": "list",

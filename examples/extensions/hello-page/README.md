@@ -13,6 +13,12 @@ pnpm --filter @omnigent/extension-sdk build
 pnpm --filter @omnigent/example-hello-extension build
 ```
 
+Check the source tree before installing it:
+
+```bash
+uv run omnigent extensions check examples/extensions/hello-page
+```
+
 Install the package into an Omnigent development environment and restart the
 server so entry-point discovery runs again:
 

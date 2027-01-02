@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import random
 import uuid
 
 # Hex length of a bare uuid4 id, the canonical Python-side form.
@@ -33,6 +35,26 @@ _LEGACY_ID_PREFIXES = frozenset(
         "agy_conv",
     }
 )
+
+
+# A generator nothing else can reseed, seeded once here. uuid4() would read
+# os.urandom for every id; that call gives up the interpreter lock, so a busy
+# server's thread (often the event loop) waits to get it back.
+_NONSECRET_RANDOM = random.Random()
+if hasattr(os, "register_at_fork"):
+    # A forked child would otherwise repeat its parent's ids.
+    os.register_at_fork(after_in_child=_NONSECRET_RANDOM.seed)
+
+
+def nonsecret_uuid4_hex() -> str:
+    """Return a random version 4 UUID in bare hex, for ids that only have to be unique.
+
+    Not for tokens or anything a caller must not be able to guess: the bits come
+    from a seeded generator, not from the operating system.
+
+    :returns: Bare 32-char hex, e.g. ``"3f2c9a1e5b7d4c8a9e0f1a2b3c4d5e6f"``.
+    """
+    return uuid.UUID(int=_NONSECRET_RANDOM.getrandbits(128), version=4).hex
 
 
 class InvalidUuidError(ValueError):
@@ -72,6 +94,17 @@ def uuid_to_bytes(value: str | uuid.UUID) -> bytes:
         return bytes.fromhex(normalized)
     except ValueError as exc:
         raise InvalidUuidError(f"invalid hex uuid: {value!r}") from exc
+
+
+def parse_uuid(value: str | None) -> str | None:
+    """The bare hex form of a uuid in any accepted spelling, or ``None`` if *value* isn't one."""
+    if not value:
+        return None
+    try:
+        decoded = uuid_to_bytes(value)
+        return decoded.hex() if len(decoded) == 16 else None
+    except InvalidUuidError:
+        return None
 
 
 def normalize_uuid(value: str | None) -> str | None:

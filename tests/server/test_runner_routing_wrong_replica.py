@@ -4,7 +4,12 @@ import pytest
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.runner.routing import RunnerRouter, routing_host_id
+from omnigent.runner.routing import (
+    ROUTING_LABEL_KEYS,
+    RunnerRouter,
+    routing_host_id,
+    routing_host_session,
+)
 from omnigent.server._runner_ws_tunnel import WrongReplicaWSError, make_tunnel_ws_factory
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 
@@ -397,3 +402,16 @@ def test_routing_host_handles_broken_ancestry(root_host, broken_parent):
         )
 
     assert routing_host_id(child, MockConversationStore(*conversations)) == root_host
+
+    # A projected walk passes the projection to the parent read and the root fallback.
+    projected = MockConversationStore(*conversations)
+    projections = []
+
+    def read(session_id, *, label_keys=None):
+        projections.append(label_keys)
+        return projected.rows.get(session_id)
+
+    projected.get_conversation = read
+    owner = routing_host_session(child, projected, label_keys=ROUTING_LABEL_KEYS)
+    assert (owner.host_id if owner is not None else None) == root_host
+    assert projections and projections == [ROUTING_LABEL_KEYS] * len(projections)

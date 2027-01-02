@@ -10,9 +10,12 @@ import json
 import logging
 import os
 import select
+import selectors
 import shlex
+import shutil
 import socket
 import socketserver
+import ssl
 import struct
 import subprocess
 import sys
@@ -20,6 +23,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,15 +32,27 @@ import pytest
 import omnigent.inner.os_env as os_env_module
 import omnigent.inner.terminal as terminal_module
 from omnigent.errors import OmnigentError
+from omnigent.host.local_network_control import LocalNetworkControlProvider
+from omnigent.host.network_control import (
+    HttpNetworkDestination,
+    NetworkControlCapabilities,
+    NetworkControlLaunch,
+    NetworkGrantChange,
+    change_confirmed,
+)
 from omnigent.inner import tcp_egress_wire
 from omnigent.inner.bwrap_sandbox import _dotfile_and_symlink_mask_args
 from omnigent.inner.datamodel import (
     GitSshBinding,
     OSEnvSandboxSpec,
     OSEnvSpec,
+    TcpEgressLoopbackBinding,
     TcpEgressRoute,
     TerminalEnvSpec,
 )
+from omnigent.inner.egress.ca import ensure_ca
+from omnigent.inner.egress.certs import HostCertCache
+from omnigent.inner.egress.grants import SandboxNetworkGrants
 from omnigent.inner.os_env import create_os_environment
 from omnigent.inner.sandbox import (
     SandboxPolicy,
@@ -44,11 +60,15 @@ from omnigent.inner.sandbox import (
     create_exec_launcher,
     get_backend,
     resolve_sandbox,
+    with_additional_write_roots,
 )
 from omnigent.inner.tcp_egress import (
     TcpEgressBroker,
     TcpEgressDenied,
     apply_tcp_egress_env,
+    attach_tcp_egress_to_policy,
+    build_tcp_egress_loopback_bindings,
+    render_sandbox_hosts,
     resolve_pinned_addresses,
     start_tcp_egress_broker,
 )
@@ -60,6 +80,7 @@ from omnigent.inner.terminal import (
     create_terminal_instance,
 )
 from omnigent.spec.parser import _parse_os_env_sandbox
+from tests._helpers.live_server import find_free_port
 from tests._helpers.polling import poll_until
 from tests.inner.git_ssh_fixture import _nonloopback_ip
 from tests.inner.sandbox.conftest import run_async
@@ -71,9 +92,66 @@ class _EchoHandler(socketserver.BaseRequestHandler):
             self.request.sendall(data)
 
 
+class _BetaEchoHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        while data := self.request.recv(65536):
+            self.request.sendall(b"beta:" + data)
+
+
+class _BannerCloseHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        self.request.sendall(b"server-banner")
+
+
 class _EchoServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+
+def _recv_all(sock: socket.socket) -> bytes:
+    chunks: list[bytes] = []
+    while chunk := sock.recv(4096):
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _stub_dns(monkeypatch: pytest.MonkeyPatch, host_to_ip: dict[str, str]) -> None:
+    """Stub only the external OS resolver so real broker pinning and CIDR checks run."""
+    original_getaddrinfo = socket.getaddrinfo
+
+    def resolve(host: object, port: object, *args: object, **kwargs: object) -> object:
+        if isinstance(host, str) and host in host_to_ip:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host_to_ip[host], port))]
+        return original_getaddrinfo(host, port, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+
+
+@contextlib.contextmanager
+def _tcp_fixture_server(
+    host: str,
+    handler: type[socketserver.BaseRequestHandler],
+    *,
+    ssl_context: ssl.SSLContext | None = None,
+) -> Iterator[tuple[str, int]]:
+    class _MaybeTlsServer(_EchoServer):
+        def get_request(self) -> tuple[socket.socket, object]:
+            conn, addr = super().get_request()
+            if ssl_context is not None:
+                return ssl_context.wrap_socket(conn, server_side=True), addr
+            return conn, addr
+
+    with _MaybeTlsServer((host, 0), handler) as server:
+        # Short poll_interval avoids the 0.5 s default socketserver.shutdown() stall.
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        thread.start()
+        try:
+            yield host, server.server_address[1]
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
 
 
 @pytest.fixture
@@ -81,14 +159,15 @@ def echo_server() -> Iterator[tuple[str, int]]:
     host = _nonloopback_ip()
     if host is None:
         pytest.skip("no non-loopback local address")
-    with _EchoServer((host, 0), _EchoHandler) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            yield host, server.server_address[1]
-        finally:
-            server.shutdown()
-            thread.join(timeout=2)
+    with _tcp_fixture_server(host, _EchoHandler) as address:
+        yield address
+
+
+@pytest.fixture
+def beta_echo_server(echo_server: tuple[str, int]) -> Iterator[tuple[str, int]]:
+    host, _ = echo_server
+    with _tcp_fixture_server(host, _BetaEchoHandler) as address:
+        yield address
 
 
 @pytest.fixture
@@ -106,6 +185,681 @@ def static_tcp_route() -> TcpEgressRoute:
 def broker_dir() -> Iterator[Path]:
     with tempfile.TemporaryDirectory(prefix="og-tcp-", dir="/tmp") as folder:
         yield Path(folder)
+
+
+@contextlib.contextmanager
+def _tcp_request(broker: TcpEgressBroker, route_name: str) -> Iterator[socket.socket]:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(3)
+        client.connect(str(broker.socket_path))
+        request = json.dumps({"token": broker.token, "route": route_name}).encode()
+        client.sendall(struct.pack("!I", len(request)) + request)
+        yield client
+
+
+def _assert_tcp_stream_withdrawn(client: socket.socket) -> None:
+    # An upstream half-close can queue terminal frames before socket shutdown.
+    with pytest.raises(OSError, match="disconnected"):
+        for _terminal_frame in range(3):
+            kind, data = _read_frame(client)
+            assert (
+                kind == b"D"
+                and data in {b"TCP egress broker disconnected", b"TCP egress connection failed"}
+            ) or (kind, data) == (b"Z", b"")
+        pytest.fail("stream did not disconnect after terminal frames")
+
+
+@pytest.mark.parametrize(
+    "kind,data", [(b"O", b"unexpected-output"), (b"D", b"unexpected-denial"), (b"Z", b"nonempty")]
+)
+def test_withdrawal_helper_rejects_unexpected_terminal_traffic(kind, data):
+    client, sender = socket.socketpair()
+    with client, sender:
+        client.settimeout(1)
+        tcp_egress_wire.write_frame(sender, kind, data)
+        tcp_egress_wire.write_frame(sender, b"D", b"TCP egress broker disconnected")
+        sender.shutdown(socket.SHUT_WR)
+        with pytest.raises(AssertionError):
+            _assert_tcp_stream_withdrawn(client)
+
+
+@pytest.mark.parametrize("host", ["192.0.2.10", "2001:db8::10", "DB.Example.Test"])
+def test_tcp_destination_check_uses_configured_target_and_pins_dial(
+    host: str, broker_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import omnigent.inner.tcp_egress as tcp_module
+
+    address = "2001:db8::10" if ":" in host else "192.0.2.10"
+    network = f"{address}/128" if ":" in address else f"{address}/32"
+    route = TcpEgressRoute("database", host, 5432, (network,))
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    decisions: list[tuple[str, int]] = []
+    dials: list[tuple[str, int]] = []
+    queries: list[tuple[str, int]] = []
+    grants = SandboxNetworkGrants({(host, route.port)}, max_duration=30)
+    initial = grants.inspect(host, route.port)
+    assert grants.grant(
+        host,
+        route.port,
+        generation=initial.generation,
+        expected_version=0,
+        expires_at=time.monotonic() + 20,
+    )
+
+    def allows(host: str, port: int) -> bool:
+        decisions.append((host, port))
+        return grants.allows(host, port)
+
+    def resolve(host: str, port: int, **_kwargs: object) -> list[tuple[object, ...]]:
+        queries.append((host, port))
+        return [(family, socket.SOCK_STREAM, 6, "", (address, port))]
+
+    class PinnedSocket(socket.socket):
+        def connect_ex(self, target: tuple[str, int]) -> int:
+            assert broker._condition._is_owned()
+            dials.append(target)
+            return 0
+
+    upstream, remote = socket.socketpair()
+    pinned = PinnedSocket(fileno=upstream.detach())
+
+    def create_socket(requested_family: int, kind: int) -> socket.socket:
+        assert requested_family == family and kind == socket.SOCK_STREAM
+        return pinned
+
+    socket_module = SimpleNamespace(**vars(socket))
+    socket_module.socket = create_socket
+    socket_module.getaddrinfo = resolve
+    monkeypatch.setattr(tcp_module, "socket", socket_module)
+    broker = start_tcp_egress_broker([route], broker_dir, destination_allowed=allows)
+    try:
+        with remote, _tcp_request(broker, route.name) as client:
+            remote.settimeout(3)
+            assert client.recv(1) == b"\x00"
+            tcp_egress_wire.write_frame(client, b"I", b"query")
+            assert remote.recv(5) == b"query"
+            remote.sendall(b"reply")
+            assert _read_frame(client) == (b"O", b"reply")
+            assert queries == [(host.lower(), route.port)]
+            assert dials == [(address, route.port)]
+            assert decisions and set(decisions) == {(host.lower(), route.port)}
+            remote.shutdown(socket.SHUT_WR)
+            assert client.recv(1, socket.MSG_PEEK) == b"Z"
+            current = grants.inspect(host, route.port)
+            assert grants.revoke(
+                host,
+                route.port,
+                generation=current.generation,
+                expected_version=current.version,
+            )
+            broker.policy_changed()
+            _assert_tcp_stream_withdrawn(client)
+    finally:
+        broker.stop()
+        pinned.close()
+    assert not broker._thread.is_alive()
+    assert not broker._connections and not broker._policy_streams
+
+
+@pytest.mark.parametrize("decision", [False, None, 1, RuntimeError("policy unavailable")])
+def test_tcp_destination_check_fails_closed_before_dns(
+    decision: object,
+    static_tcp_route: TcpEgressRoute,
+    broker_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def allows(host: str, port: int) -> bool:
+        assert (host, port) == (static_tcp_route.host, static_tcp_route.port)
+        if isinstance(decision, Exception):
+            raise decision
+        return decision  # type: ignore[return-value]
+
+    def resolve(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("a denied destination must not reach DNS")
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    broker = start_tcp_egress_broker([static_tcp_route], broker_dir, destination_allowed=allows)
+    try:
+        with _tcp_request(broker, static_tcp_route.name) as client:
+            assert client.recv(1) == b"\x01"
+            assert b"not currently allowed" in client.recv(1024)
+    finally:
+        broker.stop()
+
+
+@pytest.mark.parametrize("withdrawal", ["revoke", "expiry", "close", "failure"])
+def test_tcp_destination_policy_preserves_effective_access_and_siblings(
+    withdrawal: str,
+    tcp_route: TcpEgressRoute,
+    broker_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    grants = SandboxNetworkGrants(
+        {(tcp_route.host, tcp_route.port)}, max_duration=30, clock=lambda: clock[0]
+    )
+    initial = grants.inspect(tcp_route.host, tcp_route.port)
+    assert grants.grant(
+        tcp_route.host,
+        tcp_route.port,
+        generation=initial.generation,
+        expected_version=0,
+        expires_at=110,
+    )
+    baseline = {(tcp_route.host, tcp_route.port), ("baseline.example.test", tcp_route.port)}
+    decision_failed = [False]
+    baseline_route = replace(tcp_route, name="baseline", host="baseline.example.test")
+    _stub_dns(monkeypatch, {baseline_route.host: tcp_route.host})
+
+    def allows(host: str, port: int) -> bool:
+        if (host, port) in baseline:
+            return True
+        if decision_failed[0]:
+            raise RuntimeError("policy unavailable")
+        return grants.allows(host, port)
+
+    broker = start_tcp_egress_broker(
+        [tcp_route, baseline_route], broker_dir, destination_allowed=allows
+    )
+    sibling = TcpEgressBroker([tcp_route], broker_dir / "sibling.sock")
+    try:
+        with (
+            _tcp_request(broker, tcp_route.name) as client,
+            _tcp_request(broker, baseline_route.name) as baseline_client,
+            _tcp_request(sibling, tcp_route.name) as sibling_client,
+        ):
+            for connection in (client, baseline_client, sibling_client):
+                assert connection.recv(1) == b"\x00"
+            active = grants.inspect(tcp_route.host, tcp_route.port)
+            assert grants.revoke(
+                tcp_route.host,
+                tcp_route.port,
+                generation=active.generation,
+                expected_version=active.version,
+            )
+            broker.policy_changed()
+            tcp_egress_wire.write_frame(client, b"I", b"baseline")
+            assert _read_frame(client) == (b"O", b"baseline")
+
+            current = grants.inspect(tcp_route.host, tcp_route.port)
+            assert grants.grant(
+                tcp_route.host,
+                tcp_route.port,
+                generation=current.generation,
+                expected_version=current.version,
+                expires_at=115,
+            )
+            baseline.remove((tcp_route.host, tcp_route.port))
+            broker.policy_changed()
+            assert not grants.revoke(
+                tcp_route.host,
+                tcp_route.port,
+                generation=active.generation,
+                expected_version=active.version,
+            )
+            broker.policy_changed()
+            tcp_egress_wire.write_frame(client, b"I", b"grant")
+            assert _read_frame(client) == (b"O", b"grant")
+
+            if withdrawal == "revoke":
+                current = grants.inspect(tcp_route.host, tcp_route.port)
+                assert grants.revoke(
+                    tcp_route.host,
+                    tcp_route.port,
+                    generation=current.generation,
+                    expected_version=current.version,
+                )
+                broker.policy_changed()
+            elif withdrawal == "expiry":
+                clock[0] = 115
+            elif withdrawal == "close":
+                grants.close()
+                broker.policy_changed()
+            else:
+                decision_failed[0] = True
+                broker.policy_changed()
+            _assert_tcp_stream_withdrawn(client)
+            assert not grants.grant(
+                tcp_route.host,
+                tcp_route.port,
+                generation=initial.generation,
+                expected_version=active.version,
+                expires_at=125,
+            )
+            broker.policy_changed()
+            with _tcp_request(broker, tcp_route.name) as denied:
+                assert denied.recv(1) == b"\x01"
+            for connection in (baseline_client, sibling_client):
+                tcp_egress_wire.write_frame(connection, b"I", b"still allowed")
+                assert _read_frame(connection) == (b"O", b"still allowed")
+            broker.stop()
+            assert baseline_client.recv(1) in (b"", b"Z", b"D")
+            tcp_egress_wire.write_frame(sibling_client, b"I", b"independent")
+            assert _read_frame(sibling_client) == (b"O", b"independent")
+    finally:
+        broker.stop()
+        sibling.stop()
+    assert not broker._thread.is_alive()
+    assert not broker._policy_streams and not broker._connections
+
+
+@pytest.mark.parametrize("stage", ["dns", "dial", "accept"])
+@pytest.mark.parametrize("withdrawal", ["revoke", "expiry"])
+def test_tcp_destination_withdrawal_denies_racing_open(
+    stage: str,
+    withdrawal: str,
+    tcp_route: TcpEgressRoute,
+    broker_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import omnigent.inner.tcp_egress as tcp_module
+
+    clock = [100.0]
+    grants = SandboxNetworkGrants(
+        {(tcp_route.host, tcp_route.port)}, max_duration=30, clock=lambda: clock[0]
+    )
+    initial = grants.inspect(tcp_route.host, tcp_route.port)
+    assert grants.grant(
+        tcp_route.host,
+        tcp_route.port,
+        generation=initial.generation,
+        expected_version=0,
+        expires_at=110,
+    )
+    entered = threading.Event()
+    released = threading.Event()
+    dials: list[tuple[str, int]] = []
+    original_connect = socket.socket.connect_ex
+
+    def pause() -> None:
+        entered.set()
+        assert released.wait(timeout=5)
+
+    def connect(upstream: socket.socket, target: tuple[str, int]) -> int:
+        dials.append(target)
+        error = original_connect(upstream, target)
+        return errno.EINPROGRESS if stage == "dial" and error == 0 else error
+
+    monkeypatch.setattr(socket.socket, "connect_ex", connect)
+    broker = start_tcp_egress_broker([tcp_route], broker_dir, destination_allowed=grants.allows)
+    if stage == "dns":
+        original_resolve = tcp_module.resolve_pinned_addresses
+
+        def resolve(route: TcpEgressRoute) -> tuple[str, ...]:
+            pause()
+            return original_resolve(route)
+
+        monkeypatch.setattr(tcp_module, "resolve_pinned_addresses", resolve)
+    elif stage == "dial":
+
+        class PausedSelector(selectors.DefaultSelector):
+            def select(
+                self, timeout: float | None = None
+            ) -> list[tuple[selectors.SelectorKey, int]]:
+                pause()
+                return []
+
+        selector_module = SimpleNamespace(**vars(selectors))
+        selector_module.DefaultSelector = PausedSelector
+        monkeypatch.setattr(tcp_module, "selectors", selector_module)
+    else:
+        original_dial = broker._dial_pinned
+
+        def dial(*args: object, **kwargs: object) -> socket.socket:
+            upstream = original_dial(*args, **kwargs)  # type: ignore[arg-type]
+            pause()
+            return upstream
+
+        monkeypatch.setattr(broker, "_dial_pinned", dial)
+    try:
+        with _tcp_request(broker, tcp_route.name) as client:
+            assert entered.wait(timeout=3)
+            if withdrawal == "revoke":
+                current = grants.inspect(tcp_route.host, tcp_route.port)
+                assert grants.revoke(
+                    tcp_route.host,
+                    tcp_route.port,
+                    generation=current.generation,
+                    expected_version=current.version,
+                )
+                broker.policy_changed()
+            else:
+                clock[0] = 110
+            assert client.recv(1) == b""
+            current = grants.inspect(tcp_route.host, tcp_route.port)
+            assert grants.grant(
+                tcp_route.host,
+                tcp_route.port,
+                generation=current.generation,
+                expected_version=current.version,
+                expires_at=120,
+            )
+            broker.policy_changed()
+            released.set()
+            with broker._condition:
+                assert broker._condition.wait_for(lambda: not broker._connections, timeout=3)
+            assert dials == ([] if stage == "dns" else [(tcp_route.host, tcp_route.port)])
+            assert not broker._policy_streams
+            assert broker._slots.acquire(blocking=False)
+            broker._slots.release()
+    finally:
+        released.set()
+        broker.stop()
+
+
+def test_tcp_without_destination_check_keeps_original_server_loop(
+    tcp_route: TcpEgressRoute, broker_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    broker = start_tcp_egress_broker([tcp_route], broker_dir)
+    original_connect = socket.socket.connect_ex
+
+    def connect(upstream: socket.socket, target: tuple[str, int]) -> int:
+        assert not broker._condition._is_owned()
+        return original_connect(upstream, target)
+
+    monkeypatch.setattr(socket.socket, "connect_ex", connect)
+    try:
+        assert broker._policy_streams is None
+        assert broker.network_grants is None
+        assert not broker.network_control_available
+        assert broker.network_grant_status(tcp_route) is None
+        assert broker._server.service_actions.__func__ is socketserver.BaseServer.service_actions
+        with _tcp_request(broker, tcp_route.name) as client:
+            assert client.recv(1) == b"\x00"
+            tcp_egress_wire.write_frame(client, b"I", b"unchanged")
+            assert _read_frame(client) == (b"O", b"unchanged")
+    finally:
+        broker.stop()
+
+
+def test_host_network_control_requires_exact_unambiguous_tcp_routes(static_tcp_route, broker_dir):
+    route = static_tcp_route
+    grants = SandboxNetworkGrants({(route.host, route.port)}, max_duration=30)
+    renamed = replace(route, name="other-database")
+    with pytest.raises(ValueError, match="distinct TCP"):
+        TcpEgressBroker([route, renamed], broker_dir / "ambiguous.sock", network_grants=grants)
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        TcpEgressBroker(
+            [route],
+            broker_dir / "custom.sock",
+            network_grants=grants,
+            destination_allowed=lambda *_: True,
+        )
+    with pytest.raises(ValueError, match="static route set"):
+        TcpEgressBroker(
+            [route],
+            broker_dir / "baseline.sock",
+            network_grants=grants,
+            baseline_routes=frozenset({renamed.name}),
+        )
+    broker = TcpEgressBroker([route], broker_dir / "owned.sock", network_grants=grants)
+    try:
+        with pytest.raises(ValueError, match="already bound"):
+            TcpEgressBroker([route], broker_dir / "reused.sock", network_grants=grants)
+        assert not grants.inspect(route.host, route.port).closed
+        provider = LocalNetworkControlProvider()
+        launch = NetworkControlLaunch("host", "session", "runner")
+        provider.bind(launch, named_tcp=broker)
+        assert provider.capabilities(launch) == NetworkControlCapabilities(named_tcp=True)
+        initial = grants.inspect(route.host, route.port)
+        for destination in (
+            renamed,
+            replace(route, allowed_cidrs=("192.0.2.0/24",)),
+            HttpNetworkDestination(route.host, route.port),
+        ):
+            command = NetworkGrantChange(
+                launch, destination, initial.generation, 0, time.monotonic() + 10
+            )
+            assert provider.inspect(launch, destination) is None
+            assert provider.change(command) is None
+        assert grants.inspect(route.host, route.port).version == 0
+    finally:
+        broker.stop()
+
+
+@pytest.mark.parametrize("ending", ["revoke", "regrant", "expiry", "replacement", "shutdown"])
+def test_host_network_control_waits_for_tcp_handler_retirement(
+    tcp_route, broker_dir, monkeypatch, ending
+):
+    clock = [100.0]
+    grants = SandboxNetworkGrants(
+        {(tcp_route.host, tcp_route.port)}, max_duration=30, clock=lambda: clock[0]
+    )
+    broker = TcpEgressBroker([tcp_route], broker_dir / "owned.sock", network_grants=grants)
+    provider = LocalNetworkControlProvider(clock=lambda: clock[0])
+    launch = NetworkControlLaunch("host", "session", "runner")
+    provider.bind(launch, named_tcp=broker)
+    initial = provider.inspect(launch, tcp_route)
+    command = NetworkGrantChange(launch, tcp_route, initial.grant.generation, 0, 110)
+    assert change_confirmed(command, provider.change(command))
+    retired, release = threading.Event(), threading.Event()
+    original_relay = broker._relay
+    replacement = None
+    stopping = None
+
+    def relay(*args, **kwargs):
+        try:
+            return original_relay(*args, **kwargs)
+        finally:
+            retired.set()
+            assert release.wait(3), "test did not release draining handler"
+
+    monkeypatch.setattr(broker, "_relay", relay)
+    try:
+        with _tcp_request(broker, tcp_route.name) as client:
+            assert client.recv(1) == b"\x00"
+            tcp_egress_wire.write_frame(client, b"I", b"local")
+            assert _read_frame(client) == (b"O", b"local")
+            revoke = replace(command, expected_version=1, expires_at=None)
+            if ending in ("revoke", "regrant"):
+                assert not change_confirmed(revoke, provider.change(revoke))
+                if ending == "regrant":
+                    regrant = replace(command, expected_version=2, expires_at=115)
+                    assert not change_confirmed(regrant, provider.change(regrant))
+            elif ending == "expiry":
+                clock[0] = 110
+            elif ending == "replacement":
+                fresh = SandboxNetworkGrants({(tcp_route.host, tcp_route.port)}, max_duration=30)
+                replacement = TcpEgressBroker(
+                    [tcp_route], broker_dir / "replacement.sock", network_grants=fresh
+                )
+                provider.bind(launch, named_tcp=replacement)
+                assert grants.inspect(tcp_route.host, tcp_route.port).closed
+            else:
+                stopping = threading.Thread(target=broker.stop)
+                stopping.start()
+            assert retired.wait(3)
+            assert not broker.network_grant_status(tcp_route).traffic_stopped
+            observed = provider.inspect(launch, tcp_route)
+            assert not change_confirmed(command, observed)
+            if ending != "replacement":
+                assert observed.remaining_access == "unknown"
+                assert not observed.affected_traffic_stopped
+                assert not change_confirmed(revoke, observed)
+            release.set()
+            with broker._condition:
+                assert broker._condition.wait_for(lambda: not broker._policy_streams, timeout=3)
+            if stopping is not None:
+                stopping.join(timeout=3)
+                assert not stopping.is_alive()
+            observed = provider.inspect(launch, tcp_route)
+            assert observed.remaining_access == ("grant" if ending == "regrant" else "none")
+            assert observed.affected_traffic_stopped
+            if ending == "revoke":
+                assert change_confirmed(revoke, observed)
+                assert change_confirmed(revoke, provider.change(revoke))
+                assert not change_confirmed(command, provider.change(command))
+            elif ending == "regrant":
+                assert change_confirmed(regrant, observed)
+            elif ending == "shutdown":
+                assert provider.capabilities(launch) == NetworkControlCapabilities()
+                assert provider.change(revoke) is None
+    finally:
+        release.set()
+        broker.stop()
+        if stopping is not None:
+            stopping.join(timeout=3)
+        if replacement is not None:
+            replacement.stop()
+
+
+@pytest.mark.parametrize("remaining", ["baseline", "temporary"])
+def test_host_network_control_preserves_independent_tcp_access(tcp_route, broker_dir, remaining):
+    grants = SandboxNetworkGrants({(tcp_route.host, tcp_route.port)}, max_duration=60)
+    broker = TcpEgressBroker(
+        [tcp_route],
+        broker_dir / "owned.sock",
+        network_grants=grants,
+        baseline_routes=frozenset({tcp_route.name}) if remaining == "baseline" else frozenset(),
+    )
+    try:
+        provider = LocalNetworkControlProvider()
+        launch = NetworkControlLaunch("host", "session", "runner")
+        provider.bind(launch, named_tcp=broker)
+        initial = provider.inspect(launch, tcp_route)
+        command = NetworkGrantChange(
+            launch, tcp_route, initial.grant.generation, 0, time.monotonic() + 10
+        )
+        assert change_confirmed(command, provider.change(command))
+        deadline = time.monotonic() + 20
+        if remaining == "temporary":
+            assert grants.grant(
+                tcp_route.host,
+                tcp_route.port,
+                generation=command.generation,
+                expected_version=1,
+                expires_at=deadline,
+                approval_id="review",
+            )
+        with _tcp_request(broker, tcp_route.name) as client:
+            assert client.recv(1) == b"\x00"
+            revoke = replace(
+                command, expected_version=2 if remaining == "temporary" else 1, expires_at=None
+            )
+            observed = provider.change(revoke)
+            assert observed.remaining_access == (
+                "independent" if remaining == "baseline" else "grant"
+            )
+            assert observed.effective_expires_at == (None if remaining == "baseline" else deadline)
+            assert change_confirmed(revoke, observed) is (remaining == "baseline")
+            tcp_egress_wire.write_frame(client, b"I", b"independent")
+            assert _read_frame(client) == (b"O", b"independent")
+    finally:
+        broker.stop()
+
+
+def test_host_network_control_callback_is_bounded_and_never_waits_at_connection_limit(
+    tcp_route, broker_dir, monkeypatch
+):
+    import omnigent.inner.tcp_egress as tcp_module
+
+    samples = []
+
+    def clock():
+        samples.append(100.0)
+        return 100.0
+
+    destinations = {(f"service-{index}.example.test", 5432) for index in range(254)}
+    destinations.add((tcp_route.host, tcp_route.port))
+    baseline = replace(tcp_route, name="baseline", host="baseline.example.test")
+    destinations.add((baseline.host, baseline.port))
+    _stub_dns(monkeypatch, {baseline.host: tcp_route.host})
+    grants = SandboxNetworkGrants(destinations, max_duration=30, clock=clock)
+    broker = TcpEgressBroker(
+        [tcp_route, baseline],
+        broker_dir / "owned.sock",
+        network_grants=grants,
+        baseline_routes=frozenset({baseline.name}),
+    )
+    provider = LocalNetworkControlProvider(clock=lambda: 100.0)
+    launch = NetworkControlLaunch("host", "session", "runner")
+    provider.bind(launch, named_tcp=broker)
+    initial = provider.inspect(launch, tcp_route)
+    for version in range(31):
+        assert grants.grant(
+            tcp_route.host,
+            tcp_route.port,
+            generation=initial.grant.generation,
+            expected_version=version,
+            expires_at=110,
+            approval_id=f"review-{version}",
+        )
+    command = NetworkGrantChange(launch, tcp_route, initial.grant.generation, 31, 110)
+    assert change_confirmed(command, provider.change(command))
+    original_notify = grants._on_change
+
+    def notify():
+        assert not grants._lock.locked(), "writer notified while holding the grant lock"
+        original_notify()
+
+    grants._on_change = notify
+    try:
+        with contextlib.ExitStack() as stack:
+            independent = stack.enter_context(_tcp_request(broker, baseline.name))
+            assert independent.recv(1) == b"\x00"
+            clients = []
+            for _ in range(tcp_module._MAX_CONNECTIONS - 1):
+                client = stack.enter_context(_tcp_request(broker, tcp_route.name))
+                assert client.recv(1) == b"\x00"
+                clients.append(client)
+            with _tcp_request(broker, tcp_route.name) as extra:
+                assert extra.recv(1) == b"\x01"
+                assert b"connection limit" in extra.recv(1024)
+            with broker._condition:
+                assert len(broker._policy_streams) == tcp_module._MAX_CONNECTIONS
+                before = len(samples)
+                assert broker._granted_destination_allowed(tcp_route.host, tcp_route.port)
+                assert len(samples) == before + 1
+                # A held writer lock must fail closed, without sampling the clock.
+                with grants._lock:
+                    assert not broker._granted_destination_allowed(tcp_route.host, tcp_route.port)
+                    assert broker._granted_destination_allowed(baseline.host, baseline.port)
+                    broker.policy_changed()
+                    assert len(samples) == before + 1
+                    assert all(
+                        stream.denied is (stream.route == tcp_route)
+                        for stream in broker._policy_streams.values()
+                    )
+            with broker._condition:
+                assert broker._condition.wait_for(
+                    lambda: all(
+                        stream.route == baseline for stream in broker._policy_streams.values()
+                    ),
+                    timeout=3,
+                )
+            for client in clients:
+                _assert_tcp_stream_withdrawn(client)
+            tcp_egress_wire.write_frame(independent, b"I", b"unaffected")
+            assert _read_frame(independent) == (b"O", b"unaffected")
+            assert provider.inspect(launch, baseline).remaining_access == "independent"
+            revoke = replace(command, expected_version=32, expires_at=None)
+            observed = provider.change(revoke)
+            assert observed.effective_expires_at == 110
+            assert not change_confirmed(revoke, observed)
+    finally:
+        broker.stop()
+
+
+def test_tcp_destination_check_cannot_expand_static_routes(
+    static_tcp_route: TcpEgressRoute, broker_dir: Path
+) -> None:
+    def allows(_host: str, _port: int) -> bool:
+        pytest.fail("unknown routes must be denied before the effective check")
+
+    broker = start_tcp_egress_broker([static_tcp_route], broker_dir, destination_allowed=allows)
+    try:
+        with _tcp_request(broker, "other") as client:
+            assert client.recv(1) == b"\x01"
+            assert b"route is not allowed" in client.recv(1024)
+    finally:
+        broker.stop()
+    for route in (
+        replace(static_tcp_route, host="127.0.0.1"),
+        replace(static_tcp_route, port=80),
+        replace(static_tcp_route, port=443),
+    ):
+        with pytest.raises(OmnigentError):
+            start_tcp_egress_broker([route], broker_dir, destination_allowed=lambda *_: True)
 
 
 @pytest.mark.parametrize(
@@ -274,7 +1028,7 @@ def test_tcp_broker_rejects_mixed_public_and_private_dns_without_dial(
             (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.42.7.9", 5432)),
         ],
     )
-    broker = start_tcp_egress_broker([route], broker_dir)
+    broker = start_tcp_egress_broker([route], broker_dir, destination_allowed=lambda *_: True)
     dials: list[tuple[str, int]] = []
 
     def dial(address: str, port: int, **_kwargs: object) -> socket.socket:
@@ -744,11 +1498,13 @@ def test_tcp_backpressure_releases_stream(
 
 
 @pytest.mark.parametrize("fallback", [False, True])
+@pytest.mark.parametrize("use_destination_check", [False, True])
 def test_tcp_broker_pins_dns_answer_before_dialing(
     tcp_route: TcpEgressRoute,
     broker_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
     fallback: bool,
+    use_destination_check: bool,
 ) -> None:
     unreachable = "192.0.2.1"
     route = TcpEgressRoute(
@@ -778,12 +1534,18 @@ def test_tcp_broker_pins_dns_answer_before_dialing(
 
     monkeypatch.setattr(socket, "getaddrinfo", resolve)
     monkeypatch.setattr(socket.socket, "connect_ex", connect)
-    broker = start_tcp_egress_broker([route], broker_dir)
+    broker = start_tcp_egress_broker(
+        [route],
+        broker_dir,
+        destination_allowed=(lambda *_: True) if use_destination_check else None,
+    )
     original_dial = broker._dial_pinned
 
-    def dial(address: str, port: int, *, deadline: float | None = None) -> socket.socket:
+    def dial(
+        address: str, port: int, *, deadline: float | None = None, **kwargs: object
+    ) -> socket.socket:
         deadlines.append(deadline)
-        return original_dial(address, port, deadline=deadline)
+        return original_dial(address, port, deadline=deadline, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(broker, "_dial_pinned", dial)
     env = os.environ.copy()
@@ -1215,45 +1977,53 @@ def test_tcp_broker_initialization_failure_removes_socket(
     assert not (broker_dir / ".tcp-egress.sock").exists()
 
 
+@pytest.mark.parametrize("use_destination_check", [False, True])
 def test_tcp_revocation_prevents_dial_after_stalled_dns(
     tcp_route: TcpEgressRoute,
     broker_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
+    use_destination_check: bool,
 ) -> None:
     started = threading.Event()
     released = threading.Event()
-    dials: list[object] = []
-    import omnigent.inner.tcp_egress as tcp_module
+    dials: list[tuple[str, int]] = []
+    original_resolve = socket.getaddrinfo
+    original_connect = socket.socket.connect_ex
 
-    def resolve(_route: TcpEgressRoute) -> tuple[str, ...]:
+    def resolve(*args: object, **kwargs: object) -> object:
         started.set()
         assert released.wait(timeout=10)
-        return (tcp_route.host,)
+        return original_resolve(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(tcp_module, "resolve_pinned_addresses", resolve)
-    broker = start_tcp_egress_broker([tcp_route], broker_dir)
-    original_dial = broker._dial_pinned
+    def connect(upstream: socket.socket, target: tuple[str, int]) -> int:
+        dials.append(target)
+        return original_connect(upstream, target)
 
-    def dial(pinned_ip: str, port: int, *, deadline: float | None = None) -> socket.socket:
-        if not broker._closed:
-            dials.append((pinned_ip, port))
-        return original_dial(pinned_ip, port, deadline=deadline)
-
-    monkeypatch.setattr(broker, "_dial_pinned", dial)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect)
+    broker = start_tcp_egress_broker(
+        [tcp_route],
+        broker_dir,
+        destination_allowed=(lambda *_: True) if use_destination_check else None,
+    )
+    stopper = threading.Thread(target=broker.stop, daemon=True)
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.connect(str(broker.socket_path))
-            request = json.dumps({"token": broker.token, "route": "echo"}).encode()
-            client.sendall(struct.pack("!I", len(request)) + request)
+        with _tcp_request(broker, tcp_route.name) as client:
             assert started.wait(timeout=2)
-            broker.stop()
+            stopper.start()
+            assert client.recv(1) == b""
             released.set()
         with broker._condition:
             assert broker._condition.wait_for(lambda: not broker._connections, timeout=2)
+        stopper.join(timeout=3)
+        assert not stopper.is_alive()
+        assert not broker.socket_path.exists()
         assert not dials
     finally:
         released.set()
         broker.stop()
+        if stopper.ident is not None:
+            stopper.join(timeout=3)
 
 
 def _assert_owner_revokes_stream(broker: TcpEgressBroker, close: Callable[[], None]) -> None:
@@ -1640,3 +2410,644 @@ def test_tcp_connector_inside_sandboxed_terminal(
         _assert_owner_revokes_stream(broker, lambda: run_async(instance.close()))
     finally:
         run_async(instance.close())
+
+
+def test_loopback_bindings_share_one_ip_per_host_and_skip_ineligible_routes() -> None:
+    # Each ineligible route exercises one skip rule: raw IP, privileged port (< 1024),
+    # reserved loopback hostname, or a host:port claimed by more than one route.
+    routes = [
+        TcpEgressRoute("db_a", "db-a.example.test", 5432),
+        TcpEgressRoute("db_b", "db-b.example.test", 5432),
+        # Same hostname on a second port reuses that host's loopback IP.
+        TcpEgressRoute("db_a_metrics", "db-a.example.test", 9187),
+        TcpEgressRoute("min_unprivileged", "edge.example.test", 1024),
+        TcpEgressRoute("max_privileged", "priv.example.test", 1023),
+        TcpEgressRoute("raw_ip", "192.0.2.10", 5432, ("192.0.2.10/32",)),
+        TcpEgressRoute("ssh_low_port", "git.example.test", 22),
+        TcpEgressRoute("local_name", "localhost", 5432),
+        TcpEgressRoute("dup_one", "dup.example.test", 6379),
+        TcpEgressRoute("dup_two", "dup.example.test", 6379),
+    ]
+    # Pretend host /etc/hosts already uses 127.254.0.1 so allocation must skip it.
+    bindings = build_tcp_egress_loopback_bindings(routes, reserved_ips={"127.254.0.1"})
+    assert bindings == [
+        TcpEgressLoopbackBinding("db_a", "db-a.example.test", "127.254.0.2", 5432),
+        TcpEgressLoopbackBinding("db_b", "db-b.example.test", "127.254.0.3", 5432),
+        TcpEgressLoopbackBinding("db_a_metrics", "db-a.example.test", "127.254.0.2", 9187),
+        TcpEgressLoopbackBinding("min_unprivileged", "edge.example.test", "127.254.0.4", 1024),
+    ]
+
+    # Reserving all usable addresses in 127.254.0.0/24 must skip .255 and .0 -> 127.254.1.1.
+    full_subnet = {f"127.254.0.{octet}" for octet in range(1, 255)}
+    next_subnet = build_tcp_egress_loopback_bindings(
+        [TcpEgressRoute("db", "db.example.test", 5432)],
+        reserved_ips=full_subnet,
+    )
+    assert next_subnet == [
+        TcpEgressLoopbackBinding("db", "db.example.test", "127.254.1.1", 5432),
+    ]
+
+
+def test_render_sandbox_hosts_drops_redirected_names_and_keeps_the_rest() -> None:
+    # Redirected names come out of existing lines so stale IPv4/IPv6 entries cannot shadow
+    # the loopback redirect, while sibling aliases and comments on those lines stay intact.
+    original = (
+        "# System hosts\r\n"
+        "127.0.0.1\tlocalhost\r\n"
+        "127.0.1.1 devbox\n"
+        "::1 localhost ip6-localhost ip6-loopback\n"
+        "192.0.2.50 DB-A.example.test db-alias # keep sibling\n"
+        "192.0.2.51 db-a.example.test plain-sibling\n"
+        "2001:db8::1 db-a.example.test\n"
+        "192.0.2.99 untouched.example.test"
+    )
+    rendered = render_sandbox_hosts(
+        original,
+        {"db-a.example.test": "127.254.0.1", "db-b.example.test": "127.254.0.2"},
+    )
+    assert rendered == (
+        "# System hosts\r\n"
+        "127.0.0.1\tlocalhost\r\n"
+        "127.0.1.1 devbox\n"
+        "::1 localhost ip6-localhost ip6-loopback\n"
+        "192.0.2.50 db-alias # keep sibling\n"
+        "192.0.2.51 plain-sibling\n"
+        "192.0.2.99 untouched.example.test\n"
+        "# omnigent tcp_egress loopback redirects\n"
+        "127.254.0.1 db-a.example.test\n"
+        "127.254.0.2 db-b.example.test\n"
+    )
+    assert render_sandbox_hosts("", {"db-a.example.test": "127.254.0.1"}) == (
+        "# omnigent tcp_egress loopback redirects\n127.254.0.1 db-a.example.test\n"
+    )
+
+
+def _tcp_sandbox_policy(
+    backend_type: str,
+    broker_dir: Path,
+    routes: list[TcpEgressRoute],
+) -> SandboxPolicy:
+    return SandboxPolicy(
+        backend_type=backend_type,
+        active=True,
+        read_roots=None,
+        write_roots=[broker_dir],
+        write_files=[],
+        allow_network=False,
+        tcp_egress=routes,
+    )
+
+
+def test_attach_tcp_egress_adds_hosts_overlay_on_linux_bwrap(
+    broker_dir: Path, tmp_path: Path
+) -> None:
+    routes = [
+        TcpEgressRoute("db_a", "db-a.example.test", 5432),
+        TcpEgressRoute("db_b", "db-b.example.test", 5432),
+    ]
+    base_hosts = tmp_path / "base-hosts"
+    # Pre-claim 127.254.0.1 in the base hosts file so extract_hosts_ips must skip it.
+    base_hosts.write_text(
+        "127.0.0.1 localhost\n127.0.1.1 devbox\n127.254.0.1 existing.example.test\n",
+        encoding="utf-8",
+    )
+    broker = start_tcp_egress_broker(routes, broker_dir)
+    try:
+        attached = attach_tcp_egress_to_policy(
+            _tcp_sandbox_policy("linux_bwrap", broker_dir, routes),
+            broker,
+            base_hosts_path=base_hosts,
+        )
+        assert attached.tcp_egress_socket_path == str(broker.socket_path)
+        assert attached.tcp_egress_hosts_path is not None
+        hosts_file = Path(attached.tcp_egress_hosts_path)
+        assert hosts_file.is_file()
+        assert hosts_file.parent != broker_dir
+        hosts_text = hosts_file.read_text(encoding="utf-8")
+        assert (
+            "127.0.0.1 localhost\n127.0.1.1 devbox\n127.254.0.1 existing.example.test\n"
+            in hosts_text
+        )
+        assert "127.254.0.2 db-a.example.test\n" in hosts_text
+        assert "127.254.0.3 db-b.example.test\n" in hosts_text
+        assert attached.tcp_egress_loopback_bindings == [
+            TcpEgressLoopbackBinding("db_a", "db-a.example.test", "127.254.0.2", 5432),
+            TcpEgressLoopbackBinding("db_b", "db-b.example.test", "127.254.0.3", 5432),
+        ]
+
+        # The launcher decodes the policy back from JSON and clones it when adding scratch roots.
+        round_tripped = SandboxPolicy.from_jsonable(attached.to_jsonable())
+        assert round_tripped.tcp_egress_hosts_path == attached.tcp_egress_hosts_path
+        assert round_tripped.tcp_egress_loopback_bindings == attached.tcp_egress_loopback_bindings
+        cloned = with_additional_write_roots(attached, [tmp_path / "extra"])
+        assert cloned.tcp_egress_hosts_path == attached.tcp_egress_hosts_path
+        assert cloned.tcp_egress_loopback_bindings == attached.tcp_egress_loopback_bindings
+
+        # Bwrap binds the overlay after read_roots, cwd, and write grants so grants covering
+        # /etc or /etc/hosts cannot shadow it.
+        policy_with_etc = replace(
+            attached,
+            read_roots=[Path("/etc")],
+            write_files=[Path("/etc/hosts")],
+        )
+        bwrap_argv = get_backend("linux_bwrap").wrap_launcher_argv(
+            [sys.executable, "-c", "pass"], policy_with_etc, tmp_path
+        )
+        hosts_binds = [
+            (index, bwrap_argv[index : index + 3])
+            for index in range(len(bwrap_argv) - 2)
+            if bwrap_argv[index] in ("--ro-bind", "--ro-bind-try")
+            and bwrap_argv[index + 2] == "/etc/hosts"
+        ]
+        etc_and_write_binds = [
+            index
+            for index in range(len(bwrap_argv) - 2)
+            if (bwrap_argv[index] == "--ro-bind-try" and bwrap_argv[index + 2] == "/etc")
+            or (bwrap_argv[index] == "--bind-try" and bwrap_argv[index + 2] == "/etc/hosts")
+        ]
+        assert len(hosts_binds) == 1
+        assert hosts_binds[0][1] == ["--ro-bind", str(hosts_file), "/etc/hosts"]
+        assert len(etc_and_write_binds) == 2
+        assert hosts_binds[0][0] > max(etc_and_write_binds)
+        assert "--unshare-net" in bwrap_argv
+
+        # A caller-supplied overlay inside a sandbox write root is still rejected by bwrap.
+        with pytest.raises(ValueError, match="outside sandbox write roots"):
+            get_backend("linux_bwrap").wrap_launcher_argv(
+                [sys.executable, "-c", "pass"],
+                replace(attached, tcp_egress_hosts_path=str(broker_dir / "hosts")),
+                tmp_path,
+            )
+
+        # Existing configs whose write_roots cover the system tempdir (e.g. write_paths: ["/tmp"])
+        # must fall back to connector-only mode instead of failing launch.
+        writable_tmp_policy = replace(
+            _tcp_sandbox_policy("linux_bwrap", broker_dir, routes),
+            write_roots=[Path(tempfile.gettempdir())],
+        )
+        fallback_connector = attach_tcp_egress_to_policy(
+            writable_tmp_policy, broker, base_hosts_path=base_hosts
+        )
+        assert fallback_connector.tcp_egress_socket_path == str(broker.socket_path)
+        assert fallback_connector.tcp_egress_hosts_path is None
+        assert fallback_connector.tcp_egress_loopback_bindings is None
+        assert broker.hosts_path is None
+        assert not hosts_file.parent.exists()
+        get_backend("linux_bwrap").wrap_launcher_argv(
+            [sys.executable, "-c", "pass"], fallback_connector, tmp_path
+        )
+    finally:
+        broker.stop()
+    assert not hosts_file.parent.exists()
+
+    # Connector-only routes (raw IP or privileged port) keep stock /etc/hosts with no overlay.
+    connector_only_routes = [
+        TcpEgressRoute("raw_ip", "192.0.2.10", 5432, ("192.0.2.10/32",)),
+        TcpEgressRoute("ssh_low_port", "git.example.test", 22),
+    ]
+    connector_broker = start_tcp_egress_broker(connector_only_routes, broker_dir)
+    try:
+        attached_connector = attach_tcp_egress_to_policy(
+            _tcp_sandbox_policy("linux_bwrap", broker_dir, connector_only_routes),
+            connector_broker,
+        )
+        assert attached_connector.tcp_egress_hosts_path is None
+        assert attached_connector.tcp_egress_loopback_bindings is None
+    finally:
+        connector_broker.stop()
+
+
+def test_attach_tcp_egress_fallback_and_rematerialize_cleanup(
+    broker_dir: Path, tmp_path: Path
+) -> None:
+    routes = [TcpEgressRoute("db_a", "db-a.example.test", 5432)]
+    base_hosts = tmp_path / "base-hosts"
+    base_hosts.write_text("127.0.0.1 localhost\n", encoding="utf-8")
+    broker = start_tcp_egress_broker(routes, broker_dir)
+    try:
+        first = attach_tcp_egress_to_policy(
+            _tcp_sandbox_policy("linux_bwrap", broker_dir, routes),
+            broker,
+            base_hosts_path=base_hosts,
+        )
+        assert first.tcp_egress_hosts_path is not None
+        first_file = Path(first.tcp_egress_hosts_path)
+
+        # Missing host /etc/hosts falls back to a localhost baseline and removes the old overlay.
+        second = attach_tcp_egress_to_policy(
+            _tcp_sandbox_policy("linux_bwrap", broker_dir, routes),
+            broker,
+            base_hosts_path=tmp_path / "missing-hosts",
+        )
+        assert second.tcp_egress_hosts_path is not None
+        second_file = Path(second.tcp_egress_hosts_path)
+        assert "127.0.0.1 localhost\n" in second_file.read_text(encoding="utf-8")
+        assert not first_file.parent.exists()
+    finally:
+        broker.stop()
+    assert not second_file.parent.exists()
+
+
+def test_attach_tcp_egress_skips_hosts_overlay_on_macos_seatbelt(
+    broker_dir: Path, tmp_path: Path
+) -> None:
+    routes = [TcpEgressRoute("db_a", "db-a.example.test", 5432)]
+    broker = start_tcp_egress_broker(routes, broker_dir)
+    try:
+        # Seatbelt cannot bind-mount /etc/hosts, so macOS keeps omnigent-egress-connect only.
+        attached = attach_tcp_egress_to_policy(
+            _tcp_sandbox_policy("darwin_seatbelt", broker_dir, routes),
+            broker,
+        )
+        assert attached.tcp_egress_socket_path == str(broker.socket_path)
+        assert attached.tcp_egress_hosts_path is None
+        assert attached.tcp_egress_loopback_bindings is None
+        assert broker.hosts_path is None
+
+        invalid = replace(
+            attached,
+            tcp_egress_hosts_path=str(tmp_path / "hosts"),
+            tcp_egress_loopback_bindings=[
+                TcpEgressLoopbackBinding("db_a", "db-a.example.test", "127.254.0.1", 5432)
+            ],
+        )
+        with pytest.raises(ValueError, match="linux_bwrap"):
+            get_backend("darwin_seatbelt").wrap_launcher_argv(
+                [sys.executable, "-c", "pass"], invalid, tmp_path
+            )
+        with pytest.raises(ValueError, match="linux_bwrap"):
+            get_backend("darwin_seatbelt").activate(invalid)
+    finally:
+        broker.stop()
+
+
+def test_sandbox_policy_from_jsonable_rejects_bool_port_in_loopback_bindings(
+    tmp_path: Path,
+) -> None:
+    # bool subclasses int, so only an exact int check rejects True as port 1.
+    base = SandboxPolicy(
+        backend_type="linux_bwrap",
+        active=True,
+        read_roots=None,
+        write_roots=[tmp_path],
+        write_files=[],
+        allow_network=False,
+    )
+    data = base.to_jsonable()
+    data["tcp_egress_loopback_bindings"] = [  # type: ignore[assignment]
+        {"name": "db", "host": "db.test", "loopback_ip": "127.254.0.1", "port": True}
+    ]
+    with pytest.raises(ValueError, match="Invalid tcp_egress_loopback_bindings entry"):
+        SandboxPolicy.from_jsonable(data)
+
+
+def test_loopback_relay_round_trips_each_route_and_server_first_half_close(
+    echo_server: tuple[str, int],
+    beta_echo_server: tuple[str, int],
+    broker_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream_host, alpha_port = echo_server
+    _, beta_port = beta_echo_server
+    with _tcp_fixture_server(upstream_host, _BannerCloseHandler) as (_, banner_port):
+        routes = [
+            TcpEgressRoute("alpha", "alpha.example.test", alpha_port, (f"{upstream_host}/32",)),
+            TcpEgressRoute("beta", "beta.example.test", beta_port, (f"{upstream_host}/32",)),
+            TcpEgressRoute("banner", "banner.example.test", banner_port, (f"{upstream_host}/32",)),
+        ]
+        _stub_dns(
+            monkeypatch,
+            {
+                "alpha.example.test": upstream_host,
+                "beta.example.test": upstream_host,
+                "banner.example.test": upstream_host,
+            },
+        )
+        broker = start_tcp_egress_broker(routes, broker_dir)
+        try:
+            # Bind 127.0.0.1 so this runs on both macOS and Linux (macOS lo0 only has 127.0.0.1).
+            ports = [find_free_port(), find_free_port(), find_free_port()]
+            bindings = [
+                TcpEgressLoopbackBinding("alpha", "alpha.example.test", "127.0.0.1", ports[0]),
+                TcpEgressLoopbackBinding("beta", "beta.example.test", "127.0.0.1", ports[1]),
+                TcpEgressLoopbackBinding("banner", "banner.example.test", "127.0.0.1", ports[2]),
+            ]
+            handle = tcp_egress_wire.start_tcp_egress_relays(
+                bindings, broker.socket_path, broker.token
+            )
+            try:
+                handle.wait_ready(timeout=5)
+                with socket.create_connection(("127.0.0.1", ports[0]), timeout=5) as conn:
+                    conn.sendall(b"hello-alpha")
+                    conn.shutdown(socket.SHUT_WR)
+                    assert _recv_all(conn) == b"hello-alpha"
+                with socket.create_connection(("127.0.0.1", ports[1]), timeout=5) as conn:
+                    conn.sendall(b"hello-beta")
+                    conn.shutdown(socket.SHUT_WR)
+                    assert _recv_all(conn) == b"beta:hello-beta"
+                # Server sends bytes and closes without waiting for client input (half-close).
+                with socket.create_connection(("127.0.0.1", ports[2]), timeout=5) as conn:
+                    conn.settimeout(5)
+                    assert _recv_all(conn) == b"server-banner"
+            finally:
+                handle.stop()
+        finally:
+            broker.stop()
+
+
+def test_loopback_relay_preserves_end_to_end_tls_hostname_verification(
+    tmp_path: Path,
+    broker_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream_host = _nonloopback_ip()
+    if upstream_host is None:
+        pytest.skip("no non-loopback local address")
+    ca_cert, ca_key = ensure_ca(cache_dir=tmp_path / "ca")
+    server_ssl = HostCertCache(ca_cert, ca_key).get_ssl_context("alpha.example.test")
+    client_ssl = ssl.create_default_context(cafile=str(ca_cert))
+    client_ssl.minimum_version = ssl.TLSVersion.TLSv1_2
+    with _tcp_fixture_server(upstream_host, _EchoHandler, ssl_context=server_ssl) as (_, tls_port):
+        route = TcpEgressRoute("alpha", "alpha.example.test", tls_port, (f"{upstream_host}/32",))
+        _stub_dns(monkeypatch, {"alpha.example.test": upstream_host})
+        broker = start_tcp_egress_broker([route], broker_dir)
+        try:
+            relay_port = find_free_port()
+            binding = TcpEgressLoopbackBinding(
+                "alpha", "alpha.example.test", "127.0.0.1", relay_port
+            )
+            handle = tcp_egress_wire.start_tcp_egress_relays(
+                [binding], broker.socket_path, broker.token
+            )
+            try:
+                handle.wait_ready(timeout=5)
+                # Connecting to the loopback IP while verifying against the real hostname must
+                # succeed without MITM because the relay forwards raw TLS bytes untouched.
+                with socket.create_connection(("127.0.0.1", relay_port), timeout=5) as raw:
+                    with client_ssl.wrap_socket(raw, server_hostname="alpha.example.test") as tls:
+                        tls.sendall(b"tls-secret")
+                        assert tls.recv(1024) == b"tls-secret"
+                # Verifying the same upstream cert against a different hostname must fail.
+                with socket.create_connection(("127.0.0.1", relay_port), timeout=5) as raw:
+                    with pytest.raises(ssl.SSLCertVerificationError):
+                        client_ssl.wrap_socket(raw, server_hostname="beta.example.test")
+            finally:
+                handle.stop()
+        finally:
+            broker.stop()
+
+
+def test_loopback_relay_denies_bad_token_unknown_route_and_missing_socket(
+    broker_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream_host = _nonloopback_ip()
+    if upstream_host is None:
+        pytest.skip("no non-loopback local address")
+    upstream_hits: list[bytes] = []
+
+    class _CountingHandler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            upstream_hits.append(self.request.recv(64))
+
+    with _tcp_fixture_server(upstream_host, _CountingHandler) as (_, upstream_port):
+        route = TcpEgressRoute(
+            "alpha", "alpha.example.test", upstream_port, (f"{upstream_host}/32",)
+        )
+        _stub_dns(monkeypatch, {"alpha.example.test": upstream_host})
+        broker = start_tcp_egress_broker([route], broker_dir)
+        try:
+            cases = [
+                ("ghost", broker.socket_path, broker.token),
+                ("alpha", broker.socket_path, "wrong-token"),
+                ("alpha", broker_dir / "missing.sock", broker.token),
+            ]
+            for route_name, sock_path, token in cases:
+                relay_port = find_free_port()
+                handle = tcp_egress_wire.start_tcp_egress_relays(
+                    [
+                        TcpEgressLoopbackBinding(
+                            route_name, "alpha.example.test", "127.0.0.1", relay_port
+                        )
+                    ],
+                    sock_path,
+                    token,
+                )
+                try:
+                    handle.wait_ready(timeout=5)
+                    with socket.create_connection(("127.0.0.1", relay_port), timeout=5) as conn:
+                        conn.settimeout(5)
+                        assert _recv_all(conn) == b""
+                finally:
+                    handle.stop()
+        finally:
+            broker.stop()
+    assert upstream_hits == []
+
+
+def test_loopback_relay_bind_failure_releases_earlier_listeners(broker_dir: Path) -> None:
+    free_port = find_free_port()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen(1)
+        busy_port = busy.getsockname()[1]
+        # Bind errors raise synchronously and must close earlier sockets from the same call.
+        with pytest.raises(OSError, match="cannot bind"):
+            tcp_egress_wire.start_tcp_egress_relays(
+                [
+                    TcpEgressLoopbackBinding("first", "a.example.test", "127.0.0.1", free_port),
+                    TcpEgressLoopbackBinding("second", "b.example.test", "127.0.0.1", busy_port),
+                ],
+                broker_dir / ".tcp-egress.sock",
+                "tok",
+            )
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verify_released:
+            verify_released.bind(("127.0.0.1", free_port))
+
+
+def test_loopback_relay_startup_crash_fails_closed(
+    broker_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A crash before serving (e.g. loop creation failing) must fail closed and release listeners.
+    def broken_loop() -> asyncio.AbstractEventLoop:
+        raise RuntimeError("event loop creation failed")
+
+    monkeypatch.setattr(tcp_egress_wire.asyncio, "new_event_loop", broken_loop)
+    crash_port = find_free_port()
+    handle = tcp_egress_wire.start_tcp_egress_relays(
+        [TcpEgressLoopbackBinding("alpha", "a.example.test", "127.0.0.1", crash_port)],
+        broker_dir / ".tcp-egress.sock",
+        "tok",
+    )
+    try:
+        with pytest.raises(OSError, match="event loop creation failed"):
+            handle.wait_ready(timeout=5)
+    finally:
+        handle.stop()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verify_released:
+        verify_released.bind(("127.0.0.1", crash_port))
+
+
+def test_broker_stop_and_relay_stop_cut_live_loopback_connections(
+    echo_server: tuple[str, int],
+    broker_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream_host, upstream_port = echo_server
+    route = TcpEgressRoute("alpha", "alpha.example.test", upstream_port, (f"{upstream_host}/32",))
+    _stub_dns(monkeypatch, {"alpha.example.test": upstream_host})
+
+    # Stopping the relay must cancel live connections before wait_closed() instead of hanging.
+    broker = start_tcp_egress_broker([route], broker_dir)
+    try:
+        relay_port = find_free_port()
+        handle = tcp_egress_wire.start_tcp_egress_relays(
+            [TcpEgressLoopbackBinding("alpha", "alpha.example.test", "127.0.0.1", relay_port)],
+            broker.socket_path,
+            broker.token,
+        )
+        handle.wait_ready(timeout=5)
+        with socket.create_connection(("127.0.0.1", relay_port), timeout=5) as live:
+            live.settimeout(5)
+            live.sendall(b"ping")
+            assert live.recv(1024) == b"ping"
+            handle.stop()
+            assert not handle._thread.is_alive()
+            assert live.recv(1024) == b""
+    finally:
+        broker.stop()
+
+    # Revoking access via broker.stop() has to cut live streams, not only block new ones.
+    broker = start_tcp_egress_broker([route], broker_dir)
+    try:
+        relay_port = find_free_port()
+        handle = tcp_egress_wire.start_tcp_egress_relays(
+            [TcpEgressLoopbackBinding("alpha", "alpha.example.test", "127.0.0.1", relay_port)],
+            broker.socket_path,
+            broker.token,
+        )
+        try:
+            handle.wait_ready(timeout=5)
+            with socket.create_connection(("127.0.0.1", relay_port), timeout=5) as live:
+                live.settimeout(5)
+                live.sendall(b"ping")
+                assert live.recv(1024) == b"ping"
+                broker.stop()
+                assert live.recv(1024) == b""
+        finally:
+            handle.stop()
+    finally:
+        broker.stop()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="linux_bwrap only")
+def test_bwrap_linux_tcp_egress_direct_hostname_connect_same_port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if shutil.which("bwrap") is None:
+        pytest.skip("bwrap not available")
+    upstream_host = _nonloopback_ip()
+    if upstream_host is None:
+        pytest.skip("no non-loopback local address")
+    ca_dir = tmp_path / "ca"
+    ca_cert, ca_key = ensure_ca(cache_dir=ca_dir)
+    certs = HostCertCache(ca_cert, ca_key)
+    alpha_ssl = certs.get_ssl_context("alpha.example.test")
+    beta_ssl = certs.get_ssl_context("beta.example.test")
+
+    with (
+        _tcp_fixture_server(upstream_host, _EchoHandler, ssl_context=alpha_ssl) as (_, alpha_port),
+        _tcp_fixture_server(upstream_host, _BetaEchoHandler, ssl_context=beta_ssl) as (
+            _,
+            beta_port,
+        ),
+    ):
+        # Both hostnames share one sandbox port (5443); stub only external DNS and socket connect
+        # so real broker pinning, CIDR validation, and dialing run unchanged.
+        shared_port = 5443
+        alpha_virtual_ip = "198.51.100.1"
+        beta_virtual_ip = "198.51.100.2"
+        routes = [
+            TcpEgressRoute(
+                "alpha", "alpha.example.test", shared_port, (f"{alpha_virtual_ip}/32",)
+            ),
+            TcpEgressRoute("beta", "beta.example.test", shared_port, (f"{beta_virtual_ip}/32",)),
+        ]
+        _stub_dns(
+            monkeypatch,
+            {
+                "alpha.example.test": alpha_virtual_ip,
+                "beta.example.test": beta_virtual_ip,
+            },
+        )
+        virtual_targets = {
+            (alpha_virtual_ip, shared_port): (upstream_host, alpha_port),
+            (beta_virtual_ip, shared_port): (upstream_host, beta_port),
+        }
+        original_connect_ex = socket.socket.connect_ex
+
+        def translate_connect_ex(sock: socket.socket, address: object) -> int:
+            if isinstance(address, tuple) and address in virtual_targets:
+                return original_connect_ex(sock, virtual_targets[address])
+            return original_connect_ex(sock, address)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(socket.socket, "connect_ex", translate_connect_ex)
+
+        workspace = tmp_path / "workspace"
+        workspace.mkdir()
+        environment = create_os_environment(
+            OSEnvSpec(
+                type="caller_process",
+                cwd=str(workspace),
+                sandbox=OSEnvSandboxSpec(
+                    type="linux_bwrap",
+                    allow_network=False,
+                    write_paths=["."],
+                    read_paths=[str(ca_dir)],
+                    tcp_egress=routes,
+                ),
+            )
+        )
+        assert environment is not None
+        try:
+            script = (
+                "import pathlib, socket, ssl\n"
+                "hosts = pathlib.Path('/etc/hosts').read_text()\n"
+                "assert 'localhost' in hosts, hosts\n"
+                "assert 'alpha.example.test' in hosts and 'beta.example.test' in hosts\n"
+                "alpha_ip = socket.gethostbyname('alpha.example.test')\n"
+                "beta_ip = socket.gethostbyname('beta.example.test')\n"
+                "assert alpha_ip != beta_ip\n"
+                "assert alpha_ip.startswith('127.') and beta_ip.startswith('127.')\n"
+                f"ctx = ssl.create_default_context(cafile={str(ca_cert)!r})\n"
+                "ctx.minimum_version = ssl.TLSVersion.TLSv1_2\n"
+                f"port = {shared_port}\n"
+                "with socket.create_connection(('alpha.example.test', port), 5) as raw:\n"
+                "    with ctx.wrap_socket(raw, server_hostname='alpha.example.test') as conn:\n"
+                "        conn.sendall(b'one')\n"
+                "        assert conn.recv(1024) == b'one'\n"
+                "with socket.create_connection(('beta.example.test', port), 5) as raw:\n"
+                "    with ctx.wrap_socket(raw, server_hostname='beta.example.test') as conn:\n"
+                "        conn.sendall(b'two')\n"
+                "        assert conn.recv(1024) == b'beta:two'\n"
+                "try:\n"
+                "    socket.gethostbyname('gamma.example.test')\n"
+                "except socket.gaierror:\n"
+                "    pass\n"
+                "else:\n"
+                "    raise SystemExit('unlisted hostname unexpectedly resolved')\n"
+                f"try:\n"
+                f"    socket.create_connection(({upstream_host!r}, {alpha_port}), 1)\n"
+                "except OSError:\n"
+                "    pass\n"
+                "else:\n"
+                "    raise SystemExit('direct upstream IP unexpectedly connected')\n"
+                "print('OK')\n"
+            )
+            result = run_async(environment.shell(f"python3 -c {shlex.quote(script)}"))
+            assert result["exit_code"] == 0, result
+            assert result["stdout"].strip() == "OK"
+        finally:
+            environment.close()

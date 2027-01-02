@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
-import { invalidateAgentCosts, useAgentCosts } from "./useAgentCosts";
+import { fetchAgentCosts, invalidateAgentCosts, useAgentCosts } from "./useAgentCosts";
 import { childSessionsQueryKey } from "./useChildSessions";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
@@ -85,6 +85,66 @@ describe("useAgentCosts", () => {
       ]),
     );
     expect(costRequests().map((url) => url.searchParams.get("after"))).toEqual([null, "conv_root"]);
+    const signals = vi
+      .mocked(authenticatedFetch)
+      .mock.calls.filter(([input]) => String(input).includes("/agent_costs"))
+      .map(([, init]) => init?.signal);
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(signals[1]).toBe(signals[0]);
+  });
+
+  it("does not start a cost request when already cancelled", async () => {
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(fetchAgentCosts("conv_root", controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(costRequests()).toHaveLength(0);
+  });
+
+  it.each(["next page", "stale cursor restart"])(
+    "stops the %s even if the transport completes after cancellation",
+    async (continuation) => {
+      const controller = new AbortController();
+      routeCosts((url) => {
+        if (continuation === "stale cursor restart" && url.searchParams.has("after")) {
+          controller.abort();
+          return new Response('{"error":{"code":"stale_cursor"}}', { status: 400 });
+        }
+        if (continuation === "next page") controller.abort();
+        return Response.json({
+          data: [{ id: "conv_root", cost_usd: 1 }],
+          last_id: `conv_page_${costRequests().length}`,
+          has_more: costRequests().length < 8,
+        });
+      }, false);
+
+      const outcome = await fetchAgentCosts("conv_root", controller.signal).catch(
+        (error: unknown) => error,
+      );
+      expect(costRequests()).toHaveLength(continuation === "next page" ? 1 : 2);
+      expect(outcome).toMatchObject({ name: "AbortError" });
+    },
+  );
+
+  it("aborts an in-flight cost request when the last observer unmounts", async () => {
+    let costSignal: AbortSignal | undefined;
+    vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
+      if (String(input).includes("/child_sessions")) return Response.json({ data: [] });
+      costSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        costSignal?.addEventListener("abort", () => reject(costSignal?.reason), { once: true });
+      });
+    });
+    const { unmount } = renderCosts(true);
+    await waitFor(() => expect(costRequests()).toHaveLength(1));
+    expect(costSignal?.aborted).toBe(false);
+
+    unmount();
+
+    expect(costSignal?.aborted).toBe(true);
+    expect(costRequests()).toHaveLength(1);
   });
 
   it("restarts once from the first page when a later cursor goes stale", async () => {
@@ -207,15 +267,28 @@ describe("useAgentCosts", () => {
       void result.current.refetch();
     });
     await waitFor(() => expect(costRequests()).toHaveLength(2));
+    const pendingSignal = vi
+      .mocked(authenticatedFetch)
+      .mock.calls.filter(([input]) => String(input).includes("/agent_costs"))
+      .at(-1)?.[1]?.signal;
+    expect(pendingSignal?.aborted).toBe(false);
     act(() => {
       invalidateAgentCosts(client);
       invalidateAgentCosts(client, true);
     });
     expect(client.getQueryData(["agent_costs", "conv_root"])).toEqual(new Map());
     expect(client.getQueryData(["agent_costs", "conv_unsupported"])).toBeNull();
+    expect(pendingSignal?.aborted).toBe(true);
 
-    finishRead(priced());
+    finishRead(
+      Response.json({
+        data: [{ id: "conv_child", estimated_cost_usd: 0.4 }],
+        last_id: "conv_child",
+        has_more: true,
+      }),
+    );
     await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(costRequests()).toHaveLength(2);
     expect(client.getQueryData(["agent_costs", "conv_root"])).toEqual(new Map());
     routeCosts(() => new Response("unavailable", { status: 503 }), false);
     await act(() => vi.advanceTimersByTimeAsync(2_000));

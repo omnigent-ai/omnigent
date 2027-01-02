@@ -93,15 +93,17 @@ async def run_preference_work(
     return await asyncio.shield(task)
 
 
-async def read_preference_payload(request: Request, limit: int) -> bytes:
+async def read_preference_payload(
+    request: Request, limit: int, *, action: str = "Preference"
+) -> bytes:
     """Bound streamed input before JSON decoding, including chunked uploads."""
     payload = bytearray()
     try:
         async with asyncio.timeout(5):
             async for chunk in request.stream():
                 if len(payload) + len(chunk) > limit:
-                    raise HTTPException(413, "Preference action exceeds the request limit")
+                    raise HTTPException(413, f"{action} action exceeds the request limit")
                 payload.extend(chunk)
     except TimeoutError as exc:
-        raise HTTPException(408, "Preference upload timed out; retry") from exc
+        raise HTTPException(408, f"{action} upload timed out; retry") from exc
     return bytes(payload)

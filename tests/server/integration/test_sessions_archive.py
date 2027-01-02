@@ -127,6 +127,29 @@ async def test_unarchive_restores_session_to_default_listing(
     assert session_id in listed_ids
 
 
+async def test_each_archive_reports_its_own_session_event(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archive, unarchive and archive again report two archives; a repeat reports none."""
+    from omnigent.server.scheduled import session_triggers
+
+    seen: list[tuple[str, str, str | None]] = []
+    monkeypatch.setattr(
+        session_triggers,
+        "notify",
+        lambda event_type, session_id, occurrence=None, **_: seen.append(
+            (event_type, session_id, occurrence)
+        ),
+    )
+    session = await create_test_session(client, name="archive-twice")
+    session_id = session["id"]
+    for archived in (True, True, False, True):
+        response = await client.patch(f"/v1/sessions/{session_id}", json={"archived": archived})
+        assert response.status_code == 200, response.text
+    archives = [event for event in seen if event[0] == "session.archived"]
+    assert archives == [("session.archived", session_id, None)] * 2
+
+
 # ── Best-effort stop before archive ───────────────────────
 
 
@@ -182,10 +205,12 @@ async def test_archive_does_not_block_on_slow_stop(
     session_id = session["id"]
 
     release = asyncio.Event()
+    stop_entered = asyncio.Event()
     stopped: list[str] = []
 
     async def _parked_stop(sid: str, *_args: object) -> None:
         stopped.append(sid)
+        stop_entered.set()
         await release.wait()
 
     _sessions_common._session_status_cache[session_id] = "running"
@@ -199,12 +224,9 @@ async def test_archive_does_not_block_on_slow_stop(
             )
             assert resp.status_code == 200
             assert resp.json()["archived"] is True
-            # The detached task starts on a subsequent loop pass and parks
-            # on the release gate — the stop still runs.
-            for _ in range(100):
-                if stopped:
-                    break
-                await asyncio.sleep(0)
+            # The detached stop re-reads the row in a thread before it parks
+            # on the release gate. Wait for it to reach the gate.
+            await asyncio.wait_for(stop_entered.wait(), timeout=5.0)
             assert stopped == [session_id]
             release.set()
             await _drain_detached_stops()

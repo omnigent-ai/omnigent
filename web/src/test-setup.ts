@@ -12,11 +12,21 @@ import { abortInFlightXhrs, FetchBackedXhr, sentXhrs } from "@/test/fetchBackedX
 const pollFocus = await vi.importActual<typeof GitHubPollFocusModule>("@/lib/githubPollFocus");
 const pollIdle = await vi.importActual<typeof GitHubPollIdleModule>("@/lib/githubPollIdle");
 
+// jsdom keeps the sheet of a style whose ancestor was removed, and every style lookup reads it.
+function dropRemovedStyles() {
+  if (typeof document === "undefined") return;
+  for (const sheet of document.styleSheets) {
+    if (sheet.ownerNode?.isConnected) continue;
+    while (sheet.cssRules.length > 0) sheet.deleteRule(0);
+  }
+}
+
 // Each test starts with a fresh window-focus pause and idle clock; both count from first use,
 // and jsdom's window is never focused. Unmount first, so a component's pending frame can't
 // fire against what a test tore down, and wait for nothing, so no other timer fires either.
 afterEach(() => {
   cleanup();
+  dropRemovedStyles();
   pollFocus.resetGitHubPollFocusForTests();
   pollIdle.resetGitHubPollIdleForTests();
 });
@@ -24,6 +34,29 @@ afterEach(() => {
 // Tooltip surfaces intentionally wait 1s; leave enough margin for async queries
 // to observe them without racing Testing Library's matching default timeout.
 configure({ asyncUtilTimeout: 2000 });
+
+// Node 25+ predefines localStorage (as undefined) and sessionStorage on
+// globalThis, and vitest keeps pre-existing globals, so jsdom's storages never
+// reach tests. Re-expose them; vitest rewrites defaultView, hence the getter.
+// Files that run in the node environment have no document.
+const jsdomWindow = (
+  typeof Document === "undefined"
+    ? null
+    : Object.getOwnPropertyDescriptor(Document.prototype, "defaultView")?.get?.call(document)
+) as (Window & typeof globalThis) | null | undefined;
+if (jsdomWindow && jsdomWindow !== globalThis) {
+  for (const name of ["localStorage", "sessionStorage"] as const) {
+    let current: Storage = jsdomWindow[name];
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      enumerable: true,
+      get: () => current,
+      set: (value: Storage) => {
+        current = value;
+      },
+    });
+  }
+}
 
 // The @lobehub icon packages have broken nested-module resolution
 // under vitest; stub presentational glyphs so component modules that

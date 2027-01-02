@@ -8,7 +8,10 @@ import {
   comparisonProblemFrom,
   comparisonProblemMessage,
 } from "@/lib/workingCopyComparison";
-import type { BranchCommit as WireBranchCommit } from "@/lib/workspaceSidebarApi";
+import type {
+  BranchCommit as WireBranchCommit,
+  WorkingCopySnapshot,
+} from "@/lib/workspaceSidebarApi";
 import {
   NOT_AVAILABLE_ON_HOST,
   WorkspaceMethodUnavailableError,
@@ -55,6 +58,10 @@ export type BranchCommits =
       commits: BranchCommit[];
       /** Only the newest commits were listed. */
       truncated: boolean;
+      /** HEAD's uncommitted changes, captured as a commit above it by the host; null if none. */
+      workingCopy?: WorkingCopyEntry | null;
+      /** The host is capturing the working copy, so a newer entry will follow. */
+      capturingWorkingCopy?: boolean;
       /** The base counted from, such as `origin/main`. */
       baseDisplay: string;
     }
@@ -97,8 +104,20 @@ export async function fetchBranchCommits(
     kind: "listed",
     commits: response.commits.map(branchCommit).filter((commit) => commit !== null),
     truncated: response.truncated,
+    workingCopy: workingCopyEntry(response.workingCopy),
+    capturingWorkingCopy: response.workingCopy?.capturing ?? false,
     baseDisplay: response.base?.baseDisplay || response.base?.reference || "",
   };
+}
+
+/** The working copy as the Commits list shows it: when it was captured. */
+export interface WorkingCopyEntry {
+  capturedAtMs: number;
+}
+
+function workingCopyEntry(snapshot: WorkingCopySnapshot | undefined): WorkingCopyEntry | null {
+  if (!snapshot?.commit) return null;
+  return { capturedAtMs: Number(snapshot.capturedAtUnix) * 1000 };
 }
 
 /** The Commits section until the session's host lists them. */
@@ -109,7 +128,13 @@ export const BRANCH_COMMITS_FAILED = "Couldn't list this branch's commits.";
 /** What the Commits section shows. */
 export type BranchCommitsView =
   | { kind: "loading" }
-  | { kind: "listed"; commits: BranchCommit[]; truncated: boolean; baseDisplay: string }
+  | {
+      kind: "listed";
+      commits: BranchCommit[];
+      truncated: boolean;
+      workingCopy?: WorkingCopyEntry | null;
+      baseDisplay: string;
+    }
   | { kind: "unavailable"; message: string; canRetry: boolean };
 
 /** The section's view of a listing, from its answer or why there is none. */

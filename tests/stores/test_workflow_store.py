@@ -13,7 +13,12 @@ import pytest
 from sqlalchemy import Update, event, select
 
 from omnigent.db import compression
-from omnigent.db.db_models import MAX_STORED_VALUE_BYTES, SqlPreference, SqlWorkflow
+from omnigent.db.db_models import (
+    MAX_STORED_VALUE_BYTES,
+    SqlPreference,
+    SqlWorkflow,
+    workspace_scope,
+)
 from omnigent.db.utils import get_or_create_engine
 from omnigent.entities.workflow import InvalidWorkflowError, Workflow
 from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -22,6 +27,7 @@ from omnigent.stores.workflow_store import (
     WorkflowStore,
     workflow_page_cursor,
 )
+from tests._helpers.statements import recorded_statements
 
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
@@ -358,12 +364,22 @@ def test_a_failed_save_releases_its_id_and_an_invalid_one_allocates_none(
     assert store.list_page(user_id=ALICE, limit=10) == ([deploy], False)
 
 
-def test_a_workflow_deletes_once_and_only_for_its_owner(store: WorkflowStore) -> None:
-    saved = _save(store, "deploy")
-    assert store.delete(saved.id, user_id=BOB) is False
-    assert store.delete(saved.id, user_id=ALICE) is True
-    assert store.delete(saved.id, user_id=ALICE) is False
-    assert store.get(saved.id, user_id=ALICE) is None
+@pytest.mark.parametrize("user_id", [ALICE, None])
+def test_a_workflow_deletes_once_and_only_for_its_owner(
+    store: WorkflowStore, user_id: str | None
+) -> None:
+    saved = _save(store, "deploy", user_id=user_id)
+    with workspace_scope(202):
+        assert store.delete(saved.id, user_id=user_id) is False
+    assert store.get(saved.id, user_id=user_id) == saved
+    with recorded_statements(store.storage_location) as statements:
+        assert store.delete(saved.id, user_id=BOB) is False
+        assert store.delete(saved.id, user_id=user_id) is True
+        assert store.delete(saved.id, user_id=user_id) is False
+    workflow_statements = [statement for statement in statements if "workflows" in statement]
+    assert len(workflow_statements) == 3, workflow_statements
+    assert all("DELETE FROM workflows" in statement for statement in workflow_statements)
+    assert store.get(saved.id, user_id=user_id) is None
 
 
 def test_description_storage_is_capped_at_2000_bytes(store: WorkflowStore) -> None:
