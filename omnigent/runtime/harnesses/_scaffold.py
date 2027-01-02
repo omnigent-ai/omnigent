@@ -60,6 +60,7 @@ from omnigent.inner.executor import (
     LiveMcpServerUnknown,
     NativeTurnAcceptance,
 )
+from omnigent.llms.codex_usage import bounded_pricing_requests
 from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.policies.types import FAIL_CLOSED_PHASES, fails_closed
 from omnigent.runtime.tool_output import cap_tool_output
@@ -2142,6 +2143,7 @@ class HarnessApp:
                 # Authoritative per-turn cost reported by the harness (e.g. Copilot
                 # AI credits); preferred over the catalog estimate. None if absent.
                 cost_usd=u.get("cost_usd"),
+                pricing_requests=bounded_pricing_requests(u.get("pricing_requests")),
             )
         response = ResponseObject(
             id=ctx.response_id,

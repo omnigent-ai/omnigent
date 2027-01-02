@@ -28,11 +28,71 @@ from collections.abc import Callable, Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any, TypeGuard, cast
 
 import cachetools
 
 _logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class LongContextPricing:
+    """Catalog rates per million for requests exceeding an input threshold."""
+
+    threshold_tokens: int
+    input_price: float
+    output_price: float
+    cache_read_price: float | None = None
+    cache_write_price: float | None = None
+
+
+# Catalogs list one or two tiers; larger lists are treated as malformed.
+_MAX_LONG_CONTEXT_TIERS = 8
+
+
+def _catalog_rate(rate: object) -> float | None:
+    """Return a finite, non-negative catalog rate, or ``None`` when invalid."""
+    if type(rate) not in (int, float):
+        return None
+    try:
+        value = float(cast(float, rate))
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def _long_context_pricing(pricing: dict[str, Any]) -> tuple[LongContextPricing, ...]:
+    """Keep only complete, finite catalog tiers; never infer tiers from model ids."""
+    result = []
+    entries = pricing.get("long_context", [])
+    if not isinstance(entries, list) or len(entries) > _MAX_LONG_CONTEXT_TIERS:
+        return ()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        threshold = entry.get("threshold_tokens")
+        rates = [
+            entry.get(f"{kind}_per_million_tokens")
+            for kind in ("input", "output", "cache_read", "cache_write")
+        ]
+        if type(threshold) is not int or threshold < 0 or None in rates[:2]:
+            continue
+        parsed = [None if rate is None else _catalog_rate(rate) for rate in rates]
+        if any(
+            value is None and rate is not None for value, rate in zip(parsed, rates, strict=True)
+        ):
+            continue
+        input_price, output_price, cache_read_price, cache_write_price = parsed
+        result.append(
+            LongContextPricing(
+                threshold,
+                cast(float, input_price),
+                cast(float, output_price),
+                cache_read_price,
+                cache_write_price,
+            )
+        )
+    return tuple(sorted(result, key=lambda tier: tier.threshold_tokens))
 
 
 @dataclass
@@ -72,6 +132,7 @@ class ModelInfo:
     output_price: float | None = None
     cache_read_price: float | None = None
     cache_write_price: float | None = None
+    long_context: tuple[LongContextPricing, ...] = ()
 
 
 @dataclass
@@ -620,6 +681,7 @@ def get_models(provider: str) -> list[ModelInfo]:
                     output_price=pricing.get("output_per_million_tokens"),
                     cache_read_price=pricing.get("cache_read_per_million_tokens"),
                     cache_write_price=pricing.get("cache_write_per_million_tokens"),
+                    long_context=_long_context_pricing(pricing),
                 )
             )
 
