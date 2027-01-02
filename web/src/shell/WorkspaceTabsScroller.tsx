@@ -8,6 +8,8 @@ import {
   useState,
 } from "react";
 
+import { cn } from "@/lib/utils";
+
 const CompactWorkspaceTabsContext = createContext(false);
 
 /** Whether open tabs should render icon-only because their full labels don't fit. */
@@ -179,12 +181,17 @@ export function WorkspaceTabsScroller({
     <div
       ref={viewportRef}
       data-workspace-tabs-viewport
-      className="no-drag min-w-0 flex-1 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      className="min-w-0 flex-1 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
     >
       <div
         ref={contentRef}
         data-compact={compact || undefined}
-        className="flex w-full min-w-0 items-center gap-0.5"
+        // Only the tabs opt out of window dragging, so the strip's empty end still moves the
+        // macOS window. Icon-only tabs scroll, so their row spans all of them.
+        className={cn(
+          "no-drag flex min-w-0 items-center gap-0.5",
+          compact ? "w-max" : "w-fit max-w-full",
+        )}
       >
         <CompactWorkspaceTabsContext.Provider value={compact}>
           {children}
