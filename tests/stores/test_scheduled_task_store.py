@@ -5818,3 +5818,328 @@ def test_a_failure_is_recorded_even_if_its_wait_cannot_be_worked_out(
     monkeypatch.setattr(sqlalchemy_store, "next_scheduled_time", out_of_time)
     assert _start(store, task.id, run=run).status == "failed"
     assert store.get(task.id).next_run_at == run.scheduled_at + 120
+
+
+def test_bounded_latest_runs_empty_never_queries(store: SqlAlchemyScheduledTaskStore) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P1}):
+        with (
+            serving_features(features),
+            recorded_statements(engines=[store._engine]) as statements,
+        ):
+            assert store.list_latest_runs_for_tasks([]) == {}
+            assert store.list_latest_run_status_for_tasks([]) == {}
+        assert statements == []
+
+
+@pytest.mark.parametrize(
+    ("size", "chunks"),
+    [(1, [1]), (199, [199]), (200, [200]), (201, [200, 1]), (450, [200, 200, 50])],
+)
+def test_bounded_latest_runs_chunk_parity(
+    store: SqlAlchemyScheduledTaskStore, size: int, chunks: list[int]
+) -> None:
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import (
+        encode_scheduled_task_run_status,
+        encode_scheduled_task_run_trigger_kind,
+    )
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    task_ids = [f"{index:032x}" for index in range(1, size + 1)]
+    tasks = []
+    runs = []
+    expected = {}
+
+    def add_run(
+        task_id: str,
+        sequence: int,
+        at: int,
+        status: str,
+        error: str | None = None,
+        *,
+        retry: bool = False,
+    ) -> None:
+        runs.append(
+            {
+                "id": f"{sequence:x}{task_id[1:]}",
+                "scheduled_task_id": task_id,
+                "status": encode_scheduled_task_run_status(status),
+                "trigger_kind": encode_scheduled_task_run_trigger_kind("retry") if retry else None,
+                "scheduled_at": at,
+                "error_code": error,
+            }
+        )
+
+    for index, task_id in enumerate(task_ids, start=1):
+        if index % 10 == 8:
+            continue  # Unknown task.
+        tasks.append(
+            {
+                "id": task_id,
+                "name": task_id,
+                "prompt": "p",
+                "rrule": "FREQ=DAILY",
+                "agent_id": _uid("agent"),
+                "created_at": 1,
+            }
+        )
+        if index % 10 == 7:
+            continue  # Known task without runs.
+        if index in (199, 201, 401):
+            add_run(task_id, 1, 100, "failed", "launch_failed")
+            add_run(task_id, 2, 101, "skipped", "task_paused", retry=True)
+            expected[task_id] = LatestRunSummary(status="failed", error_code="launch_failed")
+        elif index % 10 == 0:
+            # The larger ID wins the tie, but a still larger ID at an earlier time loses.
+            add_run(task_id, 3, 99, "running")
+            add_run(task_id, 2, 100, "failed", "timeout")
+            add_run(task_id, 1, 100, "succeeded")
+            expected[task_id] = LatestRunSummary(status="failed", error_code="timeout")
+        elif index % 10 == 6:
+            add_run(task_id, 1, 100, "skipped", "host_offline", retry=True)
+            expected[task_id] = LatestRunSummary(status="skipped", error_code="host_offline")
+        else:
+            add_run(task_id, 1, 100, "succeeded")
+            expected[task_id] = LatestRunSummary(status="succeeded", error_code=None)
+
+    with store._engine.begin() as connection:
+        connection.execute(sa.insert(SqlScheduledTask), tasks)
+        connection.execute(sa.insert(SqlScheduledTaskRun), runs)
+
+    task_ids.reverse()
+    with serving_features(set()) as active:
+        legacy = store.list_latest_runs_for_tasks(task_ids)
+        statuses = store.list_latest_run_status_for_tasks(task_ids)
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with _task_selects(store) as reads:
+            bounded = store.list_latest_runs_for_tasks(task_ids)
+        assert bounded == legacy == expected
+        assert (
+            store.list_latest_run_status_for_tasks(task_ids)
+            == statuses
+            == {task_id: summary.status for task_id, summary in expected.items()}
+        )
+    # Dialects differ on how many placeholders each LIMIT generates.
+    assert [sql.split("scheduled_tasks.id IN (")[1].count(",") + 1 for sql, _ in reads] == chunks
+
+
+def test_bounded_latest_runs_uuid_aliases_and_workspaces(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from omnigent.util.uuid import InvalidUuidError
+    from tests._helpers.import_host_harness import serving_features
+
+    workspace = current_workspace_id()
+    task = _session_task(store, "alias")
+    store.create_run(_uid("local_run"), task.id, "succeeded", 100)
+    with workspace_scope(workspace + 1):
+        other = _session_task(store, "alias")
+        assert other.id == task.id
+        store.create_run(_uid("other_run"), other.id, "failed", 200, error_code="timeout")
+        foreign = _session_task(store, "foreign")
+        store.create_run(_uid("foreign_run"), foreign.id, "running", 300)
+
+    aliases = [task.id, task.id, task.id.upper(), str(uuid.UUID(task.id))]
+    whitespace = [" " * 32, " " * 30 + "ab"]
+    local = {task.id: LatestRunSummary(status="succeeded", error_code=None)}
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P1}):
+        with serving_features(features):
+            for spelling in aliases:
+                assert store.list_latest_runs_for_tasks([spelling]) == local
+            assert store.list_latest_runs_for_tasks(whitespace) == {}
+            ids = [*aliases, *whitespace, foreign.id]
+            with _task_selects(store) as reads:
+                assert store.list_latest_runs_for_tasks(ids) == local
+            [(sql, _)] = reads
+            # Whitespace decodes to short byte strings. It must still reach the bind processor.
+            assert sql.split("scheduled_tasks.id IN (")[1].count(",") + 1 == (4 if features else 6)
+            with workspace_scope(workspace + 1):
+                assert store.list_latest_runs_for_tasks(ids) == {
+                    task.id: LatestRunSummary(status="failed", error_code="timeout"),
+                    foreign.id: LatestRunSummary(status="running", error_code=None),
+                }
+            with pytest.raises(sa.exc.StatementError) as exc:
+                store.list_latest_runs_for_tasks([task.id, "not-a-uuid"])
+            assert isinstance(exc.value.orig, InvalidUuidError)
+            assert "not-a-uuid" in str(exc.value.orig)
+
+
+@pytest.mark.parametrize(("enabled", "chunks"), [(False, [500, 1]), (True, [200, 200, 101])])
+def test_bounded_latest_runs_sql_budget_and_mysql_hints(
+    store: SqlAlchemyScheduledTaskStore, enabled: bool, chunks: list[int]
+) -> None:
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    task = _session_task(store, "budget")
+    store.create_run(_uid("budget_run"), task.id, "running", 100)
+    ids = [*(f"{index:032x}" for index in range(500)), task.id]
+    features = {Feature.BOUNDED_STORE_READS_P1} if enabled else set()
+    compiled: list[str] = []
+
+    def compile_mysql(_conn: Any, statement: Any, *_args: Any) -> None:
+        if isinstance(statement, sa.Select):
+            query = statement.compile(
+                dialect=mysql.dialect(), compile_kwargs={"render_postcompile": True}
+            )
+            compiled.append(str(query))
+
+    sa.event.listen(store._engine, "before_execute", compile_mysql)
+    try:
+        with (
+            serving_features(features),
+            recorded_statements(engines=[store._engine]) as statements,
+        ):
+            assert store.list_latest_run_status_for_tasks(ids) == {task.id: "running"}
+    finally:
+        sa.event.remove(store._engine, "before_execute", compile_mysql)
+
+    # Charge SQLite's session setup once for the legacy call and once per bounded chunk.
+    setup = ["PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000"]
+    if store._engine.dialect.name == "sqlite":
+        assert [sql for sql in statements if sql.startswith("PRAGMA")] == setup * (
+            len(chunks) if enabled else 1
+        )
+    assert len([sql for sql in statements if not sql.startswith("PRAGMA")]) == len(chunks)
+    inner_hint = "FROM scheduled_task_runs FORCE INDEX (ix_scheduled_task_runs_scheduled_task_id)"
+    for sql, size in zip(compiled, chunks, strict=True):
+        assert sql.split("scheduled_tasks.id IN (")[1].count("%s") == size
+        assert ("FROM scheduled_tasks FORCE INDEX (PRIMARY)" in sql) == enabled
+        assert sql.count(inner_hint) == 3
+
+
+def test_bounded_latest_runs_releases_warm_single_connection(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import utils as db_utils
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    checkins = 0
+
+    def count_checkin(*_args: Any) -> None:
+        nonlocal checkins
+        checkins += 1
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setitem(db_utils._engine_cache, db_utils.normalize_database_url(db_uri), engine)
+            store = SqlAlchemyScheduledTaskStore(db_uri)
+        assert store._engine is engine
+        assert isinstance(engine.pool, sa.pool.QueuePool)
+        first, last = sorted(_session_task(store, name).id for name in ("first", "last"))
+        store.create_run(_uid("first_run"), first, "running", 100)
+        store.create_run(_uid("last_run"), last, "succeeded", 100)
+        ids = [first, *(f"{int(first, 16) + offset:032x}" for offset in range(1, 200)), last]
+        with serving_features(set()) as active, shared_read_scope():
+            legacy = store.list_latest_run_status_for_tasks(ids)
+            assert legacy == {first: "running", last: "succeeded"}
+            assert engine.pool.checkedout() == 1
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            sa.event.listen(engine.pool, "checkin", count_checkin)
+            try:
+                with _task_selects(store) as reads:
+                    assert store.list_latest_run_status_for_tasks(ids) == legacy
+            finally:
+                sa.event.remove(engine.pool, "checkin", count_checkin)
+            assert len(reads) == 2
+            assert checkins == 3  # The warmed session, then one per chunk.
+            assert engine.pool.checkedout() == 0
+            assert store.list_latest_run_status_for_tasks([last]) == {last: "succeeded"}
+            assert engine.pool.checkedout() == 1
+        assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_bounded_latest_runs_d1_raw_bind_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import encode_scheduled_task_run_status
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    reads: list[tuple[int, int]] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params") or []
+        assert len(params) <= 100, sql
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if "FROM scheduled_tasks" in sql:
+            ids = sql.split("scheduled_tasks.id IN (")[1].split(")")[0]
+            reads.append((ids.count("?"), len(params)))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            with monkeypatch.context() as patch:
+                patch.setitem(db_utils._engine_cache, uri, engine)
+                store = SqlAlchemyScheduledTaskStore(uri)
+            task_ids = [_uid(f"d1_task_{i}") for i in range(100)]
+            with engine.begin() as connection:
+                SqlScheduledTask.__table__.create(connection)
+                SqlScheduledTaskRun.__table__.create(connection)
+                connection.execute(
+                    sa.insert(SqlScheduledTask).values(
+                        name="task",
+                        prompt="p",
+                        rrule="FREQ=DAILY",
+                        agent_id=_uid("agent"),
+                        created_at=1,
+                    ),
+                    [{"id": task_id} for task_id in task_ids],
+                )
+                connection.execute(
+                    sa.insert(SqlScheduledTaskRun).values(
+                        scheduled_at=100, status=encode_scheduled_task_run_status("succeeded")
+                    ),
+                    [{"id": _uid(task_id), "scheduled_task_id": task_id} for task_id in task_ids],
+                )
+
+            # Keep each legacy reference call within D1's limit too.
+            with serving_features(set()) as active:
+                legacy = store.list_latest_runs_for_tasks(task_ids[:50])
+                legacy.update(store.list_latest_runs_for_tasks(task_ids[50:]))
+                reads.clear()
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+                assert (
+                    store.list_latest_runs_for_tasks(task_ids)
+                    == legacy
+                    == {
+                        task_id: LatestRunSummary(status="succeeded", error_code=None)
+                        for task_id in task_ids
+                    }
+                )
+            assert reads == [(93, 100), (7, 14)]
+        finally:
+            engine.dispose()

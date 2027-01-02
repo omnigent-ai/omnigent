@@ -78,6 +78,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
@@ -85,6 +86,7 @@ from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.server.scheduled.rrule import RRuleSearchError
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
@@ -140,6 +142,7 @@ from omnigent.stores.scheduled_task_store.dispatch import (
     DispatchCursor,
     TaskCursor,
 )
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -1420,6 +1423,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.scheduled_task_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.scheduled_task_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
@@ -2843,6 +2851,56 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 .correlate(SqlScheduledTask)
                 .scalar_subquery()
             )
+
+        if bounded_store_reads_p1_enabled():
+            canonical_ids: set[str] = set()
+            passthrough_ids: builtins.list[str] = []
+            for tid in dict.fromkeys(scheduled_task_ids):
+                parsed = parse_uuid(tid)
+                if parsed is not None:
+                    canonical_ids.add(parsed)
+                else:
+                    passthrough_ids.append(tid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            # 3 correlated LIMIT 1 subqueries (6 binds) + outer workspace_id (1 bind) = 7 fixed
+            # binds -> <=93 task IDs keeps Cloudflare D1 strictly <=100 binds per statement.
+            chunk_size = 93 if self._engine.dialect.name == "cloudflare_d1" else 200
+            multi_chunk = len(query_ids) > chunk_size
+            if multi_chunk:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_chunk else self._session
+            latest_map: dict[str, LatestRunSummary] = {}
+            for task_ids in batched(query_ids, chunk_size):
+                with session_maker("list_latest_run_status_for_tasks") as session:
+                    chunk_rows = list(
+                        session.execute(
+                            select(
+                                SqlScheduledTask.id,
+                                newest(SqlScheduledTaskRun.status),
+                                newest(SqlScheduledTaskRun.trigger_kind),
+                                newest(SqlScheduledTaskRun.error_code),
+                            )
+                            .with_hint(
+                                SqlScheduledTask, "FORCE INDEX (PRIMARY)", dialect_name="mysql"
+                            )
+                            .where(
+                                SqlScheduledTask.workspace_id == workspace_id,
+                                SqlScheduledTask.id.in_(task_ids),
+                            )
+                        ).all()
+                    )
+                    for task_id, status, kind, error_code in chunk_rows:
+                        if status is None:
+                            continue
+                        if _passes_over_newest(status, kind, error_code):
+                            run = _latest_run(session, workspace_id, task_id)
+                            if run is not None:
+                                status, error_code = run.status, run.error_code
+                        latest_map[task_id] = LatestRunSummary(
+                            status=decode_scheduled_task_run_status(status),
+                            error_code=error_code,
+                        )
+            return latest_map
 
         with self._session("list_latest_run_status_for_tasks") as session:
             rows = [
