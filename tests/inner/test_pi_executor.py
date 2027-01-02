@@ -1763,6 +1763,55 @@ class TestToolServer(unittest.TestCase):
 
 
 class TestPiRpcSession(unittest.TestCase):
+    def test_rpc_spawn_isolates_process_group(self):
+        async def fake_spawn(*args, **kwargs):
+            self.assertEqual(args[:4], ("/fake/pi", "--mode", "rpc", "--no-session"))
+            self.assertTrue(kwargs["start_new_session"])
+            return _FakeProcess(stdout_lines=[], stderr_lines=[])
+
+        async def start_and_close():
+            rpc = _PiRpcSession()
+            await rpc.start("/fake/pi", env={})
+            await rpc.close()
+
+        with patch("omnigent.inner.pi_executor._create_subprocess_exec", fake_spawn):
+            _run(start_and_close())
+
+    def test_rpc_spawn_unwraps_windows_npm_shim(self):
+        from omnigent.inner import pi_executor as pi_module
+
+        with tempfile.TemporaryDirectory() as directory:
+            install = Path(directory)
+            shim = install / "pi.cmd"
+            shim.touch()
+            entrypoint = install / "node_modules/@earendil-works/pi-coding-agent/dist/cli.js"
+            entrypoint.parent.mkdir(parents=True)
+            entrypoint.touch()
+            node = install / "node.exe"
+            node.touch()
+
+            async def fake_spawn(*args, **kwargs):
+                self.assertEqual(
+                    args[:5], (str(node), str(entrypoint), "--mode", "rpc", "--no-session")
+                )
+                self.assertEqual(
+                    kwargs["creationflags"], pi_module.spawn_kwargs()["creationflags"]
+                )
+                return _FakeProcess(stdout_lines=[], stderr_lines=[])
+
+            async def start_and_close():
+                rpc = _PiRpcSession()
+                await rpc.start(str(shim), env={})
+                await rpc.close()
+
+            with (
+                patch.object(pi_module, "IS_WINDOWS", True),
+                patch.object(pi_module, "spawn_kwargs", return_value={"creationflags": 512}),
+                patch.object(pi_module.shutil, "which", return_value=str(node)),
+                patch.object(pi_module, "_create_subprocess_exec", fake_spawn),
+            ):
+                _run(start_and_close())
+
     def test_reader_accepts_single_stdout_line_larger_than_default_stream_limit(self):
         async def _test():
             rpc = _PiRpcSession()
@@ -1885,6 +1934,53 @@ class TestPiRpcSession(unittest.TestCase):
 
 
 class TestPiExecutorConstructor(unittest.TestCase):
+    def test_off_path_pi_launcher_starts_with_sibling_node(self):
+        from omnigent._platform import IS_WINDOWS
+
+        if IS_WINDOWS:
+            self.skipTest("POSIX shell launcher")
+
+        with tempfile.TemporaryDirectory() as directory:
+            install = Path(directory)
+            pi_binary = install / "pi"
+            pi_binary.write_text('#!/bin/sh\nexec node "$@"\n')
+            pi_binary.chmod(0o755)
+            node = install / "node"
+            node.write_text(
+                '#!/bin/sh\nif [ "$1" = "--version" ]; then\n'
+                '  printf "0.80.4\\n"\nelse\n'
+                '  printf \'{"type":"agent_end"}\\n\'\nfi\n'
+            )
+            node.chmod(0o755)
+
+            async def start_rpc(executor):
+                rpc = _PiRpcSession()
+                await rpc.start(executor._pi_launch_path, env=executor._env)
+                try:
+                    return await rpc.read_line(timeout=2)
+                finally:
+                    await rpc.close()
+
+            with (
+                patch("omnigent._platform._cli_fallback_dirs", return_value=(install,)),
+                patch.dict("os.environ", {"PATH": ""}),
+            ):
+                executor = PiExecutor()
+                self.assertEqual(executor._pi_version, (0, 80, 4))
+                self.assertEqual(_run(start_rpc(executor)), '{"type":"agent_end"}')
+
+    def test_constructor_finds_pi_outside_path(self):
+        from omnigent.inner.pi_executor import _find_pi_cli
+
+        with tempfile.TemporaryDirectory() as directory:
+            pi_binary = Path(directory) / "pi"
+            pi_binary.touch(mode=0o755)
+            with (
+                patch("omnigent._platform._cli_fallback_dirs", return_value=(Path(directory),)),
+                patch("shutil.which", return_value=None),
+            ):
+                self.assertEqual(_find_pi_cli(), str(pi_binary))
+
     def test_constructor_finds_pi(self):
         with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
             executor = PiExecutor()
@@ -5444,10 +5540,10 @@ def test_run_turn_spawn_env_has_no_host_secrets(monkeypatch) -> None:
     assert len(turn_complete) == 1
     assert turn_complete[0].response == "hi"
     # The PoC invariant: the seeded host secret is absent from the env
-    # the real executor handed to the spawn. PATH proves the allowlist
-    # base populated (an empty env would also "pass" the absence check).
+    # the real executor handed to the spawn. PATH keeps the allowlisted
+    # host value after the resolved Pi binary directory.
     assert "FAKE_HOST_SECRET" not in captured["env"]
-    assert captured["env"].get("PATH") == os.environ["PATH"]
+    assert captured["env"].get("PATH") == os.pathsep.join(("/usr/bin", os.environ["PATH"]))
 
 
 def test_run_turn_spawn_env_carries_conversation_id_across_respawns(monkeypatch) -> None:
