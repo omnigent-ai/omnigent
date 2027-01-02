@@ -261,10 +261,10 @@ it("never accesses anonymous grids and preserves the session subtree through ide
   expect(screen.getByTestId("count")).toHaveTextContent("0");
   view.unmount();
 
-  const session = () =>
+  const session = (enabled = true) =>
     tree(
       "/c/first",
-      true,
+      enabled,
       <GridWorkspace active={false}>
         <input aria-label="Draft" />
       </GridWorkspace>,
@@ -280,6 +280,10 @@ it("never accesses anonymous grids and preserves the session subtree through ide
   device.mobile = true;
   ordinary.rerender(session());
   device.mobile = false;
+  ordinary.rerender(session());
+  expect(screen.getByRole("textbox")).toBe(input);
+  expect(input).toHaveValue("Do not remount");
+  ordinary.rerender(session(false));
   ordinary.rerender(session());
   expect(screen.getByRole("textbox")).toBe(input);
   expect(input).toHaveValue("Do not remount");

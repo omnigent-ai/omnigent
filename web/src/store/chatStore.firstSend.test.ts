@@ -15,7 +15,7 @@ import {
 } from "@/lib/sessionDrafts";
 import { RATE_LIMITED_WAIT_MAX_MS } from "@/lib/rateLimitedRetry";
 import { latestActivityErrorState } from "@/lib/sessionError";
-import { getSessionSlim } from "@/lib/sessionsApi";
+import { getSessionSlim, INITIAL_WINDOW_ITEMS } from "@/lib/sessionsApi";
 import {
   clearUnsentSends,
   peekQueuedSends,
@@ -759,6 +759,45 @@ describe("chatStore — send (first-send ordering)", () => {
       await switched;
 
       expect(conversationRegistry.peek("conv_slow_load")!.getState()).toMatchObject({
+        loadingConversation: false,
+        conversationLoadError: null,
+      });
+    });
+
+    it("waits for the connection to come back instead of giving up while offline", async () => {
+      vi.useFakeTimers();
+      seedSession("conv_offline_load", []);
+      const onLine = vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      onTestFinished(() => onLine.mockRestore());
+      let itemReads = 0;
+      fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+        if (
+          String(input).startsWith(
+            `/v1/sessions/conv_offline_load/items?limit=${INITIAL_WINDOW_ITEMS}&`,
+          )
+        ) {
+          itemReads += 1;
+          if (!navigator.onLine) return Promise.reject(new TypeError("Failed to fetch"));
+        }
+        return defaultFetchHandler(input, init);
+      });
+
+      const switched = useChatStore.getState().switchTo("conv_offline_load");
+      await vi.advanceTimersByTimeAsync(60_000);
+      const entry = conversationRegistry.peek("conv_offline_load")!;
+      expect(itemReads).toBe(1);
+      expect(entry.getState()).toMatchObject({
+        loadingConversation: true,
+        conversationLoadError: null,
+      });
+
+      onLine.mockReturnValue(true);
+      window.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(100);
+      await switched;
+
+      expect(itemReads).toBe(2);
+      expect(entry.getState()).toMatchObject({
         loadingConversation: false,
         conversationLoadError: null,
       });

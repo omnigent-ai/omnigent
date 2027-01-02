@@ -50,10 +50,6 @@ export const useGridSessions = () => useContext(GridSessionsContext);
 
 export function GridSessionsProvider({ children }: { children: ReactNode }) {
   const enabled = isFeatureEnabled(useServerInfo(), "grid_sessions_display_ui");
-  return enabled ? <EnabledGridSessionsProvider>{children}</EnabledGridSessionsProvider> : children;
-}
-
-function EnabledGridSessionsProvider({ children }: { children: ReactNode }) {
   const desktop = !useIsMobileViewport();
   const viewerId = useViewerId();
   const identityReady = useIdentityReady();
@@ -64,7 +60,7 @@ function EnabledGridSessionsProvider({ children }: { children: ReactNode }) {
   const conversationId = isTempConvId(routeConversationId) ? undefined : routeConversationId;
   const navigate = useNavigate();
   const storageKey =
-    viewerId === null || !desktop
+    !enabled || viewerId === null || !desktop
       ? null
       : `omnigent:session-grids:${getOmnigentServerIdentity() ?? "default"}:${viewerId}`;
   const read = useCallback(() => {
@@ -171,7 +167,11 @@ function EnabledGridSessionsProvider({ children }: { children: ReactNode }) {
     identityReady,
     desktop,
   ]);
-  return <GridSessionsContext.Provider value={value}>{children}</GridSessionsContext.Provider>;
+  return (
+    <GridSessionsContext.Provider value={enabled ? value : null}>
+      {children}
+    </GridSessionsContext.Provider>
+  );
 }
 
 /** The grid's name, or its sessions' titles in pane order. */
