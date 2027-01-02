@@ -563,9 +563,11 @@ class FactoryRuntime:
             max_workers=4, thread_name_prefix="factory-slack-manager"
         )
         self.slack_manager_loop: asyncio.AbstractEventLoop | None = None
-        self.slack_manager_check_host: (
-            Callable[[str | None, str | None, str, str], Awaitable[ManagerPlacement | None]] | None
-        ) = None
+        # Called as (owner, host_id, project_id, execution_target, *, team), with the team
+        # its caller read for the request.
+        self.slack_manager_check_host: Callable[..., Awaitable[ManagerPlacement | None]] | None = (
+            None
+        )
         self.slack_manager_create_session: (
             Callable[[ScheduledTask, Project], PreparedManagerSession] | None
         ) = None
@@ -587,6 +589,9 @@ class FactoryRuntime:
         # It may make bounded blocking reads, so a caller on the event loop runs it in a
         # worker thread. ``None`` makes every project personal; a raise never reads as one.
         self.factory_team: Callable[[Project], FactoryTeam | None] | None = None
+        # Whether the deployment's Slack bot is in a channel, or None when it can't tell;
+        # read only through require_bot_in_channel(), in a worker thread.
+        self.slack_bot_in_channel: Callable[[Project, str], bool | None] | None = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.scheduled_task_store = scheduled_task_store

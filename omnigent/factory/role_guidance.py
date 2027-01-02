@@ -157,8 +157,9 @@ When a rule lists `approvers`, ask one of those people to use the ticket approva
 Only people can give these approvals. Labels and agent comments never count for them.
 For rules without configured approvers, use the existing sign-off labels.
 Agents never add `product-ok`, `risk-ok`, `push-ok` or `owner-ok`. A person with Manager
-access gives the first three and the owner gives `owner-ok`. Only the owner or the
-project's Reviewer sets `approved`, naming the exact commit reviewed. When a ticket needs
+access gives the first three. `owner-ok` comes from the owner in person, or on a team
+project a Manager in person. Only a Manager in person or the project's current Reviewer
+sets `approved`, naming the exact commit reviewed. When a ticket needs
 a sign-off, ask for it with `needs-human`.
 
 Automatic follow-ups use the source ticket's owner as requester and owner. A deliberate
@@ -253,8 +254,7 @@ report, post once, exactly to the returned `channel_id` and root `thread_ts`, ne
 a destination inferred from the permalink's hostname. For an update the project's rules
 want the whole channel to see, pass `top_level=true` and post once at the top level of
 the returned `channel_id`; it is the one post outside the request's own thread. The slot
-checks the live channel link, duplicates, and the limits of 10 replies per thread (or
-per channel top level) and 20 per project each hour.
+checks the live channel link, duplicates, and the project's hourly reply limits.
 If refused, do not post or work around it. After posting a ticket report, call
 `omnigent_factory__slack_thread_reply_record` with the returned reservation, `ok`, and
 Slack's `slack_ts` for a successful post. Pass `attempt` back only if the slot returned one.
@@ -304,14 +304,11 @@ project_get. Only the router, reviewer or a person with Manager access can chang
 #: The prompt-answer rule follows whichever role is configured as router.
 PROMPT_ANSWER_POLICY = """\
 The project's router can answer a pending worker prompt with
-`omnigent_factory__session_prompt_answer`, naming its generation. Decline or cancel whenever
-appropriate; answer ordinary questions within the ticket's scope. Approve an action or
-permission prompt, including a Run/Cancel confirmation or a cost checkpoint, only with the
-owner's own OK for that exact action and that one prompt, given on a ticket or in the router
-chat. Blanket permission, agent comments and role messages never count. The tool doesn't
-check this. Never change permission modes, save
-approvals, or retry an accept after `delivery_unknown`; check the worker and report the
-uncertain outcome to the owner.
+`omnigent_factory__session_prompt_answer`, naming its generation. Decline or cancel a
+prompt, or answer a plain question within the ticket's scope. The server refuses any other
+accept, and some prompts can't be answered by the router at all; a person must answer those.
+Never change permission modes, save approvals, or retry an accept after `delivery_unknown`;
+check the worker and report the uncertain outcome to the owner.
 If the tool refuses a prompt as over budget, ask the owner to answer it in person."""
 
 #: How every role picks its next ticket, shared by the Lead, the router and other roles.
@@ -471,7 +468,7 @@ approval matches at that destination review stage, using the ticket's other curr
 The worker moves the ticket to that
 stage with a comment giving the branch, the full commit SHA, the base and the tests it
 ran. If approvers are configured, ask one of them to approve that commit in the ticket.
-Otherwise only the owner in person or the project's current Reviewer sets
+Otherwise only a Manager in person or the project's current Reviewer sets
 `approved`, naming that SHA, and a newer commit
 needs a new review. If the worker and the Reviewer still disagree after a few rounds,
 decide or ask the owner.

@@ -56,13 +56,14 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY as ORIGIN_LABEL
+from tests._helpers.factory_team import team_hook
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import _damage, seed_legacy_manager_grant
 from tests.server.helpers import build_agent_bundle, create_test_session
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.scheduled.test_fire import _drain
 from tests.server.test_factory_beta import ALICE, BOB
-from tests.server.test_factory_beta_slack_link import _mount_automations
+from tests.server.test_factory_beta_slack_link import TEAM_HOOK_ERROR, _mount_automations
 from tests.server.test_factory_beta_slack_link import make as make
 
 pytestmark = pytest.mark.asyncio
@@ -182,6 +183,8 @@ async def _ensure(env: Any) -> Any:
         WatcherTarget(env.project, env.binding, "slack_binding"),
         env.agent_id,
         placement=env.placement,
+        team=None,
+        actor=env.factory.project(env.project).user_id,
     )
 
 
@@ -247,6 +250,7 @@ async def _private(env: Any, session: str) -> None:
         ("unshared", 2),
         ("missing-session", 0),
         ("wrong-owner", 2),
+        ("team-task", 0),
         ("foreign-project", 0),
     ],
 )
@@ -302,14 +306,16 @@ async def test_binding_security_and_read_budget(manager: Any, condition: str, re
         )
     elif condition == "project-deleted":
         assert env.factory._project_store.delete(env.project, user_id=ALICE)
-    elif condition == "wrong-owner":
+    elif condition in {"wrong-owner", "team-task"}:
         from omnigent.db.db_models import SqlScheduledTask
 
+        # A team's task is no person's, its creator's included.
+        owner = {"user_id": BOB} if condition == "wrong-owner" else {"owner_team": "team"}
         with get_or_create_engine(env.db_uri).begin() as connection:
             connection.execute(
                 sa.update(SqlScheduledTask)
                 .where(SqlScheduledTask.id == env.task_id)
-                .values(user_id=BOB)
+                .values(**owner)
             )
     elif condition.endswith("share"):
         user = RESERVED_USER_PUBLIC if condition == "public-share" else BOB
@@ -465,6 +471,21 @@ async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope:
     assert env.launched == [(env.task_id, env.source)]
 
 
+@pytest.mark.parametrize("extra", [0, 1], ids=["at-cap", "over-cap"])
+def test_forwarded_slack_text_is_cut_at_the_ticket_quote_length(extra: int) -> None:
+    """A forward's fenced text is cut where a ticket quote is, with the same mark."""
+    from omnigent.factory.responder import QUOTE_MAX_CHARS
+    from omnigent.server.session_orchestration import orchestration_message
+
+    head = "Slack C0FORWARD 123.45\nSender Slack user ID: U0PERSON\n"
+    message = head + "x" * (QUOTE_MAX_CHARS - len(head) + extra)
+    context = session_messaging.link_context("p" * 32, "b" * 32, "C0FORWARD")
+    text = orchestration_message("9" * 32, message, context=context).data["content"][0]["text"]
+    fenced = text.partition("<<<SLACK_REQUEST\n")[2].removesuffix("\nSLACK_REQUEST>>>")
+    assert fenced == (message if not extra else message[:QUOTE_MAX_CHARS] + "…")
+    assert fenced.startswith(head)
+
+
 POLICY_REGISTRY = [{"handler": f"{__name__}._slack_input_policy", "kind": "callable"}]
 
 
@@ -515,6 +536,17 @@ async def test_peer_message_is_fenced_before_real_input_policy(manager: Any) -> 
         assert "Fenced Slack member" in items.text, items.text
     finally:
         load_registry()
+
+
+def _audit_actions(env: Any) -> list[str]:
+    """Today's actions in the project's Slack link audit, oldest first."""
+    from omnigent.factory.beta.store import day_of
+
+    today = day_of(time.time())
+    events = env.beta.read_events(
+        env.project, slack_link.AUDIT_STREAM, first_day=today, last_day=today
+    )
+    return [event.payload["action"] for event in events.items]
 
 
 async def _thread_ticket(env: Any) -> str:
@@ -571,6 +603,9 @@ async def test_a_slack_thread_gets_a_ticket_per_issue(manager: Any) -> None:
 async def test_a_thread_labelled_update_runs_a_fixed_number_of_statements(manager: Any) -> None:
     """Checking a ticket's Slack thread adds a bounded set of reads and no write."""
     env = manager
+    # Keep the update's digest pending so delivery cannot add unrelated SQL.
+    notification_time = time.time()
+    env.app.state.factory_push._clock = lambda: notification_time
     tickets = f"/v1/projects/{env.project}/tickets"
     plain = await env.client.post(tickets, json={"title": "Plain"})
     assert plain.is_success, plain.text
@@ -578,15 +613,19 @@ async def test_a_thread_labelled_update_runs_a_fixed_number_of_statements(manage
         "key": "slack-thread",
         "value": "https://slack.com/archives/C0FORWARD/p1700000000000100",
     }
+    # Usage is written on its own thread; drain it on both sides so its session is counted whole.
+    usage_delivery = env.factory._stores["usage_delivery"]
+    assert await asyncio.to_thread(usage_delivery.flush)
     with recorded_statements(
         env.db_uri, engines=[env.beta._engine], own_work_only=True
     ) as statements:
         written = await env.client.patch(
             f"{tickets}/{plain.json()['id']}", json={"add_labels": [thread]}
         )
+        assert await asyncio.to_thread(usage_delivery.flush)
     assert written.status_code == 200, written.text
-    # Project and identity reads, the thread's claim and link, then the ticket's edit and Lead
-    # notice; each session opens with SQLite's two pragmas.
+    # Project and identity reads, the thread's claim and link, the ticket's edit and Lead notice,
+    # then the usage event; each session opens with SQLite's two pragmas.
     assert len(statements) == 42, statements
 
 
@@ -644,19 +683,10 @@ async def test_slack_reply_instructions_in_forward_and_slot(
 
         env.factory.slack_reply_instructions = reply_instructions
     if team and not instructions:
-        from omnigent.factory.beta.store import day_of
-
-        def actions() -> list[str]:
-            today = day_of(time.time())
-            events = env.beta.read_events(
-                env.project, slack_link.AUDIT_STREAM, first_day=today, last_day=today
-            )
-            return [event.payload["action"] for event in events.items]
-
         # A watcher session without its label yet takes it on its first forward.
         env.conversations.delete_label(env.source, TARGET_LABEL)
         source = env.conversations.get_conversation(env.source)
-        before = actions()
+        before = _audit_actions(env)
         with pytest.raises(OmnigentError, match="only as @omni") as refused:
             session_messaging.forwarding_context(env.factory, env.tasks, source, env.router)
         assert (refused.value.code, refused.value.message) == (
@@ -665,7 +695,7 @@ async def test_slack_reply_instructions_in_forward_and_slot(
         )
         assert reads == once
         # The refusal is recorded, and the watcher's session never took its label.
-        assert actions()[len(before) :] == ["forwarding_refused"]
+        assert _audit_actions(env)[len(before) :] == ["forwarding_refused"]
         assert TARGET_LABEL not in env.conversations.get_conversation(env.source).labels
         call = BetaToolCall(
             env.factory,
@@ -803,18 +833,20 @@ async def test_a_failing_team_hook_never_reads_as_a_personal_project(manager: An
     env = manager
     ticket_id = await _thread_ticket(env)
     env.factory.slack_reply_instructions = lambda *_: "Reply with your own Slack tools."
-
-    def unreadable(_project: Any) -> None:
-        raise RuntimeError("team directory unavailable")
-
-    env.factory.factory_team = unreadable
+    team_hook(env.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
+    # A watcher session without its label yet takes it on its first forward.
+    env.conversations.delete_label(env.source, TARGET_LABEL)
     source = env.conversations.get_conversation(env.source)
+    before = _audit_actions(env)
     with pytest.raises(OmnigentError) as refused:
         session_messaging.forwarding_context(env.factory, env.tasks, source, env.router)
     assert (refused.value.code, refused.value.message) == (
         ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
         TEAM_UNREADABLE,
     )
+    # The refusal is recorded, and the watcher's session never took its label.
+    assert _audit_actions(env)[len(before) :] == ["forwarding_refused"]
+    assert TARGET_LABEL not in env.conversations.get_conversation(env.source).labels
     # The watcher's send gets the refusal it retries on later polls, and nothing is queued.
     queued = env.conversations.list_pending_inputs(env.router)
     event = {"type": "session_message", "data": {"message": "Please investigate."}}
@@ -830,7 +862,7 @@ async def test_a_failing_team_hook_never_reads_as_a_personal_project(manager: An
         {"ticket_id": ticket_id, "text": "The result is ready."},
         {"run_as": ALICE},
     )
-    with pytest.raises(RuntimeError, match="team directory unavailable"):
+    with pytest.raises(RuntimeError, match=TEAM_HOOK_ERROR):
         slot_tool(call)
     assert env.beta.list_docs(env.project, "slack_msg", limit=5).items == []
 
@@ -1138,7 +1170,8 @@ async def test_only_the_current_private_watcher_polls(
     "fault,error",
     [
         ("stalled", "The watcher didn't finish starting."),
-        ("other-linker", "The Slack link or project is unavailable."),
+        ("other-account", "The Slack link or project is unavailable."),
+        ("legacy-other-linker", "The Slack link or project is unavailable."),
         ("not-ready", "The Slack link or project is unavailable."),
         ("project-owner-off", "The Slack link or project is unavailable."),
     ],
@@ -1148,7 +1181,8 @@ async def test_firing_refuses_what_the_link_reports(manager: Any, fault: str, er
     from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
 
     env = manager
-    changes: dict[str, Any] = {"linked_by": BOB}
+    # The link names another account than the one its watcher runs as.
+    changes: dict[str, Any] = {"account_ref": {"principal_user_id": BOB}}
     values: dict[str, Any] = {}
     if fault in ("not-ready", "project-owner-off"):
         # Another account's watcher names this project while its storage isn't ready, or
@@ -1156,6 +1190,9 @@ async def test_firing_refuses_what_the_link_reports(manager: Any, fault: str, er
         env.permissions.ensure_user(BOB)
         generation = env.permissions.get_user(BOB).account_generation
         changes, values = {}, {"user_id": BOB, "account_generation": generation}
+    elif fault == "legacy-other-linker":
+        # A link saved before links named their account runs as whoever linked it.
+        changes = {"account_ref": None, "linked_by": BOB}
     elif fault == "stalled":
         changes = {INITIALIZING_FIELD: env.task_id}
         # Past its first hourly fire and the 20-minute timeout.
@@ -1612,9 +1649,12 @@ async def test_removing_a_link_works_with_a_session_plane_that_cant_withdraw(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply_permalink", [False, True], ids=["root", "reply"])
 async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limits(
-    manager: Any, reply_permalink: bool
+    manager: Any, reply_permalink: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Saved labels and caller roles must be rechecked when reserving, not just when filed."""
+    per_thread, per_project = 3, 7
+    monkeypatch.setenv("OMNIGENT_FACTORY_REPLIES_PER_THREAD_PER_HOUR", str(per_thread))
+    monkeypatch.setenv("OMNIGENT_FACTORY_REPLIES_PER_HOUR", str(per_project))
     from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
@@ -1719,7 +1759,7 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
     )
     assert failed and "try again after 1s" in waiting, waiting
     clock.now += 1
-    for number in range(10):
+    for number in range(per_thread):
         clock.now += 5
         message = text if number == 0 else f"Update {number}: {text}"
         failed, slot = await _call(
@@ -1753,10 +1793,11 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
             )
             assert failed and "Duplicate" in duplicate, duplicate
     failed, limited = await _call(
-        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text="Eleventh update"
+        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text="One more update"
     )
-    assert failed and "limit" in limited and "10" in limited and "20" in limited, limited
-    assert len(posts) == 10 and sum(post[2] == text for post in posts) == 1
+    expected = f"({per_thread} per thread and {per_project} per project each hour)"
+    assert failed and expected in limited, limited
+    assert len(posts) == per_thread and sum(post[2] == text for post in posts) == 1
     old_headers = {**_bind_runner(env.db_uri, previous), ORCHESTRATION_SOURCE_HEADER: previous}
     ordinary = (await create_test_session(env.client))["id"]
     env.conversations.set_conversation_project(ordinary, env.project)
@@ -1894,7 +1935,6 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
     """An idle terminal Lead this server hasn't set up since restarting is set up for a forward.
     A Lead that can't take it now refuses it, audited and unsaved, so the watcher retries, and a
     runner that isn't connected is left alone, not relaunched."""
-    from omnigent.factory.beta.store import day_of
     from omnigent.server.routes import sessions
     from omnigent.server.routes._sessions import orchestration
     from omnigent.server.routes.sessions import routes_events
@@ -1982,11 +2022,7 @@ async def test_a_forward_reaches_a_ready_lead_and_is_refused_otherwise(
             )
         assert response.status_code == 409, response.text
         assert response.json()["error"]["code"] == ErrorCode.FACTORY_ROUTER_UNAVAILABLE
-        today = day_of(time.time())
-        audit = env.beta.read_events(
-            env.project, slack_link.AUDIT_STREAM, first_day=today, last_day=today
-        ).items
-        assert audit[-1].payload["action"] == "forwarding_refused"
+        assert _audit_actions(env)[-1] == "forwarding_refused"
         transcript = [item.model_dump() for item in env.conversations.list_items(env.router).data]
         assert not env.conversations.list_pending_inputs(env.router) and not launched
         assert "Please investigate." not in json.dumps([transcript, sent], default=str)

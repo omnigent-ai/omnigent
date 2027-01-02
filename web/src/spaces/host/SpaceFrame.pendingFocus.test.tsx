@@ -7,6 +7,7 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { SpaceFrame } from "./SpaceFrame";
+import { SPACE_PENDING_INPUT_ARM_DELAY_MS } from "./SpacePendingInputPopover";
 import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource";
 import { WHERE_WAS_I_HTML } from "../templates/whereWasITemplate";
 import type { Space } from "../api/spaceApi";
@@ -250,6 +251,9 @@ it.each(["redraw-first", "focus-first", "focus-moved", "host-focus-moved"])(
     expect(spaceDocument.body).toHaveTextContent("Pick the export format");
     fireEvent.click(spaceDocument.getElementById("live")!);
     await settle();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SPACE_PENDING_INPUT_ARM_DELAY_MS);
+    });
     fireEvent.click(screen.getByRole("button", { name: /^Allow$/ }));
     await settle();
     await act(async () => {

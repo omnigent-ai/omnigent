@@ -2,6 +2,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -148,6 +149,9 @@ export const SPACE_CONTENT_SECURITY_POLICY = [
   "form-action 'none'",
   "manifest-src 'none'",
   "base-uri 'none'",
+  // For browsers that add this directive. As of December 2026 Chromium, Firefox and WebKit ignore
+  // it, so WebRTC in a nested document stays a way out (`designs/SPACES.md`).
+  "webrtc 'block'",
 ].join("; ");
 
 /** Scripts only: an opaque origin, no forms, pop-ups, top navigation, or same-origin access. */
@@ -498,6 +502,8 @@ function elicitationKey(raw: Record<string, unknown>): string {
 const PENDING_INPUT_KINDS_WAIT_MS = 5_000;
 // How long the space gets to re-render the control that opened an answer sheet before focus returns.
 const PENDING_INPUT_FOCUS_RETURN_MS = 100;
+// Extra time after that for the frame to get the focus event and take focus.
+const PENDING_INPUT_FOCUS_IGNORE_MS = 400;
 
 interface FrameMount {
   frameId: string;
@@ -561,6 +567,12 @@ export function SpaceFrame({
   // The viewer's answer to letting this mount read their sessions, asked once per page load.
   const [sessionsAccess, setSessionsAccess] = useState<PendingConfirmation | null>(null);
   const sessionsAccessRef = useRef<Promise<boolean> | null>(null);
+  const pendingSessionsAccessRef = useRef<PendingConfirmation | null>(null);
+  const sessionsShownAtRef = useRef<number | null>(null);
+  const shownSessionsAccess = parked ? null : sessionsAccess;
+  useLayoutEffect(() => {
+    sessionsShownAtRef.current = shownSessionsAccess === null ? null : Date.now();
+  }, [shownSessionsAccess]);
   const declineSessionsAccessRef = useRef<HTMLButtonElement>(null);
   // The viewer's answers to reading each project's tickets, asked once per project and page load.
   // One question is open at a time; the others wait in arrival order.
@@ -568,11 +580,12 @@ export function SpaceFrame({
   const ticketsQueueRef = useRef<PendingTicketsAccess[]>([]);
   const ticketsAccessByProjectRef = useRef(new Map<string, Promise<boolean>>());
   const ticketsAskedProjectsRef = useRef(new Set<string>());
-  // The question on screen and when it appeared, so a press meant for the last one can't answer it.
-  const ticketsShownRef = useRef<{ question: PendingTicketsAccess | null; at: number }>({
-    question: null,
-    at: 0,
-  });
+  // When the visible question appeared, so input waits for its arm delay.
+  const ticketsShownAtRef = useRef<number | null>(null);
+  const shownTicketsAccess = !parked && ticketsActive === true ? ticketsAccess : null;
+  useLayoutEffect(() => {
+    ticketsShownAtRef.current = shownTicketsAccess === null ? null : Date.now();
+  }, [shownTicketsAccess]);
   const declineTicketsAccessRef = useRef<HTMLButtonElement>(null);
   // The consent decisions open now; the calls they hold wait while any is open.
   const consentWaitsRef = useRef(new Set<"sessions" | "tickets">());
@@ -870,6 +883,7 @@ export function SpaceFrame({
         ...(kind === "tickets" ? { projectId } : {}),
         revisionId: latest.content.revision_id,
         ownsSpace: latest.app.owner_id === latest.app.viewer_id,
+        capabilities: latest.content.capabilities,
       };
     },
     [preview],
@@ -885,7 +899,9 @@ export function SpaceFrame({
         resolve(true);
         return;
       }
-      setSessionsAccess({ resolve, scope });
+      const pending = { resolve, scope };
+      pendingSessionsAccessRef.current = pending;
+      setSessionsAccess(pending);
       setConsentWaiting("sessions", true);
     });
     return sessionsAccessRef.current;
@@ -896,12 +912,9 @@ export function SpaceFrame({
   // the first one can show.
   const showNextTicketsAccess = useCallback(() => {
     const head = ticketsQueueRef.current[0];
-    const ready = head !== undefined && head.projectName !== null;
-    if (ready && ticketsShownRef.current.question !== head) {
-      ticketsShownRef.current = { question: head, at: Date.now() };
-    }
-    setTicketsAccess(ready ? head : null);
-    setConsentWaiting("tickets", ready);
+    const shown = head !== undefined && head.projectName !== null ? head : null;
+    setTicketsAccess(shown);
+    setConsentWaiting("tickets", shown !== null);
   }, [setConsentWaiting]);
 
   // Space code that reads a project's tickets could copy them where others who can reach the
@@ -1156,6 +1169,13 @@ export function SpaceFrame({
       if (!shown) return;
       shownPendingInputRef.current = null;
       setShownPendingInput(null);
+      // Focus returning to the space's frame here (the popover's, and the space's own after the
+      // event below) is not a gesture, so an old click must not let the next call through.
+      if (returnFocus) {
+        gateRef.current?.ignoreFrameFocusFor(
+          PENDING_INPUT_FOCUS_RETURN_MS + PENDING_INPUT_FOCUS_IGNORE_MS,
+        );
+      }
       // Answered only once the server's count says so: a failed answer still waits, and a session
       // no longer loaded may still wait.
       const answered = sessionState(shown.sessionId, { confirmed: true }) === "answered";
@@ -1234,31 +1254,52 @@ export function SpaceFrame({
     if (ticketsAccess !== null) declineTicketsAccessRef.current?.focus();
   }, [ticketsAccess]);
 
+  const isAccessPromptReady = useCallback((shownAt: number | null) => {
+    return (
+      shownAt !== null &&
+      !parkedRef.current &&
+      Date.now() - shownAt >= SPACE_PENDING_INPUT_ARM_DELAY_MS
+    );
+  }, []);
+
   // "Don't allow" holds for the page load: the refused promise stays cached. Escape and the close
   // button only dismiss the dialog ("Not now"), so the next call asks again.
   const settleSessionsAccess = useCallback(
-    (allowed: boolean, remembered = false) => {
+    (shown: PendingConfirmation | null, allowed: boolean, remembered = false) => {
+      if (
+        shown === null ||
+        pendingSessionsAccessRef.current !== shown ||
+        !isAccessPromptReady(sessionsShownAtRef.current)
+      )
+        return;
+      pendingSessionsAccessRef.current = null;
       if (!allowed) {
         reportFrameError("consent_declined", "sessions_read");
         if (!remembered) sessionsAccessRef.current = null;
       }
       setConsentWaiting("sessions", false);
-      setSessionsAccess((pending) => {
-        if (allowed && pending?.scope) rememberSpaceConsent(pending.scope);
-        pending?.resolve(allowed);
-        return null;
-      });
+      if (allowed && shown.scope) rememberSpaceConsent(shown.scope);
+      shown.resolve(allowed);
+      setSessionsAccess(null);
     },
-    [reportFrameError, setConsentWaiting],
+    [isAccessPromptReady, reportFrameError, setConsentWaiting],
   );
 
   // The same semantics as the sessions decision, for each project's tickets. Settles the question
   // on screen; the next one in line opens after it.
   const settleTicketsAccess = useCallback(
-    (allowed: boolean, remembered = false) => {
+    (shown: PendingTicketsAccess | null, allowed: boolean, remembered = false) => {
       const queue = ticketsQueueRef.current;
-      const pending = queue.shift();
-      if (pending === undefined) return;
+      const shownAt = ticketsShownAtRef.current;
+      if (
+        shown === null ||
+        queue[0] !== shown ||
+        latestRef.current.ticketsActive !== true ||
+        !isAccessPromptReady(shownAt)
+      )
+        return;
+      queue.shift();
+      const pending = shown;
       if (!allowed) {
         reportFrameError("consent_declined", "tickets_read");
         if (!remembered) ticketsAccessByProjectRef.current.delete(pending.projectId);
@@ -1267,14 +1308,17 @@ export function SpaceFrame({
       pending.resolve(allowed);
       showNextTicketsAccess();
     },
-    [reportFrameError, showNextTicketsAccess],
+    [isAccessPromptReady, reportFrameError, showNextTicketsAccess],
   );
-  // A pointer press within moments of a question appearing, or the later clicks of a
-  // multi-click, were meant for the question before it; keyboard answers (no detail) always count.
-  const answerTicketsAccess = (event: { detail: number }, allowed: boolean) => {
-    const soon = Date.now() - ticketsShownRef.current.at < SPACE_PENDING_INPUT_ARM_DELAY_MS;
-    if (event.detail > 1 || (event.detail !== 0 && soon)) return;
-    settleTicketsAccess(allowed, !allowed);
+  // Later clicks of a multi-click still belong to the previous question.
+  const answerAccess = <Prompt extends PendingConfirmation>(
+    settle: (shown: Prompt | null, allowed: boolean, remembered?: boolean) => void,
+    shown: Prompt | null,
+    event: { detail: number },
+    allowed: boolean,
+  ) => {
+    if (event.detail > 1) return;
+    settle(shown, allowed, !allowed);
   };
 
   const connect = useCallback(
@@ -1498,10 +1542,13 @@ export function SpaceFrame({
     pushRef.current = null;
     // A reloaded space asks again before it reads the viewer's sessions or tickets.
     sessionsAccessRef.current = null;
+    pendingSessionsAccessRef.current = null;
+    sessionsShownAtRef.current = null;
     setSessionsAccess(null);
     ticketsQueueRef.current = [];
     ticketsAccessByProjectRef.current.clear();
     ticketsAskedProjectsRef.current.clear();
+    ticketsShownAtRef.current = null;
     setTicketsAccess(null);
     consentWaitsRef.current.clear();
     closePendingInput();
@@ -1780,12 +1827,21 @@ export function SpaceFrame({
       )}
       <Dialog
         // Away from a Home space's Home tab, or while parked, the question waits, as a session's does.
-        open={ticketsAccess !== null && !parked && ticketsActive === true}
-        onOpenChange={(open) => !open && settleTicketsAccess(false)}
+        open={shownTicketsAccess !== null}
+        onOpenChange={(open) => !open && settleTicketsAccess(shownTicketsAccess, false)}
       >
         <DialogContent
           className="z-[51]"
           showCloseButton={false}
+          onEscapeKeyDown={(event) => {
+            if (event.repeat) event.preventDefault();
+          }}
+          // Pointer-down has no click count; dismiss on the overlay's click instead.
+          onPointerDownOutside={(event) => event.preventDefault()}
+          onOverlayClick={(event) => {
+            if (event.detail > 1) return;
+            settleTicketsAccess(shownTicketsAccess, false);
+          }}
           onOpenAutoFocus={(event) => {
             event.preventDefault();
             declineTicketsAccessRef.current?.focus();
@@ -1798,6 +1854,9 @@ export function SpaceFrame({
               className="absolute top-5 right-6 mobile-touch-target"
               aria-label="Not now"
               componentId="spaces.tickets_access.not_now"
+              onClick={(event) => {
+                if (event.detail > 1) event.preventDefault();
+              }}
             >
               <XIcon className="size-5 text-muted-foreground" />
             </Button>
@@ -1821,14 +1880,18 @@ export function SpaceFrame({
               variant="outline"
               className="mobile-touch-target"
               componentId="spaces.tickets_access.decline"
-              onClick={(event) => answerTicketsAccess(event, false)}
+              onClick={(event) =>
+                answerAccess(settleTicketsAccess, shownTicketsAccess, event, false)
+              }
             >
               Don’t allow
             </Button>
             <Button
               className="mobile-touch-target"
               componentId="spaces.tickets_access.allow"
-              onClick={(event) => answerTicketsAccess(event, true)}
+              onClick={(event) =>
+                answerAccess(settleTicketsAccess, shownTicketsAccess, event, true)
+              }
             >
               Allow
             </Button>
@@ -1837,13 +1900,22 @@ export function SpaceFrame({
       </Dialog>
       <Dialog
         // A parked frame's question waits, still open, for the viewer to come back to it.
-        open={sessionsAccess !== null && !parked}
-        onOpenChange={(open) => !open && settleSessionsAccess(false)}
+        open={shownSessionsAccess !== null}
+        onOpenChange={(open) => !open && settleSessionsAccess(shownSessionsAccess, false)}
       >
         <DialogContent
           // Stay above DialogOverlay (z-50) if reopened while the close animation is still mounted.
           className="z-[51]"
           showCloseButton={false}
+          onEscapeKeyDown={(event) => {
+            if (event.repeat) event.preventDefault();
+          }}
+          // Pointer-down has no click count; dismiss on the overlay's click instead.
+          onPointerDownOutside={(event) => event.preventDefault()}
+          onOverlayClick={(event) => {
+            if (event.detail > 1) return;
+            settleSessionsAccess(shownSessionsAccess, false);
+          }}
           onOpenAutoFocus={(event) => {
             event.preventDefault();
             declineSessionsAccessRef.current?.focus();
@@ -1856,6 +1928,9 @@ export function SpaceFrame({
               className="absolute top-5 right-6 mobile-touch-target"
               aria-label="Not now"
               componentId="spaces.sessions_access.not_now"
+              onClick={(event) => {
+                if (event.detail > 1) event.preventDefault();
+              }}
             >
               <XIcon className="size-5 text-muted-foreground" />
             </Button>
@@ -1879,14 +1954,18 @@ export function SpaceFrame({
               variant="outline"
               className="mobile-touch-target"
               componentId="spaces.sessions_access.decline"
-              onClick={() => settleSessionsAccess(false, true)}
+              onClick={(event) =>
+                answerAccess(settleSessionsAccess, shownSessionsAccess, event, false)
+              }
             >
               Don’t allow
             </Button>
             <Button
               className="mobile-touch-target"
               componentId="spaces.sessions_access.allow"
-              onClick={() => settleSessionsAccess(true)}
+              onClick={(event) =>
+                answerAccess(settleSessionsAccess, shownSessionsAccess, event, true)
+              }
             >
               Allow
             </Button>

@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
+import { factoryKeys } from "@/lib/factoryApi";
 import type * as FactoryOptInModule from "@/projectHome/FactoryOptInField";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -158,6 +159,12 @@ function chooseHost(name: string) {
     pointerType: "mouse",
   });
   fireEvent.click(screen.getByRole("option", { name }));
+}
+
+/** Turn the server's default_system_prompt feature on, which shows the field. */
+function offerSystemPrompt() {
+  const info = serverInfoMock.value as { features: Record<string, unknown> };
+  info.features = { ...info.features, default_system_prompt: true };
 }
 
 beforeEach(() => {
@@ -660,6 +667,69 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-worktree"));
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", {}));
+  });
+
+  it("seeds the stored system prompt and saves an edited one with the config's other keys", async () => {
+    offerSystemPrompt();
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { system_prompt: "Review the diff.", icon: "🔥" },
+    });
+    renderDialog();
+
+    const input = await screen.findByTestId("project-settings-system-prompt");
+    await waitFor(() => expect(input).toHaveValue("Review the diff."));
+    fireEvent.change(input, { target: { value: "  Check the types first.  " } });
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() => expect(projectPatch).toHaveBeenCalled());
+    expect(projectPatch).toHaveBeenCalledWith("p_1", {
+      system_prompt: "Check the types first.",
+      icon: "🔥",
+    });
+  });
+
+  it("removes the stored system prompt key when the field is cleared", async () => {
+    offerSystemPrompt();
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { system_prompt: "Review the diff." },
+    });
+    renderDialog();
+
+    const input = await screen.findByTestId("project-settings-system-prompt");
+    await waitFor(() => expect(input).toHaveValue("Review the diff."));
+    fireEvent.change(input, { target: { value: "   " } });
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() => expect(projectPatch).toHaveBeenCalledWith("p_1", {}));
+  });
+
+  it("keeps a stored system prompt when saving while the feature is off", async () => {
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { system_prompt: "Review the diff.", use_worktree: true },
+    });
+    renderDialog();
+    await waitFor(() =>
+      expect(screen.getByTestId("project-settings-worktree")).toHaveAttribute(
+        "data-state",
+        "checked",
+      ),
+    );
+
+    // The field is hidden, but its state was still seeded from the stored prompt.
+    expect(screen.queryByTestId("project-settings-system-prompt")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() => expect(projectPatch).toHaveBeenCalled());
+    expect(projectPatch).toHaveBeenCalledWith("p_1", {
+      system_prompt: "Review the diff.",
+      use_worktree: true,
+    });
   });
 
   it("hides the sandbox option when managed sandboxes are disabled", async () => {
@@ -2629,3 +2699,148 @@ describe("ProjectSettingsDialog", () => {
     expect(readProjectLaunchDefaults("p_1", {})).toEqual(launch);
   });
 });
+
+it.each([
+  { owner: false, creator_controls: true },
+  { owner: false, creator_controls: false },
+  { owner: true, creator_controls: false },
+])(
+  "uses shared creator controls for Factory settings (owner $owner, server $creator_controls)",
+  async ({ owner, creator_controls }) => {
+    factoryEnabledMock.real = true;
+    factoryEnabledMock.value = null;
+    const fallback = globalThis.fetch;
+    let enabled = true;
+    const writes: unknown[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path === "/v1/sessions/projects")
+        return Response.json(owner ? [{ id: "p_1", name: "Work" }] : []);
+      if (path === "/v1/projects/p_1/factory") {
+        if (init?.method === "PUT") {
+          const body = JSON.parse(String(init.body));
+          if (body.enabled && !owner) return Response.json({}, { status: 404 });
+          writes.push(body);
+          enabled = body.enabled;
+          return Response.json({ enabled, creator_controls });
+        }
+        return enabled
+          ? Response.json({ enabled, creator_controls })
+          : Response.json({}, { status: 404 });
+      }
+      return fallback(input, init);
+    });
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { host_id: "h1", workspace: "/repo" },
+    });
+    renderDialog();
+    await screen.findByTestId("project-settings-save");
+    if (!owner && !creator_controls) {
+      await waitFor(() => expect(factoryEnabledMock.report).not.toBeNull());
+      expect(screen.queryByRole("switch", { name: "Factory" })).toBeNull();
+      return;
+    }
+    const toggle = await screen.findByRole("switch", { name: "Factory" });
+    if (owner) {
+      expect(toggle).toBeChecked();
+      return;
+    }
+    expect(
+      await screen.findByText("Only the project owner can turn Factory back on."),
+    ).toBeVisible();
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    await waitFor(() => expect(writes).toEqual([{ enabled: false }]));
+    await waitFor(() => expect(screen.queryByRole("switch", { name: "Factory" })).toBeNull());
+  },
+);
+
+it("keeps a non-owner creator's off switch disabled while settings are rechecked", async () => {
+  const { FactoryOptInField } = await vi.importActual<typeof FactoryOptInModule>(
+    "@/projectHome/FactoryOptInField",
+  );
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // The cached off confirmation lasts until the non-owner's settings read returns 404.
+  client.setQueryData(factoryKeys.optIn("p_1"), { enabled: false, creator_controls: true });
+  let release!: () => void;
+  const recheck = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const puts: unknown[] = [];
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "PUT") {
+      puts.push(JSON.parse(String(init.body)));
+      return Response.json({}, { status: 404 });
+    }
+    if (String(input) === "/v1/sessions/projects") return Response.json([]);
+    if (String(input) === "/v1/projects/p_1/factory") {
+      await recheck;
+      return Response.json({}, { status: 404 });
+    }
+    return Response.json({}, { status: 404 });
+  });
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter>
+        <FactoryOptInField projectId="p_1" />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  try {
+    const toggle = await screen.findByRole("switch", { name: "Factory" });
+    expect(
+      await screen.findByText("Only the project owner can turn Factory back on."),
+    ).toBeVisible();
+    expect(toggle).not.toBeChecked();
+    expect(toggle).toBeDisabled();
+    fireEvent.click(toggle);
+    expect(puts).toEqual([]);
+  } finally {
+    await act(async () => release());
+  }
+});
+
+it.each([
+  {
+    config: {},
+    level: 3,
+    message:
+      "These settings can't be changed right now. On a team project, try again in a moment; otherwise only the project owner can change them.",
+  },
+  { config: {}, level: 2, message: "Only the project owner can change these settings." },
+  { config: {}, level: 1, message: "Only the project owner can change these settings." },
+  { config: { host_id: "h1", workspace: "/work/example" }, level: 3, message: null },
+])(
+  "protects an unreadable team's filtered config and saves readable shared settings ($level, $config)",
+  async ({ config, level, message }) => {
+    projectGet.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      shared: true,
+      permission_level: level,
+      config,
+    });
+    projectPatch.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      shared: true,
+      permission_level: level,
+      config,
+    });
+    renderDialog();
+    const save = await screen.findByTestId("project-settings-save");
+    await waitFor(() => expect(projectGet).toHaveBeenCalled());
+    if (message !== null) {
+      expect(await screen.findByText(message)).toBeInTheDocument();
+      expect(save).toBeDisabled();
+      fireEvent.submit(save.closest("form")!);
+      expect(projectPatch).not.toHaveBeenCalled();
+    } else {
+      await waitFor(() => expect(save).toBeEnabled());
+      fireEvent.click(save);
+      await waitFor(() => expect(projectPatch).toHaveBeenCalled());
+    }
+  },
+);

@@ -7,6 +7,7 @@ import logging
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from importlib import resources
 from typing import Any, Literal
 
 from omnigent.factory.connectors.jira import browse_url
@@ -54,8 +55,6 @@ class ConnectionProvider:
     remove: str
     #: The document field naming a watcher the connection created, which it may delete.
     created_task_field: str
-    #: Where its document names whose account it runs as; cleanup acts as them.
-    owner_path: tuple[str, ...]
     #: The audit stream for its watcher's lifecycle, if it has one.
     audit_stream: str | None
     #: The MCP services its watcher's agent may load.
@@ -75,10 +74,17 @@ class ConnectionProvider:
     live: bool = False
 
     def owner(self, payload: Mapping[str, Any]) -> str | None:
-        """The account a document's watcher runs as, or None when it isn't a string."""
-        value: Any = payload
-        for name in self.owner_path:
-            value = value.get(name) if isinstance(value, Mapping) else None
+        """The account a document's watcher runs as, which cleanup acts as too, or None when
+        it isn't a string.
+
+        Every connection records it as ``account_ref.principal_user_id``. A Slack link saved
+        before links recorded it ran as the person who linked it, its ``linked_by``.
+        """
+        account = payload.get("account_ref")
+        if account is None and self.kind == "slack_binding":
+            value = payload.get("linked_by")
+        else:
+            value = account.get("principal_user_id") if isinstance(account, Mapping) else None
         return value if isinstance(value, str) else None
 
 
@@ -90,25 +96,16 @@ def _rule(source: str, name: str, source_name: str, **details: Any) -> Connectio
         "connection",
         "disconnect",
         "manager_task_id",
-        ("account_ref", "principal_user_id"),
         None,
         source_name=source_name,
         **details,
     )
 
 
-#: triggerTemplates.ts's GITHUB_ACCOUNT_INSTRUCTIONS, which personal GitHub automations follow.
-GITHUB_ACCOUNT_INSTRUCTIONS = (
-    "Before using GitHub.com, verify which authenticated account can access the target "
-    "repository. Prefer your GitHub tools when they have the required access. With the GitHub "
-    "CLI, inspect gh auth status --hostname github.com and use a read-only repository lookup "
-    "to verify access. If the active account is wrong, choose an already authenticated "
-    "account authorized for that repository and scope its token to each gh command with "
-    "GH_TOKEN, obtained from gh auth token --hostname github.com --user <account> without "
-    "printing or recording it. Do not use gh auth switch: changing shared CLI state can "
-    "disrupt other sessions. Keep the verified account for reads and writes; do not treat an "
-    "access failure as no matches. If no configured account has access, report the blocker "
-    "without attempting to grant access."
+#: The read text rule watchers share with the web's trigger templates, which import it from
+#: the copy scripts/gen_connection_reads.py writes. Each provider maps fragment names to text.
+_READS: Mapping[str, Mapping[str, str]] = json.loads(
+    resources.files("omnigent.factory").joinpath("connection_reads.json").read_text("utf-8")
 )
 _GITHUB = FirstLine(
     "#",
@@ -135,7 +132,6 @@ PROVIDERS = {
             "link",
             "unlink",
             "created_manager_task_id",
-            ("linked_by",),
             "slack_audit",
             mcp_services=("slack",),
             bot_sender=True,
@@ -145,14 +141,7 @@ PROVIDERS = {
             "Jira",
             "project",
             first_line=_JIRA,
-            poll_instructions={
-                "issue_created": (
-                    "List the issues created in Jira project {source} since your check time, "
-                    "oldest first, reading every result page. In JQL, give that time as a "
-                    'minute offset such as created >= "-95m", rounded up, never as days, '
-                    "hours or a date."
-                )
-            },
+            poll_instructions={"issue_created": _READS["jira"]["rule_issue_created"]},
         ),
         _rule("linear", "Linear", "team"),
         _rule(
@@ -160,7 +149,7 @@ PROVIDERS = {
             "GitHub",
             "repository",
             first_line=_GITHUB,
-            account_instructions=GITHUB_ACCOUNT_INSTRUCTIONS,
+            account_instructions=_READS["github"]["account_instructions"],
             poll_instructions={
                 "issue_opened": (
                     "Read the repository only by its id, {repository_id}: its name {source} is "

@@ -79,7 +79,9 @@ def _rule_authority(
     lost = authority_lost(rule, record)
     if lost is not None:
         return lost
-    if connection_owner(projects.get(rule.project_id)) != rule.account_ref.principal_user_id:
+    # The user value, until a team rule's account_ref records its team.
+    project = projects.get(rule.project_id)
+    if project is None or connection_owner(project).id != rule.account_ref.principal_user_id:
         return DeliveryReason.ACCESS_UNAVAILABLE
     return rule
 

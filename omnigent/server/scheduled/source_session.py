@@ -19,8 +19,17 @@ from contextvars import ContextVar
 from typing import Any
 
 from omnigent.entities import NON_CONTENT_ITEM_TYPES, Conversation, ScheduledTask
-from omnigent.factory.managed_tasks import WatcherTarget, watcher_target
-from omnigent.factory.slack_trigger import MANAGER_FORWARD_NOTE, MANAGER_SENDER_FACTS_NOTE
+from omnigent.factory.managed_tasks import (
+    ConnectionProvider,
+    WatcherTarget,
+    target_provider,
+    watcher_target,
+)
+from omnigent.factory.slack_trigger import (
+    MANAGER_FORWARD_NOTE,
+    MANAGER_SENDER_FACTS_NOTE,
+    TEAM_SLACK_READ_NOTE,
+)
 from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
@@ -71,7 +80,8 @@ def run_prompt_text(task: ScheduledTask) -> str:
     :returns: The task's prompt. A task with a source session sends its
         instructions as typed, e.g. ``"Do it"``, or :data:`SOURCE_RUN_OPENER`
         when it has none. A Factory Slack manager's run also carries the sender
-        facts and forwards notes, which its saved prompt doesn't hold.
+        facts and forwards notes, which its saved prompt doesn't hold. A team
+        project's manager gets the bot read tool's note in place of sender facts.
     """
     text = task.prompt
     if task.source_session_id is not None:
@@ -81,21 +91,25 @@ def run_prompt_text(task: ScheduledTask) -> str:
         return text
     checkpoint = MANAGER_CHECKPOINT.get()
     if checkpoint is not None:
-        text = f"{text.rstrip()}\n\n{_checkpoint_note(checkpoint)}"
+        text = f"{text.rstrip()}\n\n{_checkpoint_note(target_provider(target), checkpoint)}"
     recovery = MANAGER_RECOVERY.get()
     if recovery is not None:
         text = f"{text.rstrip()}\n\n{recovery}"
     if target.kind != "slack_binding":
         return text
-    return f"{text.rstrip()}\n\n{MANAGER_SENDER_FACTS_NOTE}\n\n{MANAGER_FORWARD_NOTE}"
+    sender = MANAGER_SENDER_FACTS_NOTE if task.owner_team is None else TEAM_SLACK_READ_NOTE
+    return f"{text.rstrip()}\n\n{sender}\n\n{MANAGER_FORWARD_NOTE}"
 
 
-def _checkpoint_note(checkpoint: str) -> str:
+def _checkpoint_note(provider: ConnectionProvider, checkpoint: str) -> str:
+    tag = f"omnigent-{provider.source}-checkpoint"
+    # A Slack manager forwards messages; a rule's watcher forwards the items it lists.
+    forwarded = "messages" if provider.kind == "slack_binding" else "items"
     return (
-        "<omnigent-slack-checkpoint>\n"
-        f"The manager this one replaces checked Slack through CHECKED_THROUGH: {checkpoint}. "
-        "Do not forward messages at or before it, unless your own record is later.\n"
-        "</omnigent-slack-checkpoint>"
+        f"<{tag}>\n"
+        f"The manager this one replaces checked {provider.name} through CHECKED_THROUGH: "
+        f"{checkpoint}. Do not forward {forwarded} at or before it, unless your own record is "
+        f"later.\n</{tag}>"
     )
 
 

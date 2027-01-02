@@ -17,9 +17,12 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.session_overlay import SANDBOX_HOST_CHOICE, identity_launch_label_updates
+from omnigent.harness_aliases import canonicalize_harness
 from omnigent.models.model_override import validate_model_override
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, local_single_user_enabled
 from omnigent.server.proactive_agent import reject_proactive_agent_id
@@ -35,6 +38,40 @@ if TYPE_CHECKING:
     from omnigent.spec import AgentSpec
 
 _logger = logging.getLogger(__name__)
+
+_WHITESPACE_NORMALIZING_HARNESSES = frozenset({"cursor", "genie", "acp", *ACP_CLI_HARNESSES})
+
+
+def require_exact_permission_mode(mode: object, *, harness: str | None) -> None:
+    """Explain an unverifiable spelling when the approval guard has already refused it."""
+    if (
+        isinstance(mode, str)
+        and mode != mode.strip()
+        and canonicalize_harness(harness) not in _WHITESPACE_NORMALIZING_HARNESSES
+    ):
+        raise OmnigentError(
+            f"Unrecognized permission_mode {mode!r}; use an exact supported value "
+            "without surrounding whitespace so approval behavior can be verified.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
+
+def permission_mode_skips_approval(mode: str | None, *, harness: str | None) -> bool:
+    """Judge normalized launch modes conservatively for exact-value harnesses."""
+    harness = canonicalize_harness(harness)
+    if mode is None:
+        return harness == "cursor"
+    normalized = mode.strip()
+    if harness == "cursor":
+        normalized = normalized or "auto"
+        if normalized == "auto":
+            return True
+    elif harness == "genie":
+        normalized = normalized or "full-access"
+    elif mode != normalized and harness not in _WHITESPACE_NORMALIZING_HARNESSES:
+        # Other launch paths retain exact values or have no known normalization contract.
+        return True
+    return normalized in APPROVAL_SKIPPING_PERMISSION_MODES
 
 
 @dataclass(frozen=True)
@@ -583,13 +620,14 @@ async def _authorize_host_for_workspace(
     host_id: str,
     host_store: Any | None,
     host_registry: Any,
+    host: Any | None = None,
 ) -> str | None:
     """
     Authorize host ownership and classify a wrong-replica landing.
 
     Ownership runs FIRST — before any agent-spec load or the
     ``host.stat`` round-trip the caller performs next. A non-owner must
-    be rejected (403/404 via the shared ``resolve_host_owner``) before
+    be rejected (403/404 via the shared ``require_host_owner``) before
     we touch the host or even read the agent bundle (cross-user host
     probe).
 
@@ -598,20 +636,18 @@ async def _authorize_host_for_workspace(
     :param host_store: Persistent host registrations; ``None`` skips
         the ownership check (minimal test wirings).
     :param host_registry: Live host tunnels on this replica.
+    :param host: The host's row, if the caller read it this request.
     :returns: The host's display name for error messages, or ``None``.
     :raises WrongReplicaError: When the host is live but its tunnel is on
         another replica.
     """
-    from omnigent.server.routes._host_launch import resolve_host_owner
+    from omnigent.server.routes._host_launch import require_host_owner
 
     if host_store is None:
         return None
-    host = await asyncio.to_thread(
-        resolve_host_owner,
-        user_id=user_id,
-        host_id=host_id,
-        host_store=host_store,
-    )
+    if host is None:
+        host = await asyncio.to_thread(host_store.get_host, host_id)
+    host = require_host_owner(host, user_id=user_id)
     # Wrong-replica classification, same as the /v1/hosts/* endpoints and
     # RunnerRouter: validate_workspace does a local host_registry miss
     # → "host is offline" (invalid_input), which the client can't recover
@@ -667,8 +703,10 @@ async def validate_existing_host_workspace(
     agent_cache: AgentCache | None,
     host_store: Any | None,
     host_registry: Any | None,
+    host: Any | None = None,
 ) -> str:
-    """Validate a connected-host workspace against the agent's os_env boundary."""
+    """Validate a connected-host workspace against the agent's os_env boundary. *host* is
+    the host's row, if the caller read it this request."""
     workspace = _require_absolute_host_workspace(workspace)
     if agent_cache is None:
         # Should never happen in production — the route factory always wires
@@ -689,6 +727,7 @@ async def validate_existing_host_workspace(
         host_id=host_id,
         host_store=host_store,
         host_registry=host_registry,
+        host=host,
     )
 
     # Read the agent's os_env.cwd — None when the spec has no os_env block
@@ -724,6 +763,7 @@ async def validate_existing_host_workspace(
 
 async def validate_uploaded_bundle_host_workspace(
     *,
+    request: Any,
     user_id: str | None,
     host_id: str,
     workspace: str | None,
@@ -743,6 +783,7 @@ async def validate_uploaded_bundle_host_workspace(
     wrong-replica classification, the seven-step host validation) so
     the two create forms cannot drift.
 
+    :param request: Originating request for the optional host check.
     :param user_id: Authenticated caller, or ``None`` when auth is off.
     :param host_id: Caller-supplied external host id.
     :param workspace: Caller-supplied absolute path on the host.
@@ -767,6 +808,9 @@ async def validate_uploaded_bundle_host_workspace(
         host_store=host_store,
         host_registry=host_registry,
     )
+    from omnigent.server.routes._request_host_check import check_request_host
+
+    await check_request_host(request, user_id, host_id)
     return await _canonical_workspace_or_invalid_input(
         host_registry=host_registry,
         host_id=host_id,

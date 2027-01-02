@@ -15,6 +15,7 @@ from omnigent.factory.managed_tasks import (
     start_failed_reason,
     watcher_target,
 )
+from omnigent.factory.team import TEAM_EXECUTION_UNAVAILABLE
 from omnigent.server.scheduled.schedule import next_scheduled_time
 from omnigent.stores.conversation_store import (
     STARTUP_FAILURE_DETAIL_LABEL_KEYS,
@@ -60,6 +61,17 @@ class WatcherHealth:
     state: WatcherState
     action: WatcherAction | None = None
     reason: str | None = None
+
+
+# A watcher Repair rebuilds; the one repair shape every connection's health starts from.
+NEEDS_REPAIR = WatcherHealth("needs_repair", "repair_watcher")
+
+
+def health_view(health: WatcherHealth, *, can_manage: bool) -> dict[str, Any]:
+    """A connection's health as its reader sees it; only a manager sees the action and why."""
+    if not can_manage:
+        return {"state": health.state}
+    return {"state": health.state, "action": health.action, "reason": health.reason}
 
 
 def watcher_matches(
@@ -127,6 +139,9 @@ def watcher_session_usable(
     """
     from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 
+    # A team's watcher runs as no person, so no person's session continues it.
+    if task.owner_team is not None:
+        return False
     if not manager_session_matches(task, session, target=target) or problem() is not None:
         return False
     observed = grants()
@@ -225,7 +240,7 @@ def watcher_health(
     """
 
     def decide() -> WatcherHealth:
-        repair = WatcherHealth("needs_repair", "repair_watcher")
+        repair = NEEDS_REPAIR
         operation = payload.get("manager_operation")
         # A start or Repair holds polling while it runs, before its watcher may exist.
         if operation is not None and (task is None or is_current_watcher(provider, payload, task)):
@@ -289,7 +304,9 @@ def watcher_health(
             return WatcherHealth("paused")
         if not lead_started():
             return WatcherHealth("lead_not_started", "delivery_recovery")
-        return WatcherHealth("healthy")
+        # A team's watcher is ready, but this server refuses every run of it.
+        reason = TEAM_EXECUTION_UNAVAILABLE if task.owner_team else None
+        return WatcherHealth("healthy", reason=reason)
 
     health = WatcherHealth("needs_repair", "reconnect_account") if grant == "revoked" else decide()
     return health if can_manage else replace(health, action=None)
