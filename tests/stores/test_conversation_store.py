@@ -15648,3 +15648,200 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("count", [0, 1, 499, 500, 501, 1050])
+def test_count_sessions_for_agent_parity_at_page_boundaries(
+    conversation_store: SqlAlchemyConversationStore, count: int
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlConversation, workspace_scope
+
+    store = conversation_store
+    ws = 17
+    agent_id = "a" * 32
+    other_agent = "b" * 32
+
+    # Interleave unrelated IDs just after each full page and reuse IDs across tenants.
+    def row(workspace: int, number: int, agent: str) -> dict[str, Any]:
+        session_id = f"{number:032x}"
+        return {
+            "workspace_id": workspace,
+            "id": session_id,
+            "root_conversation_id": session_id,
+            "agent_id": agent,
+            "created_at": 1,
+            "updated_at": 1,
+            "archived": number % 4 == 0,
+        }
+
+    rows = [row(ws, 2 * i, agent_id) for i in range(count, 0, -1)]
+    rows.extend(row(ws, i, other_agent) for i in (1, 1001, 2001))
+    rows.extend(row(ws + 1, i, agent_id) for i in (2, 1001, 2001, 2102))
+    with store._conv_engine.begin() as connection:
+        connection.execute(insert(SqlConversation), rows)
+
+    with serving_features(set()) as active, workspace_scope(ws):
+        for cap in sorted({0, 1, 499, 500, 501, 1050, max(0, count - 1), count, count + 1}):
+            active.discard(Feature.BOUNDED_STORE_READS_P2)
+            off = store.count_sessions_for_agent(agent_id, cap)
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            with recorded_statements(engines=[store._engine, store._conv_engine]) as statements:
+                on = store.count_sessions_for_agent(agent_id, cap)
+            assert off == on == min(count, cap), (count, cap)
+            if cap == 0:
+                assert statements == []
+
+        with workspace_scope(ws + 1):
+            active.discard(Feature.BOUNDED_STORE_READS_P2)
+            off = store.count_sessions_for_agent(agent_id, 1051)
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            assert store.count_sessions_for_agent(agent_id, 1051) == off == 4
+
+
+def test_count_sessions_for_agent_sql_and_warmed_single_connection_pool(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import insert
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversation
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(engine.dispose)
+        patches = cleanup.enter_context(monkeypatch.context())
+        patches.setitem(db_utils._engine_cache, db_uri, engine)
+        store = SqlAlchemyConversationStore(db_uri)
+        assert store._conv_engine is engine
+        assert isinstance(engine.pool, QueuePool)
+        agent_id = "a" * 32
+        with engine.begin() as connection:
+            connection.execute(
+                insert(SqlConversation),
+                [
+                    {
+                        "id": f"{i:032x}",
+                        "root_conversation_id": f"{i:032x}",
+                        "agent_id": agent_id,
+                        "created_at": 1,
+                        "updated_at": 1,
+                    }
+                    for i in range(1051)
+                ],
+            )
+
+        with serving_features(set()) as active, shared_read_scope():
+            # The legacy count pins the pool's only connection before the live flag flip.
+            with (
+                recorded_statements(engines=[engine]) as statements,
+                _capture_conversation_selects(store) as legacy,
+            ):
+                off = store.count_sessions_for_agent(agent_id, cap=1050)
+            setup = {"PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000"}
+            queries = [s for s in statements if s not in setup]
+            assert len(queries) == len(legacy) == 1, statements
+            sql = " ".join(queries[0].upper().split())
+            assert sql.startswith("SELECT COUNT(*)") and "FROM (SELECT" in sql and "LIMIT" in sql
+            assert "FORCE INDEX" not in sql
+            assert "FORCE INDEX" not in str(legacy[0].compile(dialect=mysql.dialect()))
+            assert engine.pool.checkedout() == 1
+
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            checkouts, detach = _count_checkouts(engine)
+            cleanup.callback(detach)
+            with (
+                _capture_conversation_selects(store) as pages,
+                _capture_driver_sql(store) as reads,
+            ):
+                on = store.count_sessions_for_agent(agent_id, cap=1050)
+            assert on == off == 1050
+            assert checkouts[0] == len(pages) == len(reads) == 3
+            assert engine.pool.checkedout() == 0
+            assert store.count_sessions_for_agent(agent_id, cap=1) == 1
+            assert engine.pool.checkedout() == 1
+        assert engine.pool.checkedout() == 0
+
+        assert [_extract_sql_limits(sql, params) for sql, params in reads] == [[500], [500], [50]]
+        for page in pages:
+            compiled = str(page.compile(dialect=mysql.dialect()))
+            assert "FORCE INDEX (ix_conversations_agent_id)" in compiled
+        if engine.dialect.name == "sqlite":
+            for statement, params in reads:
+                plan = _explain_driver(store, statement, params)
+                assert "ix_conversations_agent_id" in plan, plan
+                assert "TEMP B-TREE" not in plan.upper(), plan
+
+
+def test_count_sessions_for_agent_d1_parity_and_bind_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversation
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    agent_id = "a" * 32
+    reads: list[list[tuple[Any, ...]]] = []
+
+    def handle_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params") or []
+        assert len(params) <= 100, sql
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [col[0] for col in cursor.description or ()]
+        rows = cursor.fetchall()
+        if "FROM conversations" in sql:
+            reads.append(rows)
+        return httpx.Response(200, json=_d1_response(columns, rows))
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+        contextlib.ExitStack() as cleanup,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+        engine = create_engine(uri)
+        cleanup.callback(engine.dispose)
+        assert isinstance(engine.dialect, CloudflareD1Dialect)
+        patches = cleanup.enter_context(monkeypatch.context())
+        patches.setitem(db_utils._engine_cache, uri, engine)
+        store = SqlAlchemyConversationStore(uri)
+        SqlConversation.__table__.create(engine)
+
+        # Seed the dialect's base64 wire representation without hundreds of HTTP inserts.
+        def encoded(value: str) -> str:
+            return base64.b64encode(bytes.fromhex(value)).decode("ascii")
+
+        encoded_agent = encoded(agent_id)
+        ids = [encoded(f"{i:032x}") for i in range(601)]
+        backing.executemany(
+            "INSERT INTO conversations "
+            "(id, root_conversation_id, agent_id, created_at, updated_at) "
+            "VALUES (:id, :id, :agent, 1, 1)",
+            ({"id": session_id, "agent": encoded_agent} for session_id in ids),
+        )
+        with serving_features(set()) as active:
+            off = store.count_sessions_for_agent(agent_id, cap=600)
+            assert reads == [[(600,)]]
+            reads.clear()
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            on = store.count_sessions_for_agent(agent_id, cap=600)
+            assert on == off == 600
+            assert [len(page) for page in reads] == [500, 100]
+            assert [row[0] for page in reads for row in page] == sorted(ids)[:600]
