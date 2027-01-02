@@ -75,7 +75,9 @@ implements them separately, so a fix for one harness does not reach the others.
   named `claude`, directly or through parsed `env` wrappers. Sandboxed automatic
   launches also require a command that resolves to `claude`; opaque wrappers are
   refused because they can hide Claude's working directory or config home. Use a
-  supported command or the default launch. CLI composition
+  supported command or the default launch. Sandboxed sessions also can't move into
+  or out of a worktree (`EnterWorktree`/`ExitWorktree` are refused), because that
+  would move the transcript out of its pinned folder. CLI composition
   requires an upgraded runner. Invalid merged settings refuse startup with a
   configuration error. Unreadable or malformed inputs keep their original argument
   and emit a warning without settings contents.
@@ -197,8 +199,10 @@ implements them separately, so a fix for one harness does not reach the others.
   A router holding the claim prevents an SDK parent from sending a second verdict.
   Human answers wait asynchronously for up to five seconds, then recheck; a still-held
   claim returns retryable 409, and the REPL restores the prompt.
-  The router's `session_prompt_answer` tool does not check consent; projects state
-  any owner-approval rule in their router's instructions.
+  The router's `session_prompt_answer` tool can decline or cancel prompts and answer
+  plain questions. The server refuses every other accept, and a person answers it;
+  Claude SDK prompts (permission and MCP prompts) refuse all router answers.
+  Pi select dialogs, including project-folder trust, require a person for acceptance.
 - `devin-questions`: Devin's native question picker appears in Chat and Inbox;
   selected options and custom answers return to the running tool.
 - `resume`: resume a previous conversation from the CLI (`--resume`, or a bare
@@ -1799,13 +1803,17 @@ session up to the one a person started, each in that root's mode or a stricter
 one. A Claude SDK, Pi or ACP session anywhere in that chain keeps the prompt, and
 so does a link the server cannot trace. A wakeup the ordinary rules already allow,
 such as the native reminder exceptions above, stays allowed without that check.
-An agent-started session's task creates and updates still ask.
+With the `worker_task_chain_review` release flag on, in a chain that qualifies, the
+worker's task creates and updates get the strictest review that any session in it
+would get if a person had started it, so they still ask if any session in the chain
+would ask. With it off, they ask.
 Once a session runs 5 watches, the next one asks; watch calls sent together also
 count the ones still under review ahead of them. When the call reports no count
 (Pi sends its tools straight to the server), a Claude SDK session asks and a
 native session keeps only the runner's own limit of 16.
 `tests/e2e/test_claude_sdk_unattended_wakeups_e2e.py` covers the Claude SDK case
-and `tests/e2e/test_nested_agent_permission_mode_e2e.py` the agent-started one.
+and `tests/e2e/test_nested_agent_permission_mode_e2e.py` the agent-started one,
+including a worker's scheduled task.
 
 **`space-tools`:** start the instance with `OMNIGENT_FEATURES=spaces` and ask a
 native session to build a small space; it should call `sys_space_create`,

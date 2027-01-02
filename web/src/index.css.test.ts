@@ -943,6 +943,13 @@ function topLevelRules(css: string): { selector: string; body: string }[] {
 }
 
 describe("index.css md breakpoint", () => {
+  it("keeps mobile menu content in sync with its sibling glass on open and close", () => {
+    const menu = topLevelRuleBody(
+      "[data-radix-popper-content-wrapper] > .mobile-menu-glass[data-state]",
+    );
+    expect(menu).toMatch(/@variant max-md \{\s*animation: none;/);
+  });
+
   it("keeps Tailwind's md breakpoint on the JS mobile breakpoint", () => {
     expect(cssSource).toContain(`--breakpoint-md: ${BREAKPOINT_MD};`);
     expect(UI_FONT_SIZE_MOBILE_QUERY).toBe(`not all and (min-width: ${BREAKPOINT_MD})`);

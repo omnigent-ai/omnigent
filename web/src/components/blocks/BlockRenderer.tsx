@@ -5,9 +5,9 @@
 // Two levels of collapsing keep a turn readable:
 //
 // 1. Tool-run folding: within a contiguous run of tool / native_tool
-//    items, tools fold into a single summary line describing what's
-//    hidden ("Read 2 files", rendered by `ToolGroupSummary`). While
-//    the run is live, one rotating row shows the latest call. Routing
+//    items, tools fold into a single summary line counting the calls
+//    ("Read 2 files", rendered by `ToolGroupSummary`). The live
+//    heading shimmers; opening it reveals every call in order. Routing
 //    cards and messages to other sessions stay in the transcript.
 //
 // 2. Turn folding: once settled, each work run collapses behind a
@@ -44,7 +44,7 @@ import { readTaskActivity, showsTaskActivity } from "@/lib/taskActivity";
 import { ActivityNotice } from "./TaskActivityMessage";
 import { TerminalCommandCard } from "./TerminalCommandCard";
 import { ErrorBanner, PolicyDeniedBanner, RetryIndicator } from "./StatusBlocks";
-import { runItemKey, ToolCard, ToolRun } from "./ToolCard";
+import { runItemKey, ToolCard, ToolGroupSummary } from "./ToolCard";
 import { foldNoticeRuns, type TaskMarkerItem, type TurnSegment } from "./turnSegments";
 
 // Re-exported for the existing import sites; it lives in ./ChatMarkdown so
@@ -417,10 +417,8 @@ export function BlockRenderer({
 
 /**
  * Render a flat item sequence with tool-run folding. `liveEdge` marks
- * the sequence as the live activity: the trailing tool run keeps its
- * latest call visible and a trailing reasoning item shows the
- * streaming shimmer. `indexBase` offsets positional fallback keys so a
- * partitioned slice keys consistently with its position in the turn.
+ * the active sequence so its tool or reasoning heading can shimmer.
+ * `indexBase` keeps positional fallback keys stable for partitioned slices.
  */
 function renderSequence(
   items: RenderItem[],
@@ -452,11 +450,12 @@ function renderSequence(
       ) {
         i += 1;
       }
+      const tools = items.slice(start, i + 1);
       rendered.push(
-        <ToolRun
+        <ToolGroupSummary
           key={`tool-run:${runItemKey(item, indexBase + start)}`}
-          tools={items.slice(start, i + 1)}
-          live={liveEdge && i === lastIdx}
+          tools={tools}
+          live={liveEdge && (i === lastIdx || tools.some(isInProgressTool))}
         />,
       );
       previousRenderedItemWasText = false;
