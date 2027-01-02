@@ -128,6 +128,7 @@ def _blocked_reads(db_uri: str, operation: str) -> Iterator[Any]:
                 (
                     "SELECT conversations.workspace_id, conversations.id",
                     "SELECT project_tickets.workspace_id",
+                    "SELECT project_shares.project_id",
                 )
             )
         ):
@@ -395,8 +396,18 @@ async def test_github_poll_bursts_share_only_identical_inflight_reads(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "operation"),
+    [
+        ("/v1/projects/{project}/tickets", "omnigent.factory.ticket_store.list_tickets"),
+        (
+            "/v1/factory/shared-projects",
+            "omnigent.factory.share_provider.list_projects_shared_with_user",
+        ),
+    ],
+)
 async def test_board_poll_burst_executes_one_store_read(
-    runtime_init: None, db_uri: str, tmp_path: Path
+    runtime_init: None, db_uri: str, tmp_path: Path, path: str, operation: str
 ) -> None:
     # Board bursts must share the actual authorized SQL journey, not just session-list reads.
     app = _build_app(db_uri, tmp_path, None, "factory")
@@ -412,8 +423,8 @@ async def test_board_poll_burst_executes_one_store_read(
             ("factory", 20),
         ):
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
-            polls = [_Poll(app, f"/v1/projects/{project}/tickets") for _ in range(20)]
-            with _blocked_reads(db_uri, "omnigent.factory.ticket_store.list_tickets") as gate:
+            polls = [_Poll(app, path.format(project=project)) for _ in range(20)]
+            with _blocked_reads(db_uri, operation) as gate:
                 entered, release, statements = gate
                 tasks = [asyncio.create_task(poll.run()) for poll in polls]
                 try:
@@ -442,6 +453,9 @@ async def test_board_poll_burst_executes_one_store_read(
         "/v1/hosts/host/harnesses/claude-native/model-options",
         "/v1/hosts/host/mcp-servers",
         "/v1/hosts/host/plugins",
+        "/v1/projects/project/telemetry",
+        "/v1/projects/project/factory/beta/spend",
+        "/v1/projects/project/factory/mandate-proposals",
         "/v1/sandbox-providers/modal/harnesses/claude-native/model-options",
         "/v1/sessions/session/live-mcp-servers",
         "/v1/sessions/session/child_sessions",
