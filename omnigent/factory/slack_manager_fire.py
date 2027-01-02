@@ -8,19 +8,37 @@ from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+from omnigent.debug_logging import debug_event
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.managed_tasks import connection_label, target_provider, watcher_target
-from omnigent.factory.project_settings import factory_enabled
-from omnigent.server.routes.scheduled_task_permissions import (
-    owns_scheduled_task,
-    scheduled_task_owner_id,
+from omnigent.factory.managed_tasks import (
+    WatcherTarget,
+    connection_label,
+    target_provider,
+    watcher_target,
 )
+from omnigent.factory.project_settings import factory_enabled
+from omnigent.server.routes.scheduled_task_permissions import owns_scheduled_task
 
 if TYPE_CHECKING:
     from omnigent.entities import Project, ScheduledTask
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
+
+
+def _watcher_event(
+    name: str, task: ScheduledTask, target: WatcherTarget, **attrs: str
+) -> dict[str, object]:
+    """A watcher's debug event, with ids and enums only."""
+    return debug_event(
+        name,
+        project_id=target.project_id,
+        connection_kind=target.kind,
+        connection_id=target.connection_id,
+        provider=target_provider(target).source,
+        task_id=task.id,
+        **attrs,
+    )
 
 
 def manager_poll_held(app_state: Any, task: ScheduledTask) -> bool:
@@ -75,6 +93,7 @@ async def manager_fire_preflight(
         return None, None
     if manager_poll_held(app_state, task):
         return None, ("Factory is disabled; this run was skipped.", "factory_disabled")
+    from omnigent.factory.beta.connection_rules import connection_owner
     from omnigent.factory.beta.watcher_ownership import watcher_owned
 
     factory, provider = app_state.factory, target_provider(target)
@@ -90,7 +109,7 @@ async def manager_fire_preflight(
         or not factory.enabled_for(project.user_id)
     ):
         return None, refusal
-    project_owned = owns_scheduled_task(task, scheduled_task_owner_id(project.user_id))
+    project_owned = owns_scheduled_task(task, connection_owner(project))
     preflight = factory.slack_manager_preflight
     if preflight is None:
         return None, (
@@ -116,15 +135,21 @@ async def manager_fire_preflight(
     await check()
     problem = await asyncio.to_thread(preflight, tasks, task, target, binding=payload)
     if problem is not None:
-        _logger.warning("scheduled fire: watcher %s did not run: %s", task.id, problem)
-        return None, (problem, "factory_slack_binding_unavailable")
+        code = "factory_slack_binding_unavailable"
+        _logger.warning(
+            "scheduled fire: watcher %s did not run: %s",
+            task.id,
+            problem,
+            extra=_watcher_event("factory_watcher_fire_skipped", task, target, error_code=code),
+        )
+        return None, (problem, code)
     publish_manager_checkpoint(app_state, task, payload)
     return project, None
 
 
 def publish_manager_checkpoint(app_state: Any, task: ScheduledTask, payload: Any) -> None:
     """Name a replaced manager's checkpoint, or its saved record, from the preflight read."""
-    from omnigent.factory.beta.slack_manager import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
+    from omnigent.factory.beta.repair_checkpoint import CHECKPOINT_FIELD, CHECKPOINT_TASK_FIELD
     from omnigent.factory.beta.slack_recovery import RECOVERY_FIELD, recovery_note
     from omnigent.factory.beta.watcher_health import INITIALIZING_FIELD
     from omnigent.server.scheduled.source_session import (
@@ -240,6 +265,11 @@ async def record_first_start_failure(app_state: Any, task: ScheduledTask, reason
         return
     failure = {START_FAILURE_FIELD: {"task_id": task.id, "reason": reason}}
     await asyncio.to_thread(factory.slack_manager_first_start, target, task.id, failure)
+    _logger.info(
+        "Watcher %s's first start gave up",
+        task.id,
+        extra=_watcher_event("factory_watcher_start_failed", task, target),
+    )
 
 
 async def clear_manager_initializing(app_state: Any, task: ScheduledTask) -> None:

@@ -19,8 +19,9 @@ the header menu), and each place is a separate entry point.
   “Another answer to this prompt is being delivered. Reload if it's still pending.”
   A losing UI submission cannot apply deferred policy writes. The winning
   verdict alone settles the prompt, including when Factory is off. The router's
-  `session_prompt_answer` tool does not check consent; projects state any
-  owner-approval rule in their router's instructions.
+  `session_prompt_answer` tool can decline or cancel prompts and answer plain
+  questions. The server refuses every other accept, and a person answers it;
+  Claude SDK prompts (permission and MCP prompts) refuse all router answers.
 
 - `siblings`: **Add nested agent** creates a private, fresh conversation in the
   same sidebar family. Its composer follows the server's Add Agent destination
@@ -87,6 +88,10 @@ the header menu), and each place is a separate entry point.
   sessions you own. The server adds it after any operator
   `session_title_instructions`; Clear removes only the personal guidance, so
   titles fall back to the operator setting or, without one, the default prompt.
+- `default-system-prompt`: Settings saves a default system prompt (up to 8,000
+  characters) for all your sessions. It is added to a session's instructions
+  each time the session starts on a runner, behind `default_system_prompt`.
+  Only a person can change it; an agent's request gets 403.
 - `search`: the sidebar's Search or ⌘K / Ctrl+K opens the command palette.
   With the tabs sidebar (`workspace_sidebar_v2`) in a desktop app that can hand
   keys over, ⌘K and the tab chords also work while a browser tab's page has
@@ -315,6 +320,7 @@ the header menu), and each place is a separate entry point.
   Rule reads do not poll or refetch on focus/reconnect; stale reopening can refresh.
   Owners with source capabilities get **Set up automation** and available
   **Account settings** on source pages. A project without stages cannot start setup.
+  On a team project, Managers can change existing rules but not set up automations.
   Other project roles see **Connection settings are read-only for your project role.**
   **Manage in Connections** on a verified watcher's detail page or row menu opens
   its provider page and highlights the row; readers can use the same direct URL.
@@ -324,7 +330,7 @@ the header menu), and each place is a separate entry point.
   pages, while Slack remains available with its own Factory/beta gates.
   The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
   Lead and the active roles. Selecting any member with an active session opens
-  its chat beside the board; the row remains a normal full-session link for new-tab
+  its chat beside the current view; the row remains a normal full-session link for new-tab
   and modified-click actions. Pinned roles appear first under **Pinned**, with the
   remaining roles under **Other roles**. With nothing pinned, the list has no section headings.
   Each row has a **Pin** toggle overlaid at its right edge on hover or keyboard
@@ -404,8 +410,9 @@ the header menu), and each place is a separate entry point.
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   When Factory and beta storage are available, **Connections → Slack → Open**
-  shows channel links to project readers. Only the owner gets **Link channel**
-  and immediate **Disconnect**; readers see no management actions.
+  shows channel links to project readers. The owner, or a Manager on a team project, gets
+  **Link channel** and immediate **Disconnect** via the server’s `creator_controls`;
+  `slack_connection_available` hides only new linking. Other readers see no management actions.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
   ID, while Copy-link URLs need no workspace ID.
   A client link replaces the workspace ID, including a manually entered value;
@@ -449,13 +456,18 @@ the header menu), and each place is a separate entry point.
   and revoking Editor access. The server refuses levels its sharing mode
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Lead chat**, above Files on the board's rail, toggles the Lead's existing
-  in-page chat panel and shows its pressed state, reusing the panel's URL state.
+  in-page chat panel beside the current view (Home, Board or Config) and shows its
+  pressed state, reusing the panel's URL state.
   The last ticket/session panel is remembered per viewer and project, restored on initial
-  arrival or an in-app link (not Back or Forward), and forgotten when closed.
+  arrival or an in-app link (not Back or Forward), and forgotten when closed. The ticket
+  shows beside every view; each view remembers its own side chat, so switching views
+  brings back the chat that view last had open.
   When the panel moves from one team chat to another, its header gets **Back to
   {name}**, which returns to the earlier chat as the browser's Back does.
-  It's hidden without an active Lead session. On desktop, **Chat with {Lead name}**
-  in the board header opens the same panel for Editors and above; clicking it again
+  It's hidden without an active Lead session. Without the rail (phones and narrow windows),
+  the header's Lead avatar button, **Open {Lead name} chat** or **Close {Lead name} chat**,
+  toggles it on every view; phones show it unboxed. On desktop, **Chat with {Lead name}**
+  in the project header opens the same panel on every view for Editors and above; clicking it again
   focuses the open chat. **New ticket** stays beside it as a secondary action.
   `web/src/projectHome/FactoryProjectToolsRail.test.tsx` and
   `web/src/projectHome/ProjectHomeHeader.test.tsx` cover these actions.
@@ -696,8 +708,8 @@ the header menu), and each place is a separate entry point.
   Pi's own tools but reads, before `sys_terminal_launch`, `sys_terminal_send`
   and `sys_session_create`, and before `project_ticket_file` files on another
   board. Other Factory tools follow Omnigent policy only. The skill asks one
-  question per turn (goal, scope, review, then the plan), skipping what the brief
-  answers, and ends each on a question block.
+  question per turn (goal, scope, review, workflow stages, then the plan),
+  skipping what the brief answers, and ends each on a question block.
   Factory Lead and role chats have a **View board** header link that opens the project's board.
 - `project-rename`: the project menu opens a dialog with the name selected;
   typing replaces it without losing characters as the menu closes.
@@ -946,9 +958,12 @@ the header menu), and each place is a separate entry point.
   view) shows its full-screen view without recording a choice. A space action that needs a session
   keeps the space full screen: it goes to the linked session, or opens the
   **Create session** menu over a dimmed page, and the session created there is
-  linked to the space and gets the action. On a phone, the session header's menu
-  lists each linked space by name; choosing one opens it in a drawer over the
-  session, and **Close** shows the session again. New spaces start on the
+  linked to the space and gets the action. On a phone, the session header has a
+  button that opens the space the session last showed (the first, if none), and
+  its menu lists each linked space by name. A space opens in a drawer over the
+  session; its **Show chat** button returns to the session. The space stays
+  loaded behind the chat, so it comes back as the viewer left it; opening another
+  space or session drops it. New spaces start on the
   Spaces page's **New** button (also at `/space/new`): describe one, choose the
   host or sandbox, directory and agent its session runs with, and press
   **Build**, which starts that session and opens it with the space beside it;
@@ -998,7 +1013,10 @@ the header menu), and each place is a separate entry point.
   breakpoint the comments stack under the space, with a **Close comments** control
   that returns focus to **Comments**), **Share** (only where
   the server offers space sharing; the bundled SQL store doesn't yet), and a **⋯** menu with
-  **Space details**, **Create automation** (for viewers who can edit it: New automation
+  **Space details** (for a space made from a template, a **Made from** row names the template
+  and who published it, or "A template" where the space was made before those were recorded; a
+  copy keeps its original's row, and beside a session the row appears once the space has been
+  read), **Create automation** (for viewers who can edit it: New automation
   opens over the space, filled in from the revision's `automation`, or a generic refresh,
   with the space's name and ID added to the prompt), **Make a copy** (for a published
   space: a copy the viewer owns, with its data if they check **Copy its data too**) and
@@ -1157,6 +1175,9 @@ browser.
   While proposals wait, the owner and Managers see their count on the menu's
   **Edit mandate** and on Rules → Mandate's **Edit mandate**, and a dot on ⋯; the
   count re-reads every minute and clears as each one is accepted or rejected.
+  Agents can read open proposal ids and times through `project_get`, with `yours`
+  marking their own; accepting a session's proposal, with or without edits, or
+  rejecting it sends that session an automatic outcome notice.
   They also see a board notice to **Review** waiting proposals.
   When the Lead proposes one, its reply carries a `factory-mandate-proposal` block
   (`{"id": …}`, format in `web/src/lib/factoryFences.ts`) that its chat draws as a

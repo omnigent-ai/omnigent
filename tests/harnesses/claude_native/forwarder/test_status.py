@@ -219,6 +219,7 @@ async def test_forwarder_posts_idle_on_stop_and_ignores_user_prompt_submit(
     assert request["path"] == "/v1/sessions/conv_abc/events"
     # The Stop hook carries its authoritative background-shell count (0 here,
     # no background tasks) so a finished shell clears the indicator.
+    assert request["body"]["data"].pop("report_id").startswith("hook:")
     assert request["body"] == {
         "type": "external_session_status",
         "data": {"status": "idle", "background_task_count": 0, "turn_completed": True},
@@ -320,6 +321,7 @@ async def test_forwarder_posts_external_session_status_on_stop_failure_hook(
     context = request["body"]["data"].pop("failure_context")
     assert context["detail_source"] == "missing"
     assert context["native_session_id"] == "claude-session"
+    assert request["body"]["data"].pop("report_id").startswith("hook:")
     assert request["body"] == {
         "type": "external_session_status",
         "data": {"status": "failed"},
@@ -417,6 +419,7 @@ async def test_forwarder_attaches_stop_failure_reason_to_failed_edge(
     expected_data: dict[str, object] = {"status": "failed"}
     if expected_detail is not None:
         expected_data["failure_detail"] = expected_detail
+    assert request["body"]["data"].pop("report_id").startswith("hook:")
     assert request["body"] == {
         "type": "external_session_status",
         "data": expected_data,
@@ -539,6 +542,7 @@ async def test_forwarder_posts_idle_with_count_when_stop_has_background_tasks(
         thread.join(timeout=5.0)
 
     assert request["path"] == "/v1/sessions/conv_abc/events"
+    assert request["body"]["data"].pop("report_id").startswith("hook:")
     assert request["body"] == {
         "type": "external_session_status",
         "data": {
@@ -648,6 +652,7 @@ async def test_forward_status_events_stamps_response_id_on_idle(tmp_path: Path) 
     assert dedupe.pending_settled_response_id == "resp_turn_1"
     assert dedupe.settled_response_id is None
 
+    assert bodies[0]["data"].pop("report_id").startswith("hook:")
     assert bodies == [
         {
             "type": "external_session_status",

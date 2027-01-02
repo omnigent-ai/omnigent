@@ -23,10 +23,11 @@ import secrets
 import time
 import weakref
 from dataclasses import replace
+from itertools import islice
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from packaging.version import InvalidVersion, Version
 from pydantic import BaseModel, ConfigDict, Field
@@ -92,6 +93,11 @@ from omnigent.server.host_registry import (
 from omnigent.server.managed_hosts import parse_project_repository
 from omnigent.server.project_session_cleanup import runner_binding_options
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._host_access import (
+    HOST_LIST_SCOPE_MAX_IDS,
+    HOST_LIST_SCOPE_MAX_INPUT_IDS,
+    HostAccessCheck,
+)
 from omnigent.server.routes._host_launch import (
     LAUNCH_TIMEOUT_ENV_VAR,
     host_absent_error,
@@ -107,6 +113,7 @@ from omnigent.server.schemas import SessionGitOptions
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -1001,7 +1008,7 @@ def create_hosts_router(
     harness_install_gate: HarnessInstallGate = (
         flags.enabled(Feature.HARNESS_INSTALL) if harness_install is None else harness_install
     )
-    router = APIRouter()
+    router = APIRouter(dependencies=[Depends(HostAccessCheck(auth_provider))])
 
     def require_harness_install() -> None:
         if not harness_install_enabled(harness_install_gate):
@@ -1048,7 +1055,39 @@ def create_hosts_router(
         # only when auth is disabled entirely — there the single-user
         # server's hosts are owned by the reserved "local" user.
         user_id = require_user(request, auth_provider)
-        if user_id is None:
+        scope = getattr(request.app.state, "host_list_scope", None)
+        host_ids = (
+            await scope(request, user_id) if scope is not None and user_id is not None else None
+        )
+        if host_ids is not None:
+            if isinstance(host_ids, (str, bytes)):
+                raise HTTPException(
+                    status_code=500,
+                    detail="host list scope must return an iterable of host id strings",
+                )
+            host_ids = list(islice(host_ids, HOST_LIST_SCOPE_MAX_INPUT_IDS + 1))
+            if len(host_ids) > HOST_LIST_SCOPE_MAX_INPUT_IDS:
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        f"host list scope exceeds {HOST_LIST_SCOPE_MAX_INPUT_IDS} input host ids"
+                    ),
+                )
+            host_ids = list(
+                dict.fromkeys(normalize_uuid(host_id) or host_id for host_id in host_ids)
+            )
+            if len(host_ids) > HOST_LIST_SCOPE_MAX_IDS:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"host list scope exceeds {HOST_LIST_SCOPE_MAX_IDS} distinct host ids",
+                )
+            scoped_hosts = await asyncio.to_thread(host_store.get_hosts, set(host_ids))
+            hosts = []
+            for host_id in host_ids:
+                host = scoped_hosts.get(host_id)
+                if host is not None and host.user_id == user_id:
+                    hosts.append(host)
+        elif user_id is None:
             hosts = await asyncio.to_thread(host_store.list_hosts, "local")
         else:
             hosts = await asyncio.to_thread(host_store.list_hosts, user_id)
