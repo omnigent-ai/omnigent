@@ -268,6 +268,25 @@ describe("registerLocalhostCors request-headers hook", () => {
     );
   });
 
+  it("widens the registration only to the hook's URL patterns when given", () => {
+    const ses = fakeSession();
+    const hook = (details) => ({ ...details.requestHeaders, Authorization: "Bearer app" });
+    registerLocalhostCors(ses, () => true, undefined, hook, ["https://*.example.test/*"]);
+
+    assert.deepEqual(ses.registered.beforeSendHeaders.filter.urls, [
+      "http://localhost/*",
+      "https://localhost/*",
+      "http://127.0.0.1/*",
+      "https://127.0.0.1/*",
+      "http://[::1]/*",
+      "https://[::1]/*",
+      "https://*.example.test/*",
+    ]);
+    assert.deepEqual(send(ses, { id: 1, url: "https://app.example.test/", requestHeaders: {} }), {
+      requestHeaders: { Authorization: "Bearer app" },
+    });
+  });
+
   it("still admits only localhost targets into CORS once widened", () => {
     const ses = fakeSession();
     registerLocalhostCors(

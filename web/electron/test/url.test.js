@@ -14,7 +14,9 @@ const {
   isPlainHttpRemote,
   normalizeSavedServerUrl,
   isDatabricksManagedServerUrl,
+  isHttpsSubdomainUrl,
   isDatabricksOAuthServerUrl,
+  isDatabricksAppServerUrl,
   databricksWorkspaceUiUrl,
   expandDatabricksWorkspaceUrl,
   WORKSPACE_UI_PATH,
@@ -218,6 +220,40 @@ describe("isDatabricksOAuthServerUrl", () => {
       "not a url",
     ]) {
       assert.equal(isDatabricksOAuthServerUrl(url), false, url);
+    }
+  });
+});
+
+describe("isHttpsSubdomainUrl", () => {
+  it("accepts only an https subdomain of a listed domain, on its default port", () => {
+    const domains = ["apps.example.test"];
+    for (const url of ["https://demo-123.apps.example.test", "https://a.b.apps.example.test/x"]) {
+      assert.equal(isHttpsSubdomainUrl(url, domains), true, url);
+    }
+    for (const url of [
+      "http://demo-123.apps.example.test",
+      "https://demo-123.apps.example.test:8443",
+      "https://user@demo-123.apps.example.test",
+      "https://apps.example.test",
+      "https://demo.apps.example.test.attacker.test",
+      "https://evilapps.example.test",
+      "wss://demo-123.apps.example.test",
+      "not a url",
+    ]) {
+      assert.equal(isHttpsSubdomainUrl(url, domains), false, url);
+    }
+  });
+});
+
+describe("isDatabricksAppServerUrl", () => {
+  it("rejects workspace, apex and non-Databricks hosts", () => {
+    for (const url of [
+      "https://accounts.cloud.databricks.com",
+      "https://databricksapps.com",
+      "https://demo-123.apps.example.test",
+      "not a url",
+    ]) {
+      assert.equal(isDatabricksAppServerUrl(url), false, url);
     }
   });
 });

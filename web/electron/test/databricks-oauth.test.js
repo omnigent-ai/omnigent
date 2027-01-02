@@ -35,6 +35,7 @@ Module["_load"] = function (request, ...rest) {
 
 const oauth = require("../src/databricks-oauth");
 const { isTransientRenewalError, IP_ACL_BLOCKED } = require("../src/databricks-auth");
+const { createDatabricksAppSession } = require("../src/databricks-app-session");
 
 // Point the token store at a throwaway HOME per test.
 let tmpHome;
@@ -49,6 +50,7 @@ afterEach(() => {
 
 const WS = "https://ws.cloud.databricks.com";
 const ACCT = { origin: "https://accounts.cloud.databricks.com", id: "acc-123" };
+const APP = "https://demo-123.apps.example.test";
 const future = () => Math.floor(Date.now() / 1000) + 3600;
 const past = () => Math.floor(Date.now() / 1000) - 10;
 
@@ -407,11 +409,15 @@ describe("refresh-token invalidation", () => {
     });
     assert.equal(oauth.loadTokens(sibling).refresh_token, "other-r");
     assert.equal(await oauth.getValidStoredToken(WS), "a");
+    await assert.rejects(
+      oauth.getValidStoredToken(WS, { minValiditySeconds: expiresAt - Date.now() / 1000 + 60 }),
+      { errorCode: "NO_REFRESH_TOKEN", message: /needs refreshing but has no refresh token/ },
+    );
     assert.equal(calls.length, 0);
     oauth.expireStoredAccessToken(WS);
     await assert.rejects(oauth.getValidStoredToken(WS), {
       errorCode: "NO_REFRESH_TOKEN",
-      message: /expired with no refresh token/,
+      message: /needs refreshing but has no refresh token/,
     });
     assert.equal(calls.length, 0);
   });
@@ -543,6 +549,89 @@ describe("getValidStoredToken", () => {
     );
     await oauth.getValidStoredToken(WS);
     assert.equal(calls[0].url, `${ACCT.origin}/oidc/accounts/${ACCT.id}/v1/token`);
+  });
+
+  it("Databricks App: refreshes at the issuing workspace and keeps the App's store key", async () => {
+    oauth.saveDatabricksAppToken(
+      APP,
+      { access_token: "old", refresh_token: "r0", expires_at: past() },
+      WS,
+      WS,
+    );
+    const calls = mockTokenFetch(() =>
+      ok({ access_token: "new", refresh_token: "r1", expires_in: 3600 }),
+    );
+    assert.equal(await oauth.getValidStoredToken(APP), "new");
+    assert.equal(calls[0].url, `${WS}/oidc/v1/token`);
+    assert.equal(oauth.loadTokens(APP).issuer, WS);
+    assert.equal(oauth.loadTokens(APP).workspace, WS);
+    assert.equal(oauth.loadTokens(APP).refresh_token, "r1");
+    assert.equal(oauth.loadTokens(WS), null);
+  });
+
+  it("Databricks App: refreshes a rejected token that has not expired", async () => {
+    oauth.saveDatabricksAppToken(
+      APP,
+      { access_token: "rejected", refresh_token: "r0", expires_at: future() },
+      WS,
+      WS,
+    );
+    const calls = mockTokenFetch(() =>
+      ok({ access_token: "new", refresh_token: "r1", expires_in: 3600 }),
+    );
+    const app = createDatabricksAppSession({ isAppUrl: (url) => url === APP });
+    await app.ensure(APP, { interactive: false });
+    assert.equal(app.authorization(APP), "Bearer rejected");
+    assert.equal(calls.length, 0);
+    await app.ensure(APP, { interactive: false, refresh: true });
+    assert.equal(app.authorization(APP), "Bearer new");
+    assert.deepEqual(
+      calls.map((call) => call.url),
+      [`${WS}/oidc/v1/token`],
+    );
+    assert.equal(oauth.loadTokens(APP).refresh_token, "r1");
+  });
+
+  it("refuses to store a Databricks App token for an untrusted issuer or workspace", () => {
+    const tokens = { access_token: "old", refresh_token: "r0", expires_at: past() };
+    for (const [issuer, workspace] of [
+      ["https://issuer.example", WS],
+      [WS, "https://workspace.example"],
+    ]) {
+      assert.throws(
+        () => oauth.saveDatabricksAppToken(APP, tokens, issuer, workspace),
+        /untrusted origin/,
+      );
+    }
+    assert.equal(oauth.loadTokens(APP), null);
+  });
+
+  it("refreshes a token that expires within the requested validity window", async () => {
+    const soon = Math.floor(Date.now() / 1000) + 60;
+    oauth.saveWorkspaceToken(
+      WS,
+      { access_token: "soon", refresh_token: "r0", expires_at: soon },
+      null,
+    );
+    const calls = mockTokenFetch(() => ok({ access_token: "new", expires_in: 3600 }));
+    assert.equal(await oauth.getValidStoredToken(WS), "soon");
+    assert.equal(await oauth.getValidStoredToken(WS, { minValiditySeconds: 120 }), "new");
+    assert.equal(calls.length, 1);
+  });
+
+  it("refreshes a still-valid token the server rejected when asked to", async () => {
+    oauth.saveWorkspaceToken(
+      WS,
+      { access_token: "rejected", refresh_token: "r0", expires_at: future() },
+      null,
+    );
+    const calls = mockTokenFetch(() =>
+      ok({ access_token: "new", refresh_token: "r1", expires_in: 3600 }),
+    );
+    assert.equal(await oauth.getValidStoredToken(WS), "rejected");
+    assert.equal(await oauth.getValidStoredToken(WS, { forceRefresh: true }), "new");
+    assert.equal(calls.length, 1);
+    assert.equal(oauth.loadTokens(WS).refresh_token, "r1");
   });
 
   it("persists the rotated (single-use) refresh token", async () => {

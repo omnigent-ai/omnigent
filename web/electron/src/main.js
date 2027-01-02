@@ -68,6 +68,7 @@ const {
   fetchServerManifest,
   isDatabricksManagedServerUrl,
   isDatabricksOAuthServerUrl,
+  isDatabricksAppServerUrl,
   isLoopbackServerUrl,
   databricksWorkspaceUiUrl,
   PRE_MANIFEST_BASELINE,
@@ -144,6 +145,11 @@ const { createSshConnectFlow } = require("./ssh_connect_window");
 const { registerSessionExpiryReload } = require("./session-expiry");
 const { ensureDatabricksSession } = require("./databricks-session");
 const {
+  DATABRICKS_APP_REQUEST_URLS,
+  createDatabricksAppSession,
+  createDatabricksAppRequestHook,
+} = require("./databricks-app-session");
+const {
   deleteStoredToken: forgetDatabricksToken,
   expireStoredAccessToken,
   removeStoredRefreshToken,
@@ -154,7 +160,6 @@ const { createOidcAuth } = require("./oidc-auth");
 const {
   readDatabricksAuthMode,
   usesDatabricksBrowserAuth,
-  isDatabricksLoginUrl,
   createDatabricksAuth,
   isTransientRenewalError,
   SESSION_REJECTED,
@@ -1149,6 +1154,22 @@ const customRequestHeadersHook = createCustomRequestHeadersHook({
   isServerOrigin: isPinnedServerUrl,
 });
 
+/** Signs windows in to Databricks Apps with their workspace's OAuth tokens. */
+const databricksAppSession = createDatabricksAppSession({ isAppUrl: isDatabricksAppServerUrl });
+
+/** Adds an App's bearer credential to the requests a window connected to it makes. */
+const databricksAppRequestHook = createDatabricksAppRequestHook({
+  authorization: (origin) => databricksAppSession.authorization(origin),
+  isConnectedWindow: (webContentsId, origin) =>
+    pinnedOrigin(shellWindowForWebContentsId(webContentsId)) === origin,
+});
+
+function shellRequestHeadersHook(details) {
+  const withCredential = databricksAppRequestHook(details);
+  const requestHeaders = withCredential ?? details.requestHeaders;
+  return customRequestHeadersHook({ ...details, requestHeaders }) ?? withCredential;
+}
+
 /**
  * Allow pages on trusted origins to call localhost services (auth helpers,
  * local runners) by injecting CORS/preflight headers on localhost responses
@@ -1158,14 +1179,16 @@ const customRequestHeadersHook = createCustomRequestHeadersHook({
  * event per session.
  */
 function registerLocalhostAccess() {
+  const developerMode = developerModeEnabled();
   registerLocalhostCors(
     session.defaultSession,
     isLocalhostTrustedOrigin,
     popupResponseHeadersHook,
-    // The hook widens the request listener from localhost to every request, so
-    // only a build with the Debug menu pays for it. Developer mode is read at
-    // launch, like the menu itself.
-    developerModeEnabled() ? customRequestHeadersHook : undefined,
+    // Custom headers widen the request listener from localhost and Databricks
+    // Apps to every request, so only a build with the Debug menu pays for it.
+    // Developer mode is read at launch, like the menu itself.
+    developerMode ? shellRequestHeadersHook : databricksAppRequestHook,
+    developerMode ? undefined : DATABRICKS_APP_REQUEST_URLS,
   );
 }
 
@@ -1222,7 +1245,7 @@ function usesBrowserAuth(url) {
     });
     console.log(`[omnigent] databricks auth: selected workspace auth mode=${databricksAuthMode}`);
   }
-  return usesDatabricksBrowserAuth(url, databricksAuthMode);
+  return usesDatabricksBrowserAuth(url, databricksAuthMode, isDatabricksAppServerUrl);
 }
 
 // Chromium net errors that mean the host could not be reached at all.
@@ -1456,15 +1479,28 @@ function showDatabricksAuthRequired(
   if (!retrying) showConnectFailure(win, serverUrl, message);
 }
 
+/** Sign in to a Databricks App with its workspace's tokens, or to a workspace with DBAUTH. */
+function ensureDatabricksBrowserSession(ses, origin, options) {
+  return isDatabricksAppServerUrl(origin)
+    ? databricksAppSession.ensure(origin, options)
+    : ensureDatabricksSession(ses, origin, options);
+}
+
+function shellWindowForWebContentsId(id) {
+  return [...windows.keys()].find((win) => !win.isDestroyed() && win.webContents.id === id);
+}
+
 function getDatabricksAuth() {
   databricksAuth ??= createDatabricksAuth({
     session: session.defaultSession,
-    ensureSession: ensureDatabricksSession,
-    getWindow: (id) =>
-      [...windows.keys()].find((win) => !win.isDestroyed() && win.webContents.id === id),
+    ensureSession: ensureDatabricksBrowserSession,
+    getWindow: shellWindowForWebContentsId,
     getOrigin: (win) => (usesBrowserAuth(pinnedOrigin(win)) ? pinnedOrigin(win) : null),
     onAuthRequired: showDatabricksAuthRequired,
     isSetupUrl: isSetupPageUrl,
+    isAppOrigin: isDatabricksAppServerUrl,
+    getAppCredentialExpiry: (origin) => databricksAppSession.expiresAt(origin),
+    getAppWorkspace: (origin) => databricksAppSession.workspaceOrigin(origin),
   });
   return databricksAuth;
 }
@@ -2878,7 +2914,7 @@ async function loadServerUrl(
           interactive &&
           (databricksBrowserSignInRequired.has(entered.origin) ||
             databricksBrowserSignInRequired.has(storedOrigin));
-        const resolvedOrigin = await ensureDatabricksSession(
+        const resolvedOrigin = await ensureDatabricksBrowserSession(
           session.defaultSession,
           entered.origin,
           {
@@ -3424,7 +3460,7 @@ function createWindow(targetUrl, opts = {}) {
     const designOverlay = sharedDesignTools().windowOpen(win, { url, frameName });
     if (designOverlay) return designOverlay;
     const origin = pinnedOrigin(win);
-    if (usesBrowserAuth(origin) && isDatabricksLoginUrl(url, origin)) {
+    if (usesBrowserAuth(origin) && getDatabricksAuth().isLoginUrl(url, origin)) {
       getDatabricksAuth().recover(win);
       return { action: "deny" };
     }
@@ -3919,6 +3955,7 @@ async function signOutOfDatabricks(origin) {
   // Each step runs even if another fails, and a partial sign-out says so.
   let complete = true;
   try {
+    databricksAppSession.forget(origin);
     forgetDatabricksToken(origin);
   } catch (error) {
     complete = false;
