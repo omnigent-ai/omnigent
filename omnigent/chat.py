@@ -1965,6 +1965,7 @@ async def _prepare_chat_session_via_daemon(
         STARTUP_PHASE_LAUNCHING_AGENT,
     )
     from omnigent.host.daemon_launch import (
+        launch_fresh_daemon_runner,
         launch_or_reuse_daemon_runner,
         open_daemon_client,
         wait_for_host_online,
@@ -2019,13 +2020,17 @@ async def _prepare_chat_session_via_daemon(
             # Record the session's host so its turn/resource/stream traffic reaches
             # the replica holding the host's runner tunnel.
             set_session_host(session_id, host_id)
-            runner_id = await launch_or_reuse_daemon_runner(
-                client,
-                host_id=host_id,
-                session_id=session_id,
-                workspace=workspace,
-                fresh=fresh_session,
-            )
+            if fresh_session:
+                runner_id, ready = await launch_fresh_daemon_runner(
+                    client, host_id=host_id, session_id=session_id, workspace=workspace
+                )
+            else:
+                runner_id = await launch_or_reuse_daemon_runner(
+                    client, host_id=host_id, session_id=session_id, workspace=workspace
+                )
+                ready = False
+            if ready:
+                return _DaemonChatSession(session_id=session_id, runner_id=runner_id)
             await wait_for_runner_online(
                 client, runner_id, timeout_s=_DAEMON_CHAT_RUNNER_ONLINE_TIMEOUT_S
             )
