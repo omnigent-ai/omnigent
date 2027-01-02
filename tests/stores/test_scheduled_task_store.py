@@ -5818,3 +5818,294 @@ def test_a_failure_is_recorded_even_if_its_wait_cannot_be_worked_out(
     monkeypatch.setattr(sqlalchemy_store, "next_scheduled_time", out_of_time)
     assert _start(store, task.id, run=run).status == "failed"
     assert store.get(task.id).next_run_at == run.scheduled_at + 120
+
+
+def test_stale_running_parity_across_batches_and_workspaces(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import (
+        encode_scheduled_task_run_status,
+        encode_scheduled_task_run_trigger_kind,
+    )
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+    from tests._helpers.import_host_harness import serving_features
+
+    cutoff = 100_000
+    monkeypatch.setattr(
+        sqlalchemy_store, "now_epoch", lambda: cutoff + sqlalchemy_store.STALE_RUN_MAX_AGE_SECONDS
+    )
+    ws = current_workspace_id()
+    task_ids = [_uid(f"batch-{i}") for i in range(25)]
+    manual = encode_scheduled_task_run_trigger_kind("manual")
+    # An old scheduled time alone must never make a recently fired run stale.
+    cases = [
+        ("running", cutoff - 10, cutoff, manual, True),
+        ("running", cutoff, None, None, True),
+        ("running", cutoff - 20, cutoff - 1, None, True),
+        ("running", cutoff - 30, None, manual, True),
+        ("running", cutoff - 40, cutoff + 1, None, False),
+        ("running", cutoff + 1, None, manual, False),
+        ("scheduled", cutoff - 1, None, None, False),
+        ("succeeded", cutoff - 1, cutoff, manual, False),
+        ("failed", cutoff - 1, None, None, False),
+    ]
+    rows = []
+    expected = []
+    for task_id in task_ids:
+        for index, (status, scheduled, fired, kind, stale) in enumerate(cases):
+            run_id = _uid(f"{task_id}-{index}")
+            rows.append(
+                {
+                    "workspace_id": ws,
+                    "id": run_id,
+                    "scheduled_task_id": task_id,
+                    "status": encode_scheduled_task_run_status(status),
+                    "scheduled_at": scheduled,
+                    "fired_at": fired,
+                    "trigger_kind": kind,
+                }
+            )
+            if stale:
+                expected.append((scheduled, run_id, task_id))
+    other_id = _uid("same-task-other-workspace")
+    rows.append(dict(rows[0], workspace_id=ws + 1, id=other_id))
+    with store._engine.begin() as connection:
+        connection.execute(sa.insert(SqlScheduledTaskRun), rows)
+
+    def check(ids: list[str], expected_ids: list[str], branches: list[int]) -> None:
+        with serving_features(set()) as flags:
+            with recorded_statements(engines=[sa.Engine], own_work_only=True) as off_sql:
+                off = store.list_stale_running_runs_for_tasks(ids)
+            flags.add(Feature.BOUNDED_STORE_READS_P1)
+            with recorded_statements(engines=[sa.Engine], own_work_only=True) as on_sql:
+                on = store.list_stale_running_runs_for_tasks(ids)
+        assert on == off
+        assert [run.id for run in on] == expected_ids
+        assert all(run.workspace_id == current_workspace_id() for run in on)
+        if not ids:
+            assert off_sql == on_sql == []
+            return
+        # Count the entire call, including SQLite's two session setup PRAGMAs.
+        assert len(off_sql) == (3 if store._engine.dialect.name == "sqlite" else 1)
+        assert "scheduled_task_id IN" in off_sql[-1] and "coalesce(" in off_sql[-1].lower()
+        reads = [sql for sql in on_sql if not sql.startswith("PRAGMA")]
+        assert [sql.count("UNION ALL") + 1 for sql in reads] == branches
+        for sql, count in zip(reads, branches, strict=True):
+            assert sql.count("scheduled_task_runs.scheduled_task_id =") == count
+            assert sql.count("LIMIT") == count
+            assert "coalesce(" not in sql.lower()
+
+    ordered = sorted(expected, reverse=True)
+    all_ids = [run_id for _, run_id, _ in ordered]
+    check([], [], [])
+    check([task_ids[0]], [rid for _, rid, tid in ordered if tid == task_ids[0]], [1])
+    check(task_ids, all_ids, [20, 5])
+    aliases = [task_ids[0].upper(), str(uuid.UUID(task_ids[1])), *task_ids[2:]]
+    aliases.extend([task_ids[2], task_ids[2].upper(), str(uuid.UUID(task_ids[2]))])
+    check(aliases, all_ids, [20, 5])
+    with workspace_scope(ws + 1):
+        check(aliases, [other_id], [20, 5])
+
+
+@pytest.mark.parametrize(("kind", "stale_count"), [(None, 30), ("manual", 30), ("manual", 101)])
+def test_stale_running_keyset_past_two_hundred(
+    store: SqlAlchemyScheduledTaskStore,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str | None,
+    stale_count: int,
+) -> None:
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import (
+        encode_scheduled_task_run_status,
+        encode_scheduled_task_run_trigger_kind,
+    )
+    from omnigent.server.feature_flags import Feature
+    from omnigent.stores.scheduled_task_store import sqlalchemy_store
+    from tests._helpers.import_host_harness import serving_features
+
+    cutoff = 100_000
+    monkeypatch.setattr(
+        sqlalchemy_store, "now_epoch", lambda: cutoff + sqlalchemy_store.STALE_RUN_MAX_AGE_SECONDS
+    )
+    task_id = _uid("heavy")
+    trigger_kind = None if kind is None else encode_scheduled_task_run_trigger_kind(kind)
+    # Rows on both sides of the cursor tie on scheduled_at. Only id can advance the seek.
+    fired_times = [cutoff + 1] * 220 + [cutoff if i % 2 == 0 else None for i in range(stale_count)]
+    rows = [
+        {
+            "workspace_id": current_workspace_id(),
+            "id": f"{i + 1:032x}",
+            "scheduled_task_id": task_id,
+            "status": encode_scheduled_task_run_status("running"),
+            "trigger_kind": trigger_kind,
+            "scheduled_at": cutoff - 1 if i < 230 else cutoff,
+            "fired_at": fired_at,
+        }
+        for i, fired_at in enumerate(fired_times)
+    ]
+    with store._engine.begin() as connection:
+        connection.execute(sa.insert(SqlScheduledTaskRun), rows)
+
+    with serving_features(set()) as flags:
+        with recorded_statements(engines=[sa.Engine], own_work_only=True) as off_sql:
+            off = store.list_stale_running_runs_for_tasks([task_id])
+        flags.add(Feature.BOUNDED_STORE_READS_P1)
+        with recorded_statements(engines=[sa.Engine], own_work_only=True) as on_sql:
+            on = store.list_stale_running_runs_for_tasks([task_id])
+
+    assert len(off_sql) == (3 if store._engine.dialect.name == "sqlite" else 1)
+    assert on == off
+    assert sqlalchemy_store._RUNNING_RUN_PAGE_SIZE == 100
+    # The legacy LIMIT picks a page in index order before sorting that page newest first.
+    page = rows[220:][: sqlalchemy_store._RUNNING_RUN_PAGE_SIZE]
+    expected = sorted(((row["scheduled_at"], row["id"]) for row in page), reverse=True)
+    assert [(run.scheduled_at, run.id) for run in on] == expected
+    reads = [sql for sql in on_sql if "FROM scheduled_task_runs" in sql]
+    assert all("LIMIT" in sql and "UNION ALL" not in sql for sql in reads)
+    predicate = "trigger_kind IS NULL" if kind is None else "trigger_kind IS NOT NULL"
+    assert any(predicate in sql and " > " in sql for sql in reads)
+
+
+def test_stale_running_releases_warmed_single_connection_pool(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import utils as db_utils
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setitem(db_utils._engine_cache, db_uri, engine)
+            store = SqlAlchemyScheduledTaskStore(db_uri)
+        assert store._engine is engine
+        ids = sorted(_uid(f"task_{i}") for i in range(25))
+        run_ids = [_seed_running_run(store, str(i)) for i in range(25)]
+        with serving_features(set()) as flags, shared_read_scope():
+            assert store.get_run(run_ids[0]) is not None
+            off = store.list_stale_running_runs_for_tasks(ids)
+            assert engine.pool.checkedout() == 1
+            flags.add(Feature.BOUNDED_STORE_READS_P1)
+            with recorded_statements(engines=[engine]) as statements:
+                on = store.list_stale_running_runs_for_tasks(ids)
+            assert on == off
+            assert [run.id for run in on] == sorted(run_ids, reverse=True)
+            assert [sql.count("UNION ALL") for sql in statements if "UNION ALL" in sql] == [19, 4]
+            assert engine.pool.checkedout() == 0
+            assert store.get_run(run_ids[0]) is not None
+        assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_stale_running_d1_raw_bind_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlScheduledTaskRun
+    from omnigent.db.enum_codecs import encode_scheduled_task_run_status
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    requests: list[tuple[str, list[Any]]] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        requests.append((sql, params))
+        assert len(params) <= 100
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    task_ids = [_uid(f"d1-task-{i}") for i in range(25)]
+    rows = [
+        {
+            "workspace_id": current_workspace_id(),
+            "id": _uid(f"d1-run-{i}"),
+            "scheduled_task_id": task_id,
+            "status": encode_scheduled_task_run_status("running"),
+            "scheduled_at": i + 1,
+        }
+        for i, task_id in enumerate(task_ids)
+    ]
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            SqlScheduledTaskRun.__table__.create(engine)
+            with engine.begin() as connection:
+                connection.execute(sa.insert(SqlScheduledTaskRun), rows)
+            with monkeypatch.context() as patch:
+                patch.setitem(db_utils._engine_cache, uri, engine)
+                store = SqlAlchemyScheduledTaskStore(uri)
+            with serving_features(set()) as flags:
+                off = store.list_stale_running_runs_for_tasks(task_ids)
+                flags.add(Feature.BOUNDED_STORE_READS_P1)
+                requests.clear()
+                on = store.list_stale_running_runs_for_tasks(task_ids)
+            assert on == off
+            assert [run.id for run in on] == [row["id"] for row in reversed(rows)]
+            reads = [(sql, args) for sql, args in requests if "FROM scheduled_task_runs" in sql]
+            assert [len(args) for _, args in reads] == [80, 20]
+            for (sql, args), count in zip(reads, (20, 5), strict=True):
+                assert args[3::4] == [200] * count
+                assert sql.count("UNION ALL") == count - 1
+                assert sql.count("FROM (SELECT") == count
+                assert sql.count("LIMIT") == count
+        finally:
+            engine.dispose()
+
+
+def test_stale_running_mysql_union_uses_indexed_equality_seeks(
+    store: SqlAlchemyScheduledTaskStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import patch
+
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    # Capture before execution so the local SQLite driver never sees MySQL's bare branches.
+    monkeypatch.setattr(store._engine.dialect, "name", "mysql")
+    with (
+        serving_features({Feature.BOUNDED_STORE_READS_P1}),
+        patch.object(Session, "scalars") as read,
+    ):
+        read.return_value.all.return_value = []
+        store.list_stale_running_runs_for_tasks([_uid(f"mysql-{i}") for i in range(25)])
+    assert len(read.call_args_list) == 2
+    for call, count in zip(read.call_args_list, (20, 5), strict=True):
+        sql = str(call.args[0].compile(dialect=mysql.dialect()))
+        assert "scheduled_task_id IN" not in sql
+        assert "COALESCE" not in sql.upper()
+        assert "FROM (SELECT" not in sql
+        branches = sql.split("UNION ALL")
+        assert len(branches) == count
+        for branch in branches:
+            assert (
+                "FROM scheduled_task_runs FORCE INDEX (ix_scheduled_task_runs_task_status)"
+                in branch
+            )
+            assert "scheduled_task_runs.workspace_id =" in branch
+            assert "scheduled_task_runs.scheduled_task_id =" in branch
+            assert "scheduled_task_runs.status =" in branch
+            assert "LIMIT" in branch
