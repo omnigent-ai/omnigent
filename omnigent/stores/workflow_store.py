@@ -34,6 +34,7 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
 )
 from omnigent.entities.workflow import (
@@ -43,12 +44,26 @@ from omnigent.entities.workflow import (
     normalize_workflow,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
+from omnigent.util.uuid import InvalidUuidError, parse_uuid, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
 WORKFLOW_PAGE_MAX = 200
 _OWNER_NAME_INDEX = "uq_workflows_user_id_name"
+
+# Largest primary-key IN list one bounded ``names`` statement may carry.
+# Cloudflare D1 caps a single statement at 100 binds (workspace_id + user_id + <=98 workflow ids).
+_WORKFLOW_NAMES_CHUNK_SIZE = 200
+_WORKFLOW_NAMES_D1_CHUNK_SIZE = 98
+
+
+def _workflow_names_chunk_size(dialect_name: str) -> int:
+    """Return the primary-key IN-list cap for *dialect_name*."""
+    if dialect_name == "cloudflare_d1":
+        return min(_WORKFLOW_NAMES_CHUNK_SIZE, _WORKFLOW_NAMES_D1_CHUNK_SIZE)
+    return _WORKFLOW_NAMES_CHUNK_SIZE
+
 
 _Statement = TypeVar("_Statement", bound=Select[Any])
 
@@ -108,12 +123,15 @@ class WorkflowStore:
             ``workflows``, e.g. ``"sqlite:///omnigent.db"``.
         """
         self.storage_location = storage_location
-        engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
-            engine, query_name_prefix="omnigent.workflows"
+            self._engine, query_name_prefix="omnigent.workflows"
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine, query_name_prefix="omnigent.workflows", reuse_shared_reads=False
         )
         self._session_immediate = make_named_managed_session_maker(
-            engine, query_name_prefix="omnigent.workflows", immediate=True
+            self._engine, query_name_prefix="omnigent.workflows", immediate=True
         )
 
     def _encode_texts(self, texts: Sequence[str]) -> list[bytes]:
@@ -323,14 +341,58 @@ class WorkflowStore:
         wanted = list(dict.fromkeys(workflow_ids))
         if not wanted:
             return {}
+        owner = RESERVED_USER_LOCAL if user_id is None else user_id
+        if bounded_store_reads_p1_enabled():
+            # Deduplicate DB-equivalent 16-byte UUID spellings while passing non-UUID and
+            # short-decoded strings through verbatim for legacy parity.
+            canonical_ids: set[str] = set()
+            passthrough_ids: list[str] = []
+            for wid in wanted:
+                parsed = parse_uuid(wid)
+                if parsed is not None:
+                    canonical_ids.add(parsed)
+                else:
+                    passthrough_ids.append(wid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            chunk_size = _workflow_names_chunk_size(self._engine.dialect.name)
+            multi_chunk = len(query_ids) > chunk_size
+            if multi_chunk:
+                # Release any ambient shared_read_scope() checkout before opening sequential
+                # per-chunk transactions so pool_size=1, max_overflow=0 never deadlocks.
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_chunk else self._session
+            workspace_id = current_workspace_id()
+            result: dict[str, str] = {}
+            for start in range(0, len(query_ids), chunk_size):
+                chunk = query_ids[start : start + chunk_size]
+                # Evaluate ownership in the SELECT list rather than WHERE so SQLite and D1
+                # always use PRIMARY (workspace_id, id) without planner statistics instead of
+                # scanning uq_workflows_user_id_name across all of an owner's workflows, while
+                # still letting the database apply its native collation to ``user_id = owner``.
+                stmt = _using(
+                    select(
+                        SqlWorkflow.id,
+                        SqlWorkflow.name,
+                        (SqlWorkflow.user_id == owner).label("owner_matches"),
+                    ).where(
+                        SqlWorkflow.workspace_id == workspace_id,
+                        SqlWorkflow.id.in_(chunk),
+                    ),
+                    "PRIMARY",
+                )
+                with session_maker("get_workflow_names") as session:
+                    for row in session.execute(stmt).all():
+                        if row.owner_matches:
+                            result[row.id] = row.name
+            return result
+
         with self._session("get_workflow_names") as session:
             rows = session.execute(
                 _using(
                     select(SqlWorkflow.id, SqlWorkflow.name).where(
                         SqlWorkflow.workspace_id == current_workspace_id(),
                         SqlWorkflow.id.in_(wanted),
-                        SqlWorkflow.user_id
-                        == (RESERVED_USER_LOCAL if user_id is None else user_id),
+                        SqlWorkflow.user_id == owner,
                     ),
                     "PRIMARY",
                 )
