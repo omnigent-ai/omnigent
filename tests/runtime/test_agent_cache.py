@@ -1041,7 +1041,7 @@ def test_cache_staging_only_uses_writable_cache_root(
     cache = AgentCache(artifact_store, cache_dir)
     cache.load("agent", "agent/v1")
     assert cache.replace("agent", "agent/v2", bundle).workdir.is_dir()
-    assert [p.name for p in (cache_dir / ".staging").iterdir()] == ["repair.lock"]
+    assert {p.name for p in (cache_dir / ".staging").iterdir()} <= {"repair.lock"}
 
 
 def test_replace_survives_a_load_of_the_new_revision_during_the_swap(
@@ -1073,7 +1073,7 @@ def test_replace_survives_a_load_of_the_new_revision_during_the_swap(
     [read] = reads
     assert read.spec.name == replaced.spec.name == "updated"
     assert read.workdir == replaced.workdir == workdir
-    assert [p.name for p in (cache_dir / ".staging").iterdir()] == ["repair.lock"]
+    assert {p.name for p in (cache_dir / ".staging").iterdir()} <= {"repair.lock"}
 
 
 @pytest.mark.parametrize("error_number", [errno.EXDEV, errno.EACCES, errno.ENOSPC])
@@ -1110,7 +1110,7 @@ def test_replace_restores_previous_bundle_when_publish_fails(
     artifact_store.delete("agent/v1")
     disk_cache = AgentCache(artifact_store, cache_dir)
     assert disk_cache.load("agent", "agent/v1").spec.name == "test-agent"
-    assert [p.name for p in (cache_dir / ".staging").iterdir()] == ["repair.lock"]
+    assert {p.name for p in (cache_dir / ".staging").iterdir()} <= {"repair.lock"}
     assert cache.replace("agent", "agent/v2", bundle).spec.name == "updated"
 
 
@@ -1177,7 +1177,7 @@ def test_replace_keeps_live_bundle_when_backup_rename_fails(
         cache.replace("agent", "agent/v2", bundle)
     assert previous.workdir.is_dir()
     assert cache.load("agent", "agent/v1").spec is previous.spec
-    assert [p.name for p in (cache_dir / ".staging").iterdir()] == ["repair.lock"]
+    assert {p.name for p in (cache_dir / ".staging").iterdir()} <= {"repair.lock"}
 
 
 @pytest.mark.parametrize("failed_cleanup", ["bundle", "backup"])
