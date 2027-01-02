@@ -392,10 +392,17 @@ def test_resolve_databricks_codex_model_matches_servable_ids(
         )
 
 
+@pytest.mark.parametrize(
+    ("requested", "expected"),
+    [
+        pytest.param(None, "system.ai.gpt-6-sol", id="default"),
+        pytest.param("gpt-6-astra", "system.ai.gpt-6-astra", id="explicit"),
+    ],
+)
 def test_unpinned_profile_launch_uses_the_configured_codex_model_when_served(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, requested: str | None, expected: str
 ) -> None:
-    """A Default launch keeps the user's ``config.toml`` model over Codex's top-ranked id."""
+    """A Default launch keeps the served ``config.toml`` model; an explicit pick still wins."""
     from types import SimpleNamespace
 
     from omnigent.harnesses.codex_native import app_server
@@ -425,10 +432,10 @@ def test_unpinned_profile_launch_uses_the_configured_codex_model_when_served(
         Mock(return_value=("system.ai.gpt-6-sol", "system.ai.gpt-6-astra")),
     )
 
-    launch = app_server._databricks_launch_materialization(model=None, profile="prof")
+    launch = app_server._databricks_launch_materialization(model=requested, profile="prof")
 
-    assert launch.model == "system.ai.gpt-6-sol"
-    assert 'model="system.ai.gpt-6-sol"' in launch.config_overrides
+    assert launch.model == expected
+    assert f'model="{expected}"' in launch.config_overrides
 
 
 def test_resolve_databricks_codex_model_discovery_failure_warns_without_traceback(
