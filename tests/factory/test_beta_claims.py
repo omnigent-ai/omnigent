@@ -362,7 +362,9 @@ def test_displaced_watcher_cleanup_deletes_only_its_generated_watcher(
     runtime.slack_manager_tasks = lambda: tasks
     if kind == "retargeted":
         task = tasks.update(original, prompt="Owner's unrelated work")
-    cleanup_pending_manager(runtime, WatcherTarget(project, binding, BINDING), payload, actor=None)
+    cleanup_pending_manager(
+        runtime, WatcherTarget(project, binding, BINDING), payload, owner=None, actor=None
+    )
     assert tasks.get(original) == (task if kind == "retargeted" else None)
     assert store.get_doc(project, BINDING, binding).payload["manager_pending_retirement"] is None
     runtime._stores.pop("beta")

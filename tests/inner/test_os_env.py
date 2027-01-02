@@ -6,6 +6,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -31,6 +32,7 @@ from omnigent.inner.os_env import (
     _HelperProcessClient,
     _project_root,
     _read_impl,
+    _run_helper,
     _shell_impl,
     build_helper_env,
     create_os_environment,
@@ -1170,6 +1172,103 @@ def test_mutation_send_failure_requires_an_explicit_retry(tmp_path: Path, backen
         assert os_env._helper._proc is not first_helper
     finally:
         os_env.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX shebang behaviour")
+@pytest.mark.parametrize(
+    ("shim_exit", "exit_detail"),
+    [
+        ("exit 0", "exited with code 0"),
+        ("echo 'helper: boom' >&2\nexit 3", "exited with code 3: helper: boom"),
+        ("exec >&- 2>&-\nexec sleep 30", "stopped replying but is still running"),
+        ("exec >&-\nexec sleep 30", "stopped replying but is still running"),
+    ],
+    ids=["silent-exit-0", "stderr-exit-3", "alive-after-closing-pipes", "alive-with-stderr-open"],
+)
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"op": "read", "path": "notes.txt"}, id="read"),
+        pytest.param({"op": "shell", "command": "true", "timeout": 5}, id="shell"),
+    ],
+)
+def test_helper_exit_without_reply_logs_each_attempt_with_exit_detail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    shim_exit: str,
+    exit_detail: str,
+    payload: dict[str, object],
+) -> None:
+    """A helper that stops replying leaves a runner-log trail and is cleaned up.
+
+    A ``read`` is resent once on a new helper and only the retry's error
+    reaches the agent; a ``shell`` request is not sent again. Every attempt is
+    logged with its exit detail so a broken runner can be diagnosed from the
+    runner log, and a helper that stays alive must not stall the request.
+    """
+    shim = tmp_path / "python-shim"
+    shim.write_text(f"#!/bin/sh\nread -r _request\n{shim_exit}\n", encoding="utf-8")
+    shim.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(shim))
+    client = _HelperProcessClient(cwd=tmp_path, shell_path="/bin/sh", sandbox=_inactive_policy())
+
+    # Capture from the module logger directly so an earlier test that turned
+    # off propagation on the ``omnigent`` logger cannot hide the records.
+    helper_logger = logging.getLogger("omnigent.inner.os_env")
+    monkeypatch.setattr(helper_logger, "propagate", False)
+    helper_logger.addHandler(caplog.handler)
+    started = time.monotonic()
+    try:
+        with caplog.at_level(logging.WARNING, logger=helper_logger.name):
+            result = client.request(payload)
+    finally:
+        client.close()
+        helper_logger.removeHandler(caplog.handler)
+    assert time.monotonic() - started < 10
+
+    detail = f"OS environment helper {exit_detail}"
+    if payload["op"] == "read":
+        assert result == {"error": f"os_env helper failed: {detail}"}
+        expected_retry_notes = ["; restarting it and retrying once", ""]
+    else:
+        assert result == {
+            "error": (
+                "Lost the os_env helper during 'shell'; it may already have run, "
+                f"so it was not sent again: {detail}"
+            )
+        }
+        expected_retry_notes = [""]
+    records = [record for record in caplog.records if record.name == helper_logger.name]
+    assert [record.args[5] for record in records] == expected_retry_notes
+    for record in records:
+        pid, backend, active, op, exc, _retry = record.args
+        assert (backend, active, op) == ("none", False, payload["op"])
+        assert str(exc) == detail
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_helper_reports_stdin_closed_before_any_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The helper names an empty stdin on stderr, so a reply-less exit 0 is diagnosable."""
+    config = {
+        "cwd": str(tmp_path),
+        "shell_path": "/bin/sh",
+        "sandbox": _inactive_policy().to_jsonable(),
+    }
+    monkeypatch.chdir(tmp_path)
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(""))
+    assert _run_helper(config) == 0
+    assert "stdin closed before any request was received" in capsys.readouterr().err
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO('{"op": "unknown"}\n'))
+    assert _run_helper(config) == 0
+    captured = capsys.readouterr()
+    assert "error" in captured.out
+    assert captured.err == ""
 
 
 @pytest.mark.parametrize("backend", _HELPER_BACKENDS)

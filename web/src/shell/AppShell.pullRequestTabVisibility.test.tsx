@@ -74,8 +74,8 @@ vi.mock("./Sidebar", () => ({
   ),
   isMobileViewport: vi.fn(() => false),
 }));
+vi.mock("./selectPullRequestInPanel", () => ({ selectPullRequestInPanel: vi.fn() }));
 vi.mock("./PullRequestPanel", () => ({
-  selectPullRequestInPanel: vi.fn(),
   PullRequestPanel: () => {
     if (pullRequestFault.error) throw pullRequestFault.error;
     return <div data-testid="github-panel">Pull request details</div>;
@@ -107,7 +107,7 @@ vi.mock("./TerminalsPanel", () => ({
 import { AppShell } from "./AppShell";
 import { FileViewerContext, useFolderOpener, useOpenGithubTab } from "./FileViewerContext";
 import { revealFolderInFilesPanel } from "./FilesPanel";
-import { selectPullRequestInPanel } from "./PullRequestPanel";
+import { selectPullRequestInPanel } from "./selectPullRequestInPanel";
 import { isMobileViewport } from "./Sidebar";
 import { usePullRequestInfo } from "@/hooks/usePullRequests";
 import { useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
@@ -278,7 +278,7 @@ describe("opening Pull Requests from the composer", () => {
     writeSessionWorkspaceState("conv_ws", { open: false, rightRailTab: "files" });
   });
 
-  it("opens and dismisses the mobile drawer without opening the hidden desktop rail", () => {
+  it("opens and dismisses the mobile drawer without opening the hidden desktop rail", async () => {
     vi.mocked(isMobileViewport).mockReturnValue(true);
     renderShell();
 
@@ -291,7 +291,7 @@ describe("opening Pull Requests from the composer", () => {
 
     const drawer = screen.getByTestId("github-panel-drawer");
     expect(drawer).toHaveAttribute("data-state", "open");
-    expect(within(drawer).getByTestId("github-panel")).toBeInTheDocument();
+    expect(await within(drawer).findByTestId("github-panel")).toBeInTheDocument();
     expect(readSessionWorkspaceState("conv_ws").open).toBe(false);
     expect(screen.getAllByTestId("github-panel")).toHaveLength(1);
 

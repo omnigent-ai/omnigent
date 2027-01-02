@@ -1818,3 +1818,53 @@ def test_a_wakeup_the_ordinary_rule_allows_reads_no_chain() -> None:
     )
     assert review(_tool_event("sys_reminder_set", _REMINDER_ARGS))["result"] == "ALLOW"
     assert checks == []
+
+
+def _worker_task_review(fallback, chain_review: str):
+    """A worker's review over *fallback* whose chain names *chain_review* for task changes."""
+    from omnigent.policies.builtins.safety import watcher_approval_skip
+
+    checks: list[str] = []
+
+    def task_review() -> str:
+        checks.append(chain_review)
+        return chain_review
+
+    return watcher_approval_skip(fallback, lambda: False, task_review), checks
+
+
+_TASK_CREATE = {"name": "nightly triage", "prompt": "Triage new issues.", "permission_mode": None}
+_TASK_UPDATE = {"scheduled_task_id": "sched_1", "prompt": "Triage it.", "permission_mode": None}
+
+
+@pytest.mark.parametrize(
+    ("chain_review", "create", "update"),
+    [
+        ("check_updates", "ALLOW", "ALLOW"),
+        ("check", "ALLOW", "ASK"),
+        ("ask", "ASK", "ASK"),
+    ],
+)
+def test_a_workers_task_changes_get_the_review_its_chain_names(
+    chain_review: str, create: str, update: str
+) -> None:
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    review, checks = _worker_task_review(ask_on_scheduled_task_change, chain_review)
+    assert review(_tool_event("sys_scheduled_task_create", _TASK_CREATE))["result"] == create
+    guarded = _tool_event("sys_scheduled_task_update", _TASK_UPDATE, guarded_task_change=True)
+    assert review(guarded)["result"] == update
+    assert checks == [chain_review] * 2
+
+
+def test_a_workers_task_change_that_skips_approval_still_asks() -> None:
+    """Under the most lenient chain, a task that would run in an approval-skipping mode asks."""
+    from omnigent.policies.builtins.safety import ask_on_scheduled_task_change
+
+    review, _ = _worker_task_review(ask_on_scheduled_task_change, "check_updates")
+    widened = {**_TASK_CREATE, "permission_mode": "bypassPermissions"}
+    assert review(_tool_event("sys_scheduled_task_create", widened))["result"] == "ASK"
+    assert review(_tool_event("sys_scheduled_task_create", {"name": "x"}))["result"] == "DENY"
+    reminder, checks = _worker_task_review(ask_on_scheduled_task_change, "check_updates")
+    assert reminder(_tool_event("sys_reminder_set", _REMINDER_ARGS))["result"] == "ASK"
+    assert checks == []
