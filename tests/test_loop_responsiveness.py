@@ -94,14 +94,21 @@ def test_server_watchdog_reports_a_blocked_loop(
     import uvicorn
 
     watchdog_observed = threading.Event()
+    blocked_call = "watchdog_observed.wait(5)"
 
     async def main_loop(server: object) -> None:
-        assert watchdog_observed.wait(5)
+        # Block in a callback queued after the bootstrap's first tick.
+        loop = asyncio.get_running_loop()
+        blocked = loop.create_future()
+        loop.call_soon(lambda: blocked.set_result(watchdog_observed.wait(5)))
+        assert await blocked
         await asyncio.sleep(0.02)
 
     def capture_stack(frame: FrameType, *, limit: int) -> list[str]:
         stack = traceback.format_stack(frame, limit=limit)
-        watchdog_observed.set()
+        # A capture of earlier work, such as a slow start, must not release the blocked wait.
+        if any(blocked_call in line for line in stack):
+            watchdog_observed.set()
         return stack
 
     monkeypatch.setattr(uvicorn.Server, "main_loop", main_loop)
@@ -116,9 +123,10 @@ def test_server_watchdog_reports_a_blocked_loop(
     asyncio.run(namespace["monitored_loop"](None))
     ended = time.monotonic()
     events = json.loads(timings.read_text())["events"]
-    watchdog = [name for name, _, _ in events if name.startswith("watchdog")]
-    assert len(watchdog) >= 1
-    assert "watchdog_observed.wait(5)" in watchdog[0]
+    watchdog = [
+        name for name, _, _ in events if name.startswith("watchdog") and blocked_call in name
+    ]
+    assert watchdog
     lag = [name for name, _, _ in events if name.startswith("loop lag")]
     assert any("context-switches voluntary" in name for name in lag) == (
         thread_usage_available and sys.platform == "linux"
