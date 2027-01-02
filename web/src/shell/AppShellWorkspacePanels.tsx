@@ -24,6 +24,7 @@ export interface AppShellWorkspacePanelsProps {
   executionLogsKey: string | null;
   setExecutionLogsKey: (key: string | null) => void;
   showFilesPanel: boolean;
+  canBrowseWorkspace: boolean;
   filesPanelOpen: boolean;
   setFilesPanelOpen: (open: boolean) => void;
   openFileViewer: (path: string, options?: OpenFileOptions) => void;
@@ -68,6 +69,7 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
   executionLogsKey,
   setExecutionLogsKey,
   showFilesPanel,
+  canBrowseWorkspace,
   filesPanelOpen,
   setFilesPanelOpen,
   openFileViewer,
@@ -163,7 +165,7 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
           />
         </MobilePanelDrawer>
       )}
-      {conversationId && showFilesPanel && (
+      {conversationId && canBrowseWorkspace && (
         <MobilePanelDrawer
           open={githubPanelOpen}
           title="Pull Requests"
