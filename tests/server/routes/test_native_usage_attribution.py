@@ -78,7 +78,8 @@ def test_pi_incomplete_cost_does_not_become_a_resume_baseline(
         store,
     )
     usage = _usage(store, conv.id)
-    assert usage["total_cost_usd"] == (2.0 if catalog_price is not None else 0.75)
+    # The reported $0.75 covers the first 100 tokens; only the next 100 are catalog-priced.
+    assert usage["total_cost_usd"] == pytest.approx(1.75 if catalog_price is not None else 0.75)
     assert usage["input_tokens"] == 200
     assert usage.get("native_cost_complete") is not True
     with pytest.raises(OmnigentError, match="cost_complete must be a bool"):
@@ -429,6 +430,42 @@ def test_token_priced_bucket_matches_flat_cost(
     # total_tokens = 200 (input) + 0 (cache) + 50 (output) = 250; cost = 2.50.
     assert usage["total_cost_usd"] == pytest.approx(2.50)
     assert usage["by_model"]["gpt-5.6"]["total_cost_usd"] == pytest.approx(2.50)
+
+
+def test_token_priced_model_switch_prices_only_new_tokens_at_new_rate(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="pi-switch", agent_id=_AGENT_ID)
+    rates = {"expensive": 1e-3, "cheap": 1e-5}
+    monkeypatch.setattr(
+        "omnigent.llms.context_window.fetch_model_pricing_with_provider",
+        lambda model, **kwargs: ModelPricing(
+            input_per_token=rates[model], output_per_token=rates[model]
+        ),
+    )
+
+    def report(input_tokens: int, model: str) -> dict:
+        _persist_native_cumulative_usage(
+            conv.id, {"cumulative_input_tokens": input_tokens, "model": model}, store
+        )
+        return _usage(store, conv.id)
+
+    # Expensive -> cheap: the cheap turns add their own cost instead of
+    # recording $0 until a full cheap-rate reprice overtakes the old total.
+    assert report(10_000, "expensive")["total_cost_usd"] == pytest.approx(10.0)
+    usage = report(15_000, "expensive")
+    assert usage["total_cost_usd"] == pytest.approx(15.0)
+    usage = report(25_000, "cheap")
+    assert usage["total_cost_usd"] == pytest.approx(15.1)
+    assert usage["by_model"]["cheap"]["total_cost_usd"] == pytest.approx(0.1)
+    # Cheap -> expensive: earlier cheap tokens are not repriced at the new rate.
+    usage = report(26_000, "expensive")
+    assert usage["total_cost_usd"] == pytest.approx(16.1)
+    assert usage["by_model"]["expensive"]["total_cost_usd"] == pytest.approx(16.0)
+    # A lowered token report adds nothing.
+    assert report(20_000, "expensive")["total_cost_usd"] == pytest.approx(16.1)
 
 
 def test_token_report_without_cache_field_keeps_persisted_cache_split(
