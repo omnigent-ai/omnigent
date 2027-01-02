@@ -459,11 +459,16 @@ export function buildBubbles(
     );
   }
 
+  const sameInterruptions =
+    cache.interruptedResponseIds === interruptedResponseIds ||
+    (cache.interruptedResponseIds?.length === interruptedResponseIds.length &&
+      cache.interruptedResponseIds.every((id, index) => id === interruptedResponseIds[index]));
+
   // Nothing changed since the last call — hand back the same array.
   if (
     cache.blocks === blocks &&
     cache.activeResponse === activeResponse &&
-    cache.interruptedResponseIds === interruptedResponseIds &&
+    sameInterruptions &&
     cache.liveTurnId === liveTurnId
   ) {
     return cache.bubbles;
@@ -484,9 +489,10 @@ export function buildBubbles(
       : supersededRoutingChips(blocks);
 
   // A history prepend, edit or shorter transcript can invalidate the entire prefix.
-  const reuse = prefixMatches
-    ? reusablePrefix(blocks, activeResponse, interruptedResponses, cache, superseded, liveTurnId)
-    : null;
+  const reuse =
+    sameInterruptions && prefixMatches
+      ? reusablePrefix(blocks, activeResponse, interruptedResponses, cache, superseded, liveTurnId)
+      : null;
   if (reuse !== null) {
     const subIndexSeed = new Map<string, number>();
     for (const b of reuse.prefix) {
@@ -780,12 +786,51 @@ function reusablePrefix(
   for (const b of prefix) {
     if (b.kind === "assistant" && liveIds.includes(b.responseId)) return null;
   }
-  for (const b of prefix) {
-    if (b.kind === "assistant" && interruptedResponses.has(b.responseId)) {
-      return null;
-    }
+  if (
+    interruptedResponses.size > 0 &&
+    !continuesStreamingReply(blocks, activeResponse, cache) &&
+    prefix.some(
+      (bubble) => bubble.kind === "assistant" && interruptedResponses.has(bubble.responseId),
+    )
+  ) {
+    return null;
   }
   return { prefix, startBlock };
+}
+
+function continuesStreamingReply(
+  blocks: AnyBlock[],
+  activeResponse: ActiveResponse | null,
+  cache: BubbleCache,
+): boolean {
+  const tail = cache.bubbles.at(-1);
+  if (
+    cache.blocks === null ||
+    cache.blocks.length > blocks.length ||
+    cache.activeResponse !== activeResponse ||
+    tail?.kind !== "assistant" ||
+    tail.lifecycle !== "streaming" ||
+    tail.defaultExpanded
+  ) {
+    return false;
+  }
+  for (let index = cache.lastBubbleStart; index < blocks.length; index += 1) {
+    const previous = cache.blocks[index];
+    const next = blocks[index]!;
+    if (previous === next) continue;
+    if (next.ctx.responseId !== tail.responseId) return false;
+    if (previous === undefined && next.type === "text_chunk") continue;
+    if (
+      previous?.type !== "text_done" ||
+      next.type !== "text_done" ||
+      !next.ctx.itemId?.startsWith(LIVE_ITEM_PREFIX) ||
+      previous.ctx.itemId !== next.ctx.itemId ||
+      previous.ctx.responseId !== next.ctx.responseId
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
