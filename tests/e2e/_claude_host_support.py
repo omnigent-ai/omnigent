@@ -30,7 +30,7 @@ def _builtin_agent_id(client: httpx.Client, name: str) -> str:
     :returns: The agent id.
     :raises AssertionError: If no built-in with that name is registered.
     """
-    resp = client.get("/v1/agents")
+    resp = client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     resp.raise_for_status()
     for agent in resp.json()["data"]:
         if agent["name"] == name:

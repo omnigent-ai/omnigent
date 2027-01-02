@@ -144,7 +144,7 @@ def _antigravity_native_agent_id(client: httpx.Client) -> str:
     :returns: The ``"ag_..."`` id for ``antigravity-native-ui``.
     :raises AssertionError: If the server did not auto-register it.
     """
-    resp = client.get("/v1/agents")
+    resp = client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     resp.raise_for_status()
     for agent in resp.json()["data"]:
         if agent["name"] == ANTIGRAVITY_NATIVE_AGENT_NAME:

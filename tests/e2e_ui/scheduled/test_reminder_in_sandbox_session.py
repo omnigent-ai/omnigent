@@ -254,7 +254,9 @@ def test_a_reminder_set_in_a_sandbox_session_wakes_that_sandbox(
         required_tools=["sys_reminder_set"],
     )
     agent_id = next(
-        a["id"] for a in _get(f"{rig.server}/v1/agents")["data"] if a["name"] == _AGENT
+        a["id"]
+        for a in _get(f"{rig.server}/v1/agents", limit="100")["data"]
+        if a["name"] == _AGENT
     )
 
     page.goto(rig.ui)

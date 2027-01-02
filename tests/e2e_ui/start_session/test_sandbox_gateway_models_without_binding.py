@@ -152,7 +152,7 @@ def stop_server(proc: subprocess.Popen[bytes]) -> None:
 
 
 def agent_id_for(base_url: str, name: str) -> str:
-    agents = httpx.get(f"{base_url}/v1/agents", timeout=10.0).json()["data"]
+    agents = httpx.get(f"{base_url}/v1/agents", params={"limit": 100}, timeout=10.0).json()["data"]
     ids = [agent["id"] for agent in agents if agent["name"] == name]
     assert ids, f"agent {name!r} not offered; found {[agent['name'] for agent in agents]}"
     return ids[0]

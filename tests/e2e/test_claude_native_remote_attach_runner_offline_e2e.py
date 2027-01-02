@@ -266,7 +266,7 @@ def test_remote_attach_waits_calmly_while_the_runner_is_offline(tmp_path: Path) 
     with server_runner(tmp_path / "stack") as stack:
         stack.start_host(env={"PATH": path})
         client = httpx.Client(base_url=stack.base_url, trust_env=False, timeout=30.0)
-        agents = client.get("/v1/agents").json()
+        agents = client.get("/v1/agents", params={"limit": 100, "order": "asc"}).json()
         agents = agents.get("data", agents) if isinstance(agents, dict) else agents
         agent = next(a for a in agents if a.get("harness") == "claude-native")
         session_id = client.post(

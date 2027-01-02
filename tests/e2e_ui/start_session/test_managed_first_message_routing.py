@@ -234,7 +234,7 @@ async def _drive(rig: ManagedReplicas, model_url: str) -> None:
         try:
             await page.goto(rig.ui)
             await expect(page.get_by_test_id("new-chat-landing-input")).to_be_visible()
-            agents = (await client.get(f"{rig.a}/v1/agents")).json()["data"]
+            agents = (await client.get(f"{rig.a}/v1/agents", params={"limit": 100})).json()["data"]
             agent_id = next(agent["id"] for agent in agents if agent["name"] == "routing_probe")
             await page.get_by_test_id("new-chat-landing-agent-select").click()
             await page.get_by_test_id(f"new-chat-landing-agent-{agent_id}").click()
@@ -423,7 +423,7 @@ async def _drive_sharded(rig: ManagedReplicas, model_url: str, *, keyed: bool) -
         try:
             await page.goto(rig.ui)
             await expect(page.get_by_test_id("new-chat-landing-input")).to_be_visible()
-            agents = (await client.get(f"{rig.a}/v1/agents")).json()["data"]
+            agents = (await client.get(f"{rig.a}/v1/agents", params={"limit": 100})).json()["data"]
             agent_id = next(agent["id"] for agent in agents if agent["name"] == "routing_probe")
             await page.get_by_test_id("new-chat-landing-agent-select").click()
             await page.get_by_test_id(f"new-chat-landing-agent-{agent_id}").click()
@@ -538,7 +538,7 @@ async def _drive_terminal_startup(rig: ManagedReplicas) -> None:
         page = await browser.new_page(viewport={"width": 1440, "height": 960})
         try:
             await page.goto(rig.ui)
-            agents = (await client.get(f"{rig.a}/v1/agents")).json()["data"]
+            agents = (await client.get(f"{rig.a}/v1/agents", params={"limit": 100})).json()["data"]
             agent_id = next(a["id"] for a in agents if a["name"] == CLAUDE_NATIVE_AGENT_NAME)
             await page.get_by_test_id("new-chat-landing-agent-select").click()
             await page.get_by_test_id(f"new-chat-landing-agent-{agent_id}").click()
@@ -616,7 +616,7 @@ async def _drive_long_launch(
         network_url = f"{rig.ingress}/__test/network"
         try:
             await page.goto(rig.ui)
-            agents = (await client.get(f"{rig.a}/v1/agents")).json()["data"]
+            agents = (await client.get(f"{rig.a}/v1/agents", params={"limit": 100})).json()["data"]
             agent_id = next(a["id"] for a in agents if a["name"] == agent_name)
             await page.get_by_test_id("new-chat-landing-agent-select").click()
             await page.get_by_test_id(f"new-chat-landing-agent-{agent_id}").click()

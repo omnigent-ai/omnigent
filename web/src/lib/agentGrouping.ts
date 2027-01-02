@@ -23,6 +23,7 @@ export const BUILTIN_AGENTS = new Set([
   "qwen-native-ui", // Qwen Code
   "kimi-native-ui", // Kimi
   "devin-native-ui", // Devin
+  "copilot-native-ui", // GitHub Copilot
   "polly",
   "debby",
 ]);

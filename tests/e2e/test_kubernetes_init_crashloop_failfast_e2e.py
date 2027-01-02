@@ -42,7 +42,7 @@ def _create_managed_repo_session(base_url: str) -> str:
     info_response = httpx.get(f"{base_url}/v1/info", timeout=10.0)
     info_response.raise_for_status()
     assert info_response.json().get("managed_sandboxes_enabled") is True
-    agents_response = httpx.get(f"{base_url}/v1/agents", timeout=10.0)
+    agents_response = httpx.get(f"{base_url}/v1/agents", params={"limit": 100}, timeout=10.0)
     agents_response.raise_for_status()
     agents = agents_response.json()["data"]
     assert agents, "no agents registered on the server to bind a session to"

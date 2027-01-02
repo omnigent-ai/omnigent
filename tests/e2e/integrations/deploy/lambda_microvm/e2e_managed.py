@@ -173,7 +173,7 @@ def assert_microvm_terminated(client, microvm_id: str, timeout_s: float) -> None
 
 
 def pick_agent(base: str, agent_id: str | None) -> str:
-    resp = httpx.get(f"{base}/v1/agents", headers=_HEADERS, timeout=10.0)
+    resp = httpx.get(f"{base}/v1/agents", headers=_HEADERS, params={"limit": 100}, timeout=10.0)
     resp.raise_for_status()
     agents = resp.json()["data"]
     if not agents:
