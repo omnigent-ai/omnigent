@@ -7,6 +7,7 @@ import {
   applyPullRequestLabelChange,
   applyPullRequestReviewerChange,
   computeLinkedPullRequestPollInterval,
+  computePanelPullRequestPollInterval,
   computePullRequestPollInterval,
   fetchPullRequestInfo,
   normalizePullRequestInfo,
@@ -18,6 +19,7 @@ import {
   type PullRequestChecks,
   type PullRequestInfo,
 } from "@/hooks/usePullRequests";
+import { selectedPullRequestPollMs } from "@/lib/pullRequestRefreshPreference";
 
 const FORGE_DISPLAY = {
   id: "example_forge",
@@ -502,5 +504,48 @@ describe("computePullRequestPollInterval", () => {
         ),
       ).toBe(false);
     }
+  });
+
+  // The panel's poll for a session whose PRs the server tracks: each poll is a full PR read.
+  describe("in the panel of a tracked session", () => {
+    const tracked = (pr: Partial<NonNullable<PullRequestInfo["pr"]>> = {}): PullRequestInfo =>
+      ready({ tracking_available: true, pr: { ...ready().pr!, ...pr } });
+
+    it("polls an open PR, or none yet, at the selected cadence", () => {
+      for (const info of [
+        tracked(),
+        tracked({ checks: checks({ total: 2, pending: 1 }) }),
+        tracked({ checks: checks({ total: 2, failing: 2 }) }),
+        tracked({ comments_partial: true }),
+        ready({ tracking_available: true, pr: null }),
+      ]) {
+        expect(computePanelPullRequestPollInterval(info)).toBe(selectedPullRequestPollMs());
+      }
+    });
+
+    it("rests a merged or closed PR, even while its details are partial", () => {
+      for (const state of ["MERGED", "CLOSED"]) {
+        expect(computePanelPullRequestPollInterval(tracked({ state }))).toBe(false);
+        expect(
+          computePanelPullRequestPollInterval(tracked({ state, comments_partial: true })),
+        ).toBe(false);
+        expect(
+          computePanelPullRequestPollInterval({
+            ...tracked({ state }),
+            warnings: ["Lookup failed."],
+          }),
+        ).toBe(false);
+      }
+    });
+
+    it("polls an untracked session as the plain poll does", () => {
+      const pending = ready({ pr: { ...ready().pr!, checks: checks({ total: 2, pending: 1 }) } });
+      for (const info of [undefined, ready(), pending, ready({ pr: null })]) {
+        expect(computePanelPullRequestPollInterval(info)).toBe(
+          computePullRequestPollInterval(info),
+        );
+      }
+      expect(computePanelPullRequestPollInterval(pending)).toBe(5_000);
+    });
   });
 });
