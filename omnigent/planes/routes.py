@@ -52,31 +52,55 @@ TARGET_ROUTE_RULES: tuple[tuple[str, Plane], ...] = (
 def original_route(route: Any) -> Any:
     """Unwrap fastapi's ``RouteContext`` proxy to the route object it presents.
 
-    ``iter_effective_routes`` yields these on fastapi 0.162+; they proxy the
+    ``iter_effective_routes`` yields these on fastapi 0.137+; they proxy the
     route's attributes (path with include prefixes applied, name, methods) but
     do not subclass it, so ``isinstance`` checks must see the wrapped route.
     """
     return getattr(route, "route", route)
 
 
-def iter_effective_routes(routes: Sequence[BaseRoute]) -> Iterator[Any]:
-    """Yield the app's routes with fastapi 0.162's included-router markers flattened.
+@dataclass(frozen=True)
+class _IncludedRouteView:
+    """The ``RouteContext`` shape for fastapi 0.137.0 and 0.137.1, which predate it.
 
-    Since fastapi 0.162, ``include_router`` no longer copies the included
+    ``route`` is the original route; every other attribute reads the include's
+    prefix-applied context, as ``RouteContext`` does from 0.137.2 on.
+    """
+
+    route: BaseRoute
+    context: Any
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.context, name)
+
+
+def iter_effective_routes(routes: Sequence[BaseRoute]) -> Iterator[Any]:
+    """Yield the app's routes with fastapi's included-router markers flattened.
+
+    Since fastapi 0.137, ``include_router`` no longer copies the included
     router's routes into the parent list; it appends one marker route that hides
     the child routes — and their include prefixes — from anything walking
-    ``app.routes``. fastapi's ``iter_route_contexts`` yields one prefix-applied
-    view per route, in dispatch order (include order, then per-router
-    registration order — the order that decides literal-over-parameter matches
-    across routers). Older fastapi flattened includes at include time, so the
-    plain list already is the effective one.
+    ``app.routes``. fastapi's ``iter_route_contexts`` (0.137.2+) yields one
+    prefix-applied view per route, in dispatch order (include order, then
+    per-router registration order — the order that decides literal-over-parameter
+    matches across routers); 0.137.0 and 0.137.1 have the markers but only the
+    private walk that helper wraps. Older fastapi flattened includes at include
+    time, so the plain list already is the effective one.
     """
     try:
         from fastapi.routing import iter_route_contexts
-    except ImportError:  # fastapi < 0.162 flattened includes into the parent list
+    except ImportError:
+        pass
+    else:
+        yield from iter_route_contexts(routes)
+        return
+    try:
+        from fastapi.routing import _iter_routes_with_context
+    except ImportError:  # fastapi < 0.137 flattened includes into the parent list
         yield from routes
         return
-    yield from iter_route_contexts(routes)
+    for route, context in _iter_routes_with_context(routes):
+        yield route if context is None else _IncludedRouteView(route, context)
 
 
 def retain_routes(routes: list[BaseRoute], keep: Callable[[Any], bool]) -> None:

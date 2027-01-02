@@ -214,7 +214,14 @@ def test_project_routes_across_optional_routers(
         app.state.factory.close()
 
 
-def test_retain_routes_survives_the_marker_candidate_cache() -> None:
+@pytest.mark.parametrize(
+    "has_iter_route_contexts",
+    [True, False],
+    ids=["iter_route_contexts", "without_iter_route_contexts"],
+)
+def test_retain_routes_survives_the_marker_candidate_cache(
+    monkeypatch: pytest.MonkeyPatch, has_iter_route_contexts: bool
+) -> None:
     """Pruning must defeat fastapi's marker caches, not just edit route lists.
 
     fastapi 0.162 caches each include marker's flattened candidates keyed on a
@@ -229,6 +236,10 @@ def test_retain_routes_survives_the_marker_candidate_cache() -> None:
     from fastapi.testclient import TestClient
 
     from omnigent.planes.routes import retain_routes
+
+    if not has_iter_route_contexts:
+        # fastapi 0.137.0 and 0.137.1 add include markers but lack this helper.
+        monkeypatch.delattr("fastapi.routing.iter_route_contexts", raising=False)
 
     nested = APIRouter()
 
@@ -251,7 +262,9 @@ def test_retain_routes_survives_the_marker_candidate_cache() -> None:
     app = FastAPI()
     app.include_router(parent, prefix="/v1")
     # Populate the include marker's candidate caches, as any first request does.
-    assert any(route.path == "/v1/secret" for route in iter_effective_routes(app.routes))
+    assert any(
+        getattr(route, "path", None) == "/v1/secret" for route in iter_effective_routes(app.routes)
+    )
 
     retain_routes(app.router.routes, lambda route: getattr(route, "name", "") == "keep_endpoint")
 
