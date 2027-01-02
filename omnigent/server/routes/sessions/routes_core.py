@@ -240,6 +240,7 @@ from omnigent.server.routes._sessions.helpers import (
     _agent_forks_opencode_native_session,
     _announce_session_added,
     _apply_liveness_to_items,
+    _archive_cleared_role_session,
     _authorize_bundled_parent_and_inherit_runner,
     _claude_launch_memory_labels_for_mode,
     _claude_native_owner_mode_from_args,
@@ -9383,6 +9384,9 @@ def register_core_routes(
                         exc_info=True,
                         extra={"session_id": source.id},
                     )
+                await _archive_cleared_role_session(
+                    request, user_id, source, fork.id, conversation_store, reason=reason
+                )
                 _publish_session_superseded(source.id, fork.id, reason=reason)
                 _logger.info(
                     "Session superseded by %s",

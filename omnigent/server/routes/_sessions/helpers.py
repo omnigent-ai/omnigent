@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import math
 import os
 import re
@@ -6978,6 +6979,73 @@ async def _stop_superseded_loops(session_id: str, conversation_store: Conversati
             session_id,
             exc_info=True,
             extra={"session_id": session_id},
+        )
+
+
+async def _archive_cleared_role_session(
+    request: Any,
+    user_id: str | None,
+    source: Conversation,
+    target_session_id: str,
+    conversation_store: ConversationStore,
+    *,
+    reason: SupersessionReason,
+) -> None:
+    """Archive a cleared identity session after its replacement takes over."""
+    identity_id = source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+    factory = getattr(request.app.state, "factory", None)
+    if (
+        reason != "clear"
+        or source.id == target_session_id
+        or identity_id is None
+        or source.project_id is None
+        or factory is None
+        or not factory.may_be_enabled()
+    ):
+        return
+    try:
+        if not factory.enabled_for(user_id):
+            return
+        project = await asyncio.to_thread(factory.project, source.project_id, refresh_gate=False)
+        if project is None or not factory.enabled_for(project.user_id):
+            return
+        identity = await asyncio.to_thread(
+            factory.identities.get_identity, source.project_id, identity_id
+        )
+        if identity is None or identity.active_session_id != target_session_id:
+            return
+        current = await asyncio.to_thread(
+            conversation_store.get_conversation,
+            source.id,
+            label_keys=(PROJECT_IDENTITY_LABEL_KEY,),
+        )
+        if current is None or current.archived:
+            return
+        # A failed native unbind can leave the replacement's process on the source.
+        # Hostless SDK sessions have separate resources on their shared runner.
+        if current.runner_id is not None and (
+            current.host_id is not None
+            or await asyncio.to_thread(
+                _resolve_harness,
+                current,
+                agent_store=factory.agent_store,
+                agent_cache=factory.agent_cache,
+            )
+            != "claude-sdk"
+        ):
+            return
+        await request.app.state.session_archive(
+            request,
+            user_id,
+            source.id,
+            expected_runner=current,
+            expected_identity=(source.project_id, identity_id),
+        )
+    except Exception:
+        logger = logging.getLogger(__name__)
+        logger.exception(
+            "Replacement role session is ready but its source was not archived",
+            extra={"session_id": source.id, "replacement_session_id": target_session_id},
         )
 
 

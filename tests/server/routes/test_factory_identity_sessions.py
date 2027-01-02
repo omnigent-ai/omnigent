@@ -8270,6 +8270,10 @@ async def test_role_launch_flags_are_checked_in_each_layer(
     ("harness", "command", "failure"),
     [
         ("claude-sdk", "clear", None),
+        ("claude-native", "clear", None),
+        ("codex-native", "clear", None),
+        ("claude-native", "clear", "detach"),
+        ("codex-native", "clear", "detach"),
         ("claude-sdk", "rewind", None),
         ("claude-native", "rewind", None),
         ("claude-sdk", "clear", "binding"),
@@ -8284,13 +8288,19 @@ async def test_role_clear_and_rewind_transfer_the_active_identity_before_handoff
     command: str,
     failure: str | None,
 ) -> None:
+    from unittest.mock import AsyncMock
+
     from omnigent.entities import NewConversationItem
     from omnigent.factory.instructions import FactoryInstructionsProvider
     from omnigent.server import session_instructions
+    from omnigent.server.routes import sessions
+    from omnigent.server.routes._sessions import orchestration
     from tests.server.integration._session_continuation import _RUNNER_ID, install_live_runner
 
     client = client_for("factory")
     app = client._transport.app
+    archive = AsyncMock(wraps=app.state.session_archive)
+    monkeypatch.setattr(app.state, "session_archive", archive)
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
     identities = app.state.factory.identities
     identities.update_identity(
@@ -8337,6 +8347,9 @@ async def test_role_clear_and_rewind_transfer_the_active_identity_before_handoff
 
     async with install_live_runner(app, monkeypatch) as runner:
         runner.posts.clear()
+        runner_stops = AsyncMock(return_value=True)
+        monkeypatch.setattr(orchestration, "_stop_host_runner_intentionally", runner_stops)
+        monkeypatch.setattr(sessions, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
 
         def observe_handoff() -> None:
             active = identities.get_identity(project_id, identity_id)
@@ -8347,14 +8360,54 @@ async def test_role_clear_and_rewind_transfer_the_active_identity_before_handoff
             assert successor.labels[PROJECT_IDENTITY_PENDING_LABEL_KEY] == "1"
 
         runner.on_session_init = observe_handoff
-        response = await client.post(
-            f"/v1/sessions/{source_id}/{'events' if command == 'clear' else 'rewind'}",
-            json={"type": "clear", "data": {}} if command == "clear" else {"item_id": prompt.id},
-            headers=HEADERS,
-        )
+        if command == "clear" and harness != "claude-sdk":
+            from omnigent.native._native_supersession import clear_replacement_create_body
+
+            snapshot = (await client.get(f"/v1/sessions/{source_id}", headers=HEADERS)).json()
+            created = await client.post(
+                "/v1/sessions",
+                json=clear_replacement_create_body(
+                    snapshot, agent_id=snapshot["agent_id"], labels=dict(snapshot["labels"])
+                ),
+                headers=HEADERS,
+            )
+            assert created.status_code == 201, created.text
+            successor_id = created.json()["id"]
+            host_id = _online_host(app, monkeypatch)
+            store.set_host_id(source_id, host_id, "/work/reviewer", "topic")
+            store.set_host_id(successor_id, host_id, "/work/reviewer", "topic")
+            store.replace_runner_id(successor_id, _RUNNER_ID)
+            if failure != "detach":
+                store.clear_runner_id(source_id)
+            resolve_runner = sessions._get_runner_client
+
+            async def bound_runner(session_id: str, *args: Any, **kwargs: Any) -> Any:
+                conversation = kwargs.get("conversation") or store.get_conversation(session_id)
+                if conversation is None or conversation.runner_id is None:
+                    return None
+                return await resolve_runner(session_id, *args, **kwargs)
+
+            monkeypatch.setattr(sessions, "_get_runner_client", bound_runner)
+            monkeypatch.setitem(sessions._session_status_cache, successor_id, "running")
+            response = await client.post(
+                f"/v1/sessions/{source_id}/events",
+                json={
+                    "type": "external_session_superseded",
+                    "data": {"target_conversation_id": successor_id},
+                },
+                headers=HEADERS,
+            )
+        else:
+            response = await client.post(
+                f"/v1/sessions/{source_id}/{'events' if command == 'clear' else 'rewind'}",
+                json={"type": "clear", "data": {}}
+                if command == "clear"
+                else {"item_id": prompt.id},
+                headers=HEADERS,
+            )
         active = identities.get_identity(project_id, identity_id)
         assert active is not None
-        if failure:
+        if failure in {"binding", "grant"}:
             assert response.status_code == (409 if failure == "binding" else 500), response.text
             assert active.active_session_id == (winner if failure == "binding" else source_id)
             assert len(attempted) == 1 and store.get_conversation(attempted[0]) is None
@@ -8362,19 +8415,169 @@ async def test_role_clear_and_rewind_transfer_the_active_identity_before_handoff
             assert runner.superseded == []
             return
         assert response.status_code == (202 if command == "clear" else 200), response.text
-        successor_id = response.json()["session_id"]
+        if harness == "claude-sdk" or command != "clear":
+            successor_id = response.json()["session_id"]
         assert active.active_session_id == successor_id
         successor = store.get_conversation(successor_id)
         assert (
             successor is not None and successor.labels[PROJECT_IDENTITY_LABEL_KEY] == identity_id
         )
         assert PROJECT_IDENTITY_PENDING_LABEL_KEY not in successor.labels
-        [init] = [body for path, body in runner.posts if path == "/v1/sessions"]
-        assert "Review every change." in init["session_init"]["session_instructions"]
+        if harness == "claude-sdk" or command != "clear":
+            [init] = [body for path, body in runner.posts if path == "/v1/sessions"]
+            assert "Review every change." in init["session_init"]["session_instructions"]
+        await asyncio.gather(*list(orchestration._detached_stop_tasks))
+        runner_stops.assert_not_awaited()
+        if (harness, command, failure) == ("claude-sdk", "clear", None):
+            source = store.get_conversation(source_id)
+            assert source is not None and source.host_id is None
+            assert source.runner_id == _RUNNER_ID
+            assert store.get_conversation(successor_id).runner_id == _RUNNER_ID
+            source_path = f"/v1/sessions/{source_id}"
+            fork_path = f"/v1/sessions/{successor_id}"
+            assert [path for path, _body in runner.posts if path in {source_path, fork_path}] == [
+                source_path
+            ]
+            assert not [
+                body
+                for path, body in runner.posts
+                if path == f"{fork_path}/events" and body.get("type") == "stop_session"
+            ]
+        if command == "clear" and harness != "claude-sdk":
+            assert store.get_conversation(successor_id).runner_id == _RUNNER_ID
+            assert sessions._session_status_cache[successor_id] == "running"
+            assert not [
+                path for path, _body in runner.posts if path == f"/v1/sessions/{source_id}"
+            ]
+        should_archive = command == "clear" and failure != "detach"
+        assert store.get_conversation(source_id).archived is should_archive
+        assert archive.await_count == int(should_archive)
+        if command == "clear":
+            retried = await client.post(
+                f"/v1/sessions/{source_id}/events",
+                json={
+                    "type": "external_session_superseded",
+                    "data": {"target_conversation_id": successor_id},
+                },
+                headers=HEADERS,
+            )
+            assert retried.status_code == 202, retried.text
+            assert archive.await_count == int(should_archive)
+            await asyncio.gather(*list(orchestration._detached_stop_tasks))
+            runner_stops.assert_not_awaited()
         resumed = await _start(client, project_id, identity_id)
         assert resumed.status_code == 200, resumed.text
         assert resumed.json()["session_id"] == successor_id
         assert resumed.json()["created"] is False
+
+
+@pytest.mark.parametrize(
+    "session_kind",
+    [
+        "role",
+        "lead",
+        "plain",
+        "factory-off",
+        "owner-flag-off",
+        "caller-on-owner-off",
+        "binding-stayed",
+        "same-session",
+        "native-bound",
+        "runner-rebound",
+    ],
+)
+async def test_clear_supersession_archives_only_a_replaced_identity(
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, session_kind: str
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.server.routes._sessions.helpers import _archive_cleared_role_session
+    from tests._helpers.conversation_store import record_background_tasks
+
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    if session_kind == "lead":
+        identity_id = LEAD_IDENTITY_UUID
+    started = await _start(client, project_id, identity_id)
+    assert started.status_code == 200, started.text
+    source_id = started.json()["session_id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    source = store.get_conversation(source_id)
+    assert source is not None
+    fork = await client.post(f"/v1/sessions/{source_id}/fork", json={}, headers=HEADERS)
+    assert fork.status_code == 201, fork.text
+    target_id = fork.json()["id"]
+    identities = app.state.factory.identities
+    if session_kind == "same-session":
+        target_id = source_id
+    if session_kind != "binding-stayed":
+        assert identities.set_active_session(
+            project_id, identity_id, target_id, expected=source_id
+        )
+    if session_kind == "plain":
+        source = replace(source, labels={})
+    elif session_kind == "native-bound":
+        store.update_conversation(source_id, harness_override="codex-native")
+        store.replace_runner_id(source_id, "runner_shared")
+        store.replace_runner_id(target_id, "runner_shared")
+    elif session_kind == "factory-off":
+        monkeypatch.setattr(
+            app.state, "feature_flags", resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+        )
+    elif session_kind == "owner-flag-off":
+        monkeypatch.setattr(app.state.factory, "_enabled_for", lambda _user_id: False)
+        assert app.state.factory.may_be_enabled()
+        assert not app.state.factory.enabled_for(ALICE)
+    elif session_kind == "caller-on-owner-off":
+        monkeypatch.setattr(app.state.factory, "_enabled_for", lambda user_id: user_id == BOB)
+        assert app.state.factory.enabled_for(BOB)
+        assert not app.state.factory.enabled_for(ALICE)
+    caller = BOB if session_kind == "caller-on-owner-off" else ALICE
+    archive_operation = app.state.session_archive
+    archive = AsyncMock(wraps=archive_operation)
+    if session_kind == "runner-rebound":
+        archive_tasks = record_background_tasks(app.state.factory.conversation_store, monkeypatch)
+
+        async def rebind_before_archive(*args: Any, **kwargs: Any) -> bool:
+            store.replace_runner_id(source_id, f"runner_rebound_{archive.await_count}")
+            return await archive_operation(*args, **kwargs)
+
+        archive.side_effect = rebind_before_archive
+    monkeypatch.setattr(app.state, "session_archive", archive)
+    request = Request({"type": "http", "app": app, "headers": []})
+    with recorded_statements(db_uri) as statements:
+        await _archive_cleared_role_session(
+            request, caller, source, target_id, store, reason="clear"
+        )
+        first_call_end = len(statements)
+        # A retry can still carry the original snapshot.
+        await _archive_cleared_role_session(
+            request, caller, source, target_id, store, reason="clear"
+        )
+    if session_kind == "caller-on-owner-off":
+        for call_statements in (statements[:first_call_end], statements[first_call_end:]):
+            reads = [sql for sql in call_statements if not sql.startswith(("PRAGMA", "BEGIN"))]
+            assert len(reads) == 1, call_statements
+            assert "\nFROM projects \nWHERE " in reads[0], call_statements
+            assert reads[0].count("FROM ") == 1, call_statements
+    should_archive = session_kind in {"role", "lead"}
+    assert store.get_conversation(source_id).archived is should_archive
+    expected_archive_calls = 2 if session_kind == "runner-rebound" else int(should_archive)
+    assert archive.await_count == expected_archive_calls
+    for call in archive.await_args_list:
+        assert call.args == (request, caller, source_id)
+        assert call.kwargs["expected_identity"] == (project_id, identity_id)
+        checked = call.kwargs["expected_runner"]
+        assert checked.id == source_id
+        assert checked.labels == {PROJECT_IDENTITY_LABEL_KEY: identity_id}
+    if session_kind == "runner-rebound":
+        assert archive_tasks == []
+    assert identities.get_identity(project_id, identity_id).active_session_id == (
+        source_id if session_kind == "binding-stayed" else target_id
+    )
+    if session_kind in {"plain", "factory-off", "owner-flag-off", "same-session"}:
+        assert statements == []
 
 
 class DecimalStore(SqlAlchemyConversationStore):
