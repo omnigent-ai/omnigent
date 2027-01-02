@@ -15,6 +15,8 @@ export const HOST_METHOD_PERMISSIONS = {
   "sessions.pullRequest": "sessions.read",
   "projects.list": "projects.read",
   "projects.create": "projects.write",
+  "agents.list": "agents.read",
+  "sandboxes.listProviders": "sandboxes.read",
 } as const satisfies Record<string, string | null>;
 
 export function grantedHostMethods<T extends Record<string, unknown>>(

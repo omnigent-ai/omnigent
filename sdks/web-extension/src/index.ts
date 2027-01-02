@@ -40,14 +40,68 @@ export interface ExtensionProjectSummary {
   icon: string | null;
 }
 
+/** A harness an agent can run on, as the composer's Agent Harness menu shows it. */
+export interface ExtensionHarnessOption {
+  id: string;
+  label: string;
+}
+
+/** An agent from the deployment-curated catalog, as `agents.list` returns it. */
+export interface ExtensionAgentOption {
+  /** The id `navigation.openNewSession` takes as `agent`. */
+  name: string;
+  /** Display label for the agent. */
+  label: string;
+  /** Which picker group it sits in: a harness such as Claude Code, or an agent. */
+  kind: "harness" | "agent";
+  /** The harness the agent runs on by default, if it names one. */
+  harness: string | null;
+  /** Harnesses the user may switch it to; empty when the composer offers no choice. */
+  harnesses: ExtensionHarnessOption[];
+}
+
+interface ExtensionAgentWireOption {
+  name: string;
+  label: string;
+  kind: "harness" | "agent";
+  harness: string | null;
+  supportsHarnessChoice: boolean;
+}
+
+interface ExtensionAgentsWireResponse {
+  agents: ExtensionAgentWireOption[];
+  harnesses: ExtensionHarnessOption[];
+}
+
+/** A managed sandbox provider the composer's host menu offers. */
+export interface ExtensionSandboxProvider {
+  /** The id `navigation.openNewSession` takes as `sandboxProvider`. */
+  id: string;
+  label: string;
+}
+
 export class ExtensionApiError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
     super(message);
+    this.code = code;
     this.name = "ExtensionApiError";
   }
+}
+
+/** Fields `navigation.openNewSession` prefills in the new-session composer. */
+export interface NewSessionOptions {
+  /** Files the new session under this project, as `projects.list` returns it. */
+  projectId?: string;
+  /** Draft message text; multiline text is kept as written. */
+  prompt?: string;
+  /** Picks this agent, by `name` as `agents.list` returns it. */
+  agent?: string;
+  /** Picks one of that agent's `harnesses` by `id`; ignored without `agent`. */
+  harness?: string;
+  /** Runs in a new managed sandbox from this provider, by `id` as `sandboxes.listProviders` returns it. */
+  sandboxProvider?: string;
 }
 
 export interface ExtensionContext {
@@ -62,8 +116,11 @@ export interface ExtensionContext {
       params?: Record<string, string | number | boolean>,
     ): Promise<void>;
     openSession(sessionId: string): Promise<void>;
-    /** Opens the composer; with `projectId`, the new session is filed under that project. */
-    openNewSession(options?: { projectId?: string }): Promise<void>;
+    /**
+     * Opens the new-session composer with any given fields prefilled as an editable draft.
+     * The user still reviews and starts the session; nothing is submitted.
+     */
+    openNewSession(options?: NewSessionOptions): Promise<void>;
     /** Opens an https URL the host handed out (e.g. a pull request) in a new tab. */
     openExternal(url: string): Promise<void>;
   };
@@ -96,6 +153,14 @@ export interface ExtensionContext {
   projects: {
     list(): Promise<ExtensionProjectSummary[]>;
     create(options: { name: string }): Promise<ExtensionProjectSummary>;
+  };
+  agents: {
+    /** The agents the new-session composer offers, in its order. Needs `agents.read`. */
+    list(): Promise<ExtensionAgentOption[]>;
+  };
+  sandboxes: {
+    /** Managed sandbox providers; empty when the server runs none. Needs `sandboxes.read`. */
+    listProviders(): Promise<ExtensionSandboxProvider[]>;
   };
 }
 
@@ -215,11 +280,21 @@ export function defineExtension(lifecycle: ExtensionLifecycle): void {
       async openSession(sessionId) {
         await request("navigation.openSession", { sessionId });
       },
-      async openNewSession(options) {
-        await request(
-          "navigation.openNewSession",
-          options?.projectId ? { projectId: options.projectId } : {},
+      async openNewSession(options = {}) {
+        const { projectId, prompt, agent, harness, sandboxProvider } = options;
+        // The host rejects messages holding `undefined`, so send only the given fields.
+        const params = Object.fromEntries(
+          Object.entries({
+            projectId,
+            prompt,
+            agent,
+            harness,
+            sandboxProvider,
+          }).filter(
+            ([, value]) => value !== undefined,
+          ),
         );
+        await request("navigation.openNewSession", params);
       },
       async openExternal(url) {
         await request("navigation.openExternal", { url });
@@ -296,6 +371,21 @@ export function defineExtension(lifecycle: ExtensionLifecycle): void {
         request<ExtensionProjectSummary>("projects.create", {
           name: options.name,
         }),
+    },
+    agents: {
+      list: async () => {
+        const response = await request<ExtensionAgentsWireResponse>("agents.list", {});
+        return response.agents.map(({ supportsHarnessChoice, ...agent }) => ({
+          ...agent,
+          harnesses: supportsHarnessChoice
+            ? response.harnesses.map((option) => ({ ...option }))
+            : [],
+        }));
+      },
+    },
+    sandboxes: {
+      listProviders: () =>
+        request<ExtensionSandboxProvider[]>("sandboxes.listProviders", {}),
     },
   });
 
