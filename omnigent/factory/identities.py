@@ -2,9 +2,10 @@
 
 Anyone who can read the board lists identities. A Manager creates them and edits
 their names, project-specific instructions and the run and placement overrides.
-Only the owner changes the overrides that choose what runs with their credentials.
-Only the owner, and agents on the owner's account, see those overrides and an
-identity's agent; everyone else sees only which of them are set.
+Only the owner, or a team project's Manager, in person, changes the overrides that
+choose what a role runs and where, and its agent. They, and agents on the owner's
+account, see those overrides and an identity's agent; everyone else sees only which
+of them are set.
 A Manager in person edits protected identities (the Lead, and the chosen router
 and reviewers), deletes, retires and restores identities, and chooses the router
 and reviewers.
@@ -31,8 +32,15 @@ from omnigent.db.envelope_rows import get_envelope_row
 from omnigent.db.utils import now_epoch
 from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.access import LEVEL_NAMES, FactoryCaller, agent_caller, not_found
+from omnigent.factory.access import (
+    LEVEL_NAMES,
+    FactoryCaller,
+    agent_caller,
+    creator_controls,
+    not_found,
+)
 from omnigent.factory.agent_rules import (
+    PROJECT_OR_SERVER_AGENT,
     find_agent,
     require_spec_keeps_approval,
     usable_by_identities,
@@ -50,6 +58,8 @@ from omnigent.factory.identity_store import (
     effective_router,
     identity_agent_input,
     identity_key,
+    kept_overrides,
+    named_overrides,
     retired_identities,
     reviewer_identities,
     reviewer_settings,
@@ -303,8 +313,14 @@ class _RoleAgents:
         agent_id: object,
         overrides: Mapping[str, Any] | None,
         current: ProjectIdentity | None = None,
+        *,
+        personal: bool = True,
     ) -> None:
-        """Check changed launch choices while allowing an unreadable role to be reset."""
+        """Check changed launch choices while allowing an unreadable role to be reset.
+
+        A chosen agent that isn't the role's current one must be usable by identities;
+        see :func:`usable_by_identities` for *personal*.
+        """
         current_reference = (
             split_agent_reference(self.project, current.id, current.agent_id)
             if current
@@ -312,17 +328,19 @@ class _RoleAgents:
         )
         if isinstance(agent_id, str) and (current is None or agent_id != current.agent_id):
             agent = self.get(agent_id)
-            if agent is None or not usable_by_identities(agent, self.project):
+            if agent is None or not usable_by_identities(agent, self.project, personal=personal):
                 raise OmnigentError(
                     "An identity can run one of your agents, one of this project's "
-                    "or a server agent",
+                    "or a server agent"
+                    if personal
+                    else PROJECT_OR_SERVER_AGENT,
                     code=ErrorCode.INVALID_INPUT,
                 )
             spec = self.spec(agent)
             assert spec is not None
             require_spec_keeps_approval(spec, name)
         previous = current.session_overrides if current else {}
-        proposed = overrides if overrides is not None else previous
+        proposed = named_overrides(overrides) if overrides is not None else previous
         mode = proposed.get("permission_mode")
         if mode is None and "harness" not in proposed:
             return
@@ -541,16 +559,23 @@ def _require_level(
         raise OmnigentError(f"{action} needs a Manager acting in person", code=ErrorCode.FORBIDDEN)
 
 
-def _owner_in_person(caller: FactoryCaller) -> bool:
-    # The owner is the project's user, whatever level sharing gives anyone else.
-    return caller.project.user_id == caller.user_id and caller.source_session_id is None
+def _names_owner_only(agent_id: object, overrides: Mapping[str, Any] | None) -> bool:
+    """Whether a write names the agent or an owner-only override, even as null."""
+    return agent_id is not UNCHANGED_AGENT or not OWNER_ONLY_OVERRIDE_KEYS.isdisjoint(
+        overrides or {}
+    )
 
 
-def _require_owner_in_person(caller: FactoryCaller, action: str) -> None:
-    if not _owner_in_person(caller):
-        raise OmnigentError(
-            f"Only the project owner, in person, can {action}", code=ErrorCode.FORBIDDEN
-        )
+def sees_owner_settings(factory: FactoryRuntime, caller: FactoryCaller) -> bool:
+    """Whether a read shows *caller* the owner-only settings: the owner and the owner's
+    agents, or a team project's Manager in person. A team that can't be read, which
+    :func:`require_factory_team` logs, reads as not theirs, so the read still loads."""
+    if caller.is_owner:
+        return True
+    try:
+        return creator_controls(factory, caller, needed=True)
+    except OmnigentError:
+        return False
 
 
 def router_identity(
@@ -628,11 +653,11 @@ def identity_view(
 
     A retired identity offers no active session, though one still running isn't stopped.
 
-    :param owner: Whether the caller is the project's owner, in person or through one
-        of the owner's agents. Everyone else gets no owner-only overrides and no agent
-        reference, at the top level or inside ``session_overrides``. ``owner_set`` still
-        names the protected keys that are set, so the board can show that the owner set
-        them.
+    :param owner: Whether the caller sees the owner-only settings: the owner, in person
+        or through one of the owner's agents, or a team project's Manager in person.
+        Everyone else gets no owner-only overrides and no agent reference, at the top
+        level or inside ``session_overrides``. ``owner_set`` still names the protected
+        keys that are set, so the board can show that they are set.
     """
     retired = retired_identities(settings).get(identity.id)
     owner_set = set(identity.session_overrides) & OWNER_ONLY_OVERRIDE_KEYS
@@ -669,17 +694,19 @@ def _view(
     *,
     project: Project | None = None,
     agents: _RoleAgents,
+    owner: bool | None = None,
 ) -> dict[str, Any]:
     project = project or caller.project
+    owner = caller.is_owner if owner is None else owner
     return {
         **identity_view(
             identity,
             factory_settings(project.config),
             router_identity(factory, project),
-            owner=caller.is_owner,
+            owner=owner,
         ),
         "agent_is_role_copy": agent_is_role_copy(project, identity),
-        **agents.permission_view(identity, owner=caller.is_owner),
+        **agents.permission_view(identity, owner=owner),
     }
 
 
@@ -704,6 +731,7 @@ def list_identities(
     )
     router_id = router_identity(factory, project, all_identities)
     settings = factory_settings(project.config)
+    owner = sees_owner_settings(factory, caller)
     if sandbox_placements is not None:
         sandbox_placements.update(
             {
@@ -717,14 +745,9 @@ def list_identities(
         "object": "list",
         "data": [
             {
-                **identity_view(
-                    item,
-                    settings,
-                    router_id,
-                    owner=caller.is_owner,
-                ),
+                **identity_view(item, settings, router_id, owner=owner),
                 "agent_is_role_copy": agent_is_role_copy(project, item),
-                **agents.permission_view(item, owner=caller.is_owner),
+                **agents.permission_view(item, owner=owner),
             }
             for item in page.items
         ],
@@ -765,7 +788,11 @@ def get_identity(
     if identity is None:
         raise _identity_not_found()
     return _view(
-        factory, caller, identity, agents=_RoleAgents(factory, caller.project, launch_request)
+        factory,
+        caller,
+        identity,
+        agents=_RoleAgents(factory, caller.project, launch_request),
+        owner=sees_owner_settings(factory, caller),
     )
 
 
@@ -835,8 +862,11 @@ def create_identity(
     agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
     agent_id = _canonical_agent_choice(agent_id)
     agents = _RoleAgents(factory, caller.project, launch_request)
-    if _owner_in_person(caller):
-        agents.validate(name, agent_id, session_overrides)
+    creator = creator_controls(
+        factory, caller, needed=_names_owner_only(agent_id, session_overrides)
+    )
+    if creator:
+        agents.validate(name, agent_id, session_overrides, personal=caller.is_owner)
         if isinstance(agent_id, str):
             _refuse_automatic_copy(factory, caller.project, agent_id, None, None)
     minted: PreparedAgent | None = None
@@ -845,8 +875,8 @@ def create_identity(
     identity_id = uuid.uuid4().hex
     if not isinstance(agent_id, str):
         # The role's agent bundle is copied next; refuse the create first, by
-        # every check the store makes, so no bundle is copied for a role the
-        # store is sure to refuse. The store re-runs each check under its lock.
+        # the checks the store makes for this role, so no bundle is copied for a
+        # role the store is sure to refuse. The store re-runs them under its lock.
         factory.identities.check_identity_creation(
             caller.project.id,
             actor_user_id=caller.principal_id,
@@ -856,9 +886,10 @@ def create_identity(
             created_by_session_id=caller.source_session_id,
             agent_id=agent_id,
             # The caller already holds this project; the precheck re-reads
-            # nothing it can take from the snapshot. The create re-runs every
-            # check under the project's lock.
+            # nothing it can take from the snapshot. The create re-runs the
+            # store's checks under the project's lock, but not the agent check.
             project=caller.project,
+            creator_controls=creator,
         )
         minted = prepare_role_agent(factory, caller.project, identity_id)
     identity = factory.identities.create_identity(
@@ -871,6 +902,7 @@ def create_identity(
         agent_id=agent_id,
         identity_id=identity_id,
         minted_agent=minted,
+        creator_controls=creator,
     )
     factory.queue_usage(
         "role.created",
@@ -880,7 +912,7 @@ def create_identity(
         author=caller.author_kind,
         subject_id=identity.id,
     )
-    return _view(factory, caller, identity, agents=agents)
+    return _view(factory, caller, identity, agents=agents, owner=caller.is_owner or creator)
 
 
 def _own_copy_for_reset(factory: FactoryRuntime, project: Project, identity_id: str) -> str | None:
@@ -909,11 +941,13 @@ def update_identity(
     name: str | None = None,
     instructions: str | None = None,
     session_overrides: Mapping[str, Any] | None = None,
+    validated_overrides: Mapping[str, Any] | None = None,
     launch_request: Request | None = None,
     agent_id: object = UNCHANGED_AGENT,
 ) -> dict[str, Any]:
     """Rename an identity or change its instructions or overrides (Manager or more;
-    a person or current router for protected text, the owner for credential overrides).
+    a person or current router for protected text, the owner or a team project's
+    Manager, in person, for owner-only overrides and the agent).
 
     A rename keeps the identity's id, so whatever refers to it by id follows.
     """
@@ -948,7 +982,10 @@ def update_identity(
             }
     agent_id, session_overrides = identity_agent_input(agent_id, session_overrides)
     agent_id = _canonical_agent_choice(agent_id)
-    if agent_id is None and _owner_in_person(caller):
+    creator = creator_controls(
+        factory, caller, needed=_names_owner_only(agent_id, session_overrides)
+    )
+    if agent_id is None and creator:
         # "Project default" returns the role to its own copy of the default —
         # the copy creation mints, re-minted here if the role's was released —
         # so a role that ever had one keeps having one, and the label reads
@@ -958,15 +995,22 @@ def update_identity(
         if own_copy is not None:
             agent_id = own_copy
     agents = _RoleAgents(factory, caller.project, launch_request)
-    if _owner_in_person(caller) and (
+    if creator and (
         agent_id is not UNCHANGED_AGENT
-        or isinstance((session_overrides or {}).get("permission_mode"), str)
-        or isinstance((session_overrides or {}).get("harness"), str)
+        or "permission_mode" in (session_overrides or {})
+        or "harness" in (session_overrides or {})
     ):
         current = current or factory.identities.get_identity(caller.project.id, identity_id)
         if current is None:
             raise _identity_not_found()
-        agents.validate(current.name, agent_id, session_overrides, current)
+        # Check the overlay the store saves, with the owner-only keys a Manager omits;
+        # the store refuses the write if those stored keys have changed by then.
+        saved = session_overrides
+        if not caller.is_owner and session_overrides is not None:
+            if validated_overrides is None:
+                validated_overrides = current.session_overrides
+            saved = kept_overrides(validated_overrides, session_overrides)
+        agents.validate(current.name, agent_id, saved, current, personal=caller.is_owner)
         if isinstance(agent_id, str):
             _refuse_automatic_copy(factory, caller.project, agent_id, current.agent_id, current.id)
 
@@ -1003,10 +1047,12 @@ def update_identity(
         instructions=instructions,
         session_overrides=session_overrides,
         on_updated=record_update,
+        creator_controls=creator,
+        validated_overrides=validated_overrides,
     )
     if identity is None:
         raise _identity_not_found()
-    return _view(factory, caller, identity, agents=agents)
+    return _view(factory, caller, identity, agents=agents, owner=caller.is_owner or creator)
 
 
 def delete_identity(

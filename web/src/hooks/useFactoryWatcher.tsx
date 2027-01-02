@@ -3,32 +3,18 @@ import {
   RUN_IN_PROGRESS,
   type AutomationDetailFacts,
 } from "@/components/scheduled/automationDetailActions";
-import { isTriggerPrompt, triggerServiceName } from "@/components/scheduled/triggerTemplates";
+import { isTriggerPrompt } from "@/components/scheduled/triggerTemplates";
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import { showActionFailed } from "@/lib/actionFailedToast";
 import { showToast } from "@/components/ui/toast";
 import { isSupersededWrite } from "@/lib/supersededWrite";
-import {
-  ScheduledTaskApiError,
-  type ScheduledTask,
-  type VerifiedScheduledTaskManagedBy,
-} from "@/lib/scheduledTasksApi";
+import { ScheduledTaskApiError, type ScheduledTask } from "@/lib/scheduledTasksApi";
 
-export const MANAGED_CONNECTION_MESSAGE =
-  "This automation is managed by a connection. Use Connections to manage it.";
-
-const ASK_PROJECT_OWNER = "Ask the project owner to manage it.";
-
-export function factoryWatcherMessage(
-  provider: VerifiedScheduledTaskManagedBy["provider"],
-  readOnly = false,
-): string {
-  const subject = `${triggerServiceName(provider)} connection`;
-  return (
-    `This automation is run by the project's ${subject}. ` +
-    (readOnly ? ASK_PROJECT_OWNER : "Use Connections to pause, resume, repair or disconnect it.")
-  );
-}
+/** What a watcher's viewer reads; its owner reads the server's message, naming the connection. */
+const VIEWER_MESSAGE =
+  "This automation is managed by a connection. Ask the project owner to manage it.";
+/** The owner's explanation when an older server sends no message; its lock still applies. */
+const OWNER_FALLBACK = "This automation is managed by a connection. Use Connections to manage it.";
 
 const ordinary = {
   restricted: false,
@@ -46,23 +32,17 @@ export function factoryWatcherValue(task?: ScheduledTask | null) {
   const managedBy = task?.managedBy;
   const readOnly = task?.viewerRole !== "owner";
   let value = ordinary;
-  if (managedBy?.kind === "unverified") {
-    value = {
-      restricted: true,
-      canRun: false,
-      message: readOnly
-        ? `This automation is managed by a connection. ${ASK_PROJECT_OWNER}`
-        : MANAGED_CONNECTION_MESSAGE,
-      runBlockedReason: undefined,
-    };
-  } else if (managedBy) {
-    const message = factoryWatcherMessage(managedBy.provider, readOnly);
-    value = {
-      restricted: true,
-      canRun: managedBy.run_blocked_reason === null && !readOnly,
-      message,
-      runBlockedReason: readOnly ? message : (managedBy.run_blocked_reason ?? undefined),
-    };
+  if (managedBy) {
+    const message = readOnly ? VIEWER_MESSAGE : (managedBy.message ?? OWNER_FALLBACK);
+    value =
+      managedBy.kind === "unverified"
+        ? { restricted: true, canRun: false, message, runBlockedReason: undefined }
+        : {
+            restricted: true,
+            canRun: managedBy.run_blocked_reason === null && !readOnly,
+            message,
+            runBlockedReason: readOnly ? message : (managedBy.run_blocked_reason ?? undefined),
+          };
   }
   return {
     ...value,

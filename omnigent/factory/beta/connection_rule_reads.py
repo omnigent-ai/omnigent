@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
+import re
 from typing import Any, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -30,7 +31,7 @@ from omnigent.factory.beta.reply_settings import (
     reply_view,
     stored_reply_settings,
 )
-from omnigent.factory.beta.routes import BetaCaller, BetaGate, owner_scope
+from omnigent.factory.beta.routes import BetaCaller, BetaGate, creator_write, owner_scope
 from omnigent.factory.beta.rule_watcher import (
     retire_rule,
     rule_id,
@@ -55,14 +56,21 @@ from omnigent.factory.beta.source_access import supported_instance
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.beta.watcher_health import (
     WatcherHealth,
+    health_view,
     observed_watcher_health,
     unsupported_watcher,
     watcher_session_label_keys,
 )
 from omnigent.factory.connectors.types import RuleProvider
-from omnigent.factory.managed_tasks import LIVE_RULE_PROVIDERS, PROVIDERS, ConnectionProvider
+from omnigent.factory.managed_tasks import (
+    LIVE_RULE_PROVIDERS,
+    PROVIDERS,
+    ConnectionProvider,
+    lead_not_started_reason,
+)
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.slack_trigger import ManagerPlacement
+from omnigent.factory.team import FactoryTeam, require_factory_team
 from omnigent.factory.ticket_store import parse_id
 from omnigent.inner._subprocess_lifecycle import await_joined
 from omnigent.server.routes.scheduled_task_permissions import scheduled_tasks_with_grants
@@ -109,7 +117,12 @@ def source_label(rule: ConnectionRule) -> str:
 
 
 def rule_view(
-    rule: ConnectionRule, health: WatcherHealth, *, can_manage: bool, factory: FactoryRuntime
+    rule: ConnectionRule,
+    health: WatcherHealth,
+    *,
+    can_manage: bool,
+    factory: FactoryRuntime,
+    team: FactoryTeam | None,
 ) -> dict[str, Any]:
     """Allowlist stored rule fields: the project owner's full view or every other reader's."""
     provider = PROVIDERS[rule.provider]
@@ -125,9 +138,9 @@ def rule_view(
         "destination": {"kind": "lead"},
         "desired_state": rule.desired_state,
         "post_ticket_link": False,
-        "health": {"state": health.state},
+        "health": health_view(health, can_manage=can_manage),
         "can_manage": can_manage,
-        **reply_view(provider, rule.extra, factory),
+        **reply_view(provider, rule.extra, factory, team),
     }
     if can_manage:
         result.update(
@@ -137,16 +150,17 @@ def rule_view(
             destination={"kind": "lead", "stage_id": None},
             destination_project_id=rule.project_id,
             revision=rule.revision,
-            health={"state": health.state, "action": health.action, "reason": health.reason},
             account_user_id=rule.account_ref.principal_user_id,
         )
     return result
 
 
 def _views(
-    request: Request, caller: BetaCaller, rules: list[ConnectionRule]
+    request: Request, caller: BetaCaller, rules: list[ConnectionRule], team: FactoryTeam | None
 ) -> list[dict[str, Any]]:
-    """Read each page's observations in a fixed number of batched queries."""
+    """Read each page's observations in a fixed number of batched queries; *team* is the one
+    the request read."""
+    # An empty page's team is None because it wasn't read, not because the project is personal.
     if not rules:
         return []
     factory = request.app.state.factory
@@ -182,8 +196,8 @@ def _views(
     host_ids = {session.host_id for session in sessions.values() if session.host_id}
     hosts = host_store.get_hosts(host_ids) if host_store is not None and host_ids else {}
     lead_started = manager_lead_started(factory, caller.project)
-    # Only the project's owner manages rules; a Manager has the owner's level but not this view.
-    can_manage = caller.is_owner
+    # The request's team decides who manages rules and whether replies post as the bot.
+    can_manage = caller.has_creator_controls(team)
     result = []
     for rule in rules:
         task = tasks.get(rule.manager_task_id) if rule.manager_task_id else None
@@ -216,7 +230,7 @@ def _views(
             configuration=built and built[1],
             can_manage=can_manage,
         )
-        result.append(rule_view(rule, health, can_manage=can_manage, factory=factory))
+        result.append(rule_view(rule, health, can_manage=can_manage, factory=factory, team=team))
     return result
 
 
@@ -237,11 +251,19 @@ class RuleBody(ReplySettingsBody):
 
 
 def _new_rule(caller: BetaCaller, body: RuleBody, now: int) -> ConnectionRule:
-    """The rule *body* asks for on one source, keyed by that source's stable id alone."""
+    """The rule *body* asks for on one source, keyed by that source's stable id alone, with
+    the fields its items' URLs need."""
     provider = PROVIDERS[body.provider]
     id_field = SOURCE_ID_FIELDS[body.provider]
-    names = (id_field, provider.source_name)
+    names = (id_field, provider.source_name, *provider.url_scope_fields)
     scope = {name: body.source_scope[name] for name in names if name in body.source_scope}
+    for name, pattern in provider.url_scope_fields.items():
+        value = scope.get(name)
+        if value is not None and not (isinstance(value, str) and re.fullmatch(pattern, value)):
+            raise OmnigentError(
+                f"Give the source's {name} as {provider.name} writes it",
+                code=ErrorCode.INVALID_INPUT,
+            )
     scope_key = source_scope_key(body.provider, scope)
     if (
         scope_key is None
@@ -253,7 +275,7 @@ def _new_rule(caller: BetaCaller, body: RuleBody, now: int) -> ConnectionRule:
         )
     settings = {"allow_lead_reply": body.allow_lead_reply, "ask_ticket_link": body.ask_ticket_link}
     # The owner disclosure checks the rule's principal against.
-    owner = connection_owner(caller.project)
+    owner = connection_owner(caller.project).id
     if owner is None:
         # An ownerless project on a multi-user server, which the owner gate already refuses.
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
@@ -281,11 +303,12 @@ async def _placement(
     caller: BetaCaller,
     payload: dict[str, Any] | None,
     provider: ConnectionProvider,
+    team: FactoryTeam | None,
 ) -> ManagerPlacement:
     """Beside the Lead, as a Slack link's manager runs; refused before anything is written."""
-    placement = await check_manager_host(request, caller, payload)
+    placement = await check_manager_host(request, caller, payload, team=team)
     if placement is None:
-        raise OmnigentError("Start the Lead, then try again", code=ErrorCode.CONFLICT)
+        raise OmnigentError(lead_not_started_reason(provider), code=ErrorCode.CONFLICT)
     if placement.execution_target == "managed_sandbox":
         raise OmnigentError(
             f"A {provider.name} watcher can't run beside a sandbox Lead yet",
@@ -313,15 +336,14 @@ def _read_rule(rules: ConnectionRuleStore, project_id: str, rule_id: str) -> Con
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
     """Register the rule routes; a rule's watcher changes only through Slack's own steps."""
     reader = Depends(gate.project())
-    owner = Depends(gate.project(owner_only=True))
     base = "/v1/projects/{project_id}/connections/rules"
 
     async def views(
-        request: Request, caller: BetaCaller, rules: list[ConnectionRule]
+        request: Request, caller: BetaCaller, rules: list[ConnectionRule], team: FactoryTeam | None
     ) -> list[dict[str, Any]]:
         # Health reads the owner's watchers, so a reader's request uses the owner's scope.
         with await owner_scope(request, caller, bool(rules)):
-            return await asyncio.to_thread(_views, request, caller, rules)
+            return await asyncio.to_thread(_views, request, caller, rules, team)
 
     @router.get(base)
     async def list_connection_rules(
@@ -339,9 +361,15 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             after=after,
             limit=limit,
         )
+        # Read once for the page, and not at all for an empty one.
+        team = None
+        if page.items:
+            team = await asyncio.to_thread(
+                require_factory_team, request.app.state.factory, caller.project
+            )
         return {
             "object": "list",
-            "data": await views(request, caller, page.items),
+            "data": await views(request, caller, page.items, team),
             "next_cursor": page.next_cursor,
             # The providers whose rules this server saves and starts.
             "live_providers": list(LIVE_RULE_PROVIDERS),
@@ -354,20 +382,30 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         """One rule; a rule the list would skip as unreadable is not found here either."""
         rules = ConnectionRuleStore(request.app.state.factory.beta)
         rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
-        return (await views(request, caller, [rule]))[0]
+        team = await asyncio.to_thread(
+            require_factory_team, request.app.state.factory, caller.project
+        )
+        return (await views(request, caller, [rule], team))[0]
 
     async def rule_view_after(
-        request: Request, caller: BetaCaller, rule_id: str
+        request: Request, caller: BetaCaller, team: FactoryTeam | None, rule_id: str
     ) -> dict[str, Any]:
         rules = ConnectionRuleStore(request.app.state.factory.beta)
         rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
         if rule.manager_task_id:
             await sync_manager(request, rule.manager_task_id)
-        return (await views(request, caller, [rule]))[0]
+        return (await views(request, caller, [rule], team))[0]
 
     @router.post(base)
-    async def save_connection_rule(request: Request, caller: BetaCaller = owner) -> dict[str, Any]:
+    async def save_connection_rule(
+        request: Request, caller: BetaCaller = reader
+    ) -> dict[str, Any]:
         """Save a rule once per source and start its watcher beside the Lead."""
+        return await creator_write(request, caller, save_new_rule)
+
+    async def save_new_rule(
+        request: Request, caller: BetaCaller, team: FactoryTeam | None
+    ) -> dict[str, Any]:
         body = await read_reply_settings_body(
             request, RuleBody, limit=CONNECTION_RULE_MAX_BYTES, action="Connection rule"
         )
@@ -380,7 +418,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         agent: tuple[str, tuple[str, ...]] | None = None
         # As Slack's link save does, a retry whose watcher's task still exists checks no host.
         if not await asyncio.to_thread(saved_watcher, factory, rule):
-            placement = await _placement(request, caller, None, provider)
+            placement = await _placement(request, caller, None, provider, team)
             # The agent check Slack's watcher makes, before the rule or its task is stored.
             agent = await manager_agent(request, caller, placement, provider)
 
@@ -389,9 +427,16 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         async def save_and_register() -> dict[str, Any]:
             try:
                 await factory.slack_manager_executor.run(
-                    save_rule, factory, caller.project, rule, agent, placement
+                    save_rule,
+                    factory,
+                    caller.project,
+                    rule,
+                    agent,
+                    placement,
+                    team,
+                    caller.user_id,
                 )
-                return await rule_view_after(request, caller, rule.id)
+                return await rule_view_after(request, caller, team, rule.id)
             except Exception:
                 # The join waits for a cancelled request's save but drops its error.
                 if handler is not None and handler.cancelling():
@@ -405,14 +450,19 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     @router.post(base + "/{rule_id}/repair")
     async def repair_connection_rule(
-        request: Request, rule_id: str, caller: BetaCaller = owner
+        request: Request, rule_id: str, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """Rebuild the rule's watcher beside the Lead, as a Slack link's Repair does."""
+        return await creator_write(request, caller, repair_rule, rule_id)
+
+    async def repair_rule(
+        request: Request, caller: BetaCaller, team: FactoryTeam | None, rule_id: str
+    ) -> dict[str, Any]:
         factory = request.app.state.factory
         rules = ConnectionRuleStore(factory.beta)
         rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
         provider = PROVIDERS[rule.provider]
-        placement = await _placement(request, caller, rule_payload(rule), provider)
+        placement = await _placement(request, caller, rule_payload(rule), provider, team)
 
         async def repair_and_register() -> dict[str, Any]:
             await factory.slack_manager_executor.run(
@@ -422,14 +472,20 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 rule_target(rule),
                 manager_agent_resolver(request, caller, placement, provider),
                 placement=placement,
+                team=team,
+                actor=caller.user_id,
             )
-            return await rule_view_after(request, caller, rule.id)
+            return await rule_view_after(request, caller, team, rule.id)
 
         # A request cancelled during the Repair waits for it, so its watcher is still registered.
         return await await_joined(repair_and_register())
 
     async def change_desired_state(
-        request: Request, rule_id: str, caller: BetaCaller, desired_state: str
+        request: Request,
+        caller: BetaCaller,
+        team: FactoryTeam | None,
+        rule_id: str,
+        desired_state: str,
     ) -> dict[str, Any]:
         factory = request.app.state.factory
         rules = ConnectionRuleStore(factory.beta)
@@ -437,37 +493,56 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         async def change_and_register() -> dict[str, Any]:
             await asyncio.to_thread(
-                set_desired_state, factory, rule_target(rule), desired_state, actor=caller.user_id
+                set_desired_state,
+                factory,
+                rule_target(rule),
+                desired_state,
+                team=team,
+                actor=caller.user_id,
             )
-            return await rule_view_after(request, caller, rule.id)
+            return await rule_view_after(request, caller, team, rule.id)
 
         return await await_joined(change_and_register())
 
     @router.post(base + "/{rule_id}/pause")
     async def pause_connection_rule(
-        request: Request, rule_id: str, caller: BetaCaller = owner
+        request: Request, rule_id: str, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """Pause the rule's watcher, including a replacement being prepared."""
-        return await change_desired_state(request, rule_id, caller, "paused")
+        return await creator_write(request, caller, change_desired_state, rule_id, "paused")
 
     @router.post(base + "/{rule_id}/resume")
     async def resume_connection_rule(
-        request: Request, rule_id: str, caller: BetaCaller = owner
+        request: Request, rule_id: str, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """Resume a usable current watcher without rebuilding it."""
-        return await change_desired_state(request, rule_id, caller, "active")
+        return await creator_write(request, caller, change_desired_state, rule_id, "active")
 
     @router.delete(base + "/{rule_id}")
     async def delete_connection_rule(
-        request: Request, rule_id: str, caller: BetaCaller = owner
+        request: Request, rule_id: str, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """Retire the rule's watcher, then delete the rule."""
+        return await creator_write(request, caller, delete_rule, rule_id)
+
+    async def delete_rule(
+        request: Request, caller: BetaCaller, team: FactoryTeam | None, rule_id: str
+    ) -> dict[str, Any]:
         factory = request.app.state.factory
         rules = ConnectionRuleStore(factory.beta)
         rule = await asyncio.to_thread(_read_rule, rules, caller.project.id, rule_id)
 
         async def retire_and_unregister() -> None:
-            removed = await asyncio.to_thread(retire_rule, factory, rule, actor=caller.user_id)
+            removed = await asyncio.to_thread(
+                retire_rule, factory, rule, team=team, actor=caller.user_id
+            )
+            factory.queue_usage(
+                "connection.removed",
+                project_id=caller.project.id,
+                user_id=caller.user_id,
+                author="person",
+                props={"provider": rule.provider},
+            )
             if removed:
                 await sync_manager(request, removed, removed=True)
 
@@ -477,9 +552,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
     @router.put(base + "/{rule_id}/reply-settings")
     async def put_connection_rule_reply_settings(
-        request: Request, rule_id: str, caller: BetaCaller = owner
+        request: Request, rule_id: str, caller: BetaCaller = reader
     ) -> dict[str, Any]:
         """Replace the rule's reply settings; its watcher keeps running unchanged."""
+        return await creator_write(request, caller, save_rule_reply_settings, rule_id)
+
+    async def save_rule_reply_settings(
+        request: Request, caller: BetaCaller, team: FactoryTeam | None, rule_id: str
+    ) -> dict[str, Any]:
         body = await read_reply_settings_body(request, ReplySettingsBody)
         rules = ConnectionRuleStore(request.app.state.factory.beta)
 
@@ -496,4 +576,4 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         except BetaRevisionConflictError:
             # Read the rule again once; a second conflict answers 409.
             rule = await asyncio.to_thread(save)
-        return (await views(request, caller, [rule]))[0]
+        return (await views(request, caller, [rule], team))[0]

@@ -59,6 +59,48 @@ def workspace(tmp_path: Path) -> Path:
     return ws
 
 
+class _RepositoryScanClock:
+    """Stands in for the registry's ``time``: stands still during a scan for repositories.
+
+    ``monotonic`` otherwise runs ``offset`` seconds ahead.
+    """
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+        self.scan = threading.local()
+
+    def monotonic(self) -> float:
+        held = getattr(self.scan, "started", None)
+        return time.monotonic() + self.offset if held is None else held
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+@pytest.fixture(autouse=True)
+def repository_scan_clock(monkeypatch: pytest.MonkeyPatch) -> _RepositoryScanClock:
+    """Keep a pause of the test process from using up the scan's 0.25 s limit.
+
+    ``tests/runtime/test_filesystem_registry.py`` tests that limit.
+    """
+    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
+
+    clock = _RepositoryScanClock()
+    registry_class = filesystem_registry_mod.MultiRepositoryFilesystemRegistry
+    find_repositories = registry_class._repository_roots
+
+    def scan_with_held_clock(*args: Any, **kwargs: Any) -> Any:
+        clock.scan.started = clock.monotonic()
+        try:
+            return find_repositories(*args, **kwargs)
+        finally:
+            clock.scan.started = None
+
+    monkeypatch.setattr(filesystem_registry_mod, "time", clock)
+    monkeypatch.setattr(registry_class, "_repository_roots", scan_with_held_clock)
+    return clock
+
+
 @pytest.fixture
 def registry(workspace: Path) -> SessionResourceRegistry:
     """Registry with a real CallerProcessOSEnvironment."""
@@ -2088,35 +2130,19 @@ async def test_listings_sharing_a_failed_scan_each_report_it_and_the_next_listin
     assert [entry["path"] for entry in response.json()["data"]] == ["alpha/same.txt"]
 
 
-class _SteppedClock:
-    """Stands in for a module's ``time``; ``monotonic`` runs ``offset`` seconds ahead."""
-
-    def __init__(self) -> None:
-        self.offset = 0.0
-
-    def monotonic(self) -> float:
-        return time.monotonic() + self.offset
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(time, name)
-
-
 async def test_a_listing_queued_behind_a_long_scan_gets_a_full_repository_budget(
     client: httpx.AsyncClient,
     registry: SessionResourceRegistry,
     workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
+    repository_scan_clock: _RepositoryScanClock,
 ) -> None:
     """The eight-second multi-repository budget starts when a scan starts, not on arrival.
 
     A listing that waits out a slow scan must not fail with the budget already spent.
     """
-    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
-
     _changed_repository(workspace / "alpha")
-    clock = _SteppedClock()
-    monkeypatch.setattr(filesystem_registry_mod, "time", clock)
     environment = registry._primary_envs["conv_test"]
     request.addfinalizer(environment.close)
     run_git = environment.run_git
@@ -2131,7 +2157,7 @@ async def test_a_listing_queued_behind_a_long_scan_gets_a_full_repository_budget
             diff_started.set()
             release.wait(budget(10))
             # The first scan's last Git call outlasts any budget set while it ran.
-            clock.offset += 9
+            repository_scan_clock.offset += 9
         return result
 
     monkeypatch.setattr(environment, "run_git", long_first_diff)

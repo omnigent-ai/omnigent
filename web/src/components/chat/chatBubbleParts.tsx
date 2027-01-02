@@ -22,11 +22,11 @@ import {
   ChevronUpIcon,
   CopyIcon,
   CornerDownRightIcon,
+  CornerUpLeftIcon,
   FileTextIcon,
   Link2Icon,
   Loader2Icon,
   MessageSquarePlusIcon,
-  PencilIcon,
   RepeatIcon,
   SplitIcon,
   SquareTerminalIcon,
@@ -1277,6 +1277,7 @@ function UserMessageMarkdown({ text, leadingCommand }: { text: string; leadingCo
       breaks
       mode="static"
       linkPullRequestRefs
+      linkFactoryTicketRefs
       remarkRehypeOptions={USER_MESSAGE_REMARK_REHYPE_OPTIONS}
       renderLocalReviewComment={renderLocalReviewComment}
       leadingCommand={leadingCommand}
@@ -1498,7 +1499,7 @@ function UserBubble({
             )}
             {canEdit && (
               <MessageAction
-                tooltip="Edit and resend"
+                tooltip="Copy to composer"
                 size="icon-xxs"
                 className="max-md:size-8"
                 onClick={() =>
@@ -1508,7 +1509,7 @@ function UserBubble({
                 }
                 componentId="chat.message.edit_user"
               >
-                <PencilIcon size={14} />
+                <CornerUpLeftIcon size={14} />
               </MessageAction>
             )}
             <MessageAction

@@ -21,6 +21,7 @@ from tests.e2e_ui.collaboration._multi_user_server import (
     ADMIN_EMAIL,
     spawn_multi_user_server,
 )
+from tests.e2e_ui.spaces.space_setup import wait_until_sessions_access_prompt_arms
 from tests.e2e_ui.spaces.test_space_pending_input import (
     _FORMAT_QUESTION,
     _POPOVER,
@@ -72,6 +73,7 @@ def test_answer_popover_escape_returns_focus_to_the_space(page: Page, spaces_ser
     frame = page.frame_locator("iframe[sandbox]").frame_locator("iframe[sandbox]")
     expect(frame.get_by_text(_QUESTION_TITLE).first).to_be_visible(timeout=_UI_MS)
     frame.get_by_role("button", name="Show live status").click()
+    wait_until_sessions_access_prompt_arms(page)
     page.get_by_role("button", name="Allow", exact=True).click()
     expect(frame.get_by_role("button", name="Live status on")).to_be_visible(timeout=_UI_MS)
 
