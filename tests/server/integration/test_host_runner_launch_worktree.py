@@ -146,7 +146,9 @@ async def register_host(
         (host failure detail), ``launch_status``
         (``"launched"``/``"failed"``, or ``"unanswered"`` to never reply),
         ``remove_status`` (``"ok"``/``"failed"``) and ``capabilities``
-        (the hello's capability list). Returns the :class:`_HostCapture`
+        (the hello's capability list; defaults to what a host at this version
+        advertises for worktrees). ``sandbox_provider`` classifies the host as a
+        sandbox first. Returns the :class:`_HostCapture`
         accumulating frames the host received.
     """
     conns: list[HostConnection] = []
@@ -160,8 +162,16 @@ async def register_host(
         launch_status: str = "launched",
         remove_status: str = "ok",
         workspace: str | None = None,
-        capabilities: tuple[str, ...] = (),
+        capabilities: tuple[str, ...] = (CAP_WORKTREE_REMOVE_IF_UNUSED,),
+        sandbox_provider: str | None = None,
     ) -> _HostCapture:
+        if sandbox_provider is not None:
+            HostStore(db_uri).reserve_sandbox_host(
+                host_id=_HOST_ID,
+                name="wt-host",
+                user_id=RESERVED_USER_LOCAL,
+                provider=sandbox_provider,
+            )
         HostStore(db_uri).upsert_on_connect(_HOST_ID, "wt-host", RESERVED_USER_LOCAL)
         conn = app.state.host_registry.register(
             host_id=_HOST_ID,
@@ -669,31 +679,6 @@ async def test_launch_runner_rolls_back_worktree_on_launch_failure(
     )
 
 
-async def test_session_create_removes_its_worktree_when_the_runner_launch_fails(
-    register_host: RegisterHost,
-    client: httpx.AsyncClient,
-) -> None:
-    """A new session whose runner fails to start doesn't leave its new worktree behind."""
-    cap = register_host(launch_status="failed")
-    agent = await create_test_agent(client, name="wt-create-launch-fail-agent")
-
-    await client.post(
-        "/v1/sessions",
-        json={
-            "agent_id": agent["id"],
-            "host_id": _HOST_ID,
-            "workspace": _SOURCE_REPO,
-            "git": {"branch_name": "feature/leak", "base_branch": "main"},
-        },
-    )
-
-    assert len(cap.create) == 1, cap.create
-    assert len(cap.launch) == 1, cap.launch
-    assert [(frame.worktree_path, frame.delete_branch) for frame in cap.remove] == [
-        (f"{_SOURCE_REPO}-worktrees/feature-leak", True)
-    ]
-
-
 async def test_launch_runner_retry_succeeds_after_failed_launch(
     register_host: RegisterHost,
     client: httpx.AsyncClient,
@@ -883,14 +868,13 @@ async def _create_git_session(
 
 
 @pytest.mark.parametrize(
-    ("bundled", "existing_branch", "subdirectory", "if_unused"),
+    ("bundled", "existing_branch", "subdirectory"),
     [
-        pytest.param(False, False, False, True, id="json"),
-        pytest.param(False, True, False, True, id="existing-branch"),
-        pytest.param(False, False, True, True, id="subdirectory"),
-        pytest.param(True, False, False, True, id="bundled"),
-        pytest.param(True, True, True, True, id="bundled-existing-branch-subdirectory"),
-        pytest.param(False, False, False, False, id="host-without-if-unused"),
+        pytest.param(False, False, False, id="json"),
+        pytest.param(False, True, False, id="existing-branch"),
+        pytest.param(False, False, True, id="subdirectory"),
+        pytest.param(True, False, False, id="bundled"),
+        pytest.param(True, True, True, id="bundled-existing-branch-subdirectory"),
     ],
 )
 async def test_refused_launch_removes_worktree_and_unbinds_session(
@@ -900,14 +884,12 @@ async def test_refused_launch_removes_worktree_and_unbinds_session(
     bundled: bool,
     existing_branch: bool,
     subdirectory: bool,
-    if_unused: bool,
 ) -> None:
     """A create whose runner the host refused removes its worktree and leaves an unbound row."""
     root = f"{_SOURCE_REPO}-worktrees/feature-leak"
     cap = register_host(
         launch_status="failed",
         workspace=f"{root}/pkg" if subdirectory else None,
-        capabilities=(CAP_WORKTREE_REMOVE_IF_UNUSED,) if if_unused else (),
     )
 
     session_id = await _create_git_session(
@@ -918,7 +900,7 @@ async def test_refused_launch_removes_worktree_and_unbinds_session(
     )
 
     assert [(f.worktree_path, f.delete_branch, f.if_unused) for f in cap.remove] == [
-        (root, not existing_branch, if_unused)
+        (root, not existing_branch, True)
     ]
     conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert conv is not None
@@ -963,13 +945,10 @@ async def test_refused_launch_response_describes_the_unbound_session(
     ("host_options", "git", "expected_removals"),
     [
         pytest.param({"launch_status": "unanswered"}, {}, 0, id="launch-unanswered"),
-        pytest.param(
-            {"remove_status": "failed", "capabilities": (CAP_WORKTREE_REMOVE_IF_UNUSED,)},
-            {},
-            1,
-            id="host-kept-worktree",
-        ),
+        pytest.param({"remove_status": "failed"}, {}, 1, id="host-kept-worktree"),
         pytest.param({}, {"existing_worktree": True}, 0, id="existing-worktree"),
+        pytest.param({"capabilities": ()}, {}, 0, id="host-without-if-unused"),
+        pytest.param({"sandbox_provider": "example"}, {}, 0, id="sandbox-host"),
     ],
 )
 async def test_launch_failure_keeps_worktree_it_cannot_safely_remove(
@@ -1000,29 +979,25 @@ async def test_launch_failure_keeps_worktree_it_cannot_safely_remove(
     assert conv.workspace is not None
 
 
-async def test_refused_launch_keeps_worktree_when_the_host_lookup_fails(
+async def test_refused_launch_returns_the_session_when_the_unbind_fails(
     register_host: RegisterHost,
     client: httpx.AsyncClient,
-    app: FastAPI,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A host-store error during cleanup still returns the created session, bound as before."""
+    """A store error while unbinding still returns the created session, bound as before."""
     cap = register_host(launch_status="failed")
-    get_host = app.state.host_store.get_host
 
-    def failing_get_host(host_id: str, **kwargs: Any) -> Any:
-        if kwargs.get("include_deleted"):
-            raise RuntimeError("host store unavailable")
-        return get_host(host_id, **kwargs)
+    def failing_release(*args: Any, **kwargs: Any) -> bool:
+        raise RuntimeError("conversation store unavailable")
 
-    monkeypatch.setattr(app.state.host_store, "get_host", failing_get_host)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "release_host_binding", failing_release)
 
     session_id = await _create_git_session(
-        client, "wt-host-lookup-fails-agent", {"branch_name": "feature/leak"}
+        client, "wt-unbind-fails-agent", {"branch_name": "feature/leak"}
     )
 
-    assert cap.remove == []
+    assert len(cap.remove) == 1
     conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert conv is not None
     assert (conv.host_id, conv.git_branch) == (_HOST_ID, "feature/leak")

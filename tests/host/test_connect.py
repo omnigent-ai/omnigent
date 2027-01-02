@@ -1567,6 +1567,100 @@ async def test_if_unused_remove_keeps_a_worktree_a_runner_uses(
     _cleanup_host(host)
 
 
+class _UnobservedExit(subprocess.Popen[bytes]):
+    """A runner process whose exit ``poll`` and ``wait`` report only once ``observable`` is set."""
+
+    def __init__(self, observable: threading.Event) -> None:
+        super().__init__(["sleep", "10"])
+        self.observable = observable
+
+    def poll(self) -> int | None:
+        return super().poll() if self.observable.is_set() else None
+
+    def wait(self, timeout: float | None = None) -> int:
+        if not self.observable.is_set():
+            raise subprocess.TimeoutExpired(self.args, timeout or 0.0)
+        return super().wait(timeout)
+
+
+@pytest.mark.parametrize("stop_kind", ["stop", "superseded", "abandoned"])
+async def test_if_unused_remove_waits_for_an_unconfirmed_stop_to_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop_kind: str
+) -> None:
+    """A stop that cannot confirm its runner's exit keeps the worktree until the exit is seen."""
+    monkeypatch.setattr("omnigent.host.connect._RUNNER_WATCH_INTERVAL_S", 0.01)
+    host = _make_host_process()
+    root = _git_worktree(tmp_path)
+    observable = threading.Event()
+    spawn_entered = threading.Event()
+    release_spawn = threading.Event()
+    if stop_kind != "abandoned":
+        release_spawn.set()
+
+    def spawn(*_args: Any, **_kwargs: Any) -> _UnobservedExit:
+        spawn_entered.set()
+        release_spawn.wait(timeout=10)
+        return _UnobservedExit(observable)
+
+    def launch_frame(token: str, workspace: Path, **fields: Any) -> HostLaunchRunnerFrame:
+        return HostLaunchRunnerFrame(
+            request_id=token,
+            binding_token=token,
+            workspace=str(workspace),
+            session_id="session",
+            **fields,
+        )
+
+    remove = HostRemoveWorktreeFrame(
+        request_id="rm",
+        worktree_path=str(root),
+        branch="feature/x",
+        delete_branch=True,
+        if_unused=True,
+    )
+    try:
+        with patch("omnigent.host.connect.subprocess.Popen", side_effect=spawn):
+            if stop_kind == "abandoned":
+                launch = asyncio.create_task(host._handle_launch(launch_frame("first", root)))
+                await asyncio.to_thread(spawn_entered.wait, 10)
+                launch.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await launch
+                release_spawn.set()
+            else:
+                first = await host._handle_launch(launch_frame("first", root))
+                assert first.status == "launched", first.error
+                if stop_kind == "stop":
+                    stopped = await host._handle_stop(
+                        HostStopRunnerFrame(request_id="stop", runner_id=str(first.runner_id))
+                    )
+                    assert stopped.status == "stopped"
+                else:
+                    replacement = await host._handle_launch(
+                        launch_frame(
+                            "second",
+                            tmp_path / "myrepo",
+                            superseded_runner_ids=(str(first.runner_id),),
+                        )
+                    )
+                    assert replacement.status == "launched", replacement.error
+            await asyncio.gather(*host._runner_stop_tasks)
+
+        kept = await host._handle_remove_worktree(remove)
+        assert kept.status == "failed"
+        assert "in use by a runner" in (kept.error or "")
+
+        observable.set()
+        await poll_until_async(lambda: not host._stopping_runner_workspaces, timeout_s=5)
+        removed = await host._handle_remove_worktree(remove)
+        assert removed.status == "ok", removed.error
+        assert not root.exists()
+    finally:
+        observable.set()
+        release_spawn.set()
+        _cleanup_host(host)
+
+
 @pytest.mark.parametrize("launch_during_removal", [True, False])
 async def test_launch_into_a_worktree_removed_if_unused_is_refused(
     tmp_path: Path, launch_during_removal: bool

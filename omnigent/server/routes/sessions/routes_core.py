@@ -416,7 +416,7 @@ from omnigent.stores.conversation_store import (
     runner_seen_is_fresh,
 )
 from omnigent.stores.file_store import FileStore
-from omnigent.stores.host_store import host_is_live
+from omnigent.stores.host_store import Host, host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
 from omnigent.stores.project_store import ProjectStore, factory_config_enabled
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
@@ -2319,7 +2319,7 @@ def register_core_routes(
         workspace: str | None,
         harness: str | None,
         conversation: Conversation | None = None,
-    ) -> tuple[str, bool, bool] | None:
+    ) -> tuple[str, bool, Host | None] | None:
         """
         Bind a just-created session to a caller-supplied host and launch.
 
@@ -2355,11 +2355,12 @@ def register_core_routes(
         :param conversation: Optional authoritative row already returned by
             session creation, used to avoid re-reading it during launch
             authorization. Its id must match ``session_id``.
-        :returns: ``(runner_id, launch_failed, host_refused)`` after the
+        :returns: ``(runner_id, launch_failed, refusing_host)`` after the
             bind, or ``None`` when the server has no host registry/store
             wired (minimal test wirings — nothing was attempted).
-            ``host_refused`` means the host answered that the launch failed;
-            after a timeout or an unsent frame the host may still start it.
+            ``refusing_host`` is the host record when the host answered that
+            the launch failed; after a timeout or an unsent frame the host may
+            still start it, so it is ``None``.
         :raises OmnigentError: ``CONFLICT`` when a runner is already
             bound; ``INTERNAL_ERROR`` on a NULL workspace.
         :raises HTTPException: 403/404 from ``resolve_host_launch``.
@@ -2509,13 +2510,13 @@ def register_core_routes(
                     error_phase=ErrorPhase.RUNNER_LAUNCH.value,
                 ),
             )
-        return runner_id, launch_failed, launch_failed and host_answered
+        return runner_id, launch_failed, target.host if launch_failed and host_answered else None
 
     async def _remove_worktree_of_refused_launch(
         request: Request,
         *,
         session_id: str,
-        host_id: str,
+        host: Host,
         runner_id: str,
         worktree_path: str,
         branch: str,
@@ -2524,14 +2525,15 @@ def register_core_routes(
         """
         Remove the worktree a create made once its host refused to start the runner.
 
-        A host advertising ``CAP_WORKTREE_REMOVE_IF_UNUSED`` keeps a worktree a runner
-        uses or that has uncommitted work, and a branch with commits of its own; older
-        hosts get the forced removal create rollback sends. The session is unbound only
-        after the directory is removed, so delete or archive can still clean up a kept one.
+        The removal is ``if_unused``: the host keeps a worktree a runner uses or that
+        has uncommitted work, and a branch with commits of its own. Hosts without
+        ``CAP_WORKTREE_REMOVE_IF_UNUSED`` and sandbox hosts keep the worktree. The session is
+        unbound only after the directory is removed, so delete or archive can still
+        clean up a kept one.
 
         :param request: The create request (for ``app.state`` lookups).
         :param session_id: The just-created session.
-        :param host_id: Host that refused the launch.
+        :param host: The host that refused the launch, as the launch resolved it.
         :param runner_id: The refused runner, still bound to the session.
         :param worktree_path: Root of the worktree the create made, e.g.
             ``"/Users/alice/myrepo-worktrees/feature-login"``.
@@ -2539,7 +2541,6 @@ def register_core_routes(
         :param delete_branch: Whether the create made the branch too.
         :returns: Whether the worktree was removed and the session unbound.
         """
-        from omnigent.host.frames import CAP_WORKTREE_REMOVE_IF_UNUSED
         from omnigent.server.routes._host_worktree import (
             WORKTREE_ROOT_LABEL_KEY,
             WorktreeProxyError,
@@ -2547,27 +2548,21 @@ def register_core_routes(
         )
 
         host_registry = getattr(request.app.state, "host_registry", None)
-        host_store_inst = getattr(request.app.state, "host_store", None)
-        if host_registry is None:
+        # Sandbox files are shared until the sandbox's last binding is torn down.
+        if host_registry is None or host.sandbox_provider is not None:
             return False
-        host_conn = host_registry.get(host_id)
+        host_conn = host_registry.get(host.host_id)
         if host_conn is None:
             return False
         try:
-            if host_store_inst is not None:
-                host = await asyncio.to_thread(
-                    host_store_inst.get_host, host_id, include_deleted=True
-                )
-                # Sandbox files are shared until the sandbox's last binding is torn down.
-                if host is not None and host.sandbox_provider is not None:
-                    return False
             await remove_worktree_on_host(
                 host_registry=host_registry,
                 host_conn=host_conn,
                 worktree_path=worktree_path,
                 branch=branch,
                 delete_branch=delete_branch,
-                if_unused=CAP_WORKTREE_REMOVE_IF_UNUSED in host_conn.hello.capabilities,
+                # A forced removal could delete the checkout of a runner a later message starts.
+                if_unused=True,
             )
         except WorktreeProxyError as exc:
             _logger.warning(
@@ -2577,19 +2572,11 @@ def register_core_routes(
                 exc,
             )
             return False
-        except Exception:  # the create already succeeded
-            _logger.warning(
-                "Keeping worktree %s of session %s after its launch failed",
-                worktree_path,
-                session_id,
-                exc_info=True,
-            )
-            return False
         try:
             return await asyncio.to_thread(
                 conversation_store.release_host_binding,
                 session_id,
-                expected_host_id=host_id,
+                expected_host_id=host.host_id,
                 expected_runner_id=runner_id,
                 label_keys=(WORKTREE_ROOT_LABEL_KEY,),
             )
@@ -3358,7 +3345,7 @@ def register_core_routes(
                         conversation=conv,
                     )
                 if launched is not None:
-                    runner_id, launch_failed, host_refused = launched
+                    runner_id, launch_failed, refusing_host = launched
                     if launch_failed and _terminal_first_create:
                         # The runner never booted, so its pending=False clear
                         # will never fire. Clear the spin-up flag here so a
@@ -3381,7 +3368,7 @@ def register_core_routes(
                         else None
                     )
                     if (
-                        host_refused
+                        refusing_host is not None
                         and git is not None
                         and worktree_root is not None
                         and resp.git_branch is not None
@@ -3389,7 +3376,7 @@ def register_core_routes(
                             _remove_worktree_of_refused_launch(
                                 request,
                                 session_id=resp.id,
-                                host_id=launch_host_id,
+                                host=refusing_host,
                                 runner_id=runner_id,
                                 worktree_path=worktree_root,
                                 branch=resp.git_branch,
@@ -4057,7 +4044,7 @@ def register_core_routes(
                     )
                 if (
                     launched is not None
-                    and launched[2]
+                    and launched[2] is not None
                     and created_worktree_path is not None
                     and git_branch is not None
                 ):
@@ -4065,7 +4052,7 @@ def register_core_routes(
                         _remove_worktree_of_refused_launch(
                             request,
                             session_id=result.session_id,
-                            host_id=parsed_metadata.host_id,
+                            host=launched[2],
                             runner_id=launched[0],
                             worktree_path=created_worktree_path,
                             branch=git_branch,
