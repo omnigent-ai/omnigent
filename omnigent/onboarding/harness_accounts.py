@@ -22,25 +22,31 @@ class _CodexTokenExpired(RuntimeError):
     """Codex explicitly reported a revoked or expired credential."""
 
 
+def codex_probe_command() -> tuple[str, ...]:
+    """Use the same app-server launcher for account and usage probes."""
+    from omnigent.harnesses.codex_native.app_server import _configured_app_server_command
+
+    if configured := _configured_app_server_command():
+        return configured
+    codex = shutil.which("codex")
+    return (codex,) if codex else ()
+
+
 class _StdioJsonRpc:
     """Small bounded JSON-RPC client for one Codex app-server probe."""
 
     def __init__(
         self,
+        command: tuple[str, ...],
         timeout_s: float = _PROBE_TIMEOUT_S,
         cancel_event: threading.Event | None = None,
     ) -> None:
-        codex = shutil.which("codex")
-        if codex is None:
-            raise FileNotFoundError("codex is not installed")
         self._deadline = time.monotonic() + timeout_s
         self._cancel_event = cancel_event
         self._next_id = 1
         self._lines: Queue[str | None] = Queue()
-        from omnigent.harnesses.codex_native.app_server import _configured_app_server_command
-
         self._proc = subprocess.Popen(
-            [*(_configured_app_server_command() or (codex,)), "app-server"],
+            [*command, "app-server"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -127,11 +133,13 @@ def _codex_account(
     deadline: float,
     cancel_event: threading.Event | None,
 ) -> HarnessAccount | None:
-    if shutil.which("codex") is None:
-        return None
     rpc: _StdioJsonRpc | None = None
     try:
+        command = codex_probe_command()
+        if not command:
+            return None
         rpc = _StdioJsonRpc(
+            command,
             max(0.0, deadline - time.monotonic()),
             cancel_event=cancel_event,
         )

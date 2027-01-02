@@ -23,6 +23,7 @@ from pathlib import Path
 from omnigent.harness_accounts import HarnessAccount
 from omnigent.harnesses.rate_limits import RateLimitWindow, codex_rate_limits, rate_limit_windows
 from omnigent.inner import _proc
+from omnigent.onboarding.harness_accounts import codex_probe_command
 
 CLAUDE_PROBE_SECONDS = 30.0
 CODEX_PROBE_SECONDS = 15.0
@@ -256,12 +257,12 @@ async def _codex_request(
     return message.get("result")
 
 
-async def probe_codex(command: str) -> list[RateLimitWindow]:
+async def probe_codex(command: tuple[str, ...]) -> list[RateLimitWindow]:
     """Ask codex app-server for rate limits without starting a thread."""
     deadline = asyncio.get_running_loop().time() + CODEX_PROBE_SECONDS
     env = os.environ.copy()
     with tempfile.TemporaryDirectory(prefix="omnigent-usage-") as cwd:
-        proc = await _spawn(command, CODEX_PROBE_ARGS, env, cwd)
+        proc = await _spawn(command[0], (*command[1:], *CODEX_PROBE_ARGS), env, cwd)
         answered = False
         try:
             async with asyncio.timeout_at(deadline):
@@ -285,9 +286,15 @@ class Reading:
     observed_at: int
 
 
+@dataclass(frozen=True)
+class _Login:
+    command: tuple[str, ...]
+    identity: tuple[object, ...]
+
+
 async def _login(
     provider: str, identify: Callable[[str], Awaitable[HarnessAccount | None]]
-) -> tuple[object, ...] | None:
+) -> _Login | None:
     """Keep identity host-local. File replacement also invalidates same-email logins."""
     if provider == "codex":
         directory = Path(os.getenv("CODEX_HOME") or Path.home() / ".codex")
@@ -322,7 +329,12 @@ async def _login(
         if provider == "codex" or not isinstance(org, str) or not org.strip():
             return None
         stamp = None
-    return directory, stamp, email, org, account.get("plan")
+    if provider == "codex":
+        command = await asyncio.to_thread(codex_probe_command)
+    else:
+        claude = shutil.which("claude")
+        command = (claude,) if claude else ()
+    return _Login(command, (directory, stamp, email, org, account.get("plan")))
 
 
 class UsageCache:
@@ -336,7 +348,7 @@ class UsageCache:
         self._identify = identify
         self._clock = clock
         self._pending: dict[str, asyncio.Task[Reading | None]] = {}
-        self._slots: dict[str, tuple[tuple[object, ...] | None, float, Reading | None]] = {}
+        self._slots: dict[str, tuple[_Login | None, float, Reading | None]] = {}
 
     async def read(self, provider: str) -> Reading | None:
         if provider not in ("claude", "codex"):
@@ -357,10 +369,11 @@ class UsageCache:
             if login is not None and login == previous and self._clock() < until:
                 return reading
             self._slots.pop(provider, None)
-            command = shutil.which(provider) if login is not None else None
-            if command:
+            if login and login.command:
                 windows = await (
-                    probe_claude(command) if provider == "claude" else probe_codex(command)
+                    probe_claude(login.command[0])
+                    if provider == "claude"
+                    else probe_codex(login.command)
                 )
                 if login != await _login(provider, self._identify):
                     return None

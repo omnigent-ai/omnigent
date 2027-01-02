@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from omnigent.host import usage_limits as usage
+from omnigent.onboarding.harness_accounts import probe_harness_account
 
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
@@ -49,7 +50,7 @@ for line in sys.stdin:
         ]
     else:
         monkeypatch.setattr(usage, "CODEX_PROBE_ARGS", (str(script),))
-        assert await usage.probe_codex(sys.executable) == [
+        assert await usage.probe_codex((sys.executable,)) == [
             {"window_minutes": 10080, "used_percent": 89},
             {"window_minutes": 43200, "used_percent": 73},
         ]
@@ -67,6 +68,48 @@ for line in sys.stdin:
         ]
 
 
+async def test_codex_usage_follows_account_wrapper_and_arguments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    (tmp_path / "auth.json").touch()
+    wrapper = tmp_path / "wrapper.py"
+    wrapper.write_text("""
+import json, os, sys
+assert sys.argv[1:3] == ["--home", os.environ["CODEX_HOME"]]
+assert sys.argv[-1] == "app-server"
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    result = {}
+    if message["method"] == "account/read":
+        result = {"account": {"type": "chatgpt", "email": "one@example.test"}}
+    elif message["method"] == "account/rateLimits/read":
+        result = {"rateLimits": {"primary": {"usedPercent": int(sys.argv[3])}}}
+    print(json.dumps({"id": message["id"], "result": result}), flush=True)
+""")
+    profile = "27"
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server._configured_app_server_command",
+        lambda: (sys.executable, str(wrapper), "--home", str(tmp_path), profile),
+    )
+
+    async def identify(provider: str):
+        return await asyncio.to_thread(probe_harness_account, provider, local_usage=True)
+
+    cache = usage.UsageCache(identify)
+    first = await cache.read("codex")
+    assert first and first.windows == [{"used_percent": 27}]
+    # A different wrapper profile can share the email and plan.
+    profile = "83"
+    second = await cache.read("codex")
+    assert second and second.windows == [{"used_percent": 83}]
+
+
 async def test_timeout_reaps_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(usage, "CODEX_PROBE_SECONDS", 0.2)
     monkeypatch.setattr(usage, "CODEX_PROBE_ARGS", ("-c", "import time; time.sleep(60)"))
@@ -80,7 +123,7 @@ async def test_timeout_reaps_cli(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(usage, "_spawn", capture)
     with pytest.raises(TimeoutError):
-        await usage.probe_codex(sys.executable)
+        await usage.probe_codex((sys.executable,))
     assert processes[0].returncode is not None
 
 
@@ -107,6 +150,9 @@ async def test_usage_cache_tracks_current_login(
     }
     identity = AsyncMock(return_value=account)
     monkeypatch.setattr(usage.shutil, "which", lambda name: name)
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.app_server._configured_app_server_command", lambda: ()
+    )
     probe = AsyncMock(return_value=[{"used_percent": 33}])
     monkeypatch.setattr(usage, f"probe_{provider}", probe)
     now = 1.0
@@ -130,7 +176,7 @@ async def test_usage_cache_tracks_current_login(
     assert await cache.read(provider) is not None
     assert probe.await_count == 4
 
-    async def switch(command: str):
+    async def switch(command: str | tuple[str, ...]):
         account["email"] = "three@example.test"
         return [{"used_percent": 66}]
 
