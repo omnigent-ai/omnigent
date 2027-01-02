@@ -109,7 +109,6 @@ from omnigent.factory.beta.acceptance import (
     OVERLAP_SECONDS,
     PAGE_OCCURRENCE_LIMIT,
     PROJECT_BACKLOG_LIMIT,
-    PROJECT_WAKES_PER_HOUR,
     AcceptForwardedResult,
     AcceptPageResult,
     DeliveryBacklog,
@@ -124,6 +123,7 @@ from omnigent.factory.beta.acceptance import (
     authority_lost,
     checkpoint_reason,
     delivery_key,
+    forwarded_items_per_hour,
     rule_authority_digest,
 )
 from omnigent.factory.beta.kinds import (
@@ -1244,7 +1244,7 @@ class SqlAlchemyBetaFactoryStore:
             "accept_forwarded_occurrence",
             lambda *_: [occurrence],
             settle,
-            wake_limit=PROJECT_WAKES_PER_HOUR,
+            wake_limit=forwarded_items_per_hour(),
             target_session_id=target_session_id,
             read_stored=True,
         )

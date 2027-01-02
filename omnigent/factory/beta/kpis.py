@@ -12,7 +12,7 @@ from omnigent.db.account_authority import current_account_user
 from omnigent.db.beta_factory_models import BETA_FACTORY_DOC_PAYLOAD_MAX_STORED_BYTES
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.kpi_models import SetProjectKpis, parse_revision
-from omnigent.factory.beta.routes import BetaCaller, BetaGate, _refusal
+from omnigent.factory.beta.routes import BetaCaller, BetaGate, _refusal, require_creator
 from omnigent.factory.beta.store import (
     PAGE_MAX,
     BetaKpiDefinitionsUnreadableError,
@@ -21,7 +21,6 @@ from omnigent.factory.beta.store import (
     BetaValueTooLargeError,
 )
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
-from omnigent.server.auth import LEVEL_MANAGE
 
 if TYPE_CHECKING:
     from omnigent.factory.beta.tools import BetaToolCall
@@ -264,11 +263,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
     async def replace(
         request: Request,
         body: SetProjectKpis,
-        caller: Annotated[
-            BetaCaller, Depends(gate.project(min_level=LEVEL_MANAGE, owner_only=True))
-        ],
+        caller: Annotated[BetaCaller, Depends(gate.project())],
         identity_id: str | None = None,
     ) -> dict[str, Any] | JSONResponse:
+        await require_creator(request.app.state.factory, caller)
         try:
             return await asyncio.to_thread(
                 save,

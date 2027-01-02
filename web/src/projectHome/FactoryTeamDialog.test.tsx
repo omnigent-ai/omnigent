@@ -125,11 +125,13 @@ function serve({
   projectConfig = {},
   betaAvailable = false,
   leadSessionControls = true,
+  creatorControls,
 }: {
   owned: boolean;
   projectConfig?: Record<string, unknown>;
   betaAvailable?: boolean;
   leadSessionControls?: boolean;
+  creatorControls?: boolean;
   optedIn?: boolean;
   mandate?: string;
   level?: number;
@@ -165,6 +167,7 @@ function serve({
     ...(workRules !== undefined && { work_rules: workRules }),
     permission_level: owned ? MANAGER : level,
     beta_available: betaAvailable,
+    ...(creatorControls !== undefined && { creator_controls: creatorControls }),
   };
   const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
   async function answer(
@@ -191,7 +194,8 @@ function serve({
         {
           id: PROJECT_ID,
           name: "Payments",
-          config: owned ? { factory: { enabled: optedIn }, ...projectConfig } : {},
+          config:
+            owned || creatorControls ? { factory: { enabled: optedIn }, ...projectConfig } : {},
         },
       ];
     }
@@ -362,7 +366,7 @@ function renderSettings(agentId: string | null, overrides: Record<string, unknow
           setAgentChanged(true);
         }}
         agentSelectionSupported
-        owner
+        creatorControls
         canEdit
       />
     );
@@ -684,7 +688,12 @@ describe("a role's session settings", () => {
           available_permission_modes: ["read-only", "ask-for-approval", "approve-for-me"],
         }),
       };
-      const recorded = serve({ owned: false, level: MANAGER, identities: [LEAD, role] });
+      const recorded = serve({
+        owned: false,
+        creatorControls: false,
+        level: MANAGER,
+        identities: [LEAD, role],
+      });
       renderHome();
       const dialog = await openTeam();
       pick(dialog, "Designer");
@@ -698,7 +707,7 @@ describe("a role's session settings", () => {
       } else {
         expect(dialog).toHaveTextContent("Set by owner: Agent, Workspace.");
         expect(dialog).toHaveTextContent("Saved: approve-for-me");
-        expect(dialog).toHaveTextContent("Only the project owner can change this.");
+        expect(dialog).toHaveTextContent("The project owner can change this.");
       }
       if (redacted) {
         expect(dialog).not.toHaveTextContent("Harness:");
@@ -866,24 +875,96 @@ describe("a role's session settings", () => {
     },
   );
 
-  it("lets the owner replace an unavailable agent and save a Codex mode", async () => {
+  const replaceUnavailableAgent = async (
+    creatorControls: boolean | undefined,
+    resetDefault = false,
+  ) => {
     const cold = {
       ...REVIEWER,
       agent_id: "ag_missing",
+      owner_set: ["permission_mode", "workspace"],
       session_overrides: { permission_mode: "plan" },
       saved_permission_mode: "plan",
       effective_harness: null,
       effective_permission_mode: null,
       available_permission_modes: [],
     };
-    const recorded = serve({ owned: true, identities: [LEAD, cold] });
+    const resetRole = {
+      ...cold,
+      agent_id: "ag_role_copy",
+      agent_is_role_copy: true,
+      session_overrides: {},
+      saved_permission_mode: null,
+      effective_harness: "codex-native",
+      effective_permission_mode: "read-only",
+      available_permission_modes: ["read-only", "ask-for-approval", "approve-for-me"],
+    };
+    let resetSaved = false;
+    const recorded = serve({
+      owned: creatorControls === undefined,
+      projectConfig: resetDefault ? { agent_id: "ag_codex" } : {},
+      level: MANAGER,
+      creatorControls,
+      identities: [
+        { ...LEAD, owner_set: ["workspace"] },
+        resetDefault ? { ...resetRole, agent_id: "ag_codex", agent_is_role_copy: false } : cold,
+      ],
+      override: (method, path, body) => {
+        if (resetDefault && method === "PATCH" && path === `${PROJECT}/identities/${REVIEWER_ID}`) {
+          expect(body).toEqual({ agent_id: null });
+          resetSaved = true;
+          return [200, resetRole];
+        }
+        if (resetSaved && method === "GET" && path === `${PROJECT}/identities`)
+          return [200, { data: [LEAD, resetRole], next_cursor: null }];
+        return method === "GET" && path.endsWith("/placement")
+          ? [
+              200,
+              {
+                expected: {},
+                unavailable: {},
+                can_edit: ["placement", "agent"],
+                choices: { placement: [], agent: [] },
+              },
+            ]
+          : undefined;
+      },
+    });
     renderHome();
     const dialog = await openTeam();
+    if (resetDefault) {
+      pick(dialog, "Reviewer");
+      expect(await enabledSelect(dialog, "Agent")).toHaveTextContent("Codex");
+      await pickOption(dialog, "Agent", "Project default (Codex)");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await within(dialog).findByTestId("factory-team-saved");
+      const save = within(dialog).getByRole("button", { name: "Save" });
+      await waitFor(() => expect(save).toBeDisabled());
+      expect(await enabledSelect(dialog, "Agent")).toHaveTextContent("Project default (Codex)");
+      expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
+        "Project defaults",
+      );
+      fireEvent.submit(save.closest("form")!);
+      expect(writes(recorded)).toHaveLength(1);
+      return;
+    }
 
+    expect(within(dialog).getByRole("button", { name: /^Agent & model/ })).toHaveTextContent(
+      "Project defaults",
+    );
     // The Lead runs the project's default agent, which the project doesn't set here.
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
 
     pick(dialog, "Reviewer");
+    expect(dialog).not.toHaveTextContent("Project defaults are hidden.");
+    expect(dialog).not.toHaveTextContent("Set by owner:");
+    if (creatorControls !== undefined)
+      expect(
+        await within(dialog).findByRole("region", { name: "Role placement" }),
+      ).toBeInTheDocument();
+    expect(recorded.some((call) => call.path.endsWith("/placement"))).toBe(
+      creatorControls !== undefined,
+    );
     expect(within(dialog).getByRole("combobox", { name: "Permission mode" })).toBeDisabled();
     expect(within(dialog).getByRole("alert")).toHaveTextContent(
       "This permission mode is not offered for the selected harness",
@@ -916,7 +997,15 @@ describe("a role's session settings", () => {
       session_overrides: { permission_mode: "read-only" },
     });
     await within(dialog).findByTestId("factory-team-saved");
-  });
+  };
+  it.each([
+    { creatorControls: undefined, resetDefault: false },
+    { creatorControls: true, resetDefault: false },
+    { creatorControls: true, resetDefault: true },
+  ])(
+    "saves an owner or Manager's agent choice (creator $creatorControls, reset $resetDefault)",
+    ({ creatorControls, resetDefault }) => replaceUnavailableAgent(creatorControls, resetDefault),
+  );
 
   it("offers Claude modes up to Auto and lets the owner restore the project default", async () => {
     const codex = {
@@ -977,12 +1066,24 @@ describe("a role's session settings", () => {
     await within(dialog).findByTestId("factory-team-saved");
   });
 
-  it.each([
-    { setting: "Cost control", role: "Planner", settings: { cost_control: "off" } },
-    { setting: "Model", role: "Editor", settings: { cost_control: "on", model: "new-model" } },
-  ])(
-    "offers Codex modes after changing $setting under Smart Routing",
-    async ({ setting, role, settings }) => {
+  it.each(
+    [undefined, true].flatMap((creatorControls) => [
+      {
+        setting: "Cost control",
+        role: "Planner",
+        settings: { cost_control: "off" },
+        creatorControls,
+      },
+      {
+        setting: "Model",
+        role: "Editor",
+        settings: { cost_control: "on", model: "new-model" },
+        creatorControls,
+      },
+    ]),
+  )(
+    "offers Codex modes after changing $setting under Smart Routing (creator controls $creatorControls)",
+    async ({ setting, role, settings, creatorControls }) => {
       const routed = identity({
         agent_id: "ag_codex",
         session_overrides: { cost_control: "on", permission_mode: "plan" },
@@ -992,7 +1093,9 @@ describe("a role's session settings", () => {
         available_permission_modes: [],
       });
       const recorded = serve({
-        owned: true,
+        owned: creatorControls === undefined,
+        creatorControls,
+        level: MANAGER,
         identities: [
           LEAD,
           { ...routed, id: "planner", name: "Planner" },
@@ -1205,9 +1308,10 @@ describe("a role's session settings", () => {
     });
   });
 
-  it("lets Managers save instructions but requires owner repair before changing an unsafe overlay", async () => {
+  const blockUnsafeOverlay = async (creatorControls: boolean) => {
     const recorded = serve({
       owned: false,
+      creatorControls,
       level: MANAGER,
       identities: [
         LEAD,
@@ -1218,21 +1322,37 @@ describe("a role's session settings", () => {
     const dialog = await openTeam();
     pick(dialog, "Designer");
     expect(
-      within(dialog).getByText(/Ask the project owner to choose a supported permission mode/),
+      within(dialog).getByText(
+        creatorControls
+          ? /^Choose a supported permission mode before saving session settings/
+          : /Ask the project owner to choose a supported permission mode/,
+      ),
     ).toBeInTheDocument();
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Instructions" }), {
       target: { value: "Updated instructions" },
     });
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
     await waitFor(() => expect(writes(recorded)).toHaveLength(1));
-    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({ instructions: "Updated instructions" });
+    expect(JSON.parse(writes(recorded)[0].body!)).toEqual({
+      instructions: "Updated instructions",
+    });
     await within(dialog).findByTestId("factory-team-saved");
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Effort" }), {
       target: { value: "high" },
     });
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
     expect(writes(recorded)).toHaveLength(1);
-  });
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Agent & model/ }));
+    expect(dialog).toHaveTextContent(
+      creatorControls
+        ? "Choose a supported permission mode under Agent & model to save these settings."
+        : "Ask the project owner to choose a supported permission mode before saving these settings.",
+    );
+  };
+  it.each([false, true])(
+    "keeps unsafe overlays blocked for a Manager (creator controls %s)",
+    blockUnsafeOverlay,
+  );
 
   it("uses the inherited project harness for modes even when the role chooses another agent", async () => {
     serve({
@@ -1537,7 +1657,7 @@ describe("the Factory Team", () => {
       let reloadFailed = pagingOnly;
       let permissionRejected = false;
       const permissionError =
-        "This role's permission mode isn't available for the new agent; the owner must choose a mode first.";
+        "Choose one of this project's agents or a server agent; only the owner chooses one of their personal agents";
       const savedValues = {
         ...expected,
         host_id: "source-host",
@@ -2363,6 +2483,69 @@ describe("the Factory Team", () => {
     expect(within(dialog).getByRole("textbox", { name: "Charter" })).toHaveValue("Keep this draft");
   });
 
+  it.each([
+    { owned: false, level: MANAGER, creatorControls: true, allowed: true },
+    { owned: false, level: MANAGER, creatorControls: false, allowed: false },
+    { owned: false, level: EDITOR, creatorControls: false, allowed: false },
+    { owned: true, level: MANAGER, creatorControls: false, allowed: true },
+    { owned: true, level: MANAGER, creatorControls: undefined, allowed: true },
+    { owned: false, level: MANAGER, creatorControls: undefined, allowed: false },
+  ])("uses creator controls for non-Lead Start: %j", async ({ allowed, ...permissions }) => {
+    const recorded = serve({ ...permissions, identities: [LEAD, DESIGNER] });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(within(dialog).queryByRole("button", { name: "Start session" }) !== null).toBe(allowed);
+    expect(within(dialog).queryByRole("button", { name: "Stop session" })).toBeNull();
+    if (allowed) {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(`/c/${NEW_SESSION}`),
+      );
+      expect(writes(recorded)).toContainEqual({
+        method: "POST",
+        path: `${PROJECT}/identities/${DESIGNER_ID}/session`,
+        body: undefined,
+      });
+    }
+  });
+
+  it.each([true, false])(
+    "uses creator controls in retired-role guidance (%s)",
+    async (creatorControls) => {
+      serve({
+        owned: false,
+        level: MANAGER,
+        creatorControls,
+        identities: [LEAD, { ...DESIGNER, retired: { retired_at: 1, reason: "Paused" } }],
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer(retired)");
+      expect(
+        within(dialog).getByText(
+          creatorControls
+            ? "Restore this role to start its sessions."
+            : "A retired role starts no sessions.",
+        ),
+      ).toBeVisible();
+    },
+  );
+
+  it("keeps Stop hidden for a Manager's live non-Lead role", async () => {
+    serve({
+      owned: false,
+      level: MANAGER,
+      creatorControls: true,
+      identities: [LEAD, { ...DESIGNER, active_session_id: LIVE_SESSION }],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    expect(within(dialog).getByRole("button", { name: "Open session" })).toBeVisible();
+    expect(within(dialog).queryByRole("button", { name: "Stop session" })).toBeNull();
+  });
+
   it("starts a role's session through its start route, with no body, and opens it", async () => {
     let waiting = true;
     vi.stubGlobal("omnigentDesktop", {
@@ -2481,7 +2664,9 @@ describe("the Factory Team", () => {
     } else {
       expect(within(dialog).queryByRole("button", { name: "Start session" })).toBeNull();
       expect(
-        within(dialog).getByText("Only the project owner starts Lead’s sessions."),
+        within(dialog).getByText(
+          "Only the project owner or a team project Manager starts Lead’s sessions.",
+        ),
       ).toBeVisible();
     }
     expect(writes(recorded)).toEqual([]);
@@ -3507,8 +3692,11 @@ describe("Factory routing and opt-in", () => {
         expect(toggle).toBeChecked();
         expect(toggle).toBeEnabled();
       });
-      expect(screen.getByTestId("location").textContent).toBe(
-        firstEnable ? `/c/${NEW_SESSION}` : "/",
+      // The switch can settle a moment before the router shows the new page.
+      await waitFor(() =>
+        expect(screen.getByTestId("location").textContent).toBe(
+          firstEnable ? `/c/${NEW_SESSION}` : "/",
+        ),
       );
       expect(recorded.filter(({ path }) => path.includes("/identities"))).toHaveLength(1);
     },
@@ -3768,11 +3956,17 @@ describe("the Team's layout", () => {
     },
   );
 
-  it.each([true, false])(
+  it.each([
+    { owner: true, creatorControls: undefined },
+    { owner: false, creatorControls: false },
+    { owner: false, creatorControls: true },
+  ])(
     "uses visible Cost control for routing eligibility without saving project defaults (owner: %s)",
-    async (owner) => {
+    async ({ owner, creatorControls }) => {
+      const fullControls = creatorControls ?? owner;
       const recorded = serve({
         owned: owner,
+        creatorControls,
         level: MANAGER,
         projectConfig: { harness: "claude-native", cost_control: "on" },
         identities: [{ ...DESIGNER, effective_harness: "claude-native" }],
@@ -3782,7 +3976,7 @@ describe("the Team's layout", () => {
       pick(dialog, "Designer");
       const cost = await within(dialog).findByRole("combobox", { name: "Cost control" });
       expect(cost).toHaveTextContent("Project default");
-      if (owner) {
+      if (fullControls) {
         expect(
           await within(dialog).findByRole("combobox", { name: "Subagent routing" }),
         ).toHaveTextContent("Project default");
@@ -3798,9 +3992,9 @@ describe("the Team's layout", () => {
       }
       await pickOption(dialog, "Cost control", "Off");
       expect(within(dialog).queryByRole("combobox", { name: "Subagent routing" })).toBeNull();
-      await pickOption(dialog, "Cost control", owner ? "Project default" : "On");
+      await pickOption(dialog, "Cost control", fullControls ? "Project default" : "On");
       await pickOption(dialog, "Subagent routing", "Off");
-      if (!owner) {
+      if (!fullControls) {
         await pickOption(dialog, "Cost control", "Project default");
         expect(
           within(dialog).getByRole("combobox", { name: "Subagent routing" }),
@@ -3813,8 +4007,9 @@ describe("the Team's layout", () => {
       });
       expect(
         recorded.filter((call) => call.method === "GET" && call.path === PROJECT),
-      ).toHaveLength(1);
-      if (!owner) expect(recorded.some((call) => call.path.startsWith("/v1/agents"))).toBe(false);
+      ).toHaveLength(creatorControls && !owner ? 2 : 1);
+      if (!fullControls)
+        expect(recorded.some((call) => call.path.startsWith("/v1/agents"))).toBe(false);
     },
   );
 
@@ -4609,4 +4804,259 @@ describe("the Team's layout", () => {
     );
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
   });
+});
+
+it.each([
+  { creatorControls: true, betaAvailable: false },
+  { creatorControls: false, betaAvailable: false },
+  { creatorControls: true, betaAvailable: true },
+  { creatorControls: false, betaAvailable: true },
+])(
+  "uses creator controls when a Manager chooses a new role's agent ($creatorControls, beta $betaAvailable)",
+  async ({ creatorControls, betaAvailable }) => {
+    const recorded = serve({ owned: false, creatorControls, betaAvailable, level: MANAGER });
+    renderHome();
+    const dialog = await openTeam({ unfold: false });
+    fireEvent.click(
+      within(within(dialog).getByRole("navigation", { name: "Team" })).getByRole("button", {
+        name: "New team member",
+      }),
+    );
+    unfoldSettings(dialog);
+    if (!creatorControls) {
+      expect(within(dialog).queryByRole("combobox", { name: "Agent" })).toBeNull();
+      return;
+    }
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+      target: { value: "Builder" },
+    });
+    await pickOption(dialog, "Agent", "Codex");
+    await pickOption(dialog, "Permission mode", "Read Only");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add member" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toMatchObject({
+      agent_id: "ag_codex",
+      session_overrides: { permission_mode: "read-only" },
+    });
+  },
+);
+
+it.each([false, true])(
+  "round-trips a Manager creator's settings and placement (redacted: %s)",
+  async (redacted) => {
+    const overrides = {
+      harness: "codex-native",
+      permission_mode: "approve-for-me",
+      terminal_launch_args: ["--verbose"],
+      host_id: "example-host",
+      workspace: "/work/example",
+      base_branch: "main",
+      use_worktree: true,
+      mcp_services: ["example"],
+      effort: "medium",
+    };
+    const nextPlacement = {
+      host_id: "project-host",
+      workspace: "/work/project",
+      base_branch: "release",
+      use_worktree: false,
+    };
+    let placed = false;
+    const path = `${PROJECT}/factory/identities/${DESIGNER_ID}/placement`;
+    const expected = {
+      host_id: overrides.host_id,
+      workspace: overrides.workspace,
+      base_branch: overrides.base_branch,
+      use_worktree: overrides.use_worktree,
+      agent_id: PLACED.agent_id,
+    };
+    let stored: Record<string, unknown> = { ...overrides };
+    const role = () => ({
+      ...PLACED,
+      agent_id: redacted ? undefined : PLACED.agent_id,
+      session_overrides: redacted ? { effort: stored.effort } : stored,
+    });
+    const recorded = serve({
+      owned: false,
+      creatorControls: true,
+      level: MANAGER,
+      identities: [LEAD, role()],
+      override(method, url, body) {
+        if (url === `${PROJECT}/identities` && method === "GET")
+          return [200, { data: [LEAD, role()], next_cursor: null }];
+        if (url === `${PROJECT}/identities/${DESIGNER_ID}` && method === "PATCH") {
+          const change = (body as { session_overrides: Record<string, unknown> }).session_overrides;
+          stored = Object.fromEntries(
+            Object.entries({ ...stored, ...change }).filter(([, value]) => value !== null),
+          );
+          return [200, role()];
+        }
+        if (url !== path) return;
+        if (method === "PUT") {
+          placed = true;
+          stored = { ...stored, ...nextPlacement };
+          return [200, { ...expected, ...nextPlacement }];
+        }
+        return [
+          200,
+          {
+            ...(placed ? nextPlacement : overrides),
+            host_name: placed ? "Project computer" : "Original computer",
+            expected,
+            unavailable: {},
+            can_edit: ["placement", "agent"],
+            choices: {
+              placement: [{ choice: { from: "project" }, label: "Use the project's settings" }],
+              agent: [],
+            },
+          },
+        ];
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    if (!redacted) await enabledSelect(dialog, "Agent");
+    const placement = await within(dialog).findByRole("region", { name: "Role placement" });
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Effort" }), {
+      target: { value: "high" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(JSON.parse(writes(recorded)[0].body!)).toMatchObject({
+      session_overrides: redacted ? { effort: "high" } : { ...overrides, effort: "high" },
+    });
+    await within(dialog).findByTestId("factory-team-saved");
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Effort" }), {
+      target: { value: "low" },
+    });
+    fireEvent.change(within(placement).getByRole("combobox", { name: "Role placement" }), {
+      target: { value: "0" },
+    });
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    const beforePlacement = writes(recorded).length;
+    fireEvent.submit(within(dialog).getByRole("button", { name: "Save" }).closest("form")!);
+    expect(writes(recorded)).toHaveLength(beforePlacement);
+    fireEvent.click(within(placement).getByRole("button", { name: "Save placement and agent" }));
+    await within(placement).findByText("/work/project");
+    expect(within(placement).getByText("Project computer")).toBeInTheDocument();
+    expect(within(placement).getByText("release")).toBeInTheDocument();
+    expect(within(placement).getByText("Not enabled")).toBeInTheDocument();
+    expect(JSON.parse(writes(recorded)[beforePlacement].body!)).toEqual({
+      placement: { from: "project" },
+      expected,
+    });
+    expect(within(dialog).getByRole("textbox", { name: "Effort" })).toHaveValue("low");
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Save" })).toBeEnabled());
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(beforePlacement + 2));
+    expect(JSON.parse(writes(recorded).at(-1)!.body!)).toEqual({
+      session_overrides: redacted
+        ? { effort: "low" }
+        : { ...overrides, ...nextPlacement, effort: "low" },
+    });
+    if (!redacted) {
+      await waitFor(() =>
+        expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled(),
+      );
+      fireEvent.click(within(dialog).getByRole("button", { name: "Remove host_id" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(writes(recorded)).toHaveLength(beforePlacement + 3));
+      expect(JSON.parse(writes(recorded).at(-1)!.body!)).toMatchObject({
+        session_overrides: { ...overrides, ...nextPlacement, effort: "low", host_id: null },
+      });
+    }
+  },
+);
+
+it.each([
+  { owned: false, creatorControls: true, allowed: true },
+  { owned: false, creatorControls: false, allowed: false },
+  { owned: true, creatorControls: undefined, allowed: true },
+  { owned: false, creatorControls: undefined, allowed: false },
+])(
+  "gates board project settings with creator controls ($owned, $creatorControls)",
+  async ({ owned, creatorControls, allowed }) => {
+    serve({ owned, creatorControls, level: MANAGER, betaAvailable: true });
+    renderHome();
+    fireEvent.click(await screen.findByRole("link", { name: "Config" }));
+    fireEvent.click(await screen.findByRole("link", { name: "Advanced" }));
+    const button = screen.queryByRole("button", { name: "Session defaults" });
+    if (!allowed) {
+      expect(button).toBeNull();
+      return;
+    }
+    fireEvent.click(button!);
+    expect(await screen.findByRole("dialog", { name: "Project settings" })).toBeInTheDocument();
+  },
+);
+
+it("keeps a non-owner creator's runtime values while refetching a redacted model save", async () => {
+  const overrides = {
+    permission_mode: "approve-for-me",
+    workspace: "/work/example",
+    model: "old-model",
+  };
+  const role = { ...PLACED, session_overrides: overrides };
+  let saved = false;
+  let refreshing = false;
+  let release = () => {};
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  serve({
+    owned: false,
+    creatorControls: true,
+    level: MANAGER,
+    identities: [LEAD, role],
+    override: async (method, path, body) => {
+      if (method === "PATCH" && path === `${PROJECT}/identities/${DESIGNER_ID}`) {
+        expect(body).toEqual({ session_overrides: { ...overrides, model: "new-model" } });
+        saved = true;
+        return [200, { ...role, agent_id: undefined, session_overrides: { model: "new-model" } }];
+      }
+      if (method === "GET" && path === `${PROJECT}/identities` && saved) {
+        refreshing = true;
+        await pending;
+        return [
+          200,
+          {
+            data: [
+              LEAD,
+              {
+                ...role,
+                session_overrides: {
+                  ...overrides,
+                  model: "new-model",
+                  workspace: "/work/refetched",
+                },
+              },
+            ],
+            next_cursor: null,
+            lead_session_controls: true,
+          },
+        ];
+      }
+      return undefined;
+    },
+  });
+  renderHome();
+  const dialog = await openTeam();
+  pick(dialog, "Designer");
+  await enabledSelect(dialog, "Agent");
+  fireEvent.change(within(dialog).getByRole("textbox", { name: "Model" }), {
+    target: { value: "new-model" },
+  });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+  try {
+    await waitFor(() => expect(refreshing).toBe(true));
+    expect(within(dialog).getByRole("combobox", { name: "Agent" })).toHaveTextContent("Codex");
+    expect(dialog).toHaveTextContent("/work/example");
+  } finally {
+    release();
+  }
+  await within(dialog).findByTestId("factory-team-saved");
+  expect(within(dialog).getByRole("combobox", { name: "Agent" })).toHaveTextContent("Codex");
+  await waitFor(() => expect(dialog).toHaveTextContent("/work/refetched"));
+  expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveValue("new-model");
 });

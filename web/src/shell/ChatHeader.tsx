@@ -155,6 +155,8 @@ interface MobileSessionMenuProps {
   onOpenSideChats: () => void;
   /** The spaces shown beside the session; each opens over it. */
   spaces?: readonly { key: string; label: string; onSelect: () => void }[];
+  /** The space the phone header's button opens; null when the session shows none. */
+  openSpace?: { label: string; onOpen: () => void } | null;
   /** Open the main execution-log push panel. */
   onOpenMainExecutionLog: () => void;
 }
@@ -800,6 +802,20 @@ export function ChatHeader({
         )}
         {isMobile && !settingsMode && (
           <MobileHeaderControlsSlot sessionId={conversationId ?? null} />
+        )}
+        {/* One tap from the session to its space; the menu still lists every space. */}
+        {isMobile && mobileMenu.openSpace && (
+          <MobileHeaderButton
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={`Open space ${mobileMenu.openSpace.label}`}
+            data-testid="mobile-open-space"
+            onClick={mobileMenu.openSpace.onOpen}
+            className="shrink-0 text-muted-foreground hover:text-foreground md:hidden max-md:size-11"
+          >
+            <PanelsTopLeftIcon aria-hidden className="size-4 max-md:size-5" />
+          </MobileHeaderButton>
         )}
         {/* Other users currently viewing this session (presence).
             Self-contained — reads the chat store directly, renders
