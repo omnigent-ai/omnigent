@@ -551,13 +551,14 @@ const userBubble = (id: string): Bubble => ({
   itemId: id,
   content: [{ type: "input_text", text: id }],
 });
-const assistantText = (id: string): Bubble => ({
+const assistantText = (id: string, answersPendingSend?: string): Bubble => ({
   kind: "assistant",
   responseId: id,
   stableId: id,
   lifecycle: "completed",
   error: null,
   items: [{ kind: "text", itemId: id, text: "hi", final: true }],
+  ...(answersPendingSend !== undefined ? { answersPendingSend } : {}),
 });
 // A card with no turn to anchor to carries the `elicit_*` response id
 // blockStream stamps for exactly that case; pass `responseId` to model a
@@ -671,6 +672,35 @@ describe("mergePendingBubbles", () => {
     const committed = [routingChipBubble("rd_spawn", "native_subagent")];
     const merged = mergePendingBubbles(committed, [userBubble("pend_1")]);
     expect(bubbleIds(merged)).toEqual(["rd_spawn", "pend_1"]);
+  });
+
+  it("lifts each pending send, and the sends before it, above the early reply it claimed", () => {
+    const committed = [
+      userBubble("u1"),
+      assistantText("a1"),
+      assistantText("a2", "pend_2"),
+      assistantText("a3", "pend_3"),
+    ];
+    const pending = ["pend_1", "pend_2", "pend_3", "pend_4"].map(userBubble);
+    expect(bubbleIds(mergePendingBubbles(committed, pending))).toEqual([
+      "u1",
+      "a1",
+      "pend_1",
+      "pend_2",
+      "a2",
+      "pend_3",
+      "a3",
+      "pend_4",
+    ]);
+  });
+
+  it("appends pending sends after a reply whose claimed send is no longer pending", () => {
+    const committed = [userBubble("u1"), assistantText("a1", "pend_1")];
+    expect(bubbleIds(mergePendingBubbles(committed, [userBubble("pend_2")]))).toEqual([
+      "u1",
+      "a1",
+      "pend_2",
+    ]);
   });
 
   it("does NOT reorder for a tool_call-phase elicitation (message already committed)", () => {
