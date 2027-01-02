@@ -119,7 +119,7 @@ def test_migration_creates_both_tables(db_engine: Engine) -> None:
 def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     """``scheduled_tasks`` has the full expected column set."""
     columns = {c["name"]: c for c in sa.inspect(db_engine).get_columns("scheduled_tasks")}
-    for name in ("last_run_at", "created_at", "updated_at", "next_run_at"):
+    for name in ("last_run_at", "created_at", "updated_at", "next_run_at", "last_accessed_at"):
         # The CockroachDB dialect reflects INT8 as SQLAlchemy Integer.
         timestamp_type = sa.Integer if db_engine.dialect.name == "cockroachdb" else sa.BigInteger
         assert isinstance(columns[name]["type"], timestamp_type)
@@ -160,6 +160,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "state",
         "last_run_at",
         "last_run_conversation_id",
+        "last_accessed_at",
         "created_at",
         "updated_at",
         "next_run_at",

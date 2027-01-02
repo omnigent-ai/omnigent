@@ -2191,6 +2191,8 @@ class SqlScheduledTask(OmnigentBase):
         row↔entity boundary. Defaults to ``active``.
     :param last_run_at: Unix epoch seconds of the most recent firing, or
         ``None`` if it has never fired.
+    :param last_accessed_at: Unix epoch seconds of the owner's most recent access
+        to the task or a run, or ``None`` until observed.
     :param last_run_conversation_id: The conversation created by the most recent
         firing (relates to ``conversations.id``). ``None`` if never fired or the
         referenced conversation was deleted (application-owned SET-NULL cleanup;
@@ -2336,6 +2338,12 @@ class SqlScheduledTask(OmnigentBase):
     overlap_mode: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
     created_at: Mapped[int] = mapped_column(BigInteger)
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # Epoch seconds when the owner last accessed this automation or one of its runs;
+    # NULL until observed. Only explicit readers/writers name it, so ordinary stores
+    # work before schema deployment.
+    last_accessed_at: Mapped[int | None] = mapped_column(
+        BigInteger().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
 
     __table_args__ = (
         CheckConstraint("state IN (1, 2, 3, 4)", name="ck_scheduled_tasks_lifecycle_state"),
@@ -2352,6 +2360,7 @@ class SqlScheduledTask(OmnigentBase):
             "scheduled_tasks",
             text_chars={"owner_team": 128},
             binary_bytes={"policies": SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES},
+            integers=("last_accessed_at",),
         ),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
