@@ -734,3 +734,19 @@ def test_reject_reserved_codex_transport_args_allows(allowed_args: list[str]) ->
     )
     # Omnigent still appends exactly its own single attach.
     assert result[-2:] == ["--remote", "ws://127.0.0.1:9876"]
+
+
+def test_argv0_tag_skipped_for_a_shim_that_dispatches_on_argv0(tmp_path: Path) -> None:
+    dispatcher = tmp_path / "mise"
+    dispatcher.write_text("#!/bin/sh\n", encoding="utf-8")
+    shims = tmp_path / "shims"
+    shims.mkdir()
+    shim = shims / "codex"
+    shim.symlink_to(dispatcher)
+    real_codex = tmp_path / "codex"
+    real_codex.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    assert app_server._tagged_codex_argv0(str(shim), "tag-1") == "codex"
+    assert app_server._tagged_codex_argv0(str(real_codex), "tag-1") == (
+        "codex omnigent_crash_teardown_tag=tag-1"
+    )
