@@ -83,7 +83,7 @@
     "clsx": "^2.1.1",
     "cmdk": "^1.1.1",
     "diff": "^9.0.0",
-    "dom-accessibility-api": "^0.6.3",
+    "dom-accessibility-api": "^0.7.1",
     "emoji-mart": "^5.6.0",
     "gemoji": "^8.1.0",
     "hast-util-to-html": "^9.0.5",
