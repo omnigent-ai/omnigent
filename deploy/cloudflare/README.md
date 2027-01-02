@@ -163,6 +163,10 @@ omnigent login https://omnigent.<your-subdomain>.workers.dev
 omnigent host  --server https://omnigent.<your-subdomain>.workers.dev
 ```
 
+To run hosts in the same Cloudflare account instead of on your own machine, set
+up the [Cloudflare sandbox provider](../cloudflare-sandbox/): the server then
+starts a container for each managed session.
+
 ## Verifying durability
 
 The point of R2 is that state survives the ephemeral container. To prove it,

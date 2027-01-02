@@ -34,7 +34,7 @@ stores into ``create_app``):
 
        sandbox:
          # lakebox|databricks|modal|daytona|blaxel|boxlite|cwsandbox|islo|
-         # e2b|openshell|kubernetes|microsandbox|gensee
+         # e2b|openshell|kubernetes|microsandbox|gensee|cloudflare
          provider: modal
          server_url: https://omnigent.example.com
          # For SEVERAL providers, replace `provider:` with a `providers:`
@@ -141,6 +141,10 @@ stores into ``create_app``):
            api_token_env: GENSEE_CONTROLLER_API_TOKEN
            workspace_root: /mnt/gensee-tclone/workspaces
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES injected
+         cloudflare:             # required block (provider: cloudflare)
+           controller_url: https://omnigent-sandbox.example.workers.dev
+           request_timeout_s: 60             # default 60
+           env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES injected
          lambda_microvm:          # optional block (provider: lambda_microvm)
            region: us-east-1                 # AWS region (default: ambient boto3)
            image_identifier: arn:aws:lambda:us-east-1:123:microvm-image:omnigent-host
@@ -166,7 +170,11 @@ stores into ``create_app``):
    reads ``ISLO_API_KEY`` (plus optional ``ISLO_BASE_URL``) from the
    server process environment. Gensee reads the environment variable named by
    ``sandbox.gensee.api_token_env`` (``GENSEE_CONTROLLER_API_TOKEN`` by
-   default). The Blaxel launcher reads ``BL_WORKSPACE``
+   default). Cloudflare likewise reads the variable named by
+   ``sandbox.cloudflare.api_token_env`` (``CLOUDFLARE_SANDBOX_API_TOKEN`` by
+   default); it authenticates to the controller Worker deployed from
+   ``deploy/cloudflare-sandbox``, not to the Cloudflare API. The Blaxel
+   launcher reads ``BL_WORKSPACE``
    and ``BL_API_KEY`` or the local ``bl login`` profile. The OpenShell
    launcher needs no API key:
    it connects to the gateway made active with ``openshell gateway
@@ -286,6 +294,7 @@ SUPPORTED_SANDBOX_PROVIDERS: frozenset[str] = frozenset(
         "islo",
         "e2b",
         "gensee",
+        "cloudflare",
         "openshell",
         "kubernetes",
         "microsandbox",
@@ -304,6 +313,7 @@ PROVIDERS_WITH_MANAGED_LAUNCH: frozenset[str] = frozenset(
         "islo",
         "e2b",
         "gensee",
+        "cloudflare",
         "openshell",
         "kubernetes",
         "microsandbox",
@@ -2374,6 +2384,25 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
             env=_parse_provider_env(raw, "gensee"),
         )
         token_ttl_s = MANAGED_TOKEN_TTL_S
+    elif provider == "cloudflare":
+        from omnigent.onboarding.sandboxes.cloudflare import (
+            MANAGED_TOKEN_TTL_S as CLOUDFLARE_MANAGED_TOKEN_TTL_S,
+        )
+
+        section = _parse_provider_section(raw, "cloudflare")
+        if section is not None:
+            _reject_unknown_keys(
+                section,
+                {"controller_url", "api_token_env", "request_timeout_s", "env"},
+                "sandbox.cloudflare",
+            )
+        launcher_factory = _cloudflare_launcher_factory(
+            controller_url=_parse_provider_string(raw, "cloudflare", "controller_url"),
+            api_token_env=_parse_provider_string(raw, "cloudflare", "api_token_env"),
+            request_timeout_s=_parse_provider_positive_int(raw, "cloudflare", "request_timeout_s"),
+            env=_parse_provider_env(raw, "cloudflare"),
+        )
+        token_ttl_s = CLOUDFLARE_MANAGED_TOKEN_TTL_S
     elif provider == "openshell":
         openshell_section = _parse_provider_section(raw, "openshell")
         if openshell_section is not None:
@@ -3115,6 +3144,44 @@ def _gensee_launcher_factory(
         _build()
     except ValueError as exc:
         raise ValueError(f"server config 'sandbox.gensee' is invalid: {exc}") from exc
+
+    return _build
+
+
+def _cloudflare_launcher_factory(
+    *,
+    controller_url: str | None,
+    api_token_env: str | None,
+    request_timeout_s: int | None,
+    env: list[str] | None,
+) -> Callable[[], SandboxHostLauncher]:
+    """Build the launcher factory for the YAML ``provider: cloudflare`` path."""
+    from omnigent.onboarding.sandboxes.cloudflare import (
+        API_TOKEN_ENV_VAR,
+        CONTROLLER_URL_ENV_VAR,
+        DEFAULT_REQUEST_TIMEOUT_S,
+        CloudflareSandboxLauncher,
+    )
+
+    def _build() -> SandboxHostLauncher:
+        return CloudflareSandboxLauncher(
+            controller_url=controller_url,
+            api_token_env=api_token_env or API_TOKEN_ENV_VAR,
+            request_timeout_s=request_timeout_s or DEFAULT_REQUEST_TIMEOUT_S,
+            env=env,
+        )
+
+    try:
+        launcher = _build()
+    except ValueError as exc:
+        raise ValueError(f"server config 'sandbox.cloudflare' is invalid: {exc}") from exc
+    # There is no public default: each deployment runs its own controller Worker.
+    if getattr(launcher, "controller_url", None) is None:
+        raise ValueError(
+            "server config 'sandbox.cloudflare.controller_url' is required "
+            f"(or set {CONTROLLER_URL_ENV_VAR}): the URL of the controller Worker "
+            "deployed from deploy/cloudflare-sandbox"
+        )
 
     return _build
 

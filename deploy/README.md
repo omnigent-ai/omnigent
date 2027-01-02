@@ -91,6 +91,13 @@ deploy/
 ├── gensee/            ← Gensee managed sandbox-provider guide (ephemeral
 │   └── README.md         provider-managed runtimes); NOT a server deploy target.
 │
+├── cloudflare-sandbox/ ← Cloudflare Containers sandbox-provider guide + the
+│   ├── Dockerfile        controller Worker that owns the containers;
+│   ├── src/              server-managed only. NOT a server deploy target
+│   ├── start_host.sh     (for that, see cloudflare/).
+│   ├── wrangler.jsonc
+│   └── README.md
+│
 ├── openshell/         ← NVIDIA OpenShell sandbox-provider guide (self-hosted
 │   └── README.md         gRPC gateway, on-prem/air-gapped); NOT a server target.
 │
@@ -377,7 +384,7 @@ omnigent sandbox connect --provider modal --sandbox-id <id> --server https://you
 > rather than a registry image — build it once first; see
 > [`e2b/README.md`](e2b/README.md).
 
-**Server-managed (Modal, Daytona, Blaxel, Islo, E2B, or Gensee).** With
+**Server-managed (Modal, Daytona, Blaxel, Islo, E2B, Gensee, or Cloudflare).** With
 *managed hosts*, creating a session with `"host_type": "managed"` (e.g.
 `POST /v1/sessions {"agent_id": ..., "host_type": "managed"}`) makes the
 server provision a sandbox, start a host in it, and run the session there.
@@ -401,6 +408,9 @@ Daytona reads `DAYTONA_API_KEY`. Blaxel reads `BL_WORKSPACE` and `BL_API_KEY`.
 Islo reads `ISLO_API_KEY` and optional `ISLO_BASE_URL`. E2B reads `E2B_API_KEY`.
 Gensee reads `GENSEE_CONTROLLER_API_TOKEN`; see
 [`gensee/README.md`](gensee/README.md) for its managed-only configuration.
+Cloudflare reads `CLOUDFLARE_SANDBOX_API_TOKEN` and needs a controller Worker
+deployed in your account first; see
+[`cloudflare-sandbox/README.md`](cloudflare-sandbox/README.md).
 All credentials come from the server environment.
 Each sandbox authenticates back with a server-minted, per-launch token, so
 no user credentials ever enter the sandbox.

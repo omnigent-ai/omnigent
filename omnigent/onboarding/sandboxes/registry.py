@@ -196,6 +196,13 @@ def _builtin_contribution() -> SandboxProviderContribution:
                 launcher_class="omnigent.onboarding.sandboxes.gensee:GenseeSandboxLauncher",
                 managed_token_ttl_s=7 * 24 * 3600,
             ),
+            "cloudflare": SandboxProviderMetadata(
+                name="cloudflare",
+                launcher_class=(
+                    "omnigent.onboarding.sandboxes.cloudflare:CloudflareSandboxLauncher"
+                ),
+                managed_token_ttl_s=7 * 24 * 3600,
+            ),
             "openshell": SandboxProviderMetadata(
                 name="openshell",
                 launcher_class="omnigent.onboarding.sandboxes.openshell:OpenShellSandboxLauncher",

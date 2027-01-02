@@ -1,0 +1,36 @@
+{
+  // Omnigent sandbox controller: one container per managed host.
+  // See README.md. Before deploying:
+  //   1. set OMNIGENT_ORIGIN below to your Omnigent server's public origin
+  //   2. `npx wrangler secret put CONTROL_TOKEN` (32+ characters; the same
+  //      value goes into the server's CLOUDFLARE_SANDBOX_API_TOKEN)
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "omnigent-sandbox",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-02",
+  "containers": [
+    {
+      "class_name": "OmnigentSandbox",
+      // One container per Durable Object, started on demand. With this policy
+      // `max_instances` cannot be set: the number of containers is the number
+      // of running hosts.
+      "scheduling_policy": "durable_object",
+      "images": { "host": { "dockerfile": "./Dockerfile" } }
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "SANDBOXES", "class_name": "OmnigentSandbox" }]
+  },
+  "exports": {
+    "OmnigentSandbox": { "type": "durable-object", "storage": "sqlite" }
+  },
+  "vars": {
+    // The only server this controller starts hosts for. Must equal the origin
+    // of `sandbox.server_url` in the server config.
+    "OMNIGENT_ORIGIN": "https://omnigent.example.com",
+    // Container size: a Cloudflare Containers instance type.
+    "INSTANCE_TYPE": "standard-2",
+    // Seconds without a keepalive before a container is stopped (60-86400).
+    "IDLE_TIMEOUT_S": "900"
+  }
+}
