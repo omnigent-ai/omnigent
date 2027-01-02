@@ -83,8 +83,12 @@ jobs:
     name: UI coverage scope
     needs: gate
     runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
     timeout-minutes: 5
     outputs:
+      lane: ${{ steps.lane.outputs.lane }}
       matrix: ${{ steps.matrix.outputs.matrix }}
       ui: ${{ steps.scope.outputs.ui }}
     steps:
@@ -108,6 +112,15 @@ jobs:
           RUN_TESTS: ${{ steps.scope.outputs.ui != 'none' }}
           NUM_SHARDS: ${{ steps.scope.outputs.ui != 'full' && '2' || '20' }}
         run: bash .github/scripts/ci/e2e-shard-matrix.sh
+      - id: lane
+        env:
+          ACTOR: ${{ github.actor }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          WORKFLOW: e2e-ui.yml
+        run: bash .github/scripts/ci/pusher-lane.sh
 
   # Build the Codex-parity sidecar ONCE and publish the binary. The
   # mocked_native_codex_goal_session fixture needs it, but compiling it pulls
@@ -168,6 +181,9 @@ jobs:
     # runners rather than xdist workers sharing one runner's CPUs.
     needs: setup
     if: needs.setup.outputs.matrix != '{"include":[]}' && (needs.setup.outputs.ui == 'full' || needs.setup.outputs.ui == 'dependency')
+    concurrency:
+      group: ${{ needs.setup.outputs.lane || github.run_id }}-browser-contract-shard-${{ strategy.job-index }}
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
@@ -276,6 +292,9 @@ jobs:
     # Skip before matrix expansion: GitHub rejects an empty include list.
     needs: [setup, build-sidecar]
     if: needs.setup.outputs.matrix != '{"include":[]}'
+    concurrency:
+      group: ${{ needs.setup.outputs.lane || github.run_id }}-e2e-ui-${{ strategy.job-index }}
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
