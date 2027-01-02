@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import re
+import sys
 from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -28,6 +31,8 @@ from .sandbox import (
 )
 
 _FRAMEWORK_PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+_CODEX_NPM_PACKAGE = "@openai/codex"
+_CODEX_PLATFORM_PACKAGE = re.compile(r"@openai/codex-[a-z0-9]+-[a-z0-9]+")
 BROKERED_CODEX_AUTH_COMMAND = f'printf %s "${CODEX_GATEWAY_TOKEN_ENV}"'
 BROKERED_CODEX_ENV = "OMNIGENT_CODEX_BROKERED_GATEWAY"
 BROKERED_CODEX_ALLOWED_ENV = frozenset(
@@ -51,6 +56,47 @@ _BROKERED_AUTH_SECRET_ENV = frozenset(
         "OPENAI_API_KEY",
     }
 )
+
+
+def _package_manifest(package_root: Path) -> dict[str, object]:
+    try:
+        manifest = json.loads((package_root / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return manifest if isinstance(manifest, dict) else {}
+
+
+def _codex_install_roots(codex_path: str) -> list[Path]:
+    """Return the directories holding Codex's resolved entry point and native runtime."""
+    entry_point = Path(codex_path).resolve(strict=False)
+    package_root = next((p for p in entry_point.parents if (p / "package.json").is_file()), None)
+    manifest = _package_manifest(package_root) if package_root is not None else {}
+    declared_bins = manifest.get("bin")
+    declared_entry = declared_bins.get("codex") if isinstance(declared_bins, dict) else None
+    if (
+        package_root is None
+        or manifest.get("name") != _CODEX_NPM_PACKAGE
+        or not isinstance(declared_entry, str)
+        or (package_root / declared_entry).resolve(strict=False) != entry_point
+    ):
+        return [entry_point.parent]
+    roots = [package_root]
+    platform_packages = manifest.get("optionalDependencies")
+    if not isinstance(platform_packages, dict):
+        return roots
+    # Like Node, look for each platform package nested in or hoisted above the Codex package.
+    search_dirs = [
+        directory / "node_modules"
+        for directory in (package_root, *package_root.parents)
+        if directory.name != "node_modules"
+    ]
+    for platform_package in filter(_CODEX_PLATFORM_PACKAGE.fullmatch, platform_packages):
+        for search_dir in search_dirs:
+            candidate = (search_dir / platform_package).resolve(strict=False)
+            if _package_manifest(candidate).get("name") in (_CODEX_NPM_PACKAGE, platform_package):
+                roots.append(candidate)
+                break
+    return roots
 
 
 @dataclass
@@ -96,8 +142,9 @@ def prepare_codex_catalog_probe(
         if not policy.active:
             raise OSError("brokered Codex catalog probe requires an active sandbox")
 
-        codex_dir = Path(codex_path).resolve(strict=False).parent
-        policy = with_additional_read_roots(policy, [codex_dir, _FRAMEWORK_PACKAGE_ROOT])
+        policy = with_additional_read_roots(
+            policy, [*_codex_install_roots(codex_path), _FRAMEWORK_PACKAGE_ROOT]
+        )
         policy = with_additional_write_roots(policy, [codex_home])
         policy = replace(
             policy,
@@ -107,7 +154,8 @@ def prepare_codex_catalog_probe(
         )
         policy = with_spawn_env_allowlist(policy, spawn_env_names)
         backend = get_backend(policy.backend_type)
-        probe_argv = [codex_path, "debug", "models", "--bundled"]
+        # The launcher re-execs this interpreter and then execs Codex as its target.
+        probe_argv = [sys.executable, "-c", "pass"]
         if backend.wrap_launcher_argv(probe_argv, policy, cwd, target=codex_path) == probe_argv:
             raise OSError(
                 f"Sandbox backend {policy.backend_type!r} cannot contain the Codex catalog probe"
@@ -199,8 +247,9 @@ def prepare_codex_worker(
         broker_proxy = CredentialProxySpec(entries=bindings)
 
     with harness_sandbox_preparation():
-        codex_dir = Path(codex_path).resolve(strict=False).parent
-        policy = with_additional_read_roots(policy, [codex_dir, _FRAMEWORK_PACKAGE_ROOT])
+        policy = with_additional_read_roots(
+            policy, [*_codex_install_roots(codex_path), _FRAMEWORK_PACKAGE_ROOT]
+        )
         if skills_dir is not None:
             policy = with_additional_read_roots(policy, [skills_dir])
         policy = with_additional_write_roots(policy, [codex_home])
@@ -243,7 +292,7 @@ def prepare_codex_worker(
 
     with harness_sandbox_preparation():
         backend = get_backend(policy.backend_type)
-        probe_argv = [codex_path, "app-server"]
+        probe_argv = [sys.executable, "-c", "pass"]
         wrapped_argv = backend.wrap_launcher_argv(
             probe_argv,
             policy,
