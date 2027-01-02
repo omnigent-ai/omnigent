@@ -792,6 +792,7 @@ function useActiveNavItem(): {
   isWorkflowsPage: boolean;
   isSpacePage: boolean;
   isUsagePage: boolean;
+  isPullRequestsPage: boolean;
   activeExtensionPageId: string | null;
   newSessionProjectName: string | null;
   projectHomeName: string | null;
@@ -819,6 +820,7 @@ function useActiveNavItem(): {
   // /space (list), /space/new and /space/:spaceId.
   const isSpacePage = !isExtensionRoute && (leaf === "space" || segments.at(-2) === "space");
   const isUsagePage = !isExtensionRoute && leaf === "usage";
+  const isPullRequestsPage = !isExtensionRoute && leaf === "pull-requests";
   // The Main page isn't New session, though it has no conversation id either.
   const isMainSessionPage = location.pathname === rebasePath("/main");
   const activeExtensionPageId =
@@ -839,6 +841,7 @@ function useActiveNavItem(): {
     !isWorkflowsPage &&
     !isSpacePage &&
     !isUsagePage &&
+    !isPullRequestsPage &&
     !isMainSessionPage &&
     !isExtensionRoute;
   const searchParams = new URLSearchParams(location.search);
@@ -858,6 +861,7 @@ function useActiveNavItem(): {
     isWorkflowsPage,
     isSpacePage,
     isUsagePage,
+    isPullRequestsPage,
     activeExtensionPageId,
     newSessionProjectName,
     projectHomeName,
@@ -1311,6 +1315,7 @@ function SidebarImpl({
     isWorkflowsPage,
     isSpacePage,
     isUsagePage,
+    isPullRequestsPage,
     activeExtensionPageId,
     newSessionProjectName,
     projectHomeName,
@@ -1433,6 +1438,16 @@ function SidebarImpl({
       to: "/inbox",
       badge: inboxBadge(false),
     },
+    ...(navDestinations.pullRequests.enabled
+      ? [
+          {
+            id: "pull-requests",
+            label: "Pull requests",
+            icon: GitPullRequestIcon,
+            to: navDestinations.pullRequests.to,
+          },
+        ]
+      : []),
     ...(spacesEnabled
       ? [{ id: "spaces", label: "Spaces", icon: SPACES_ICON, to: SPACES_PATH }]
       : []),
@@ -2164,6 +2179,18 @@ function SidebarImpl({
                       </Link>
                     </Button>
                   </PromotedNavItemMenu>
+                )}
+                {navDestinations.pullRequests.enabled && isNavItemShown("pull-requests") && (
+                  <PrimaryNavLink
+                    navItemId="pull-requests"
+                    to={navDestinations.pullRequests.to}
+                    label="Pull requests"
+                    icon={GitPullRequestIcon}
+                    active={isPullRequestsPage}
+                    onClick={onNavClick}
+                    componentId="sidebar.pull_requests"
+                    testId="pull-requests-nav"
+                  />
                 )}
                 <SpaceSidebarNav
                   active={isSpacePage}
