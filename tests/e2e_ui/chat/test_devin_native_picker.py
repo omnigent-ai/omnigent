@@ -22,6 +22,7 @@ than re-deriving the menu navigation here.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 
@@ -299,16 +300,49 @@ async def _drive(base_url: str, session_id: str, *, initially_ready: bool) -> No
                 page.get_by_test_id("new-chat-landing-agent-effort-xhigh")
             ).to_have_attribute("data-state", "checked")
 
-            await _close_entry_models(page)
-            await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
-                "aria-expanded", "false"
+            cdp = await page.context.new_cdp_session(page)
+            await page.evaluate(
+                """() => {
+                  window.__log = [];
+                  const name = (el) => el?.getAttribute?.('data-testid') ||
+                    el?.getAttribute?.('role') || el?.tagName;
+                  for (const type of ['keydown', 'focusin', 'pointermove', 'pointerout'])
+                    document.addEventListener(type, (e) => window.__log.push(
+                      [Math.round(performance.now()), type, e.key || '', name(e.target),
+                       document.querySelectorAll('[role=menu]').length]), true);
+                  new MutationObserver((ms) => ms.forEach((m) => window.__log.push(
+                    [Math.round(performance.now()), 'expanded',
+                     m.target.getAttribute('aria-expanded'), name(m.target), 0]
+                  ))).observe(document, {subtree: true, attributes: true,
+                    attributeFilter: ['aria-expanded']});
+                }"""
             )
-            await page.get_by_test_id("new-chat-landing-agent-select").press("ArrowDown")
-            await page.get_by_test_id("new-chat-landing-agent-ag_claude_e2e").click()
-            await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
-                "aria-label", re.compile(r"^Claude Code,")
-            )
-            await assert_devin_idle()
+            trigger = page.get_by_test_id("new-chat-landing-agent-select")
+            lost, report = 0, []
+            for index in range(40):
+                await cdp.send("Emulation.setCPUThrottlingRate", {"rate": 1 + (index % 4) * 3})
+                await page.evaluate("window.__log.length = 0")
+                await _close_entry_models(page)
+                await expect(trigger).to_have_attribute("aria-expanded", "false")
+                await trigger.press("ArrowDown")
+                await asyncio.sleep(1.5)
+                if await trigger.get_attribute("aria-expanded") != "true":
+                    lost += 1
+                    report.append((index, await page.evaluate("window.__log.slice(0, 60)")))
+                    await trigger.press("ArrowDown")
+                    await expect(trigger).to_have_attribute("aria-expanded", "true")
+                config = page.get_by_test_id(f"new-chat-landing-agent-config-{_DEVIN_AGENT_ID}")
+                if await config.count() == 0:
+                    await page.get_by_test_id("new-chat-landing-harness-more").click()
+                await config.get_by_text("Edit", exact=True).click()
+                rung = ("low", "xhigh")[index % 2]
+                await page.get_by_test_id(f"new-chat-landing-agent-effort-{rung}").click()
+                await expect(
+                    page.get_by_test_id(f"new-chat-landing-agent-effort-{rung}")
+                ).to_have_attribute("data-state", "checked")
+            for entry in report[:4]:
+                print("LOST", entry)
+            pytest.fail(f"PROBE lost {lost} of 40, at {[entry[0] for entry in report]}")
         finally:
             await browser.close()
 
