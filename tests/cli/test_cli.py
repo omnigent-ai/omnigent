@@ -1368,6 +1368,40 @@ def test_pi_config_command_threads_to_harness_path_env_var(
     assert os.environ["OMNIGENT_PI_PATH"] == "/custom/pi"
 
 
+def test_omp_config_command_threads_to_harness_path_env_var(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``harness.omp-native.command`` config sets ``OMNIGENT_OMP_PATH`` before launch.
+
+    omp resolves its executable runner-side from ``OMNIGENT_OMP_PATH`` (the
+    canonical name). The CLI threads ``harness.omp-native.command`` config into
+    that env var before ``_ensure_backend`` so a locally-spawned daemon (and its
+    runner) inherits it, mirroring the pi command.
+    """
+    monkeypatch.setenv("OMNIGENT_OMP_PATH", "")  # ensure teardown restores (CLI overwrites it)
+    monkeypatch.setattr(
+        "omnigent.cli._load_effective_config",
+        lambda: {"harness": {"omp-native": {"command": "/custom/omp"}}},
+    )
+    monkeypatch.setattr("omnigent.cli._ensure_backend", lambda s: s or "http://localhost:1")
+    monkeypatch.setattr("omnigent.harnesses.omp_native.main.run_omp_native", lambda **kw: None)
+
+    result = CliRunner().invoke(cli, ["omp"])
+
+    assert result.exit_code == 0, result.output
+    assert os.environ["OMNIGENT_OMP_PATH"] == "/custom/omp"
+
+
+def test_omp_command_answers_help_and_is_rostered_as_a_harness() -> None:
+    """``omnigent omp`` is a registered command with its own help text."""
+    from omnigent.cli import cli
+
+    assert "omp" in cli.commands
+    result = CliRunner().invoke(cli, ["omp", "--help"])
+    assert result.exit_code == 0, result.output
+    assert "Launch omp (oh-my-pi) with Omnigent." in result.output
+
+
 # ── legacy HARNESS_*_PATH deprecation notice ───────────────────────────
 
 

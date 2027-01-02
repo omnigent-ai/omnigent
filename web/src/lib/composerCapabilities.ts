@@ -93,6 +93,8 @@ export function effortLevelsForConv(
       // Both catalogs declare effort per model; Devin encodes it as a model variant.
       return codexEffortLevelsForModel(codexModelOptions, currentModel);
     case "pi-native-ui":
+    case "omp-native-ui":
+      // omp is a pi-coding-agent fork: the same thinking ladder applies.
       return PI_NATIVE_EFFORT_LEVELS;
     default:
       // A non-native harness offers its declared family's ladder (claude-sdk →
@@ -143,7 +145,9 @@ export function modelPickerKindForConv(
       // (the executor types ``/model`` when a routed model changes).
       return "devin";
     case "pi-native-ui":
+    case "omp-native-ui":
       // Pi applies switches through setModel and mirrors /model picks to model_override.
+      // omp is a pi-coding-agent fork: the same live-mirror behavior applies.
       return "pi";
     default:
       if (conv?.inferenceConfigured) return "configured";

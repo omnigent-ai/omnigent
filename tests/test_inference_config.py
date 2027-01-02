@@ -418,3 +418,30 @@ def test_revision_changes_with_routing_or_discovery_inputs(
         target = target[key]
     target[path[-1]] = replacement
     assert inference_revision(config, discovery) != before
+
+
+def test_omp_native_supports_its_own_inference_binding() -> None:
+    """omp-native resolves through its own binding, not pi's.
+
+    omp speaks pi's RPC protocol but is a distinct harness, so it gets its own
+    inference binding slot (and its own provider scope) rather than silently
+    inheriting pi-native's resolution.
+    """
+    config = _config(**{"omp-native": {"provider": "unity"}})
+    binding = binding_for_harness(config, "omp-native")
+    assert binding is not None
+    assert binding.provider == "unity"
+    # pi-native is unaffected by an omp-native binding.
+    assert binding_for_harness(config, "pi-native") is None
+    # The bare "omp" spelling is its own binding slot (not collapsed onto
+    # pi-native), so it resolves independently or stays None.
+    assert binding_for_harness(config, "omp") is None
+    config["inference"]["harnesses"]["omp"] = {"provider": "unity"}
+    assert binding_for_harness(config, "omp").provider == "unity"
+
+
+def test_omp_native_binding_does_not_share_pi_native_provider() -> None:
+    """An omp-native binding and a pi-native binding stay independent."""
+    config = _config(**{"omp-native": {"provider": "unity"}, "pi-native": {"provider": "bifrost"}})
+    assert binding_for_harness(config, "omp-native").provider == "unity"
+    assert binding_for_harness(config, "pi-native").provider == "bifrost"

@@ -21,18 +21,22 @@
 //   turn_start (and tool calls are blocked) before producing output. After the
 //   fix: the idle interrupt is dropped and the fresh turn runs normally.
 
-const fs = require("fs");
-const os = require("os");
-const path = require("path");
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { fileURLToPath } from "url";
+import { pathToFileURL } from "url";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const EXT_PATH = path.resolve(__dirname, "omnigent_pi_native_extension.js");
+const EXT_URL = pathToFileURL(EXT_PATH).href;
 
 const harnesses = [];
 
 // Build a fresh extension instance with its own temp inbox directory. Each call
 // produces independent closure state (activeResponseId, pendingInterruptUntil,
 // latestContext, ...).
-function makeHarness({ captureEvents = false, existingTools = [], appendInstructions = null } = {}) {
+async function makeHarness({ captureEvents = false, existingTools = [], appendInstructions = null } = {}) {
   const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pi-native-inbox-"));
   const inboxDir = path.join(fixtureRoot, "inbox");
   fs.mkdirSync(inboxDir);
@@ -80,10 +84,10 @@ function makeHarness({ captureEvents = false, existingTools = [], appendInstruct
     sendUserMessage: () => {},
   };
 
-  // Fresh module-function invocation -> fresh closures.
-  delete require.cache[EXT_PATH];
-  const mod = require(EXT_PATH);
-  mod(pi);
+  // Fresh module-function invocation -> fresh closures. A cache-busting query
+  // forces a new ESM module evaluation each time (import() caches by URL).
+  const mod = await import(`${EXT_URL}?h=${harnesses.length + 1}`);
+  mod.default(pi);
 
   const h = { pi, handlers, fixtureRoot, configPath, inboxDir, postedEvents, registeredTools };
   harnesses.push(h);
@@ -133,7 +137,7 @@ function assert(name, cond, detail) {
 }
 
 async function testIdleInterruptDoesNotPoisonNextTurn() {
-  const h = makeHarness();
+  const h = await makeHarness();
   const idleCtx = makeCtx({ idle: true });
   await h.handlers.session_start({}, idleCtx);
 
@@ -169,7 +173,7 @@ async function testIdleInterruptDoesNotPoisonNextTurn() {
 async function testIdleInterruptFallbackNoIsIdle() {
   // No isIdle() on ctx -> requestInterrupt falls back to !activeResponseId.
   // Between turns activeResponseId is null, so this must behave as idle.
-  const h = makeHarness();
+  const h = await makeHarness();
   const idleCtx = makeCtx({}); // no isIdle method
   await h.handlers.session_start({}, idleCtx);
 
@@ -203,7 +207,7 @@ async function testIdleInterruptFallbackNoIsIdle() {
 
 async function testMidTurnInterruptStillAborts() {
   // Regression guard: a genuine mid-turn interrupt must still abort and replay.
-  const h = makeHarness();
+  const h = await makeHarness();
   const turnCtx = makeCtx({ idle: false });
   await h.handlers.session_start({}, turnCtx); // starts the inbox poller
   await h.handlers.agent_start({}, turnCtx);
@@ -233,7 +237,7 @@ async function testAgentLoopInterruptFallbackNoIsIdleBeforeTurnStart() {
   // No isIdle(), and an interrupt lands after agent_start but before
   // turn_start. Older SDKs without isIdle() still need to treat this as part of
   // the live agent loop, not as an idle interrupt to drop.
-  const h = makeHarness();
+  const h = await makeHarness();
   const turnCtx = makeCtx({}); // no isIdle method
   await h.handlers.session_start({}, turnCtx); // starts the inbox poller
   await h.handlers.agent_start({}, turnCtx);
@@ -260,7 +264,7 @@ async function testAgentLoopInterruptFallbackNoIsIdleBeforeTurnStart() {
 
 async function testMidTurnInterruptFallbackNoIsIdle() {
   // No isIdle() but an agent loop is active -> must still arm.
-  const h = makeHarness();
+  const h = await makeHarness();
   const turnCtx = makeCtx({}); // no isIdle method
   await h.handlers.session_start({}, turnCtx); // starts the inbox poller
   await h.handlers.agent_start({}, turnCtx);
@@ -278,7 +282,7 @@ async function testMidTurnInterruptFallbackNoIsIdle() {
 async function testAgentStartClearsStaleWindow() {
   // Belt-and-suspenders: even if a window is armed during a live turn, a brand
   // new agent loop must start clean and not abort its first tool call.
-  const h = makeHarness();
+  const h = await makeHarness();
   const turnCtx = makeCtx({ idle: false });
   await h.handlers.session_start({}, turnCtx); // starts the inbox poller
   await h.handlers.agent_start({}, turnCtx);
@@ -312,7 +316,7 @@ async function testAgentStartClearsStaleWindow() {
 }
 
 async function testTaskPlanPublishesTodos() {
-  const h = makeHarness({ captureEvents: true });
+  const h = await makeHarness({ captureEvents: true });
   await h.handlers.session_start({}, {});
   const tool = h.registeredTools.manage_todo_list;
   assert("registers manage_todo_list", !!tool);
@@ -369,7 +373,7 @@ async function testTaskPlanPublishesTodos() {
     JSON.stringify(result),
   );
 
-  const restored = makeHarness({ captureEvents: true });
+  const restored = await makeHarness({ captureEvents: true });
   await restored.handlers.session_start(
     {},
     {
@@ -398,7 +402,7 @@ async function testTaskPlanPublishesTodos() {
 }
 
 async function testExistingTaskToolIsMirroredWithoutConflict() {
-  const h = makeHarness({
+  const h = await makeHarness({
     captureEvents: true,
     existingTools: [{ name: "manage_todo_list" }],
   });
@@ -440,7 +444,7 @@ async function testExistingTaskToolIsMirroredWithoutConflict() {
 // it. A fresh id per edge left the composer stuck queueing until a tab switch
 // reset the store. Assert agent_start/agent_end share one id.
 async function testRunningIdleShareResponseId() {
-  const h = makeHarness({ captureEvents: true });
+  const h = await makeHarness({ captureEvents: true });
   const ctx = makeCtx({ idle: false });
 
   await h.handlers.agent_start({}, ctx);
@@ -489,7 +493,7 @@ async function testRunningIdleShareResponseId() {
 }
 
 async function uiSession(mode = "tui", missing = [], event = "session_start") {
-  const h = makeHarness({ captureEvents: true });
+  const h = await makeHarness({ captureEvents: true });
   const originalCalls = [];
   const ui = {};
   for (const [method, result] of Object.entries({
@@ -647,6 +651,69 @@ async function testActiveDialogCancellation() {
   }
 }
 
+async function testAskToolShadowsBuiltinAndParksQuestions() {
+  const h = await makeHarness({ captureEvents: true });
+  const tool = h.registeredTools.ask;
+  assert("ask tool is registered to shadow the built-in", !!tool);
+  assert("ask exposes html + questions parameters", tool &&
+    tool.parameters.properties.html.type === "string" &&
+    tool.parameters.properties.questions.type === "array");
+  dialogFetch((opts) => {
+    const body = JSON.parse(opts.body);
+    const request = body.request;
+    assert("ask parks with the ask method", request.method === "ask");
+    assert("html form becomes structured questions",
+      JSON.stringify(request.questions) === JSON.stringify([
+        { id: "q0", question: "Which color do you prefer?", options: [{ label: "Red" }, { label: "Green" }, { label: "Blue" }], multiSelect: false, isOther: true },
+      ]));
+    return dialogResponse({ type: "extension_ui_response", id: body.elicitation_id, data: { q0: "Green" } });
+  });
+  const result = await tool.execute("call_1", {
+    html: "<form><fieldset><legend>Which color do you prefer?</legend>" +
+      "<label><input type=\"radio\" name=\"color\" value=\"Red\"> Red</label>" +
+      "<label><input type='radio' name='color' value='Green'> Green</label>" +
+      "<label><input type='radio' name='color' value='Blue'> Blue</label>" +
+      "</fieldset></form>",
+  });
+  assert("ask returns the chat answer to the model", result.isError === false &&
+    JSON.parse(result.content[0].text).q0 === "Green", JSON.stringify(result));
+}
+
+async function testAskToolStructuredQuestionsAndFailureModes() {
+  const h = await makeHarness({ captureEvents: true });
+  const tool = h.registeredTools.ask;
+  assert("ask tool registered for structured/failure tests", !!tool);
+
+  // Structured {questions} input parks as-is.
+  dialogFetch((opts) => {
+    const request = JSON.parse(opts.body).request;
+    assert("structured questions reach chat",
+      JSON.stringify(request.questions) === JSON.stringify([
+        { id: "q0", question: "Pick toppings", options: [{ label: "Cheese" }], multiSelect: true, isOther: true },
+      ]));
+    return dialogResponse({ data: { q0: ["Cheese", "Olive"] } });
+  });
+  const structured = await tool.execute("call_2", {
+    questions: [{ id: "q0", question: "Pick toppings", options: ["Cheese"], multi: true }],
+  });
+  assert("multi answers return as a list", structured.isError === false &&
+    JSON.parse(structured.content[0].text).q0.length === 2, JSON.stringify(structured));
+
+  // Dismissed (empty data) fails closed, never wedges.
+  dialogFetch(() => dialogResponse({ cancelled: true }));
+  const dismissed = await tool.execute("call_3", { questions: [{ id: "q0", question: "X", options: [] }] });
+  assert("dismissed ask fails closed", dismissed.isError === true, JSON.stringify(dismissed));
+
+  // Unsupported endpoint (older server) fails closed.
+  dialogFetch(() => ({ ok: false, status: 404 }));
+  const unsupported = await tool.execute("call_4", { questions: [{ id: "q0", question: "X", options: [] }] });
+  assert("unsupported ask fails closed", unsupported.isError === true, JSON.stringify(unsupported));
+
+  // Unparseable args fail closed.
+  const invalid = await tool.execute("call_5", {});
+  assert("invalid ask args fail closed", invalid.isError === true, JSON.stringify(invalid));
+}
+
 async function testProjectTrustPromptParksInChat() {
   const { ctx, originalCalls, startResult } = await uiSession("tui", [], "project_trust");
   assert("trust stays with Pi's saved decisions and settings", startResult?.trusted === "undecided");
@@ -668,7 +735,7 @@ async function testRpcModeDoesNotWrapUi() {
 }
 
 async function testSessionStartupDoesNotCompleteATurn() {
-  const h = makeHarness({ captureEvents: true });
+  const h = await makeHarness({ captureEvents: true });
   const ctx = makeCtx({ idle: true });
   ctx.sessionManager = { getSessionId: () => "saved-native-session" };
 
@@ -682,7 +749,7 @@ async function testSessionStartupDoesNotCompleteATurn() {
 }
 
 async function testSessionStartMarksInputReady() {
-  const h = makeHarness();
+  const h = await makeHarness();
   const marker = path.join(h.inboxDir, "input_ready");
   assert("input-ready marker is absent before session_start", !fs.existsSync(marker));
 
@@ -695,7 +762,7 @@ async function testSessionStartMarksInputReady() {
 }
 
 async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
-  const h = makeHarness({ captureEvents: true });
+  const h = await makeHarness({ captureEvents: true });
   const ctx = makeCtx({ idle: true });
   ctx.sessionManager = { getSessionId: () => "queued-native-session" };
   const captureFetch = global.fetch;
@@ -758,7 +825,7 @@ async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
 
 (async () => {
   try {
-    const promptHarness = makeHarness({ appendInstructions: "Authored instructions" });
+    const promptHarness = await makeHarness({ appendInstructions: "Authored instructions" });
     for (const vendorPrompt of ["Base\n\nTrusted project", "Base\n\nGlobal fallback"]) {
       const result = promptHarness.handlers.before_agent_start({ systemPrompt: vendorPrompt });
       assert(
@@ -766,7 +833,7 @@ async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
         result.systemPrompt === `${vendorPrompt}\n\nAuthored instructions`,
       );
     }
-    const noAppendHarness = makeHarness();
+    const noAppendHarness = await makeHarness();
     assert("no append hook without instructions", !noAppendHarness.handlers.before_agent_start);
     await testSessionStartupDoesNotCompleteATurn();
     await testSessionStartMarksInputReady();
@@ -786,6 +853,8 @@ async function testQueuedPromptDuringStartupStaysRunningUntilAgentEnd() {
     await testTuiWrapReparksSameElicitationId();
     await testPartialUiStillInitializes();
     await testActiveDialogCancellation();
+    await testAskToolShadowsBuiltinAndParksQuestions();
+    await testAskToolStructuredQuestionsAndFailureModes();
     await testProjectTrustPromptParksInChat();
     await testRpcModeDoesNotWrapUi();
   } finally {

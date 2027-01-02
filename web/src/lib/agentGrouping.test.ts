@@ -135,11 +135,14 @@ describe("partitionPickerEntries", () => {
   });
 
   it("keeps the user's own agents under Agents even on a native harness", () => {
-    // One of these would otherwise pass for a harness row.
+    // One of these would otherwise pass for a harness row. This covers the
+    // omp-native harness too: a user-installed my-omp stays under Agents,
+    // matching my-claude — the table lookup does not override ownership.
     const { harnesses, agents } = partitionPickerEntries([
       agent({ name: "my-claude", harness: "claude-native", mine: true }),
+      agent({ name: "my-omp", harness: "omp-native", mine: true }),
     ]);
     expect(harnesses).toEqual([]);
-    expect(agents.map((a) => a.name)).toEqual(["my-claude"]);
+    expect(agents.map((a) => a.name)).toEqual(["my-claude", "my-omp"]);
   });
 });

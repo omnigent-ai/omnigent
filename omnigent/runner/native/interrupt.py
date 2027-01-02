@@ -407,7 +407,9 @@ class NativeInterruptRunner:
             if self._has_live_turn is not None and self._has_live_turn(conv_id):
                 return self._declined_for_newer_message(conv_id)
             return await self._antigravity_interrupt(conv_id)
-        spec = _UNIFORM_INTERRUPT.get(key)
+        # omp rides pi's bridge: its interrupt is pi's enqueue_interrupt on the
+        # same bridge dir, so it shares pi's entry rather than duplicating it.
+        spec = _UNIFORM_INTERRUPT.get("pi" if key == "omp" else key)
         if spec is None:
             return None
         return await self._uniform_interrupt(spec, conv_id, terminal_role=agent.harness)
@@ -427,7 +429,7 @@ class NativeInterruptRunner:
         key = agent.key
         if key == "claude":
             return await self._claude_stop(conv_id)
-        if key in ("codex", "pi", "opencode"):
+        if key in ("codex", "pi", "omp", "opencode"):
             return await self.interrupt(harness_name, conv_id)
         if key == "antigravity":
             if self._has_live_turn is not None and self._has_live_turn(conv_id):

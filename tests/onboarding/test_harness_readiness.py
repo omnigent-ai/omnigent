@@ -589,6 +589,11 @@ def test_configured_harness_map_covers_all_spellings(
         "opencode-native",
         "native-opencode",
         "opencode",
+        # Native omp (oh-my-pi, ``omnigent omp``) — gates on the omp CLI. The
+        # ``acp:omp`` row is derived from ACP_CLI_HARNESSES below, so it needs
+        # no entry here.
+        "omp-native",
+        "native-omp",
         # Qwen harnesses — ACP (``qwen`` / ``qwen-code``) + native TUI
         # (``qwen-native`` / ``native-qwen``); all gate on the qwen CLI.
         "qwen",

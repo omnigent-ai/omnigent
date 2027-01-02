@@ -144,9 +144,11 @@ async def test_auto_create_pi_terminal_threads_spec_model_into_models_json(
     real_resolve = creds.resolve_pi_native_provider
     captured: dict[str, Any] = {}
 
-    def _resolve_with_test_config(*, model: str | None = None, config_loader: Any = None):
+    def _resolve_with_test_config(
+        *, model: str | None = None, config_loader: Any = None, harness: str = "pi-native"
+    ):
         captured["model"] = model
-        provider = real_resolve(model=model, config_loader=_key_provider_config)
+        provider = real_resolve(model=model, config_loader=_key_provider_config, harness=harness)
         assert provider is not None
         token_path = "token" if auth_path == "relative" else str(token_file)
         return (
@@ -289,9 +291,11 @@ async def test_auto_create_pi_terminal_no_spec_model_uses_provider_default(
     real_resolve = creds.resolve_pi_native_provider
     captured: dict[str, Any] = {}
 
-    def _resolve_with_test_config(*, model: str | None = None, config_loader: Any = None):
+    def _resolve_with_test_config(
+        *, model: str | None = None, config_loader: Any = None, harness: str = "pi-native"
+    ):
         captured["model"] = model
-        return real_resolve(model=model, config_loader=_key_provider_config)
+        return real_resolve(model=model, config_loader=_key_provider_config, harness=harness)
 
     monkeypatch.setattr(creds, "resolve_pi_native_provider", _resolve_with_test_config)
 
@@ -379,8 +383,10 @@ async def _launch_pi_with_tunnel_token(
 
     real_resolve = creds.resolve_pi_native_provider
 
-    def _resolve_with_test_config(*, model: str | None = None, config_loader: Any = None):
-        return real_resolve(model=model, config_loader=_key_provider_config)
+    def _resolve_with_test_config(
+        *, model: str | None = None, config_loader: Any = None, harness: str = "pi-native"
+    ):
+        return real_resolve(model=model, config_loader=_key_provider_config, harness=harness)
 
     monkeypatch.setattr(creds, "resolve_pi_native_provider", _resolve_with_test_config)
 
@@ -518,9 +524,13 @@ async def test_auto_create_pi_terminal_cold_resume_keeps_persisted_pi_login_pick
     real_resolve = creds.resolve_pi_native_provider
 
     def _resolve_with_test_config(
-        *, model: str | None = None, config_loader: Any = None, auth: Any = None
+        *,
+        model: str | None = None,
+        config_loader: Any = None,
+        auth: Any = None,
+        harness: str = "pi-native",
     ):
-        del config_loader, auth
+        del config_loader, auth, harness
         return real_resolve(model=model, config_loader=_openrouter_pi_default_config)
 
     monkeypatch.setattr(creds, "resolve_pi_native_provider", _resolve_with_test_config)

@@ -59,6 +59,11 @@ def pi_native_env_unset(environ: Mapping[str, str]) -> list[str]:
 _BRIDGE_ROOT = native_bridge_common.native_bridge_data_dir() / "pi-native"
 _CONFIG_FILE = "config.json"
 _EXTENSION_FILE = "omnigent_pi_native_extension.js"
+# The extension source is ESM (``import``/``export default``). A manifest
+# next to it declares ``"type": "module"`` so any loader that resolves the
+# bridge directory as a Node package parses the extension as ESM rather than
+# CommonJS (which would throw a SyntaxError and drop the policy bridge).
+_EXTENSION_MANIFEST = "package.json"
 _EXTENSION_PACKAGE = "omnigent.resources.pi_native"
 _INBOX_DIR = "inbox"
 # Written by the extension once ``session_start`` has armed the inbox poller.
@@ -194,6 +199,17 @@ def pi_session_dir(bridge_dir: Path) -> Path:
 def extension_path(bridge_dir: Path) -> Path:
     """Return the generated Pi extension path for *bridge_dir*."""
     return bridge_dir / _EXTENSION_FILE
+
+
+def extension_manifest_path(bridge_dir: Path) -> Path:
+    """Return the ESM manifest (``package.json``) written next to the extension.
+
+    The manifest declares ``"type": "module"`` so the bridge directory is
+    parsed as an ES module package regardless of which loader (Node ``import``
+    / ``require(esm)``, bun, or the harness's own extension loader) resolves
+    the extension file.
+    """
+    return bridge_dir / _EXTENSION_MANIFEST
 
 
 def config_path(bridge_dir: Path) -> Path:
@@ -421,6 +437,12 @@ def write_extension_files(
     (bridge_dir / _INPUT_READY_FILE).unlink(missing_ok=True)
     _atomic_json(config_path(bridge_dir), payload)
     _atomic_text(extension_path(bridge_dir), _extension_source())
+    # Declare the bridge directory an ES-module package so the ESM extension
+    # is parsed as ESM by any loader (see ``extension_manifest_path``).
+    _atomic_json(
+        extension_manifest_path(bridge_dir),
+        {"name": "omnigent-pi-native-extension", "private": True, "type": "module"},
+    )
     return extension_path(bridge_dir), config_path(bridge_dir)
 
 
