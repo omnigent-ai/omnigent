@@ -8481,7 +8481,7 @@
         "type": "object"
       },
       "RetryErrorDetail": {
-        "description": "Error block carried by `RetryEvent` and `ErrorEvent`.\n\nMirrors the shape that `llm_retry.py` and `tool_retry.py`\nemit today \u2014 flat `code` / `message` plus an optional\n`detail` for provider-specific structured fields.",
+        "description": "Error block carried by `RetryEvent` and `ErrorEvent`.\n\nFlat `code` / `message` plus an optional `detail` for\nprovider-specific structured fields.",
         "properties": {
           "code": {
             "description": "Stable error classifier, e.g. `\"timeout\"`, `\"rate_limit\"`.",
@@ -8516,7 +8516,7 @@
         "type": "object"
       },
       "RetryEvent": {
-        "description": "A retryable failure was caught and a retry is scheduled.\n\nEmitted by `omnigent/runtime/llm_retry.py` (LLM calls)\nand `omnigent/runtime/tool_retry.py` (tool calls) before\nsleeping for the backoff delay. Wire shape matches\n`llm_retry.py:329-340` and `tool_retry.py:168-180`.",
+        "description": "A retryable failure was caught and a retry is scheduled.\n\nEmitted by `omnigent/runtime/tool_retry.py` before sleeping\nfor a tool call's backoff delay, and by the harness layer\n(`omnigent/runtime/harnesses/`) when it retries a stalled turn\n(`source=\"llm\"`) or reports a harness-internal tool retry.",
         "properties": {
           "attempt": {
             "description": "1-based count of the upcoming attempt (i.e. attempt that will run AFTER this delay), e.g. `2` for the first retry.",

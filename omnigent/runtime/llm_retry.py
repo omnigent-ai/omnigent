@@ -1,23 +1,20 @@
-"""LLM call retry logic with exponential backoff.
+"""LLM error classification.
 
-Classifies adapter exceptions as retryable or permanent, computes
-backoff delays, and provides a retry loop that emits SSE events.
+Classifies adapter exceptions as retryable or permanent, and detects
+context-window overflow so the workflow can compact and retry. The
+retry loop itself is ``_execute_with_retry`` in
+``omnigent/llms/client.py``.
 """
 
 from __future__ import annotations
 
 import json
-import logging
-import random
 import re
-import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, TypeVar
 
 import httpx
 
-from omnigent.debug_logging import debug_event
 from omnigent.llms.errors import (
     ContextWindowExceededError,
     LLMErrorDetail,
@@ -25,11 +22,6 @@ from omnigent.llms.errors import (
     RetryableLLMError,
     detect_request_size_overflow,
 )
-from omnigent.spec.types import RetryPolicy
-
-_logger = logging.getLogger(__name__)
-
-T = TypeVar("T")
 
 _MAX_ERROR_BODY_CHARS = 1000
 # Cap synchronous overflow parsing above the display limit to bound event-loop work.
@@ -258,32 +250,6 @@ def _classify_http_error(
     return PermanentLLMError(message, code=code, detail=detail)
 
 
-def compute_backoff_delay(
-    attempt_index: int,
-    backoff_base_s: float,
-    backoff_max_s: float,
-) -> float:
-    """
-    Compute the backoff delay with jitter for a retry attempt.
-
-    Standalone helper kept for backwards-compat with tests and a
-    small number of remaining callers. New code should construct
-    a :class:`RetryPolicy` and call its ``compute_backoff_delay``.
-
-    :param attempt_index: Zero-based retry index (0 = first retry),
-        e.g. ``0``.
-    :param backoff_base_s: Exponential backoff base in seconds, e.g.
-        ``2.0``.
-    :param backoff_max_s: Maximum delay cap in seconds, e.g. ``30.0``.
-    :returns: Delay in seconds with jitter applied, e.g. ``1.47``.
-    """
-    delay = min(backoff_base_s * (2**attempt_index), backoff_max_s)
-    # Jitter: multiply by uniform(0.5, 1.5) to spread retries across
-    # concurrent clients (matches RetryPolicy.compute_backoff_delay).
-    delay *= random.uniform(0.5, 1.5)
-    return float(delay)
-
-
 def _truncate_response_text(
     text: str,
     max_chars: int = _MAX_ERROR_BODY_CHARS,
@@ -307,124 +273,3 @@ def _safe_response_text(response: httpx.Response) -> str:
         return response.text
     except Exception:
         return "<unreadable response body>"
-
-
-def detail_to_dict(
-    detail: LLMErrorDetail | None,
-) -> dict[str, Any] | None:
-    """
-    Convert an :class:`LLMErrorDetail` to a JSON-serializable dict.
-
-    :param detail: The error detail, or ``None``.
-    :returns: Dict with non-None fields, or ``None``.
-    """
-    if detail is None:
-        return None
-    result: dict[str, Any] = {}
-    if detail.provider is not None:
-        result["provider"] = detail.provider
-    if detail.status_code is not None:
-        result["status_code"] = detail.status_code
-    if detail.response_body is not None:
-        result["response_body"] = detail.response_body
-    # Empty dict → None to keep SSE JSON payload clean.
-    return result or None
-
-
-def execute_with_retry(
-    call_fn: Callable[[], T],
-    retry_policy: RetryPolicy,
-    on_retry: Callable[[dict[str, Any]], None],
-) -> T:
-    """
-    Execute ``call_fn`` with retry on transient failures.
-
-    Called *inside* a ``@step`` boundary so retries don't cause
-    duplicate checkpoints. Emits ``response.retry`` SSE events
-    via ``on_retry`` before each backoff sleep. Total tries:
-    ``1 + retry_policy.max_retries``.
-
-    :param call_fn: Zero-argument callable that performs the LLM
-        call. Raises httpx exceptions on failure.
-    :param retry_policy: Retry policy from the agent's LLM config.
-    :param on_retry: Callback to emit a ``response.retry`` SSE event.
-        Called with the event dict before sleeping.
-    :returns: The successful result from ``call_fn``.
-    :raises PermanentLLMError: On non-retryable errors.
-    :raises RetryableLLMError: When all retry attempts are exhausted.
-    """
-    last_error: RetryableLLMError | None = None
-    total_tries = retry_policy.max_retries + 1
-
-    for attempt in range(total_tries):
-        try:
-            return call_fn()
-        except RetryableLLMError as exc:
-            # Pre-classified retryable (mirrors the async variant —
-            # see its docstring for the rationale around skipping
-            # ``classify_llm_error`` on this path).
-            last_error = exc
-            if attempt + 1 < total_tries:
-                _emit_retry_and_sleep(attempt, retry_policy, exc, on_retry)
-        except PermanentLLMError:
-            raise
-        except Exception as exc:
-            classified = classify_llm_error(exc, retry_policy.retryable_status_codes)
-            if isinstance(classified, PermanentLLMError):
-                raise classified from exc
-
-            last_error = classified
-            if attempt + 1 < total_tries:
-                _emit_retry_and_sleep(attempt, retry_policy, classified, on_retry)
-
-    # All retries exhausted.
-    assert last_error is not None
-    raise last_error
-
-
-def _emit_retry_and_sleep(
-    attempt: int,
-    retry_policy: RetryPolicy,
-    error: RetryableLLMError,
-    on_retry: Callable[[dict[str, Any]], None],
-) -> None:
-    """
-    Emit a retry SSE event and sleep for the backoff delay.
-
-    :param attempt: Current zero-based attempt index, e.g. ``0``
-        for the first attempt that just failed.
-    :param retry_policy: Retry policy with backoff parameters.
-    :param error: The classified retryable error.
-    :param on_retry: Callback to emit the ``response.retry``
-        SSE event dict.
-    """
-    delay = retry_policy.compute_backoff_delay(retry_index=attempt + 1)
-    total_tries = retry_policy.max_retries + 1
-    event: dict[str, Any] = {
-        "type": "response.retry",
-        "source": "llm",
-        "attempt": attempt + 2,  # 1-based count of upcoming attempt
-        "max_attempts": total_tries,
-        "delay_seconds": round(delay, 2),
-        "error": {
-            "code": error.code,
-            "message": str(error),
-            "detail": detail_to_dict(error.detail),
-        },
-    }
-    on_retry(event)
-    _logger.info(
-        "LLM retry %d/%d after %.1fs: %s",
-        attempt + 2,
-        total_tries,
-        delay,
-        error.code,
-        extra=debug_event(
-            "llm_retry",
-            error_category=error.category.value,
-            error_impact=error.impact.value,
-            error_phase=error.phase.value,
-            error_code=error.code,
-        ),
-    )
-    time.sleep(delay)

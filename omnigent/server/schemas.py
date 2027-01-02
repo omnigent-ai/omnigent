@@ -6165,9 +6165,8 @@ class RetryErrorDetail(BaseModel):
     """
     Error block carried by :class:`RetryEvent` and :class:`ErrorEvent`.
 
-    Mirrors the shape that ``llm_retry.py`` and ``tool_retry.py``
-    emit today — flat ``code`` / ``message`` plus an optional
-    ``detail`` for provider-specific structured fields.
+    Flat ``code`` / ``message`` plus an optional ``detail`` for
+    provider-specific structured fields.
 
     :param code: Stable error classifier, e.g. ``"timeout"``,
         ``"rate_limit"``.
@@ -6189,10 +6188,10 @@ class RetryEvent(_SSEEventBase):
     """
     A retryable failure was caught and a retry is scheduled.
 
-    Emitted by ``omnigent/runtime/llm_retry.py`` (LLM calls)
-    and ``omnigent/runtime/tool_retry.py`` (tool calls) before
-    sleeping for the backoff delay. Wire shape matches
-    ``llm_retry.py:329-340`` and ``tool_retry.py:168-180``.
+    Emitted by ``omnigent/runtime/tool_retry.py`` before sleeping
+    for a tool call's backoff delay, and by the harness layer
+    (``omnigent/runtime/harnesses/``) when it retries a stalled turn
+    (``source="llm"``) or reports a harness-internal tool retry.
 
     :param type: Always ``"response.retry"``.
     :param source: Origin of the retried failure — ``"llm"`` for
