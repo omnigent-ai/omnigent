@@ -2117,6 +2117,20 @@ async def _post_child_message_event(
     )
 
 
+def _rejected_event_reason(resp: httpx.Response) -> str | None:
+    """Return the rejection reason for a 2xx ``{"rejected": true}`` events reply."""
+    try:
+        body: object = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("rejected") is not True:
+        return None
+    reason = body.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip()
+    return "message was rejected before a turn started"
+
+
 async def _send_to_in_flight_child(
     child_session_id: str,
     message: str,
@@ -2200,6 +2214,11 @@ async def _send_to_in_flight_child(
         return (
             f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: "
             f"{msg_resp.status_code} {msg_resp.text[:200]}"
+        )
+    if (rejected_reason := _rejected_event_reason(msg_resp)) is not None:
+        return (
+            f"Error: failed to steer in-flight sub-agent {agent!r} title {title!r}: "
+            f"{rejected_reason}"
         )
     async with _subagent_work.in_flight_send_lock(child_session_id):
         entry = _subagent_work.get_subagent_work(child_session_id)
@@ -3770,6 +3789,16 @@ async def _execute_subagent_tool(
         if teardown_warning is not None:
             return f"{error}\n{teardown_warning}"
         return error
+    if (rejected_reason := _rejected_event_reason(msg_resp)) is not None:
+        teardown_warning = await _teardown_failed_child(
+            server_client,
+            child_session_id,
+            created_child=created_child,
+        )
+        error = f"Error: failed to send message to child: {rejected_reason}"
+        if teardown_warning is not None:
+            return f"{error}\n{teardown_warning}"
+        return error
 
     # Return the structured handle mirrored from ``spawn.py``. The debug panel
     # parses this to discover child sessions in the sidebar.
@@ -3946,6 +3975,9 @@ async def _send_to_existing_session(
         return (
             f"Error: failed to send message to child: {msg_resp.status_code} {msg_resp.text[:200]}"
         )
+    if (rejected_reason := _rejected_event_reason(msg_resp)) is not None:
+        await _teardown_failed_child(server_client, target_session_id, created_child=False)
+        return f"Error: failed to send message to child: {rejected_reason}"
 
     return json.dumps(
         {
