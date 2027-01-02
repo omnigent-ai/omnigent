@@ -7,7 +7,7 @@ import {
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
-import { reducedUiPollingEnabled } from "@/lib/capabilities";
+import { hostStatsEnabled, reducedUiPollingEnabled } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
 import { getOmnigentPollIntervals, getOmnigentServerIdentity } from "@/lib/host";
 import { harnessAccountKey } from "@/lib/nativeHarnessModes";
@@ -67,6 +67,31 @@ export interface Host {
    * or server — and must not gate anything away; only an explicit `false` does.
    */
   gateway_inference?: Record<string, boolean> | null;
+  /**
+   * Latest resource snapshot the host piggybacked on its tunnel keepalive.
+   * `null`/absent means no stats — an older host or server, or no report on
+   * this server replica yet — and the UI shows nothing rather than zeros.
+   */
+  stats?: HostStats | null;
+}
+
+/**
+ * A host's resource snapshot. Each reading is optional (the first keepalive
+ * after a host starts may lack some); `reported_at` is the server's receive
+ * time in epoch seconds, so the snapshot's age never depends on the host clock.
+ * The server sends readings only while fresh by its own clock; a host that
+ * disconnected after reporting keeps just `reported_at`, its last-seen.
+ */
+export interface HostStats {
+  reported_at: number;
+  cpu_percent?: number;
+  memory_total_bytes?: number;
+  memory_used_bytes?: number;
+  disk_total_bytes?: number;
+  disk_free_bytes?: number;
+  /** Throughput since the previous sample, not link capacity. */
+  net_rx_bytes_per_s?: number;
+  net_tx_bytes_per_s?: number;
 }
 
 export interface HarnessAccountProvider {
@@ -212,6 +237,9 @@ export function useHosts(options: UseHostsOptions = {}) {
       return !refetchOnFocus &&
         !hostsPollOverride &&
         reducedUiPollingEnabled() &&
+        // Host stats ride the keepalive and reach the browser only on this
+        // poll, so the safety refresh would leave them minutes stale.
+        !hostStatsEnabled() &&
         streamConnected &&
         state.status === "success" &&
         state.fetchFailureCount === 0
