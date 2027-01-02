@@ -840,8 +840,8 @@ def post_evaluate_with_retry(
     errors (:data:`_UNREACHABLE_OR_TORN_ERRORS`) within
     :data:`_EVALUATE_POLICY_RETRY_BUDGET_S`. Returns the successful response,
     or ``None`` if the budget is exhausted or a non-retryable error occurs.
-    A 429 ``Retry-After`` hint takes precedence over exponential backoff but
-    is capped by :data:`_EVALUATE_POLICY_MAX_RETRY_AFTER_S`.
+    A ``Retry-After`` hint on a 429 or fast 5xx takes precedence over exponential
+    backoff but is capped by :data:`_EVALUATE_POLICY_MAX_RETRY_AFTER_S`.
 
     A 5xx or torn connection that arrives only after the POST was held at
     least :data:`_EVALUATE_POLICY_HELD_POLL_FLOOR_S` is not a fault but a
@@ -982,14 +982,24 @@ def post_evaluate_with_retry(
             last_error = f"server returned {status}" + (
                 f": {body_preview}" if body_preview else ""
             )
-            if status == 429:
+            held_s = time.monotonic() - attempt_started
+            if status == 429 or (
+                status >= 500
+                and held_s < _EVALUATE_POLICY_HELD_POLL_FLOOR_S
+                and "retry-after" in exc.response.headers
+            ):
+                # A refusal's Retry-After paces the retry, on a fast 503 as on a 429;
+                # a severed held poll re-parks instead (below).
                 retry_delay_s = bounded_retry_after_seconds(
                     exc.response,
                     fallback=backoff_s,
                     max_delay=_EVALUATE_POLICY_MAX_RETRY_AFTER_S,
                 )
+                if status != 429:
+                    # On a 5xx the hint is a floor: a short one can't undercut the backoff.
+                    retry_delay_s = max(retry_delay_s, backoff_s)
                 print(
-                    f"omnigent {hook_label}: Omnigent returned 429; retrying",
+                    f"omnigent {hook_label}: Omnigent returned {status}; retrying",
                     file=sys.stderr,
                 )
             elif status < 500 and status != 499:
@@ -1000,9 +1010,7 @@ def post_evaluate_with_retry(
                 )
                 return None, last_error
             else:
-                held_poll_severed = (
-                    time.monotonic() - attempt_started >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
-                )
+                held_poll_severed = held_s >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
                 print(
                     f"omnigent {hook_label}: Omnigent returned {status}"
                     + (
