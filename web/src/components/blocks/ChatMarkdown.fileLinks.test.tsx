@@ -333,6 +333,36 @@ describe("markdown links to workspace files", () => {
     expect(openFile).toHaveBeenLastCalledWith("reports/chart.png");
   });
 
+  it("shows counts, scores and dates in full while asleep, and still links real paths", () => {
+    workspaceHealth.runnerOnline = false;
+    workspaceHealth.hostOnline = false;
+    renderMarkdown(
+      [
+        "### `70/89` vs. `80/89`",
+        "",
+        "Both captured `10/10 (100%)` of the `4/4` split tasks, `3/4` of `1/2/3` by `2027/01/02`.",
+        "",
+        "In prose: 10/10 (100%) of 4/4, and 70/89 vs. 80/89.",
+        "",
+        "See `src/app.ts` and `docs/2027/notes.md`.",
+      ].join("\n"),
+      [],
+      { ...FILE_VIEWER_WITH_SESSION, sandboxResumable: true },
+    );
+
+    for (const text of ["70/89", "80/89", "10/10 (100%)", "4/4", "3/4", "1/2/3", "2027/01/02"]) {
+      expect(screen.queryByRole("button", { name: text })).toBeNull();
+      expect(screen.getByText(text)).toBeInTheDocument();
+    }
+    expect(
+      screen.getByText(/In prose: 10\/10 \(100%\) of 4\/4, and 70\/89 vs\. 80\/89\./),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "src/app.ts" })).toHaveTextContent("app.ts");
+    expect(screen.getByRole("button", { name: "docs/2027/notes.md" })).toHaveTextContent(
+      "notes.md",
+    );
+  });
+
   it("resolves an absolute path against the bound workspace until the environment answers", () => {
     workspaceHealth.runnerOnline = false;
     workspaceHealth.hostOnline = false;

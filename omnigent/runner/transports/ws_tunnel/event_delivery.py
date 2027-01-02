@@ -16,6 +16,7 @@ import httpx
 from websockets.exceptions import ConnectionClosed
 
 from omnigent.errors import ErrorCode
+from omnigent.runner.event_redaction import EventUploadClient
 from omnigent.runner.transports.ws_tunnel.frames import (
     EventAckFrame,
     EventBatchFrame,
@@ -261,32 +262,32 @@ class RunnerEventDispatcher:
             return ack
 
 
-class TunnelEventClient(httpx.AsyncClient):
+class TunnelEventClient(EventUploadClient):
     """Use the tunnel for supported native events; keep every other HTTP RPC."""
 
     def __init__(self, *, event_dispatcher: RunnerEventDispatcher, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self._event_dispatcher = event_dispatcher
 
-    async def post(self, *args: Any, **kwargs: Any) -> httpx.Response:
+    async def _post_event(self, *args: Any, **kwargs: Any) -> httpx.Response:
         url = args[0] if args else kwargs.get("url")
         if not isinstance(url, (str, httpx.URL)):
-            return await super().post(*args, **kwargs)
+            return await super()._post_event(*args, **kwargs)
         match = _EVENTS_PATH.search(urlsplit(str(url)).path)
         if match is None:
-            return await super().post(*args, **kwargs)
+            return await super()._post_event(*args, **kwargs)
         value: object = kwargs.get("json")
         if value is None and isinstance(kwargs.get("content"), bytes):
             try:
                 value = json.loads(kwargs["content"])
             except ValueError:
-                return await super().post(*args, **kwargs)
+                return await super()._post_event(*args, **kwargs)
         if isinstance(value, dict):
             events = [value]
         elif isinstance(value, list) and value and all(isinstance(e, dict) for e in value):
             events = cast("list[dict[str, Any]]", value)
         else:
-            return await super().post(*args, **kwargs)
+            return await super()._post_event(*args, **kwargs)
         if not all(
             event.get("type") == "external_output_text_delta"
             or (
@@ -297,7 +298,7 @@ class TunnelEventClient(httpx.AsyncClient):
             )
             for event in events
         ):
-            return await super().post(*args, **kwargs)
+            return await super()._post_event(*args, **kwargs)
         # Child-history callers inspect each item_id in the HTTP batch
         # acknowledgement; even a one-entry array needs a list response.
         session_id = unquote(match.group(1))
@@ -312,9 +313,9 @@ class TunnelEventClient(httpx.AsyncClient):
             or len(encode_frame(EventBatchFrame("0" * 32, session_id, events)).encode("utf-8"))
             > _MAX_BATCH_BYTES
         ):
-            return await super().post(*args, **kwargs)
+            return await super()._post_event(*args, **kwargs)
         if not await self._event_dispatcher.wait_for_first_ready():
-            return await super().post(*args, **kwargs)
+            return await super()._post_event(*args, **kwargs)
         request = self.build_request("POST", url)
         try:
             submit = self._event_dispatcher.submit(session_id, events)
@@ -323,7 +324,7 @@ class TunnelEventClient(httpx.AsyncClient):
             else:
                 ack = await submit
         except TunnelIngestUnsupported:
-            return await super().post(*args, **kwargs)
+            return await super()._post_event(*args, **kwargs)
         except (ConnectionClosed, OSError):
             # Preview is best-effort. Final transcript items retain their
             # source cursor and will be retried after the tunnel returns.

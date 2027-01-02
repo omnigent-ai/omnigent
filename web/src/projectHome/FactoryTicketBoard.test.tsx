@@ -44,7 +44,7 @@ import {
 import { observeServerResponse } from "@/lib/serverRestart";
 import { APP_QUERY_DEFAULTS } from "@/lib/queryRetry";
 import { RateLimitBanner } from "@/components/RateLimitBanner";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { userColor } from "@/lib/userBadge";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -754,6 +754,8 @@ function advanceTicketSearch() {
 }
 
 describe("Expanded Factory ticket", () => {
+  // Its first import would count against the wait for the first opened file.
+  beforeAll(() => import("@/shell/FileViewer"));
   const layouts = [
     { phone: false, basename: "/" },
     { phone: true, basename: "/" },
@@ -2461,6 +2463,40 @@ describe("Factory project navigation", () => {
     ).toEqual([]);
   });
 
+  it.each([
+    { role: "Editor", level: LEVEL_EDIT, editable: false },
+    { role: "Manager", level: LEVEL_MANAGE, editable: true },
+  ])(
+    "offers a shared personal project's $role edit controls on role memory: $editable",
+    async ({ level, editable }) => {
+      const rolePath = "/identities/reviewer/checkpoint";
+      serve({
+        owned: false,
+        level,
+        betaAvailable: true,
+        override: (_method, path, _body, url) => {
+          if (path === `${readerMemoryBase}/entry`) {
+            return [200, { path: url.searchParams.get("path"), text: "Role note" }];
+          }
+          if (path !== `${readerMemoryBase}/entries`) return undefined;
+          return [
+            200,
+            { entries: [{ path: rolePath, snippet: "Role note" }], next_page_token: null },
+          ];
+        },
+      });
+      renderHome(true, `/projects/Payments?tool=memory`);
+      fireEvent.click(await screen.findByRole("button", { name: "identities" }));
+      fireEvent.click(await screen.findByRole("button", { name: "reviewer" }));
+      fireEvent.click(await screen.findByRole("button", { name: "checkpoint" }));
+      expect(await screen.findByText("Role note", { selector: "pre" })).toBeVisible();
+      expect(screen.queryByRole("button", { name: `Edit ${rolePath}` }) !== null).toBe(editable);
+      expect(screen.queryByRole("checkbox", { name: `Select ${rolePath}` }) !== null).toBe(
+        editable,
+      );
+    },
+  );
+
   it("pages a reader's Memory list through failures and retry", async () => {
     const { recorded, listReads } = serveReaderMemory();
     fireEvent.click(await screen.findByRole("tab", { name: "Memory" }));
@@ -3248,6 +3284,7 @@ describe("Factory ticket board levels", () => {
       ["text attachment", "text/markdown", "attached.md", "attachment"],
       ["Markdown image link", "image/png", "linked.png", "link"],
       ["Markdown text link", "text/plain", "linked.txt", "link"],
+      ["Markdown untitled text link", "text/plain", "untitled.txt", "untitled-link"],
       ["Markdown PDF link", "application/pdf", "linked.pdf", "link"],
       ["Markdown binary link", "application/zip", "linked.zip", "link"],
       ["Markdown code label", "text/markdown", "docs/report.md", "code-link"],
@@ -3282,7 +3319,8 @@ describe("Factory ticket board levels", () => {
       const textBySource: Record<string, string> = {
         image: `${preview} [![linked](${filePath}/content)](https://example.test/report) [**![file link](${filePath}/content)**](${filePath}/content)`,
         attachment: ticketMediaMarkdown(filename, `${filePath}/content`, true),
-        link: markdownFileLink,
+        link: `[${filename}](${filePath}/content "Project file")`,
+        "untitled-link": markdownFileLink,
         "code-link": `[\`${filename}\`](${filePath}/content)`,
         output: markdownFileLink,
       };
@@ -3348,7 +3386,10 @@ describe("Factory ticket board levels", () => {
           contentType === "video/mp4"
             ? await activity.findByLabelText("file link")
             : await activity.findByRole("img", { name: "file link" });
-        expect(fileLink.closest("a")).toHaveAttribute("href", `${filePath}/content`);
+        expect(fileLink.closest("a")).toHaveAttribute(
+          "href",
+          `${window.location.origin}/projects/${PROJECT_ID}?projectId=${PROJECT_ID}&artifact=${fileId}`,
+        );
         expect(fileLink.closest("button")).toBeNull();
         if (contentType === "video/mp4")
           expect(await activity.findByLabelText(filename, { selector: "video" })).toHaveAttribute(
@@ -3357,15 +3398,24 @@ describe("Factory ticket board levels", () => {
       }
       if (isLink || source === "attachment")
         expect(recorded.filter(({ path }) => path.startsWith(filePath))).toHaveLength(0);
-      const opener = await activity.findByRole(isLink ? "link" : "button", {
-        name:
-          source === "image" || (source === "output" && contentType === "image/png")
-            ? `Open ${filename}`
-            : filename,
-      });
+      const opener = await activity.findByRole(
+        isLink || source === "attachment" ? "link" : "button",
+        {
+          name:
+            source === "image" || (source === "output" && contentType === "image/png")
+              ? `Open ${filename}`
+              : filename,
+        },
+      );
+      if (["attachment", "code-link", "untitled-link"].includes(source))
+        expect(opener).not.toHaveAttribute("title");
+      if (source === "link") expect(opener).toHaveAttribute("title", "Project file");
       if (isLink) {
         expect(opener.tagName).toBe("A");
-        expect(opener).toHaveAttribute("href", `${basePath}${filePath}/content`);
+        expect(opener).toHaveAttribute(
+          "href",
+          `${window.location.origin}${basePath}/projects/${PROJECT_ID}?projectId=${PROJECT_ID}&artifact=${fileId}`,
+        );
         expect(opener).toHaveTextContent(filename);
         expect(opener.querySelector("svg")).toBeNull();
         expect(opener.querySelector(".break-all")).toBeNull();
@@ -4599,11 +4649,11 @@ describe("Factory board cursor and draft handling", () => {
   });
 
   it.each([
-    ["an attached text file", (url: string) => ticketMediaMarkdown("notes.md", url, true), true],
-    ["a typed project-file link", (url: string) => `[notes.md](${url})`, false],
+    ["an attached text file", (url: string) => ticketMediaMarkdown("notes.md", url, true)],
+    ["a typed project-file link", (url: string) => `[notes.md](${url})`],
   ])(
-    "posted description with %s: only the attachment opens the file viewer",
-    async (_kind, link, opens) => {
+    "opens the project file viewer on a plain primary click in a posted description with %s",
+    async (_kind, link) => {
       const notesId = "f".repeat(32);
       const filesPath = `/v1/projects/${PROJECT_ID}/files`;
       const notes = {
@@ -4641,13 +4691,7 @@ describe("Factory board cursor and draft handling", () => {
       });
       renderHome(true);
       const panel = await openTicketCard();
-      if (!opens) {
-        await within(panel).findByText("Read the notes.");
-        expect(within(panel).queryByRole("button", { name: "notes.md" })).toBeNull();
-        expect(screen.queryByRole("dialog")).toBeNull();
-        return;
-      }
-      fireEvent.click(await within(panel).findByRole("button", { name: "notes.md" }));
+      fireEvent.click(await within(panel).findByRole("link", { name: "notes.md" }));
       const viewer = await screen.findByRole("dialog");
       expect(await within(viewer).findByRole("heading", { name: "Notes" })).toBeInTheDocument();
     },
@@ -4840,6 +4884,7 @@ describe("Factory board cursor and draft handling", () => {
     await screen.findByTestId("factory-ticket-board");
     act(() => useProjectBoardSearchStore.getState().setQuery("login redirect"));
     await screen.findByText("Searching…");
+    await waitFor(() => expect(complete).toBeDefined());
     expect(screen.queryByText("No matching tickets")).toBeNull();
     await act(async () => {
       complete([500, {}]);
@@ -15285,6 +15330,9 @@ describe("Config contents", () => {
     { level: LEVEL_MANAGE, owner: false, legacy: true },
     { level: LEVEL_MANAGE, owner: false, sharesDenial: true },
     ...[401, 403, 404].map((denial) => ({ level: LEVEL_MANAGE, owner: false, denial })),
+    { level: LEVEL_MANAGE, owner: false, creatorControls: true },
+    { level: LEVEL_MANAGE, owner: false, creatorControls: true, sharedConfig: false },
+    { level: LEVEL_MANAGE, owner: false, creatorControls: false },
   ];
 
   async function checkRules(
@@ -15292,6 +15340,9 @@ describe("Config contents", () => {
     scenario: "controls" | "contents" | "dialogs" | "paging" | "mandate" | "access" | "refusal",
   ) {
     // Permission, paging and refusal transitions can fail across query observers and open dialogs.
+    const creatorControls = "creatorControls" in row ? row.creatorControls : owner;
+    const sharedConfig = !("sharedConfig" in row && row.sharedConfig === false);
+    const projectSettingsEditable = owner || (creatorControls && sharedConfig);
     const legacy = "legacy" in row;
     const manager = level === LEVEL_MANAGE && !owner && Object.keys(row).length === 0;
     const editingDraft = scenario === "mandate" || scenario === "access";
@@ -15301,6 +15352,8 @@ describe("Config contents", () => {
       sharesRefused = false,
       rolesUnavailable = false,
       sharesUnavailable = false;
+    let factoryEnabled = true;
+    let defaults = { model: "initial-model", effort: "medium" };
     let mandate =
       scenario === "refusal" ? "Updated synthetic mandate" : "Synthetic project mandate";
     const recorded = serve({
@@ -15309,6 +15362,8 @@ describe("Config contents", () => {
       betaAvailable: true,
       extraSettings: () => ({
         mandate,
+        enabled: factoryEnabled,
+        ...("creatorControls" in row ? { creator_controls: row.creatorControls } : {}),
         review_stage: "open",
         ...("invalidRules" in row
           ? { work_rules: null, work_rules_error: "invalid_work_rules" }
@@ -15328,9 +15383,49 @@ describe("Config contents", () => {
                   ],
                 },
               }),
-        ...(owner ? { board_readers: ["reader-project"] } : {}),
+        ...(creatorControls ? { board_readers: ["reader-project"] } : {}),
       }),
       override: (method, path, body, url) => {
+        if (path === `${project}/factory` && method === "PUT") {
+          factoryEnabled = (body as { enabled: boolean }).enabled;
+          return [200, { enabled: factoryEnabled, creator_controls: creatorControls }];
+        }
+        if (path === `${project}/factory/session-defaults`) {
+          if (method === "PATCH") {
+            const change = body as { model: string; effort: string };
+            defaults = { model: change.model, effort: change.effort };
+          }
+          return [
+            200,
+            {
+              ...defaults,
+              host_type: "local",
+              host_id: null,
+              host_name: "Owner's computer",
+              workspace: "/example",
+              use_worktree: true,
+              base_branch: "main",
+              agent_id: null,
+              agent_name: "Owner's agent",
+              harness: "claude-native",
+              can_edit: ["model", "effort"],
+              unavailable: {},
+            },
+          ];
+        }
+        if (!owner && path === project)
+          return creatorControls
+            ? [
+                200,
+                {
+                  id: PROJECT_ID,
+                  name: "Payments",
+                  shared: true,
+                  permission_level: level,
+                  config: sharedConfig ? { factory: { enabled: true } } : {},
+                },
+              ]
+            : [404, {}];
         if (path === `${project}/identities`) {
           if (refused) return ["denial" in row ? row.denial! : 403, { detail: "Access refused" }];
           if (rolesUnavailable) return [503, { detail: "Temporarily unavailable" }];
@@ -15396,7 +15491,7 @@ describe("Config contents", () => {
       editingDraft
         ? `/projects/Payments?tab=rules&rules_section=mandate&ticket=${TICKET_ID}`
         : undefined,
-      { sidebar: owner },
+      { sidebar: owner || (scenario === "dialogs" && creatorControls) },
     );
     await screen.findByTestId("factory-ticket-board");
     const navigation = screen.getByRole("navigation", { name: "Project views" });
@@ -15448,16 +15543,18 @@ describe("Config contents", () => {
               "Edit mandate",
               "Edit stages",
               ...(!legacy ? ["Edit"] : []),
-              ...(owner ? ["Add approval"] : []),
+              ...(creatorControls ? ["Add approval"] : []),
               "Share",
-              ...(owner ? ["Edit board readers"] : []),
+              ...(creatorControls ? ["Edit board readers"] : []),
             ]
           : level >= LEVEL_EDIT
             ? ["Edit stages"]
             : [],
       );
-      expect(within(rules).queryByRole("button", { name: "Session defaults" }) !== null).toBe(
-        owner,
+      await waitFor(() =>
+        expect(within(rules).queryByRole("button", { name: "Session defaults" }) !== null).toBe(
+          projectSettingsEditable,
+        ),
       );
       // Managers and the owner edit the helper limit; anyone else sees the value only.
       expect(
@@ -15497,7 +15594,7 @@ describe("Config contents", () => {
       expect(within(rules).queryByText(/Router:/)).toBeNull();
       select("Ownership & access");
       const readers = within(rules).queryByRole("list", { name: "Board readers" });
-      if (owner) expect(readers).toHaveTextContent("reader-project");
+      if (creatorControls) expect(readers).toHaveTextContent("reader-project");
       else expect(readers).toBeNull();
       if (level >= LEVEL_MANAGE) {
         if (legacy)
@@ -15528,7 +15625,7 @@ describe("Config contents", () => {
       expect(await within(dialog).findByRole("textbox", { name: "Stage name 1" })).toHaveValue(
         "Open",
       );
-      if (!owner)
+      if (!creatorControls)
         act(() =>
           client.setQueryData<FactorySettings>(
             factoryKeys.settings(PROJECT_ID),
@@ -15537,13 +15634,73 @@ describe("Config contents", () => {
         );
       else fireEvent.keyDown(dialog, { key: "Escape" });
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-      if (owner) {
-        select("Advanced");
-        fireEvent.click(within(rules).getByRole("button", { name: "Session defaults" }));
+      select("Advanced");
+      if (projectSettingsEditable) {
+        expect(within(rules).queryByRole("combobox", { name: "Default effort" })).toBeNull();
+        fireEvent.click(await within(rules).findByRole("button", { name: "Session defaults" }));
         const settings = await screen.findByRole("dialog", { name: "Project settings" });
         expect(within(settings).getByTestId("project-settings-host")).toBeVisible();
+        if (!owner) {
+          expect(
+            await within(settings).findByText("Only the project owner can turn Factory back on."),
+          ).toBeVisible();
+          act(() =>
+            client.setQueryData<FactorySettings>(
+              factoryKeys.optIn(PROJECT_ID),
+              (current) => current && { ...current, enabled: false },
+            ),
+          );
+          const factory = within(settings).getByRole("switch", { name: "Factory" });
+          await waitFor(() => {
+            expect(factory).not.toBeChecked();
+            expect(factory).toBeDisabled();
+          });
+          fireEvent.click(factory);
+          expect(
+            recorded.filter(
+              ({ method, path }) => method === "PUT" && path === `${project}/factory`,
+            ),
+          ).toEqual([]);
+        }
         fireEvent.keyDown(settings, { key: "Escape" });
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      } else if (creatorControls) {
+        expect(within(rules).queryByRole("button", { name: "Session defaults" })).toBeNull();
+        expect(screen.queryByRole("dialog", { name: "Project settings" })).toBeNull();
+        for (const name of ["Host", "Agent", "Base branch", "Default permission mode"])
+          expect(screen.queryByRole("combobox", { name })).toBeNull();
+        expect(screen.queryByRole("textbox", { name: "Working directory" })).toBeNull();
+        expect(screen.queryByRole("textbox", { name: "Repository URL" })).toBeNull();
+        const effort = await within(rules).findByRole("combobox", { name: "Default effort" });
+        const factory = await within(rules).findByRole("switch", { name: "Factory" });
+        expect(factory).toBeChecked();
+        fireEvent.pointerDown(effort, { button: 0, pointerType: "mouse" });
+        fireEvent.click(await screen.findByRole("option", { name: "High" }));
+        fireEvent.click(within(rules).getByRole("button", { name: "Save session defaults" }));
+        await waitFor(() =>
+          expect(recorded).toContainEqual(
+            expect.objectContaining({
+              method: "PATCH",
+              path: `${project}/factory/session-defaults`,
+              body: {
+                model: "initial-model",
+                effort: "high",
+                expected: { model: "initial-model", effort: "medium" },
+              },
+            }),
+          ),
+        );
+        expect(recorded.filter(({ method, path }) => method !== "GET" && path === project)).toEqual(
+          [],
+        );
+        fireEvent.click(factory);
+        await waitFor(() =>
+          expect(recorded).toContainEqual({
+            method: "PUT",
+            path: `${project}/factory`,
+            body: { enabled: false },
+          }),
+        );
       }
     }
     if (scenario === "paging") {
@@ -16582,10 +16739,12 @@ describe("Config contents", () => {
     checkRules(row, "contents"),
   );
 
-  it.each(rows.filter(({ level, owner }) => level === LEVEL_EDIT || owner))(
-    "opens the permitted Config dialogs: %j",
-    (row) => checkRules(row, "dialogs"),
-  );
+  it.each(
+    rows.filter(
+      (row) =>
+        row.level === LEVEL_EDIT || row.owner || ("creatorControls" in row && row.creatorControls),
+    ),
+  )("opens the permitted Config dialogs: %j", (row) => checkRules(row, "dialogs"));
 
   it("pages and retries a manager's Config roles and access", () =>
     checkRules({ level: LEVEL_MANAGE, owner: false }, "paging"));
