@@ -74,6 +74,7 @@ from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemySche
 from tests._helpers.session import bundle_files, post_session_bundle
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.budgets import budget
+from tests.factory._beta_helpers import record_project_team
 from tests.server.helpers import (
     register_test_runner,
     wait_for_tunnel_registration,
@@ -731,6 +732,7 @@ async def test_non_owner_manager_host_choices(
     project = projects.get(project_id, user_id=OWNER)
     assert project is not None
     SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
+    record_project_team(db_uri, project_id, "project-group")
     app.state.factory.factory_team = lambda _project: FactoryTeam("project-group", OWNER, HOST)
     identity_store = SqlAlchemyProjectIdentityStore(db_uri)
     identity_store.update_identity(
@@ -826,6 +828,7 @@ async def test_non_owner_manager_placement_resends(
     project = projects.update(project_id, user_id=OWNER, config=config)
     assert project is not None
     SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
+    record_project_team(db_uri, project_id, "project-group")
     app.state.factory.factory_team = lambda _project: FactoryTeam("project-group", OWNER, HOST)
     identity_store = SqlAlchemyProjectIdentityStore(db_uri)
     overrides = {
@@ -900,6 +903,7 @@ async def test_no_hook_non_owner_manager_identity_resend(
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=OWNER)
     assert project is not None
     SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
+    record_project_team(db_uri, project_id, "project-group")
     identity_store = SqlAlchemyProjectIdentityStore(db_uri)
     overrides = {"host_id": HOST, "workspace": "/work", "harness": "claude-sdk"}
     identity_store.update_identity(
@@ -944,6 +948,7 @@ async def test_non_owner_manager_identity_resend_conflicts_after_owner_edit(
     project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=OWNER)
     assert project is not None
     SqlProjectShareProvider(db_uri).grant(project, identities.BOB, LEVEL_MANAGE, actor=OWNER)
+    record_project_team(db_uri, project_id, "project-group")
     identity_store = SqlAlchemyProjectIdentityStore(db_uri)
     overrides = {"host_id": HOST, "workspace": "/work", "harness": "claude-sdk"}
     identity_store.update_identity(
