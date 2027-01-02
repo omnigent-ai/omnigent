@@ -10,6 +10,7 @@ wiring that routes ``--server`` through them.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
 import json
@@ -43,12 +44,15 @@ from omnigent.cli import (
     _discover_local_server_url,
     _ensure_backend,
     _ensure_host_daemon,
+    _load_existing_host_id,
     _resolve_attach_server,
     _resolve_host_server,
 )
 from omnigent.cli import (
     cli as cli_group,
 )
+from omnigent.host import identity as host_identity
+from omnigent.host.identity import load_host_identity_if_present
 from omnigent.host.local_server import LocalServerStartup
 from omnigent.server_rejection import BAN_DETAIL, rejection_of
 from omnigent.telemetry.request_headers import client_user_agent
@@ -57,7 +61,7 @@ from omnigent.telemetry.request_headers import client_user_agent
 @pytest.fixture(autouse=True)
 def _stable_current_host_id(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep daemon-reuse tests independent of the developer's real config."""
-    monkeypatch.setattr(cli, "_load_existing_host_id", lambda: "host_abc")
+    monkeypatch.setattr(cli, "_load_existing_host_id", lambda **kwargs: "host_abc")
 
 
 class _Proc:
@@ -585,6 +589,68 @@ def test_ensure_host_daemon_reuses_healthy_background_daemon(
     assert torn_down == []  # healthy daemon not torn down
 
 
+@pytest.mark.parametrize("read_failure", ["io", "decode", "yaml"])
+@pytest.mark.parametrize("entry", ["remote", "local", "warm_fallback"])
+def test_identity_read_failure_keeps_existing_host(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    read_failure: str,
+    entry: str,
+) -> None:
+    host_id = "11111111111141118111111111111111"
+    private_marker = "private-config-marker"
+    config = tmp_path / "config.yaml"
+    contents = f"host:\n  host_id: {host_id}\n  name: test-host\n"
+    config.write_text(contents)
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.delenv(host_identity.HOST_ID_ENV_VAR, raising=False)
+    monkeypatch.delenv(host_identity.HOST_NAME_ENV_VAR, raising=False)
+    monkeypatch.setattr(cli, "_load_existing_host_id", _load_existing_host_id)
+    monkeypatch.setattr(
+        host_identity, "load_host_identity_if_present", load_host_identity_if_present
+    )
+    local = entry == "local"
+    target = "local" if local else "https://server.example.test"
+    record = cli._HostDaemonRecord(
+        pid=4242,
+        target=target,
+        mode="local" if local else "server",
+        server_url=None if local else target,
+        log_path=str(tmp_path / "daemon.log"),
+        started_at=1,
+        host_id=host_id,
+    )
+    # Fault the file boundary while keeping the real reader and reuse decision.
+    with (
+        patch.object(host_identity, "open", create=True) as read_config,
+        patch.object(cli, "_find_daemon_record", return_value=record),
+        patch.object(cli, "_daemon_owner_is_live", return_value=True),
+        patch.object(cli, "_terminate_host_unit") as terminate,
+        patch.object(cli, "_spawn_host_daemon_process") as spawn,
+        patch.object(cli, "_daemon_tunnel_recovers") as health,
+    ):
+        if read_failure == "io":
+            read_config.side_effect = OSError(errno.EIO, private_marker)
+        elif read_failure == "decode":
+            read_config.side_effect = UnicodeDecodeError("utf-8", b"\xff", 0, 1, private_marker)
+        else:
+            read_config.side_effect = lambda *args, **kwargs: io.StringIO(
+                f"host: [{private_marker}\n"
+            )
+        assert _load_existing_host_id() is None
+        with pytest.raises(click.ClickException, match="identity") as failure:
+            if entry != "warm_fallback" or not cli._reuse_host_daemon_if_compatible(target):
+                _ensure_host_daemon(None if local else target)
+
+    terminate.assert_not_called()
+    spawn.assert_not_called()
+    health.assert_not_called()
+    assert config.read_text() == contents
+    output = capsys.readouterr()
+    assert private_marker not in str(failure.value) + output.out + output.err
+
+
 def test_ensure_host_daemon_respawns_on_host_identity_change(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -610,7 +676,7 @@ def test_ensure_host_daemon_respawns_on_host_identity_change(
     )
     monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: cli._pid_alive(record.pid))
     monkeypatch.setattr(cli, "_pid_alive", lambda pid: True)
-    monkeypatch.setattr(cli, "_load_existing_host_id", lambda: "host_new")
+    monkeypatch.setattr(cli, "_load_existing_host_id", lambda **kwargs: "host_new")
     torn_down: list[str] = []
     monkeypatch.setattr(
         cli, "_terminate_host_unit", lambda record, *, reason: torn_down.append(reason)
@@ -651,7 +717,7 @@ def test_ensure_host_daemon_reuses_equivalent_host_identity(
     )
     monkeypatch.setattr(cli, "_pid_is_recorded_daemon", lambda record: cli._pid_alive(record.pid))
     monkeypatch.setattr(cli, "_pid_alive", lambda pid: True)
-    monkeypatch.setattr(cli, "_load_existing_host_id", lambda: configured_host_id)
+    monkeypatch.setattr(cli, "_load_existing_host_id", lambda **kwargs: configured_host_id)
     torn_down: list[str] = []
     monkeypatch.setattr(
         cli, "_terminate_host_unit", lambda record, *, reason: torn_down.append(reason)
@@ -881,7 +947,7 @@ def test_ensure_host_daemon_stops_spawned_daemon_on_identity_mismatch(
     """A daemon claiming a different host identity fails before tunnel polling."""
     monkeypatch.setattr(cli, "_HOST_PID_PATH", tmp_path / "host.pid")
     monkeypatch.setattr(cli, "_build_host_daemon_env", lambda **_kw: {})
-    monkeypatch.setattr(cli, "_load_existing_host_id", lambda: "host_expected")
+    monkeypatch.setattr(cli, "_load_existing_host_id", lambda **kwargs: "host_expected")
     spawned = cli._SpawnedDaemonProcess(pid=4242, log_path=str(tmp_path / "host.log"))
     monkeypatch.setattr(cli, "_spawn_host_daemon_process", lambda **_kw: spawned)
     claimed = cli._HostDaemonRecord(
@@ -968,7 +1034,7 @@ def test_daemon_host_online_false_when_no_host_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Without a known host id there is nothing to probe."""
-    monkeypatch.setattr(cli, "_load_existing_host_id", lambda: None)
+    monkeypatch.setattr(cli, "_load_existing_host_id", lambda **kwargs: None)
 
     def _must_not_call(**_kw: object) -> object:
         raise AssertionError("must not issue an HTTP probe without a host id")
