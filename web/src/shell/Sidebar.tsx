@@ -137,6 +137,7 @@ import {
   Minimize2Icon,
   MoreHorizontalIcon,
   PencilIcon,
+  SparklesIcon,
   PinIcon,
   PinOffIcon,
   PlusIcon,
@@ -196,6 +197,7 @@ import {
   useParams,
   useRebasePath,
 } from "@/lib/routing";
+import { RenameSessionDialog } from "./RenameSessionDialog";
 import { SidebarHeaderActions, SidebarSearchButton } from "./SidebarHeaderActions";
 import omnigentWordmark from "@/assets/omnigent-wordmark.svg";
 import { Button } from "@/components/ui/button";
@@ -6580,6 +6582,9 @@ export function ConversationMenuItems({
   moveToProject,
   setShareOpen,
   setForkOpen,
+  // Opens the rename dialog already asking for a suggestion. Omitted by surfaces
+  // that don't render the dialog, so those menus simply don't offer the item.
+  setSuggestOpen,
   canCreateAutomation,
   setAutomationOpen,
   setIsEditing,
@@ -6619,6 +6624,8 @@ export function ConversationMenuItems({
   moveToProject: ReturnType<typeof useMoveToProject>;
   setShareOpen: (open: boolean) => void;
   setForkOpen: (open: boolean) => void;
+  /** Omitted where the surface can't host the rename dialog; the item is then absent. */
+  setSuggestOpen?: (open: boolean) => void;
   /** Whether "Create automation" applies to this session. */
   canCreateAutomation: boolean;
   setAutomationOpen: (open: boolean) => void;
@@ -6926,6 +6933,39 @@ export function ConversationMenuItems({
           </TooltipContent>
         </Tooltip>
       )}
+      {/* Owner-only like Rename, and rendered only where a surface can host the dialog. */}
+      {setSuggestOpen &&
+        (isOwner ? (
+          <C.Item
+            className="mobile-touch-target"
+            data-testid="suggest-title-conversation"
+            onSelect={() => {
+              trackClick("sidebar.conversation.suggestTitle", "button");
+              setSuggestOpen(true);
+            }}
+          >
+            <SparklesIcon className="size-3.5" />
+            Suggest title
+          </C.Item>
+        ) : (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <div>
+                <C.Item
+                  className="mobile-touch-target"
+                  data-testid="suggest-title-conversation"
+                  disabled
+                >
+                  <SparklesIcon className="size-3.5" />
+                  Suggest title
+                </C.Item>
+              </div>
+            </TooltipTrigger>
+            <TooltipContent side="left">
+              Only the session owner can rename this session
+            </TooltipContent>
+          </Tooltip>
+        ))}
       {/* Older servers would share the mute label with every collaborator. */}
       {info !== "loading" && info.session_mute === true && (
         <C.Item
@@ -7761,6 +7801,8 @@ function ConversationRowImpl({
   const moveToProject = useMoveToProject();
   const isArchived = conversation.archived === true;
   const [isEditing, setIsEditing] = useState(false);
+  // The row menu's "Suggest title" opens the rename dialog already generating.
+  const [suggestOpen, setSuggestOpen] = useState(false);
   // Hold the list's sort order while this row's rename input is open — the
   // pointer usually drifts out of the sidebar during typing, and a reorder
   // then would shuffle rows around (or move + blur) the input. Cleanup covers
@@ -8238,6 +8280,7 @@ function ConversationRowImpl({
     moveToProject,
     setShareOpen,
     setForkOpen,
+    setSuggestOpen,
     canCreateAutomation,
     setAutomationOpen,
     setIsEditing,
@@ -8999,6 +9042,12 @@ function ConversationRowImpl({
         )}
       </HoverCard>
       {actionDialogs}
+      <RenameSessionDialog
+        conversation={conversation}
+        open={suggestOpen}
+        onOpenChange={setSuggestOpen}
+        autoSuggest
+      />
     </li>
   );
 }

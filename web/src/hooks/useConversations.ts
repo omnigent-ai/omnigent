@@ -1150,6 +1150,28 @@ export async function renameConversation(id: string, title: string): Promise<Con
   return (await res.json()) as Conversation;
 }
 
+/** Result of a title suggestion: a proposal, plus why one could not be made. */
+export interface SessionTitleSuggestion {
+  title: string | null;
+  reason: "not_top_level" | "unsupported" | "inactive" | "generation_failed" | null;
+}
+
+/** POST /v1/sessions/{id}/suggest-title — propose a title, never saving it. */
+export async function suggestSessionTitle(
+  id: string,
+  signal?: AbortSignal,
+): Promise<SessionTitleSuggestion> {
+  const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(id)}/suggest-title`, {
+    method: "POST",
+    // A suggestion writes nothing, so riding out a rate limit is safe; a second
+    // proposal supersedes the first, so there is no field to replace.
+    retryRateLimited: true,
+    signal,
+  });
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as SessionTitleSuggestion;
+}
+
 /**
  * Archive or unarchive a conversation via `PATCH /v1/sessions/{id}`.
  *

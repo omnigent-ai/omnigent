@@ -560,6 +560,7 @@ function KanbanCardMenu({
   const runnerOnline = useSessionRunnerOnline(conversation.id);
   const [menuOpen, setMenuOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
+  const [suggestOpen, setSuggestOpen] = useState(false);
   const label = conversationDisplayLabel(conversation);
   const actions = useSessionActions({
     conversation,
@@ -611,6 +612,7 @@ function KanbanCardMenu({
             moveToProject={moveToProject}
             setShareOpen={actions.setShareOpen}
             setForkOpen={actions.setForkOpen}
+            setSuggestOpen={setSuggestOpen}
             canCreateAutomation={false}
             setAutomationOpen={actions.setAutomationOpen}
             setIsEditing={setRenameOpen}
@@ -625,6 +627,14 @@ function KanbanCardMenu({
       {actions.dialogs}
       {renameOpen && (
         <RenameSessionDialog conversation={conversation} open onOpenChange={setRenameOpen} />
+      )}
+      {suggestOpen && (
+        <RenameSessionDialog
+          conversation={conversation}
+          open
+          onOpenChange={setSuggestOpen}
+          autoSuggest
+        />
       )}
     </>
   );

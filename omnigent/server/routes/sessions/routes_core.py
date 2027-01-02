@@ -140,6 +140,8 @@ from omnigent.server.auth import (
 from omnigent.server.background_session_titles import (
     BackgroundSessionTitleCoordinator,
     BackgroundTitleRequest,
+    _background_session_title_harness_supported,
+    suggest_title_prompt,
 )
 from omnigent.server.bundles import (
     agent_needs_own_copy,
@@ -361,6 +363,7 @@ from omnigent.server.schemas import (
     SessionRewindAttachment,
     SessionRewindRequest,
     SessionRewindResponse,
+    SessionTitleSuggestionResponse,
     SupersessionReason,
     UpdateSessionRequest,
 )
@@ -5734,6 +5737,51 @@ def register_core_routes(
             return AutomaticSessionRenameResponse(renamed=False, reason="title_changed")
         session_triggers.notify("session.renamed", session_id, conversation=updated)
         return AutomaticSessionRenameResponse(renamed=True, title=updated.title)
+
+    @router.post(
+        "/sessions/{session_id}/suggest-title",
+        response_model=SessionTitleSuggestionResponse,
+    )
+    async def suggest_session_title(
+        request: Request,
+        session_id: str,
+    ) -> SessionTitleSuggestionResponse:
+        """Propose a title from the conversation so far without saving it."""
+        user_id = _get_user_id(request, auth_provider)
+        await _require_access(
+            user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
+        )
+        conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conv is None:
+            raise _session_not_found()
+        if conv.parent_conversation_id is not None:
+            return SessionTitleSuggestionResponse(reason="not_top_level")
+        if not _background_session_title_harness_supported(conv.harness_override):
+            return SessionTitleSuggestionResponse(reason="unsupported")
+        # An isolated title call runs on the session's own runner, so a stopped
+        # session has nothing to reach and says so instead of failing vaguely.
+        if conv.runner_id is None or (
+            runner_router is not None and not runner_router.runner_is_online(conv.runner_id)
+        ):
+            return SessionTitleSuggestionResponse(reason="inactive")
+        if background_title_coordinator is None:
+            return SessionTitleSuggestionResponse(reason="generation_failed")
+        prompt = await asyncio.to_thread(suggest_title_prompt, conversation_store, session_id)
+        if prompt is None:
+            return SessionTitleSuggestionResponse(reason="generation_failed")
+        title = await background_title_coordinator.suggest_title(
+            BackgroundTitleRequest(
+                session_id=session_id,
+                prompt=prompt,
+                agent_id=conv.agent_id,
+                harness_override=conv.harness_override,
+                model_override=conv.model_override,
+                sub_agent_name=conv.sub_agent_name,
+            )
+        )
+        if title is None:
+            return SessionTitleSuggestionResponse(reason="generation_failed")
+        return SessionTitleSuggestionResponse(title=title)
 
     @router.post(
         "/sessions/{session_id}/model-override/reset",

@@ -7,7 +7,7 @@ import contextvars
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
@@ -145,6 +145,107 @@ def refined_title_prompt(first_message: str, reply: str) -> str:
     message = first_message.strip()[:REFINED_TITLE_MESSAGE_MAX_CHARS]
     head = f"User request:\n{message}\n\nAgent reply:\n"
     return head + reply.strip()[: BACKGROUND_TITLE_MAX_PROMPT_CHARS - len(head)]
+
+
+#: How many of a session's newest messages an on-demand title call reads. The
+#: tail names the work a stale title no longer describes, so it earns the
+#: larger share of the prompt budget.
+SUGGEST_TITLE_RECENT_MESSAGE_LIMIT = 8
+SUGGEST_TITLE_HEAD_MAX_CHARS = BACKGROUND_TITLE_MAX_PROMPT_CHARS // 3
+#: Cursor pages scanned from each end; a relevant message is normally on the first.
+_SUGGEST_TITLE_SCAN_PAGES = 5
+
+
+def _title_message_entry(item: ConversationItem) -> tuple[str, str] | None:
+    """A ``(speaker, text)`` pair for an item a title call may read, else ``None``."""
+    # Skips tool calls, tool results, and meta items, which carry no topic.
+    # Imported lazily: the sessions helpers import this module.
+    from omnigent.server.routes._sessions.helpers import _message_text
+
+    if isinstance(item.data, SlashCommandData):
+        # A Skill-first session arrives as a command, not a user message.
+        if item.data.kind != "skill":
+            return None
+        arguments = item.data.arguments.strip()
+        command = f"/{item.data.name}"
+        return "User", f"{command} {arguments}" if arguments else command
+    if not isinstance(item.data, MessageData) or item.data.is_meta:
+        return None
+    if item.data.role not in ("user", "assistant"):
+        return None
+    text = _message_text(item.data.content)
+    if text is None or not text.strip():
+        return None
+    return ("User" if item.data.role == "user" else "Agent"), " ".join(text.split())
+
+
+def _recent_title_entries(
+    conversation_store: ConversationStore, session_id: str
+) -> list[tuple[str, str]]:
+    """Read the newest readable messages, returned oldest first within the window."""
+    entries: list[tuple[str, str]] = []
+    after: str | None = None
+    for _ in range(_SUGGEST_TITLE_SCAN_PAGES):
+        page = conversation_store.list_items(session_id, limit=100, after=after, order="desc")
+        for item in page.data:
+            entry = _title_message_entry(item)
+            if entry is None:
+                continue
+            entries.append(entry)
+            if len(entries) >= SUGGEST_TITLE_RECENT_MESSAGE_LIMIT:
+                return list(reversed(entries))
+        if not page.has_more or page.last_id is None:
+            break
+        after = page.last_id
+    return list(reversed(entries))
+
+
+def _first_title_entry(
+    conversation_store: ConversationStore, session_id: str
+) -> tuple[str, str] | None:
+    """Read the session's first user input, which names the work it started as."""
+    after: str | None = None
+    for _ in range(_SUGGEST_TITLE_SCAN_PAGES):
+        page = conversation_store.list_items(session_id, limit=100, after=after, order="asc")
+        for item in page.data:
+            entry = _title_message_entry(item)
+            if entry is not None and entry[0] == "User":
+                return entry
+        if not page.has_more or page.last_id is None:
+            return None
+        after = page.last_id
+    return None
+
+
+def conversation_title_prompt(first_message: str, recent: Sequence[tuple[str, str]]) -> str:
+    """Combine a session's origin and its latest turns within the runner's limit."""
+    prefix = "Conversation so far, oldest first:\n\n"
+    first = first_message.strip()
+    # A short session's window already starts at the origin, so don't repeat it.
+    head = (
+        ""
+        if recent and recent[0] == ("User", first)
+        else f"User: {first[:SUGGEST_TITLE_HEAD_MAX_CHARS]}"
+    )
+    lines = [f"{speaker}: {text}" for speaker, text in recent]
+    budget = BACKGROUND_TITLE_MAX_PROMPT_CHARS - len(prefix) - len(head)
+    # Oldest windowed turns go first, so the cut never drops the newest work.
+    while lines and len("\n".join(lines)) > budget:
+        lines.pop(0)
+    transcript = "\n".join(lines)
+    if not head:
+        return (prefix + transcript)[:BACKGROUND_TITLE_MAX_PROMPT_CHARS]
+    body = f"{prefix}{head}\n…\n{transcript}" if transcript else f"{prefix}{head}"
+    return body[:BACKGROUND_TITLE_MAX_PROMPT_CHARS]
+
+
+def suggest_title_prompt(conversation_store: ConversationStore, session_id: str) -> str | None:
+    """Build the on-demand title prompt, or ``None`` when nothing is readable."""
+    recent = _recent_title_entries(conversation_store, session_id)
+    if not recent:
+        return None
+    first = _first_title_entry(conversation_store, session_id)
+    return conversation_title_prompt(first[1] if first else recent[0][1], recent)
 
 
 @dataclass(frozen=True)
@@ -334,6 +435,8 @@ class BackgroundSessionTitleCoordinator:
         self._turn_settle_seconds = turn_settle_seconds
         self._generation_slots = asyncio.Semaphore(max_concurrency)
         self._pending: set[asyncio.Task[Any]] = set()
+        #: One in-flight suggestion per session; callers that arrive mid-call share it.
+        self._suggestions: dict[str, asyncio.Task[str | None]] = {}
         self._scheduled_session_ids: set[str] = set()
         self._scheduled_task_summary_ids: set[str] = set()
         self._pending_refinements: dict[tuple[int, str], _PendingTitleRefinement] = {}
@@ -361,6 +464,49 @@ class BackgroundSessionTitleCoordinator:
                 exc_info=True,
             )
             return None
+
+    async def suggest_title(self, request: BackgroundTitleRequest) -> str | None:
+        """Generate a title proposal without changing the stored title.
+        Always runs inference; in-flight calls for the same session are shared.
+        """
+        in_flight = self._suggestions.get(request.session_id)
+        if in_flight is not None and not in_flight.done():
+            return await asyncio.shield(in_flight)
+        task = asyncio.create_task(
+            self._run_title_suggestion(request),
+            name=f"session-title-suggestion-{request.session_id}",
+        )
+        self._suggestions[request.session_id] = task
+        self._pending.add(task)
+
+        def _discard(completed: asyncio.Task[str | None]) -> None:
+            self._pending.discard(completed)
+            if self._suggestions.get(request.session_id) is completed:
+                del self._suggestions[request.session_id]
+
+        task.add_done_callback(_discard)
+        return await asyncio.shield(task)
+
+    async def _run_title_suggestion(self, request: BackgroundTitleRequest) -> str | None:
+        request = await self._with_session_instructions(request)
+        started = time.perf_counter()
+        try:
+            async with asyncio.timeout(self._timeout_seconds), self._generation_slots:
+                title = await self._generate_title(request)
+        except Exception:
+            _logger.warning(
+                "session title suggestion failed session=%s",
+                request.session_id,
+                exc_info=True,
+            )
+            return None
+        _logger.info(
+            "session title suggestion completed session=%s suggested=%s elapsed_ms=%.1f",
+            request.session_id,
+            title is not None,
+            (time.perf_counter() - started) * 1000,
+        )
+        return title
 
     async def _with_session_instructions(
         self, request: BackgroundTitleRequest
