@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import re
 import threading
 import uuid
@@ -15666,6 +15667,10 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
     ]
     + [("split_db_conversation_store", "split-labels-d1", 98)],
 )
+@pytest.mark.skipif(
+    not (os.environ.get("OMNIGENT_TEST_DB_URI") or "sqlite").startswith("sqlite"),
+    reason="D1 bind-limit simulation requires SQLite",
+)
 def test_session_connectivity_d1_bind_limit(request, monkeypatch, store_fixture, case, count):
     """D1 bind-limit batches preserve connectivity and both label markers."""
     from omnigent.server.feature_flags import Feature
@@ -15683,8 +15688,15 @@ def test_session_connectivity_d1_bind_limit(request, monkeypatch, store_fixture,
         ).id
         for i in range(count - 1)
     ]
-    store.set_labels(ids[0], {FORK_SOURCE_LABEL_KEY: "source"})
-    store.set_labels(ids[-1], {IMPORT_SOURCE_LABEL_KEY: "transcript"})
+    label_all = case in ("split-labels-d1", "labels-over", "both-over")
+    if label_all:
+        for cid in ids:
+            store.set_labels(
+                cid, {FORK_SOURCE_LABEL_KEY: "source", IMPORT_SOURCE_LABEL_KEY: "transcript"}
+            )
+    else:
+        store.set_labels(ids[0], {FORK_SOURCE_LABEL_KEY: "source"})
+        store.set_labels(ids[-1], {IMPORT_SOURCE_LABEL_KEY: "transcript"})
     query_ids = [*ids, "f" * 32]
     engines = list(dict.fromkeys([store._engine, store._conv_engine]))
     for engine in engines:
@@ -15713,8 +15725,8 @@ def test_session_connectivity_d1_bind_limit(request, monkeypatch, store_fixture,
     for i, cid in enumerate(ids):
         assert actual[cid].runner_id == f"runner_{i}"
         assert actual[cid].host_id == host_id
-        assert actual[cid].needs_workspace == (cid == ids[0])
-        assert actual[cid].imported == (cid == ids[-1])
+        assert actual[cid].needs_workspace == (label_all or cid == ids[0])
+        assert actual[cid].imported == (label_all or cid == ids[-1])
     reads = [s for s in statements if s.sql.startswith("SELECT")]
     if case == "split-labels-d1":
         assert [(s.sql, s.parameters) for s in metadata_statements] == [

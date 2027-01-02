@@ -10,6 +10,7 @@ SQLite file and tears it down automatically.
 
 from __future__ import annotations
 
+import os
 import re
 import uuid
 
@@ -2672,6 +2673,10 @@ def test_conditional_write_defaults_check_only_the_sessions_own_grant() -> None:
         for case in ("at-limit", "over-limit", "flag-off", "sqlite")
     ]
     + [(None, True, "mixed-cursors")],
+)
+@pytest.mark.skipif(
+    not (os.environ.get("OMNIGENT_TEST_DB_URI") or "sqlite").startswith("sqlite"),
+    reason="D1 bind-limit simulation requires SQLite",
 )
 def test_session_permissions_d1_bind_limit(store, db_uri, monkeypatch, user_id, with_after, case):
     """D1 bind-limit batches preserve grants and cursor filters."""

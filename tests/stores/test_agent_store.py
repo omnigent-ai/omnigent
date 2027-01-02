@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -1520,6 +1521,10 @@ def test_get_by_name_reads_at_most_two_rows_and_refuses_a_duplicate(
         )
     ]
     + [(True, "project", 101)],
+)
+@pytest.mark.skipif(
+    not (os.environ.get("OMNIGENT_TEST_DB_URI") or "sqlite").startswith("sqlite"),
+    reason="D1 bind-limit simulation requires SQLite",
 )
 def test_agents_get_many_d1_bind_limit(agent_store, monkeypatch, include_project, case, count):
     """D1 bind-limit batches preserve agents, including project fields."""
