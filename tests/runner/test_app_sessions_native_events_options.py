@@ -4229,9 +4229,10 @@ async def test_events_clear_on_claude_sdk_releases_the_idle_client(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", ["clear", "message"])
 @pytest.mark.parametrize("queued_ahead", ["message", "held_ticket"])
 async def test_cancelled_claude_sdk_clear_does_not_block_later_input(
-    monkeypatch: pytest.MonkeyPatch, queued_ahead: str
+    monkeypatch: pytest.MonkeyPatch, queued_ahead: str, cancelled: str
 ) -> None:
     """A clear cancelled while queued behind an ingest leaves the gate usable.
 
@@ -4285,7 +4286,9 @@ async def test_cancelled_claude_sdk_clear_does_not_block_later_input(
         clear = asyncio.create_task(
             client.post(
                 f"/v1/sessions/{sid}/events",
-                json={"type": "clear", "continue_in_new_session": True},
+                json=message
+                if cancelled == "message"
+                else {"type": "clear", "continue_in_new_session": True},
             )
         )
         for _ in range(20):  # Let the clear take its place in line.
