@@ -44,8 +44,12 @@ def _clean_session_stream_registry() -> None:
     of every later test by retaining the leak's slot.
     """
     session_stream._subscribers.clear()
+    session_stream._replay_buffers.clear()
+    session_stream._next_buffer_generation = 0
     yield
     session_stream._subscribers.clear()
+    session_stream._replay_buffers.clear()
+    session_stream._next_buffer_generation = 0
 
 
 async def _collect(conv_id: str, expected: int) -> list[dict[str, Any]]:
@@ -1553,3 +1557,174 @@ def test_failed_event_logs_omit_unrecognized_sources(
     for record in [*sse_records, *audit_records]:
         assert record.attributes["error_code"] == "failed"
         assert "error_source" not in record.attributes
+
+
+@pytest.mark.asyncio
+async def test_subscribe_with_replay_captures_buffer_and_live_tail_without_overlap() -> None:
+    conversation_id = "conv_replay_atomic"
+    session_stream.publish(conversation_id, {"type": "event", "value": 1})
+    epoch = session_stream.stream_epoch()
+    generation = session_stream._replay_buffers[conversation_id].generation
+    subscription = session_stream.subscribe_with_replay(
+        conversation_id,
+        requested=True,
+        cursor_epoch=epoch,
+        cursor_generation=generation,
+        after_seq=0,
+    )
+    # This publication happens after registration and must land only in the live queue.
+    session_stream.publish(conversation_id, {"type": "event", "value": 2})
+
+    events = session_stream.iterate_subscription(conversation_id, subscription)
+    try:
+        first = await anext(events)
+        second = await anext(events)
+    finally:
+        await events.aclose()
+
+    assert subscription.replay_status == "hit"
+    assert isinstance(first, session_stream.SequencedEvent)
+    assert isinstance(second, session_stream.SequencedEvent)
+    assert [(event.seq, event.event["value"]) for event in (first, second)] == [(1, 1), (2, 2)]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_publish_is_captured_once_on_either_side_of_subscription() -> None:
+    conversation_id = "conv_replay_race"
+    session_stream.publish(conversation_id, {"type": "event", "value": 1})
+    last_seq = 1
+    for value in range(2, 22):
+        start = threading.Barrier(2)
+
+        def publish_at_registration(start: threading.Barrier = start, value: int = value) -> None:
+            start.wait()
+            session_stream.publish(conversation_id, {"type": "event", "value": value})
+
+        producer = threading.Thread(target=publish_at_registration)
+        producer.start()
+        start.wait()
+        subscription = session_stream.subscribe_with_replay(
+            conversation_id,
+            requested=True,
+            cursor_epoch=session_stream.stream_epoch(),
+            cursor_generation=session_stream._replay_buffers[conversation_id].generation,
+            after_seq=last_seq,
+        )
+        producer.join(timeout=2)
+        assert not producer.is_alive()
+
+        events = session_stream.iterate_subscription(conversation_id, subscription)
+        try:
+            event = await asyncio.wait_for(anext(events), timeout=2)
+        finally:
+            await events.aclose()
+        assert isinstance(event, session_stream.SequencedEvent)
+        assert event.seq == value
+        assert event.event["value"] == value
+        last_seq = event.seq
+
+
+@pytest.mark.asyncio
+async def test_replay_ring_eviction_and_future_cursors_miss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(session_stream, "_REPLAY_BUFFER_MAX_EVENTS", 2)
+    conversation_id = "conv_replay_eviction"
+    for value in range(1, 4):
+        session_stream.publish(conversation_id, {"type": "event", "value": value})
+    epoch = session_stream.stream_epoch()
+    generation = session_stream._replay_buffers[conversation_id].generation
+
+    stale = session_stream.subscribe_with_replay(
+        conversation_id,
+        requested=True,
+        cursor_epoch=epoch,
+        cursor_generation=generation,
+        after_seq=0,
+    )
+    retained = session_stream.subscribe_with_replay(
+        conversation_id,
+        requested=True,
+        cursor_epoch=epoch,
+        cursor_generation=generation,
+        after_seq=1,
+    )
+    future = session_stream.subscribe_with_replay(
+        conversation_id,
+        requested=True,
+        cursor_generation=generation,
+        cursor_epoch=epoch,
+        after_seq=4,
+    )
+
+    assert stale.replay_status == "miss"
+    assert retained.replay_status == "hit"
+    assert [(event.seq, event.event["value"]) for event in retained.replay_events] == [
+        (2, 2),
+        (3, 3),
+    ]
+    assert future.replay_status == "miss"
+    session_stream.close(conversation_id)
+    for subscription in (stale, retained, future):
+        events = session_stream.iterate_subscription(conversation_id, subscription)
+        async for _event in events:
+            pass
+
+
+@pytest.mark.asyncio
+async def test_replay_lru_eviction_only_invalidates_evicted_buffer() -> None:
+    evicted_session = "conv_replay_evicted"
+    active_session = "conv_replay_active"
+    session_stream.publish(evicted_session, {"type": "event", "value": 1})
+    session_stream.publish(active_session, {"type": "event", "value": 1})
+    process_epoch = session_stream.stream_epoch()
+    evicted_generation = session_stream._replay_buffers[evicted_session].generation
+    active_generation = session_stream._replay_buffers[active_session].generation
+    active_subscription = session_stream.subscribe_with_replay(
+        active_session,
+        requested=True,
+        cursor_epoch=process_epoch,
+        cursor_generation=active_generation,
+        after_seq=1,
+    )
+
+    for index in range(session_stream._REPLAY_BUFFER_MAX_SESSIONS - 1):
+        session_stream.publish(f"conv_replay_filler_{index}", {"type": "event"})
+
+    assert evicted_session not in session_stream._replay_buffers
+    assert active_session in session_stream._replay_buffers
+    assert session_stream.stream_epoch() == process_epoch
+    missing_buffer = session_stream.subscribe_with_replay(
+        evicted_session,
+        requested=True,
+        cursor_epoch=process_epoch,
+        cursor_generation=evicted_generation,
+        after_seq=0,
+    )
+    active_cursor = session_stream.subscribe_with_replay(
+        active_session,
+        requested=True,
+        cursor_epoch=process_epoch,
+        cursor_generation=active_generation,
+        after_seq=1,
+    )
+    session_stream.publish(evicted_session, {"type": "event", "value": 2})
+    evicted_again = session_stream.subscribe_with_replay(
+        evicted_session,
+        requested=True,
+        cursor_epoch=process_epoch,
+        cursor_generation=evicted_generation,
+        after_seq=1,
+    )
+    assert missing_buffer.replay_status == "miss"
+    assert evicted_again.replay_status == "miss"
+    assert active_subscription.replay_status == active_cursor.replay_status == "hit"
+    assert session_stream._replay_buffers[evicted_session].generation > evicted_generation
+    assert session_stream.stream_epoch() == process_epoch
+    for session_id, subscription in (
+        (active_session, active_subscription),
+        (evicted_session, missing_buffer),
+        (evicted_session, evicted_again),
+        (active_session, active_cursor),
+    ):
+        session_stream.unregister_subscription(session_id, subscription)

@@ -1496,16 +1496,18 @@ def _signal_harness_elicitation_resolved_by_id(
     parked.resolved_elsewhere.set()
 
 
-def _format_sse(event_type: str, data: dict[str, Any]) -> str:
+def _format_sse(event_type: str, data: dict[str, Any], event_id: str | None = None) -> str:
     """
     Format an SSE event string for the wire.
 
     :param event_type: SSE event name, e.g.
         ``"response.output_text.delta"``.
     :param data: The event payload dict.
+    :param event_id: Optional SSE cursor for the event.
     :returns: A formatted SSE message string ending in two newlines.
     """
-    return f"event: {event_type}\ndata: {json.dumps(data)}\n\n"
+    id_line = f"id: {event_id}\n" if event_id is not None else ""
+    return f"{id_line}event: {event_type}\ndata: {json.dumps(data)}\n\n"
 
 
 class _SharedSseEncodings:
@@ -11920,15 +11922,13 @@ async def _stream_live_events(
     presence_root_id: str | None = None,
     viewer_owns_session: Callable[[], Awaitable[bool]] | None = None,
     still_readable: Callable[[], Awaitable[bool]] | None = None,
+    stream_subscription: session_stream.ReplaySubscription | None = None,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
 
-    Events are delivered live from the moment :func:`session_stream.subscribe`
-    is invoked forward — there is no buffer and no replay. Events
-    published before this generator subscribed are lost; clients
-    reconcile pre-subscribe state via the snapshot endpoint
-    (``GET /v1/sessions/{id}``) and dedupe by item id.
+    A cursor subscription replays its captured events before the live tail.
+    Without a cursor, the stream keeps the existing snapshot-on-connect setup.
 
     An intentional session close emits ``[DONE]``. Server shutdown and
     subscriber overflow instead end without it so clients reconnect and
@@ -11969,11 +11969,10 @@ async def _stream_live_events(
         child-session events.
     :param session_id: Session/conversation identifier whose stream
         to subscribe to, e.g. ``"conv_abc123"``.
-    :param on_subscribed: Optional snapshot-on-connect hook forwarded to
-        :func:`session_stream.subscribe`; its events are yielded ahead of
-        the live tail so a fresh client sees current resource state
-        without polling. ``None`` (default) keeps the pure live-tail
-        shape used by callers that reconcile via the snapshot endpoint.
+    :param on_subscribed: Optional async snapshot-on-connect hook. Its events
+        are yielded ahead of the live tail so a fresh client sees current
+        resource state without polling.
+    :param stream_subscription: Optional cursor subscription captured by the route.
     :param viewer_user_id: Authenticated identity to register in the
         session's presence registry for this stream's lifetime, e.g.
         ``"alice@example.com"``. ``None`` (default, and the reserved
@@ -12023,21 +12022,31 @@ async def _stream_live_events(
     try:
         # ``aclosing`` propagates outer ``aclose`` into ``subscribe``;
         # a bare ``async for`` would leave the subscriber slot until GC.
-        async with contextlib.aclosing(
-            session_stream.subscribe(
+        if stream_subscription is None:
+            stream_subscription = session_stream.subscribe_with_replay(
                 session_id,
+                requested=False,
+                pre_ready_snapshot=lambda: inflight_text.snapshot_for(session_id),
+            )
+        async with contextlib.aclosing(
+            session_stream.iterate_subscription(
+                session_id,
+                stream_subscription,
                 heartbeat_interval_s=_SESSION_STREAM_HEARTBEAT_INTERVAL_S,
                 ready_event={"type": "session.heartbeat"},
-                # In-flight text replay must be captured synchronously at slot
-                # registration (before ``ready_event`` suspends), not in the
-                # async ``on_subscribed`` hook, or window deltas double-render.
-                # Resource state stays in ``on_subscribed`` — it needs
-                # awaits and is not dedup-sensitive.
-                pre_ready_snapshot=lambda: inflight_text.snapshot_for(session_id),
                 on_subscribed=on_subscribed,
             )
         ) as live_events:
-            async for event in live_events:
+            async for streamed_event in live_events:
+                if isinstance(streamed_event, session_stream.SequencedEvent):
+                    event = streamed_event.event
+                    event_id = (
+                        f"{stream_subscription.stream_epoch}:"
+                        f"{streamed_event.generation}:{streamed_event.seq}"
+                    )
+                else:
+                    event = streamed_event
+                    event_id = None
                 event_type = event.get("type")
                 # A heartbeat carries no session data, so an idle stream reads nothing.
                 if still_readable is not None and event_type != "session.heartbeat":
@@ -12053,6 +12062,8 @@ async def _stream_live_events(
                 # Validated and encoded once per published event, then shared
                 # by every viewer of the session.
                 wire = _shared_sse_encodings.encode(event, event_type)
+                if event_id is not None:
+                    wire = f"id: {event_id}\n{wire}"
                 if event_type == "browser.action_request" and event.get("bound_device"):
                     if owns_session is None:
                         owns_session = viewer_owns_session is not None and (

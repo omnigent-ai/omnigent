@@ -1,19 +1,17 @@
 """Pure pub-sub in-process live stream for real-time SSE delivery.
 
 This module is a fan-out broadcaster keyed by ``conversation_id``.
-Every active call to :func:`subscribe` owns its own bounded ephemeral
-mailbox; :func:`publish` fans the event out to all mailboxes
-currently subscribed to that conversation_id. A subscriber that falls
-behind past the bound is disconnected so it can recover through the
-snapshot + live-tail reconnect contract. Events emitted before any
-subscriber is connected are LOST — there is no buffer and no replay.
-Clients that need to recover state across a disconnect fetch
-``GET /v1/sessions/{id}`` for the persisted history and dedupe by item id.
+Every active call to :func:`subscribe` owns its own bounded mailbox;
+:func:`publish` fans events out and retains a bounded per-session replay
+window. :func:`subscribe_with_replay` atomically joins that window to the live
+tail. A stale cursor falls back to the session snapshot and deduplication by
+item id.
 
 This module owns no per-conversation lifecycle. There is no
 ``register`` / ``unregister`` step: the first ``subscribe`` call
 lazily creates a subscriber slot, and the last ``subscribe`` to
-exit removes the slot in its ``finally`` block.
+exit removes the slot in its ``finally`` block. Replay buffers use a bounded
+LRU and need no explicit session cleanup hook.
 
 Producer (workflow thread, sync):
     publish(conversation_id, event)  — thread-safe broadcast
@@ -33,9 +31,11 @@ import logging
 import math
 import threading
 from collections import deque
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal
+
+from cachetools import LRUCache
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.debug_logging import (
@@ -53,6 +53,8 @@ _logger = logging.getLogger(__name__)
 
 # A generous burst allowance that still bounds one stalled subscriber's memory.
 _SUBSCRIBER_QUEUE_MAX_EVENTS = 1024
+_REPLAY_BUFFER_MAX_EVENTS = 256
+_REPLAY_BUFFER_MAX_SESSIONS = 1024
 
 # Sentinel objects that signal terminal subscriber states.
 _DONE = object()
@@ -63,6 +65,35 @@ class SubscriberOverflowError(RuntimeError):
     """Raised when a subscriber falls behind the bounded live-event queue."""
 
 
+@dataclass(frozen=True)
+class SequencedEvent:
+    """An accepted published event with its per-session cursor."""
+
+    event: dict[str, Any]
+    seq: int
+    generation: int
+
+
+@dataclass
+class _ReplayBuffer:
+    generation: int
+    last_seq: int = 0
+    events: deque[SequencedEvent] = field(
+        default_factory=lambda: deque(maxlen=_REPLAY_BUFFER_MAX_EVENTS)
+    )
+
+
+@dataclass(frozen=True)
+class ReplaySubscription:
+    """An atomically registered stream and its captured replay decision."""
+
+    subscriber: _Subscriber
+    replay_events: tuple[SequencedEvent, ...]
+    pre_ready_events: tuple[dict[str, Any], ...]
+    replay_status: Literal["none", "hit", "miss"]
+    stream_epoch: str
+
+
 _lock = threading.Lock()
 
 
@@ -71,12 +102,13 @@ class _Subscriber:
     """A bounded mailbox shared by producer threads and one async consumer."""
 
     loop: asyncio.AbstractEventLoop
-    pending: deque[dict[str, Any] | object] = field(default_factory=deque)
+    pending: deque[dict[str, Any] | SequencedEvent | object] = field(default_factory=deque)
     ready: asyncio.Event = field(default_factory=asyncio.Event)
     notified: bool = False
     overflowed: bool = False
+    last_seq: int = 0
 
-    def enqueue(self, item: dict[str, Any] | object) -> None:
+    def enqueue(self, item: dict[str, Any] | SequencedEvent | object) -> None:
         """Append under ``_lock``; retain at most one loop wakeup per backlog."""
         if self.overflowed:
             return
@@ -90,7 +122,7 @@ class _Subscriber:
             self.loop.call_soon_threadsafe(self.ready.set)
             self.notified = True
 
-    async def receive(self) -> dict[str, Any] | object:
+    async def receive(self) -> dict[str, Any] | SequencedEvent | object:
         """Wait for a producer notification and consume the oldest item."""
         await self.ready.wait()
         with _lock:
@@ -102,12 +134,124 @@ class _Subscriber:
 
 
 _subscribers: WorkspaceScopedCache[str, set[_Subscriber]] = WorkspaceScopedCache()
+_replay_buffers: WorkspaceScopedCache[str, _ReplayBuffer] = WorkspaceScopedCache(
+    lambda: LRUCache(maxsize=_REPLAY_BUFFER_MAX_SESSIONS)
+)
+_next_buffer_generation = 0
+
+
+def stream_epoch() -> str:
+    """Return the process boot epoch used by the stream response header."""
+    return inflight_text.stream_epoch()
+
+
+def _buffer_for_publish(conversation_id: str, initial_seq: int) -> _ReplayBuffer:
+    """Get or create a bounded replay buffer while ``_lock`` is held."""
+    global _next_buffer_generation
+    if conversation_id in _replay_buffers:
+        return _replay_buffers[conversation_id]
+    _next_buffer_generation += 1
+    buffer = _ReplayBuffer(generation=_next_buffer_generation, last_seq=initial_seq)
+    _replay_buffers[conversation_id] = buffer
+    return buffer
+
+
+def _register_subscriber(
+    conversation_id: str,
+    pre_ready_snapshot: Callable[[], Iterable[dict[str, Any]]] | None = None,
+) -> tuple[_Subscriber, tuple[dict[str, Any], ...]]:
+    """Register a mailbox and inherit its session's current sequence."""
+    entry = _Subscriber(asyncio.get_running_loop())
+    with _lock:
+        active = _subscribers.get(conversation_id)
+        buffer = _replay_buffers.get(conversation_id)
+        entry.last_seq = max(
+            buffer.last_seq if buffer is not None else 0,
+            max((subscriber.last_seq for subscriber in active or ()), default=0),
+        )
+        _subscribers.setdefault(conversation_id, set()).add(entry)
+        snapshot = _read_pre_ready_snapshot(conversation_id, pre_ready_snapshot)
+    return entry, snapshot
+
+
+def _read_pre_ready_snapshot(
+    conversation_id: str,
+    snapshot_hook: Callable[[], Iterable[dict[str, Any]]] | None,
+) -> tuple[dict[str, Any], ...]:
+    """Capture dedup-sensitive state while publication is excluded by ``_lock``."""
+    if snapshot_hook is None:
+        return ()
+    try:
+        return tuple(snapshot_hook())
+    except Exception:
+        _logger.debug(
+            "session_stream pre_ready_snapshot failed for %s", conversation_id, exc_info=True
+        )
+        return ()
+
+
+def subscribe_with_replay(
+    conversation_id: str,
+    *,
+    requested: bool,
+    cursor_epoch: str | None = None,
+    cursor_generation: int | None = None,
+    after_seq: int | None = None,
+    pre_ready_snapshot: Callable[[], Iterable[dict[str, Any]]] | None = None,
+) -> ReplaySubscription:
+    """Atomically register a live mailbox and capture its bounded replay slice."""
+    entry = _Subscriber(asyncio.get_running_loop())
+    with _lock:
+        active = _subscribers.get(conversation_id)
+        buffer = _replay_buffers.get(conversation_id)
+        current_seq = max(
+            buffer.last_seq if buffer is not None else 0,
+            max((subscriber.last_seq for subscriber in active or ()), default=0),
+        )
+        entry.last_seq = current_seq
+        _subscribers.setdefault(conversation_id, set()).add(entry)
+        epoch = inflight_text.stream_epoch()
+        replay_events: tuple[SequencedEvent, ...] = ()
+        status: Literal["none", "hit", "miss"]
+        if not requested:
+            status = "none"
+        elif (
+            cursor_epoch != epoch
+            or buffer is None
+            or cursor_generation != buffer.generation
+            or after_seq is None
+            or after_seq > current_seq
+        ):
+            status = "miss"
+        elif after_seq == current_seq:
+            status = "hit"
+        elif not buffer.events or after_seq < buffer.events[0].seq - 1:
+            status = "miss"
+        else:
+            replay_events = tuple(event for event in buffer.events if event.seq > after_seq)
+            status = "hit"
+        snapshot = (
+            ()
+            if status == "hit"
+            else _read_pre_ready_snapshot(conversation_id, pre_ready_snapshot)
+        )
+    return ReplaySubscription(entry, replay_events, snapshot, status, epoch)
+
+
+def unregister_subscription(conversation_id: str, subscription: ReplaySubscription) -> None:
+    """Remove a registered subscriber; safe to call more than once."""
+    with _lock:
+        subs = _subscribers.get(conversation_id)
+        if subs is not None:
+            subs.discard(subscription.subscriber)
+            if not subs:
+                _subscribers.pop(conversation_id, None)
 
 
 def _schedule_delivery(
     conversation_id: str,
     subscriber: _Subscriber,
-    item: dict[str, Any] | object,
+    item: dict[str, Any] | SequencedEvent | object,
 ) -> bool:
     """Schedule one delivery, dropping a slot whose loop has closed."""
     # Re-check membership under the same lock subscribe cleanup uses. A slot
@@ -369,14 +513,12 @@ def publish(
     """
     Broadcast an event to every active subscriber of the given
     conversation (called from sync workflow thread). The event
-    payload is delivered verbatim — no sequence number or other
-    ordering field is added on the wire. Events emitted while no
-    subscriber is connected are dropped silently; reconnecting
-    clients use the snapshot endpoint, not replay.
+    payload is delivered verbatim to existing subscribers. A per-session
+    sequence is kept beside it for SSE cursor framing; it is not added to the
+    event payload. Events are retained even when no subscriber is connected.
 
-    No-op when ``_subscribers`` has no entry for this
-    ``conversation_id`` (typical between turns when nothing is
-    listening).
+    Events are buffered even without an active subscriber. The return count
+    still reports only live subscriber queues that accepted the event.
 
     :param conversation_id: The conversation to publish to,
         e.g. ``"conv_abc123"``.
@@ -388,8 +530,8 @@ def publish(
         the Omnigent route layer validates each emitted dict against
         the union before serializing, so an unmodelled event
         fails loud at the SSE boundary.
-    :returns: The number of subscriber slots where delivery was
-        successfully scheduled (``0`` when nothing was listening or the
+    :returns: The number of live subscriber slots where delivery was
+        successfully scheduled (``0`` when no one was listening or the
         event was suppressed). A slow subscriber's queue may still overflow
         after dispatch, so a positive count is presence, not delivery.
         Callers that need a live listener — e.g. the browser action bridge —
@@ -401,29 +543,44 @@ def publish(
     # server produces — including ones with no live subscriber.
     _log_sse_event(conversation_id, event)
     disconnect_outcome.observe_event(conversation_id, event)
-    # Track reconnect state and centrally suppress or rewrite native deltas
-    # before they reach subscribers.
-    live_event = inflight_text.record_publish(conversation_id, event)
-    # Side-channel: keep the cross-session pending-elicitations
-    # index in step with the SSE stream. Only acts on
-    # ``response.elicitation_request`` events; every other event
-    # type is a single dict lookup and a return. A suppressed event is
-    # always a text delta, never an elicitation, so this still runs.
+    # Keep pending-state observers outside the stream lock; they may schedule
+    # follow-up work in other runtime components.
     if pending_condition is None:
         pending_elicitations.record_publish(conversation_id, event)
     elif not pending_elicitations.record_publish(
         conversation_id, event, condition=pending_condition
     ):
         return 0
-    if live_event is None:
-        return 0
     with _lock:
-        subs = list(_subscribers.get(conversation_id, ()))
-    scheduled = 0
-    for subscriber in subs:
-        if _schedule_delivery(conversation_id, subscriber, live_event):
-            scheduled += 1
-    return scheduled
+        # Snapshot registration shares this lock, so its in-flight text read
+        # cannot include an event that is also queued as live.
+        live_event = inflight_text.record_publish(conversation_id, event)
+        if live_event is None:
+            return 0
+        subs = _subscribers.get(conversation_id)
+        active_seq = max((subscriber.last_seq for subscriber in subs or ()), default=0)
+        existing_buffer = _replay_buffers.get(conversation_id)
+        buffer = _buffer_for_publish(
+            conversation_id,
+            max(active_seq, existing_buffer.last_seq if existing_buffer is not None else 0),
+        )
+        buffer.last_seq += 1
+        sequenced_event = SequencedEvent(live_event, buffer.last_seq, buffer.generation)
+        buffer.events.append(sequenced_event)
+        scheduled = 0
+        if subs is not None:
+            for subscriber in tuple(subs):
+                subscriber.last_seq = buffer.last_seq
+                try:
+                    if subscriber.loop.is_closed():
+                        raise RuntimeError("subscriber loop is closed")
+                    subscriber.enqueue(sequenced_event)
+                    scheduled += 1
+                except RuntimeError:
+                    subs.discard(subscriber)
+            if not subs:
+                _subscribers.pop(conversation_id, None)
+        return scheduled
 
 
 def has_subscribers(conversation_id: str) -> bool:
@@ -431,11 +588,8 @@ def has_subscribers(conversation_id: str) -> bool:
     Return whether any live subscriber is currently registered for
     the given conversation.
 
-    Because this stream has no buffer and no replay, an event
-    published while this returns ``False`` is lost — callers can use
-    that to fail fast instead of awaiting a response that can never
-    arrive (e.g. a browser action dispatched to a session no renderer
-    is watching).
+    A false result means no live consumer is connected. The event may still be
+    retained for cursor replay, so callers use this only to detect live viewers.
 
     :param conversation_id: The conversation to check,
         e.g. ``"conv_abc123"``.
@@ -561,38 +715,39 @@ async def subscribe(
     :raises SubscriberOverflowError: If this subscriber falls behind the
         bounded event queue.
     """
-    entry = _Subscriber(asyncio.get_running_loop())
-    with _lock:
-        _subscribers.setdefault(conversation_id, set()).add(entry)
-    # Read the pre-ready snapshot synchronously here — after slot
-    # registration, before the ``yield`` below suspends. On the Omnigent event
-    # loop (where the relay calls ``publish``) nothing runs in between, so
-    # the snapshot and the live tail partition exactly: deltas before this
-    # point are in the snapshot, deltas after are on ``queue``. Reading it
-    # after ``yield ready_event`` instead lets the relay publish deltas
-    # into BOTH, which render twice.
-    try:
-        pre_ready_events: list[dict[str, Any]] = (
-            list(pre_ready_snapshot()) if pre_ready_snapshot is not None else []
-        )
-    except Exception:
-        _logger.debug(
-            "session_stream pre_ready_snapshot failed for %s",
+    entry, snapshot = _register_subscriber(conversation_id, pre_ready_snapshot)
+    subscription = ReplaySubscription(entry, (), snapshot, "none", inflight_text.stream_epoch())
+    async with contextlib.aclosing(
+        iterate_subscription(
             conversation_id,
-            exc_info=True,
+            subscription,
+            heartbeat_interval_s=heartbeat_interval_s,
+            ready_event=ready_event,
+            on_subscribed=on_subscribed,
         )
-        pre_ready_events = []
+    ) as events:
+        async for item in events:
+            yield item.event if isinstance(item, SequencedEvent) else item
+
+
+async def iterate_subscription(
+    conversation_id: str,
+    subscription: ReplaySubscription,
+    *,
+    heartbeat_interval_s: float | None = None,
+    ready_event: dict[str, Any] | None = None,
+    on_subscribed: Callable[[], Awaitable[Iterable[dict[str, Any]]]] | None = None,
+) -> AsyncGenerator[dict[str, Any] | SequencedEvent, None]:
+    """Yield replay, connect snapshots, and live events for a registered stream."""
+    entry = subscription.subscriber
     try:
         if ready_event is not None:
             yield ready_event
-        for pre_ready_event in pre_ready_events:
+        for replay_event in subscription.replay_events:
+            yield replay_event
+        for pre_ready_event in subscription.pre_ready_events:
             yield pre_ready_event
         if on_subscribed is not None:
-            # Gather the snapshot AFTER the slot is registered (above) so a
-            # delta published during the gather lands on ``queue`` and is
-            # yielded by the loop below — no missed events between snapshot
-            # and live tail (the broker has no buffer). Best-effort: a
-            # failing/slow hook must not block the live tail.
             try:
                 snapshot_events = await on_subscribed()
             except Exception:
@@ -611,12 +766,6 @@ async def subscribe(
                 try:
                     item = await asyncio.wait_for(entry.receive(), timeout=heartbeat_interval_s)
                 except TimeoutError:
-                    # Queue was idle past the heartbeat deadline. Emit
-                    # a synthetic keepalive. Its wire bytes give the
-                    # server's disconnect detection and the client's
-                    # SSE read-timeout something to fire against if
-                    # the socket has gone half-open (e.g. after a
-                    # laptop sleep).
                     yield {"type": "session.heartbeat"}
                     continue
             if item is _DONE:
@@ -626,12 +775,7 @@ async def subscribe(
                     f"session stream subscriber for {conversation_id!r} "
                     f"exceeded {_SUBSCRIBER_QUEUE_MAX_EVENTS} queued events"
                 )
-            assert isinstance(item, dict)
+            assert isinstance(item, (dict, SequencedEvent))
             yield item
     finally:
-        with _lock:
-            subs = _subscribers.get(conversation_id)
-            if subs is not None:
-                subs.discard(entry)
-                if not subs:
-                    _subscribers.pop(conversation_id, None)
+        unregister_subscription(conversation_id, subscription)
