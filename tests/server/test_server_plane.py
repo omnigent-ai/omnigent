@@ -192,6 +192,8 @@ async def test_plane_route_mounting(
     if web_ui:
         ui.mkdir()
         (ui / "index.html").write_text("<!doctype html><title>Test UI</title>")
+        (ui / "assets").mkdir()
+        (ui / "assets" / "app.js").write_text("console.log(1)")
     monkeypatch.setattr(app_module, "_WEB_UI_DIST", ui)
     project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", ALICE)
     SqlAlchemyFactorySettingsStore(db_uri).update(
@@ -238,6 +240,8 @@ async def test_plane_route_mounting(
         # the 404 proves the pruning, not a missing grant.
         session_read = await client.get(f"/v1/sessions/{seeded.id}", headers=AS_ALICE)
         assert session_read.status_code == (404 if plane == "project" else 200), session_read.text
+        asset = await client.get("/assets/app.js")
+        assert asset.status_code == (200 if web_ui and plane != "project" else 404), asset.text
     routes = {(path, method) for path, methods, _ in _routes(app) for method in methods}
     recorded = record_route_planes(app.routes)
     if plane == "project":
