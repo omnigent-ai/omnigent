@@ -125,6 +125,8 @@ export function FactoryProjectMemory({
             scopeKey={scopeKey}
             operations={projectMemoryOperations(projectId)}
             canEdit={canEdit}
+            // This only hides controls; the server is the gate, and answers 400 for a path
+            // spelled other than canonically.
             canEditPath={(path) =>
               canManage || (path !== "/identities" && !path.startsWith("/identities/"))
             }
