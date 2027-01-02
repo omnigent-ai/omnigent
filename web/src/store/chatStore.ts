@@ -9415,6 +9415,12 @@ export function adoptCompactionSpinners(blocks: AnyBlock[], responseId: string):
   return blocks.map((b) => (foreign(b) ? { ...b, ctx: { ...b.ctx, responseId } } : b));
 }
 
+/** Remove every "Compacting…" spinner once the compaction it shows has ended. */
+function withoutCompactionSpinners(s: ChatState): Partial<ConversationState> {
+  const blocks = s.blocks.filter((b) => b.type !== "compaction_loading");
+  return blocks.length === s.blocks.length ? {} : { blocks };
+}
+
 /**
  * Remove "Compacting…" spinners owned by the just-settled turn; a lost
  * compaction terminal is not replayed.
@@ -9817,7 +9823,11 @@ export async function pumpStreamEvents(
           activeResponse: { responseId: block.responseId, state: "streaming", error: null },
           status: "streaming",
         });
-        const adopted = adoptCompactionSpinners(get().blocks, block.responseId);
+        // A native-terminal response only delivers input to the agent's TUI;
+        // its compaction runs outside it, so the response never owns a spinner.
+        const adopted = get().isNativeTerminalSession
+          ? null
+          : adoptCompactionSpinners(get().blocks, block.responseId);
         if (adopted !== null) set({ blocks: adopted });
         continue;
       }
@@ -9985,7 +9995,10 @@ export async function pumpStreamEvents(
         }
         // A terminal for an already-settled (or stopped) turn must not take a
         // spinner published after it (an idle `/compact` is stamped with it).
-        const settlesTurn = endedId !== "" && (active === null || active.state === "streaming");
+        const settlesTurn =
+          endedId !== "" &&
+          !get().isNativeTerminalSession &&
+          (active === null || active.state === "streaming");
         // If the active response was already marked cancelled by an
         // earlier `session.interrupted`, keep that. Session events
         // are the authoritative source for user-initiated terminals.
@@ -11156,6 +11169,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       return;
     case "compaction_completed":
       settleLegacyPiCompact();
+      // A native agent compacts outside any response, so no turn end settles
+      // its spinner; completion itself does.
+      applyToConversation(withoutCompactionSpinners);
       // Update the context-ring immediately with the post-compaction token
       // estimate so the ring reflects the reduced context without waiting
       // for the next LLM response.completed event.
@@ -11169,10 +11185,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // compaction_loading block so the "Compacting…" shimmer disappears
       // without leaving a marker: a long compaction re-announces progress,
       // so more than one loading block may be present.
-      applyToConversation((s) => {
-        const blocks = s.blocks.filter((b) => b.type !== "compaction_loading");
-        return blocks.length === s.blocks.length ? {} : { blocks };
-      });
+      applyToConversation(withoutCompactionSpinners);
       return;
     case "policy_denied":
       // Policy denied the user input — drop the optimistic bubble (the
@@ -11830,8 +11843,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       }
       finalizeCurrentActive("cancelled", event.responseId, sourceConversationId);
       // Stopping the turn stops its compaction, and the idle that follows a
-      // native stop may name no turn, so the stop itself retires the spinner.
+      // native stop may name no turn, so the stop itself retires the spinner
+      // (every spinner in a native session, where no response owns one).
       applyToConversation((s) => {
+        if (s.isNativeTerminalSession) return withoutCompactionSpinners(s);
         const stopped = s.activeResponse?.responseId;
         const blocks = stopped ? withoutSettledCompactionSpinners(s.blocks, stopped) : null;
         return blocks === null ? {} : { blocks };
