@@ -45,6 +45,12 @@ _HARNESSES = {
     "pi": "PiExecutor",
     "qwen": None,
 }
+# Harnesses that fail closed on non-``none`` confinement still decode wrapper
+# payloads through ``resolve_harness_os_env`` and distinguish absent vs ``none``.
+_ALL_HARNESSES = {
+    **_HARNESSES,
+    "deepseek": "DeepSeekExecutor",
+}
 
 
 @pytest.fixture(params=_HARNESSES)
@@ -236,7 +242,7 @@ def test_shared_decoder_rejects_malformed_os_policy(
         assert error.value.__cause__ is not None
 
 
-@pytest.mark.parametrize("harness_name", _HARNESSES)
+@pytest.mark.parametrize("harness_name", _ALL_HARNESSES)
 def test_harness_rejects_malformed_os_policy(
     harness_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -245,7 +251,7 @@ def test_harness_rejects_malformed_os_policy(
         if name.startswith(f"HARNESS_{harness_name.upper()}_"):
             monkeypatch.delenv(name)
     monkeypatch.setenv(harness._ENV_OS_ENV, "{not-json")
-    executor_name = _HARNESSES[harness_name]
+    executor_name = _ALL_HARNESSES[harness_name]
     if executor_name is None:
         with pytest.raises(ValueError, match=harness._ENV_OS_ENV):
             harness._resolve_os_env()
@@ -272,7 +278,7 @@ def test_harness_preserves_complete_os_policy(
     assert harness._resolve_os_env() == spec
 
 
-@pytest.mark.parametrize("harness_name", _HARNESSES)
+@pytest.mark.parametrize("harness_name", _ALL_HARNESSES)
 def test_harness_default_requires_absent_policy(
     harness_name: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -56,6 +56,7 @@ from omnigent.runtime.workflow import (
     _bind_codex_gateway_credential,
     _build_claude_sdk_spawn_env,
     _build_codex_spawn_env,
+    _build_deepseek_spawn_env,
     _build_genie_spawn_env,
     _build_goose_spawn_env,
     _build_hermes_spawn_env,
@@ -2847,6 +2848,7 @@ def _call_builder(builder: object, spec: AgentSpec) -> dict[str, str]:  # type: 
         ("goose", _build_goose_spawn_env, "OMNIGENT_GOOSE_PATH"),
         ("qwen", _build_qwen_spawn_env, "OMNIGENT_QWEN_PATH"),
         ("hermes", _build_hermes_spawn_env, "OMNIGENT_HERMES_PATH"),
+        ("deepseek", _build_deepseek_spawn_env, "OMNIGENT_DSH_PATH"),
     ],
 )
 def test_spawn_env_threads_config_command_to_path(
@@ -2875,6 +2877,7 @@ def test_spawn_env_threads_config_command_to_path(
         ("goose", _build_goose_spawn_env, "OMNIGENT_GOOSE_PATH"),
         ("qwen", _build_qwen_spawn_env, "OMNIGENT_QWEN_PATH"),
         ("hermes", _build_hermes_spawn_env, "OMNIGENT_HERMES_PATH"),
+        ("deepseek", _build_deepseek_spawn_env, "OMNIGENT_DSH_PATH"),
     ],
 )
 def test_spawn_env_ambient_env_wins_over_config_command(
@@ -3147,3 +3150,184 @@ def test_genie_spawn_env_carries_no_model_or_provider(config_home: Path, tmp_pat
     ]
     assert leaked == []
     assert not any(key.startswith("HARNESS_CODEX_") for key in env)
+
+
+def test_deepseek_spawn_env_skips_incompatible_defaults_and_rejects_explicit_unsupported(
+    config_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Automatic provider selection preserves DeepSeek direct auth; explicit bad bindings fail."""
+    from omnigent.runtime.workflow import HarnessConfigurationError, _build_deepseek_spawn_env
+
+    # 0. Empty config with both ambient OPENAI_API_KEY / OPENROUTER_API_KEY and DEEPSEEK_API_KEY:
+    #    unrelated ambient keys must never hijack DeepSeek onto an OpenAI/OpenRouter gateway.
+    _write_config(config_home, {})
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-deepseek-direct")
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-unrelated-openai")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-unrelated-openrouter")
+    env_ambient = _build_deepseek_spawn_env(_make_spec(harness="deepseek"))
+    assert "HARNESS_DEEPSEEK_BASE_URL" not in env_ambient
+    assert "HARNESS_DEEPSEEK_API_KEY" not in env_ambient
+
+    # Explicitly configured OpenAI-compatible provider in config.yaml still routes as intended.
+    _write_config(config_home, _openai_default_config())
+    env_explicit = _build_deepseek_spawn_env(_make_spec(harness="deepseek"))
+    assert env_explicit.get("HARNESS_DEEPSEEK_BASE_URL") == "https://openai.example.com/v1"
+    assert env_explicit.get("HARNESS_DEEPSEEK_API_KEY")
+
+    # Saved non-default compatible OpenAI provider wins over ambient DEEPSEEK_API_KEY
+    # even when preceded by incompatible subscription/databricks entries in config order,
+    # and propagates configured context/output token limits (with spec context_window winning).
+    _write_config(
+        config_home,
+        {
+            "providers": {
+                "codex-sub": {"kind": "subscription", "cli": "codex", "default": False},
+                "dbx-nondefault": {"kind": "databricks", "profile": "my-dbx", "default": False},
+                "saved-vllm": {
+                    "kind": "gateway",
+                    "default": False,
+                    "openai": {
+                        "base_url": "https://vllm.example.com/v1",
+                        "api_key": "vllm-key",
+                        "models": {"default": "qwen3.8-27b"},
+                        "context_window": 65536,
+                        "max_output_tokens": 8192,
+                    },
+                },
+            }
+        },
+    )
+    env_nondefault = _build_deepseek_spawn_env(_make_spec(harness="deepseek"))
+    assert env_nondefault.get("HARNESS_DEEPSEEK_BASE_URL") == "https://vllm.example.com/v1"
+    assert env_nondefault.get("HARNESS_DEEPSEEK_API_KEY") == "vllm-key"
+    assert env_nondefault.get("HARNESS_DEEPSEEK_MODEL") == "qwen3.8-27b"
+    assert env_nondefault.get("HARNESS_DEEPSEEK_CONTEXT_WINDOW") == "65536"
+    assert env_nondefault.get("HARNESS_DEEPSEEK_MAX_TOKENS") == "8192"
+
+    spec_with_window = _make_spec(harness="deepseek")
+    spec_with_window.executor.context_window = 49152
+    env_spec_window = _build_deepseek_spawn_env(spec_with_window)
+    assert env_spec_window.get("HARNESS_DEEPSEEK_CONTEXT_WINDOW") == "49152"
+    assert env_spec_window.get("HARNESS_DEEPSEEK_MAX_TOKENS") == "8192"
+
+    # A global auth block dsh cannot consume must not hide the saved compatible gateway.
+    saved_config = _yaml.safe_load((config_home / "config.yaml").read_text())
+    _write_config(
+        config_home, {**saved_config, "auth": {"type": "databricks", "profile": "my-dbx"}}
+    )
+    env_global_auth = _build_deepseek_spawn_env(_make_spec(harness="deepseek"))
+    assert env_global_auth.get("HARNESS_DEEPSEEK_BASE_URL") == "https://vllm.example.com/v1"
+
+    # Authoritative inference.harnesses binding works across canonical/alias spellings.
+    _write_config(
+        config_home,
+        {
+            "providers": {
+                "primary": {
+                    "kind": "gateway",
+                    "default": True,
+                    "openai": {
+                        "base_url": "https://primary.example.com/v1",
+                        "api_key": "primary-key",
+                        "models": {"default": "primary-model"},
+                    },
+                },
+                "bound-gw": {
+                    "kind": "gateway",
+                    "default": False,
+                    "openai": {
+                        "base_url": "https://bound.example.com/v1",
+                        "api_key": "bound-key",
+                        "models": {"default": "bound-default"},
+                    },
+                },
+            },
+            "inference": {
+                "harnesses": {
+                    "dsh": {
+                        "provider": "bound-gw",
+                        "default_model": "bound-pinned",
+                        "model_allowlist": ["bound-pinned"],
+                    }
+                }
+            },
+        },
+    )
+    bound_spec = _make_spec(harness="deepseek")
+    bound_spec.executor.config["harness"] = "deepseek-sdk"
+    env_bound = _build_deepseek_spawn_env(bound_spec)
+    assert env_bound.get("HARNESS_DEEPSEEK_BASE_URL") == "https://bound.example.com/v1"
+    assert env_bound.get("HARNESS_DEEPSEEK_MODEL") == "bound-pinned"
+
+    # 1. Anthropic-only default -> DeepSeek falls back to direct DEEPSEEK_API_KEY / dsh login.
+    _write_config(config_home, _anthropic_default_config())
+    env_ant = _build_deepseek_spawn_env(_make_spec(harness="deepseek"))
+    assert "HARNESS_DEEPSEEK_BASE_URL" not in env_ant
+    assert "HARNESS_DEEPSEEK_API_KEY" not in env_ant
+
+    # 2. Databricks default -> skipped automatically (no KeyError), preserving direct auth.
+    _write_config(
+        config_home,
+        {
+            "providers": {
+                "dbx": {"kind": "databricks", "default": True, "profile": "my-dbx"},
+                "sub": {"kind": "subscription", "cli": "codex", "default": False},
+            }
+        },
+    )
+    env_dbx = _build_deepseek_spawn_env(_make_spec(harness="deepseek"))
+    assert "HARNESS_DEEPSEEK_BASE_URL" not in env_dbx
+
+    # 3. Explicit Databricks or Subscription ProviderAuth -> HarnessConfigurationError.
+    with pytest.raises(HarnessConfigurationError, match="kind 'databricks'"):
+        _build_deepseek_spawn_env(_make_spec(harness="deepseek", auth=ProviderAuth(name="dbx")))
+    with pytest.raises(HarnessConfigurationError, match="subscription"):
+        _build_deepseek_spawn_env(_make_spec(harness="deepseek", auth=ProviderAuth(name="sub")))
+    with pytest.raises(HarnessConfigurationError, match="DatabricksAuth"):
+        _build_deepseek_spawn_env(
+            _make_spec(harness="deepseek", auth=DatabricksAuth(profile="my-dbx"))
+        )
+
+    # 4. Gateway without models.default and without executor.model -> rejected before launch.
+    _write_config(
+        config_home,
+        {
+            "providers": {
+                "model-less-gw": {
+                    "kind": "gateway",
+                    "default": True,
+                    "openai": {
+                        "base_url": "https://nomodel.example.com/v1",
+                        "api_key": "gw-key",
+                    },
+                }
+            }
+        },
+    )
+    with pytest.raises(HarnessConfigurationError, match="no default model"):
+        _build_deepseek_spawn_env(_make_spec(harness="deepseek"))
+    env_pinned_on_modelless = _build_deepseek_spawn_env(
+        _make_spec(harness="deepseek", model="pinned-vllm-model")
+    )
+    assert env_pinned_on_modelless.get("HARNESS_DEEPSEEK_MODEL") == "pinned-vllm-model"
+
+    # 5. auth_command-only OpenAI gateway -> rejected clearly rather than placeholder key.
+    _write_config(
+        config_home,
+        {
+            "providers": {
+                "cmd-gw": {
+                    "kind": "gateway",
+                    "default": True,
+                    "openai": {
+                        "base_url": "https://gw.example.com/v1",
+                        "auth_command": "printf %s dynamic-token",
+                        "models": {"default": "gw-model"},
+                    },
+                }
+            }
+        },
+    )
+    with pytest.raises(HarnessConfigurationError, match="auth_command"):
+        _build_deepseek_spawn_env(_make_spec(harness="deepseek"))

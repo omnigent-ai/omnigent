@@ -57,6 +57,7 @@ def _family(provider: ProviderEntry, harness: str, model: str | None = None) -> 
     elif canonical in {
         "codex",
         "codex-native",
+        "deepseek",
         "openai-agents",
         "qwen",
         "jcode",

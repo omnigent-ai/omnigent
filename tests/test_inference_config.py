@@ -161,7 +161,8 @@ def test_allowlist_preserves_compatible_provider_default() -> None:
 
 
 @pytest.mark.parametrize(
-    ("harness", "expected"), [("claude-native", "anthropic-default"), ("codex", "model-a")]
+    ("harness", "expected"),
+    [("claude-native", "anthropic-default"), ("codex", "model-a"), ("deepseek", "model-a")],
 )
 def test_provider_default_uses_harness_family(harness: str, expected: str) -> None:
     config = _config(**{harness: {"provider": "bifrost"}})
@@ -233,14 +234,30 @@ def test_rejects_invalid_binding_and_defaults(binding: dict[str, Any]) -> None:
 
 
 def test_rejects_conflicting_alias_bindings() -> None:
+    for pair in (("native-codex", "codex-native"), ("deepseek", "dsh")):
+        config = _config(**{pair[0]: {"provider": "bifrost"}, pair[1]: {"provider": "unity"}})
+        with pytest.raises(ValueError, match="Duplicate inference binding"):
+            parse_inference_config(config)
+
+
+def test_deepseek_aliases_share_binding_provider_and_allowlist() -> None:
     config = _config(
         **{
-            "native-codex": {"provider": "bifrost"},
-            "codex-native": {"provider": "unity"},
+            "deepseek-harness": {
+                "provider": "unity",
+                "default_model": "model-b",
+                "model_allowlist": ["model-b"],
+            }
         }
     )
-    with pytest.raises(ValueError, match="Duplicate inference binding"):
-        parse_inference_config(config)
+    for alias in ("deepseek", "dsh", "deepseek-harness", "deepseek-sdk"):
+        binding = binding_for_harness(config, alias)
+        assert binding is not None and binding.provider == "unity"
+        provider = resolve_bound_provider(config, alias)
+        assert provider is not None and provider.name == "unity"
+        assert resolve_bound_model(config, alias, None) == "model-b"
+        with pytest.raises(ModelNotAllowedError):
+            resolve_bound_model(config, alias, "model-a")
 
 
 def test_rejects_nonmapping_providers() -> None:

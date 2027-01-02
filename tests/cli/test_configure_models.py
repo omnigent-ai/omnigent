@@ -10,11 +10,12 @@ add/set-default/remove write paths surfaces here rather than silently.
 
 ``configure harnesses`` is a **three-level** picker. Level 1 shows every
 harness on a single compact row — the name on the left, then an aligned
-``✓``/``✗`` status column — in 0.3 priority order: ``1=Claude``,
-``2=Codex``, ``3=Cursor``, ``4=OpenCode``, ``5=Hermes``, ``6=Pi``,
-``7=Antigravity``, ``8=Qwen Code``, ``9=Goose``, ``10=Copilot``, ``11=Kiro``,
-``12=Kimi Code``, ``13=Import from OpenClaw``, ``14=Custom ACP agent``,
-``15=Quit``. There is no "More" folding — every harness is visible at once —
+``✓``/``✗`` status column — in priority order: ``1=Claude``,
+``2=Codex``, ``3=Genie``, ``4=Cursor``, ``5=OpenCode``, ``6=Hermes``, ``7=Pi``,
+``8=Antigravity``, ``9=Qwen Code``, ``10=Goose``, ``11=Devin``, ``12=Grok
+Build``, ``13=Jcode``, ``14=Copilot``, ``15=Kiro``, ``16=Kimi Code``,
+``17=DeepSeek Harness``, ``18=Import from OpenClaw``, ``19=Custom ACP agent``,
+``20=Quit``. There is no "More" folding — every harness is visible at once —
 and the actionable hint (install command / next step)
 renders only for the highlighted row, as the selector's description line.
 Selecting a harness drills into level 2 — its configured credentials, then ``+ Add a
@@ -1834,6 +1835,7 @@ def test_overview_lists_all_harnesses_in_priority_order(isolated_config, monkeyp
         "Copilot",
         "Kiro",
         "Kimi Code",
+        "DeepSeek Harness",
         "Import from OpenClaw",
         "Custom ACP agent",
         "Quit",
@@ -2000,9 +2002,8 @@ def test_setup_imports_openclaw_agents(isolated_config) -> None:
         encoding="utf-8",
     )
 
-    # 16 is the OpenClaw import row: hiding Devin's builtin ACP row moved every
-    # row after it one lower (see the dispatch table's note).
-    stdin = "\n".join(["17", "", "", "q"]) + "\n"
+    # 18 selects the OpenClaw import row.
+    stdin = "\n".join(["18", "", "", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 
     assert result.exit_code == 0, result.output
@@ -2024,7 +2025,7 @@ def test_setup_imports_openclaw_agents_from_user_selected_path(isolated_config) 
         encoding="utf-8",
     )
 
-    stdin = "\n".join(["17", "", str(selected), "", "q"]) + "\n"
+    stdin = "\n".join(["18", "", str(selected), "", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 
     assert result.exit_code == 0, result.output
@@ -2041,7 +2042,7 @@ def test_setup_rejects_user_selected_unrelated_file(isolated_config) -> None:
     selected = isolated_config / "package.json"
     selected.write_text('{"name": "unrelated"}', encoding="utf-8")
 
-    stdin = "\n".join(["17", "", str(selected), "2", "q"]) + "\n"
+    stdin = "\n".join(["18", "", str(selected), "2", "q"]) + "\n"
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=stdin)
 
     assert result.exit_code == 0, result.output
@@ -2244,7 +2245,7 @@ def test_overview_truncates_long_status_for_narrow_terminal(isolated_config, mon
         ("14", "_manage_copilot_harness"),
         ("15", "_manage_kiro_harness"),
         ("16", "_manage_kimi_harness"),
-        ("18", "_add_acp_agent"),
+        ("19", "_add_acp_agent"),
     ],
 )
 def test_overview_dispatches_to_correct_manager(
@@ -2267,6 +2268,51 @@ def test_overview_dispatches_to_correct_manager(
     result = CliRunner().invoke(cli, ["setup", "--no-internal-beta"], input=f"{choice}\nq\n")
     assert result.exit_code == 0, result.output
     assert called == [manager_attr]
+
+
+def test_setup_deepseek_drill_in_installs_logs_in_and_prints_route_help(
+    isolated_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Selecting row 17 runs the real DeepSeek manager through install, login, and route help."""
+    import omnigent.onboarding.harness_install as hi
+
+    state = {"installed": False}
+    installed_calls: list[str] = []
+    login_calls: list[str] = []
+
+    monkeypatch.setattr(
+        hi,
+        "harness_cli_installed",
+        lambda key, **_kwargs: state["installed"] if key == hi.DEEPSEEK_KEY else False,
+    )
+
+    def _fake_install(key: str) -> bool:
+        installed_calls.append(key)
+        state["installed"] = True
+        return True
+
+    def _fake_login(key: str) -> bool:
+        login_calls.append(key)
+        return True
+
+    monkeypatch.setattr(hi, "install_harness_cli", _fake_install)
+    monkeypatch.setattr(hi, "harness_login", _fake_login)
+
+    # Overview choice 17 -> DeepSeek drill-in:
+    # 1) uninstalled menu: [1 Install, 2 Sign in, 3 Show paths, 4 Back] -> pick 1
+    # 2) installed menu:   [1 Sign in, 2 Show paths, 3 Back] -> pick 1, 2, then 3
+    # 3) overview -> q
+    result = CliRunner().invoke(
+        cli,
+        ["setup"],
+        input="17\n1\n1\n2\n3\nq\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert installed_calls == [hi.DEEPSEEK_KEY]
+    assert login_calls == [hi.DEEPSEEK_KEY]
+    assert "Installing @deepseek-ai/dsh" in result.output
+    assert "DEEPSEEK_API_KEY" in result.output
+    assert "DSH_HOME" in result.output
 
 
 # Genie's onboarded config with a base_url urlparse rejects ("Invalid IPv6 URL").

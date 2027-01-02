@@ -80,6 +80,7 @@ from omnigent.onboarding.provider_config import (
     ProviderEntry,
     default_provider_for_harness,
     first_available_provider,
+    first_deepseek_compatible_provider,
     harness_family,
     load_config,
     load_providers,
@@ -171,7 +172,15 @@ _logger = logging.getLogger(__name__)
 
 
 AgentHarnessType = Literal[
-    "claude-sdk", "codex", "pi", "openai-agents-sdk", "antigravity", "kimi", "qwen", "goose"
+    "claude-sdk",
+    "codex",
+    "deepseek",
+    "pi",
+    "openai-agents-sdk",
+    "antigravity",
+    "kimi",
+    "qwen",
+    "goose",
 ]
 
 
@@ -512,6 +521,8 @@ _PROVIDER_HARNESS_FAMILY: dict[AgentHarnessType, str] = {
     "antigravity": OPENAI_FAMILY,
     # Qwen Code routes through OpenAI-compatible providers (like Kimi v1).
     "qwen": OPENAI_FAMILY,
+    # dsh mounts an OpenAI-compatible route in its session overlay.
+    "deepseek": OPENAI_FAMILY,
 }
 
 # Maps harnesses that gate the vendor-neutral gateway transport on a
@@ -694,6 +705,15 @@ def configure_agent_harness_with_provider(
             ),
         )
     if entry.kind == SUBSCRIPTION_KIND:
+        if harness_type == "deepseek":
+            raise HarnessConfigurationError(
+                "CLI subscription providers cannot drive the DeepSeek harness. "
+                "Configure a key/gateway provider or use direct authentication instead.",
+                diagnostic=(
+                    f"provider {entry.name!r} (kind 'subscription') belongs to another CLI "
+                    "and cannot be mounted by 'deepseek'."
+                ),
+            )
         # A logged-in CLI (claude / codex) carries its own auth; the
         # native/CLI harness reads its own login. Emitting inline-family
         # gateway vars here would point the harness at a non-existent
@@ -744,6 +764,16 @@ def configure_agent_harness_with_provider(
         return
 
     if entry.kind == DATABRICKS_KIND:
+        if harness_type not in _HARNESS_DATABRICKS_PROFILE:
+            raise HarnessConfigurationError(
+                "Databricks providers are not supported by the selected harness. "
+                "Configure a key/gateway provider or use direct authentication instead.",
+                diagnostic=(
+                    f"provider {entry.name!r} (kind 'databricks') cannot drive the "
+                    f"{harness_type!r} harness. Bind an OpenAI-compatible gateway/key "
+                    "provider or leave provider routing unset to use direct auth."
+                ),
+            )
         # A Databricks profile: reuse the existing ucode path so the
         # Databricks coding agent / polly keep working unchanged. The
         # profile name drives model + base URL + auth-command lookup from
@@ -782,6 +812,8 @@ def configure_agent_harness_with_provider(
         )
     if harness_type == "openai-agents-sdk":
         _apply_provider_to_openai_agents(env, family)
+    elif harness_type == "deepseek":
+        _apply_provider_to_deepseek(env, family)
     else:
         _apply_provider_family(env, harness_type, family)
 
@@ -933,6 +965,49 @@ def _apply_provider_to_openai_agents(env: dict[str, str], family: FamilyConfig) 
         env["HARNESS_OPENAI_AGENTS_USE_RESPONSES"] = (
             "true" if family.wire_api == RESPONSES_WIRE_API else "false"
         )
+
+
+def _apply_provider_to_deepseek(env: dict[str, str], family: FamilyConfig) -> None:
+    """Apply a provider family to the DeepSeek harness.
+
+    Like openai-agents, dsh takes the endpoint and key directly: the harness
+    wrap turns them into a provider route in the session overlay, so there is
+    no gateway enable flag.
+
+    :param env: Mutable spawn-env dict, modified in place.
+    :param family: The resolved ``openai`` provider family.
+    """
+    if family.auth_command and not family.api_key:
+        raise HarnessConfigurationError(
+            "The DeepSeek harness does not support auth_command gateway providers yet. "
+            "Configure a static api_key / api_key_ref or use direct DEEPSEEK_API_KEY / dsh login.",
+            diagnostic=(
+                "DeepSeek gateway routing cannot refresh tokens via auth_command; "
+                "use a static api_key / api_key_ref or unset provider routing."
+            ),
+        )
+    env["HARNESS_DEEPSEEK_BASE_URL"] = family.base_url
+    if family.api_key:
+        env["HARNESS_DEEPSEEK_API_KEY"] = family.api_key
+    if family.wire_api is not None:
+        env["HARNESS_DEEPSEEK_WIRE_API"] = (
+            "openai-responses" if family.wire_api == RESPONSES_WIRE_API else "openai-completions"
+        )
+    if "HARNESS_DEEPSEEK_MODEL" not in env:
+        if not family.default_model:
+            raise HarnessConfigurationError(
+                "DeepSeek gateway routing requires a model ID. Set 'executor.model' in "
+                "the agent spec or 'openai.models.default' on the configured provider.",
+                diagnostic=(
+                    f"OpenAI-compatible endpoint {family.base_url!r} has no default model "
+                    "configured and the agent spec sets no 'executor.model'."
+                ),
+            )
+        env["HARNESS_DEEPSEEK_MODEL"] = family.default_model
+    if "HARNESS_DEEPSEEK_CONTEXT_WINDOW" not in env and family.context_window is not None:
+        env["HARNESS_DEEPSEEK_CONTEXT_WINDOW"] = str(family.context_window)
+    if "HARNESS_DEEPSEEK_MAX_TOKENS" not in env and family.max_output_tokens is not None:
+        env["HARNESS_DEEPSEEK_MAX_TOKENS"] = str(family.max_output_tokens)
 
 
 def _optional_provider_family(
@@ -1283,6 +1358,10 @@ def _resolve_provider_for_build(
     explicit_default = default_provider_for_harness(explicit_config, harness)
     if explicit_default is not None:
         return explicit_default
+    if harness_type == "deepseek":
+        # dsh cannot use global auth or ambient keys: take the first saved compatible
+        # OpenAI-surface entry, else fall back to dsh's own auth.
+        return first_deepseek_compatible_provider(explicit_config) if for_launch else None
     global_auth = _load_global_auth()
     if isinstance(global_auth, DatabricksAuth):
         # None (readout / non-gateway) → defer to the builder's global-auth path.
@@ -2028,6 +2107,51 @@ def _build_pi_spawn_env(
     if os_env_payload is not None:
         env["HARNESS_PI_OS_ENV"] = os_env_payload
     _apply_harness_path_override(env, "pi")
+    return env
+
+
+def _build_deepseek_spawn_env(
+    spec: AgentSpec,
+    *,
+    cwd: Path | None = None,
+    workdir: Path | None = None,
+) -> dict[str, str]:
+    """
+    Build the env-var dict the DeepSeek harness wrap reads.
+
+    Maps ``spec.executor`` fields onto the ``HARNESS_DEEPSEEK_*`` vars defined
+    in ``omnigent/inner/deepseek_harness.py``, mirroring
+    :func:`_build_pi_spawn_env`.
+
+    :param spec: The agent spec.
+    :param cwd: Session workspace recorded on every dsh session.
+    :param workdir: The bundle path; unused, dsh reads no bundle resources.
+    :returns: Env-var overrides for the harness process.
+    """
+    env: dict[str, str] = {}
+    model = _resolve_bound_launch_model(spec, "deepseek")
+    if model is not None:
+        env["HARNESS_DEEPSEEK_MODEL"] = model
+    if spec.executor.context_window is not None:
+        env["HARNESS_DEEPSEEK_CONTEXT_WINDOW"] = str(spec.executor.context_window)
+    provider = _resolve_provider_for_build(spec, harness_type="deepseek", for_launch=True)
+    if provider is not None:
+        configure_agent_harness_with_provider(env, provider, harness_type="deepseek")
+    elif spec.executor.auth is not None:
+        raise HarnessConfigurationError(
+            "The DeepSeek harness accepts only 'type: provider' in executor.auth. "
+            "Name a key/gateway provider, or remove executor.auth to use direct authentication.",
+            diagnostic=(
+                f"executor.auth of type {type(spec.executor.auth).__name__!r} cannot be "
+                "mounted by 'deepseek'."
+            ),
+        )
+    if cwd is not None:
+        env["HARNESS_DEEPSEEK_CWD"] = str(cwd)
+    os_env_payload = _serialize_os_env(spec.os_env)
+    if os_env_payload is not None:
+        env["HARNESS_DEEPSEEK_OS_ENV"] = os_env_payload
+    _apply_harness_path_override(env, "deepseek")
     return env
 
 

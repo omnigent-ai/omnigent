@@ -4890,19 +4890,26 @@ def test_run_without_profile_leaves_preset_env_untouched(
     assert seen["value"] == "preset"
 
 
-def test_materialize_harness_launcher_file_kimi_gets_os_env() -> None:
-    """``run --harness kimi`` bakes a caller-process ``os_env`` so the SDK kimi
-    operates in the user's current directory, matching claude-sdk.
+@pytest.mark.parametrize(
+    ("canonical", "aliases"),
+    [
+        ("kimi", ("kimi", "kimi-code")),
+        ("deepseek", ("deepseek", "deepseek-harness", "deepseek-sdk", "dsh")),
+    ],
+)
+def test_materialize_harness_launcher_file_kimi_gets_os_env(
+    canonical: str, aliases: tuple[str, ...]
+) -> None:
+    """``run --harness`` bakes a caller-process ``os_env`` for binary-gated SDK harnesses.
 
-    Regression: kimi was missing from ``_OS_ENV_HARNESSES``, so its launcher
-    spec had no ``os_env`` block and the headless harness ran detached from the
-    cwd (the user saw it operate out of the /tmp spec dir, not their folder)."""
-    for alias in ("kimi", "kimi-code"):
+    Regression: missing ``_OS_ENV_HARNESSES`` membership drops ``os_env`` from the
+    launcher spec so the headless harness runs out of /tmp instead of the user's cwd."""
+    for alias in aliases:
         generated = _materialize_harness_launcher_file(
             harness=alias, model=None, system_prompt=None
         )
         raw = yaml.safe_load(generated.read_text())
-        assert raw["executor"]["harness"] == "kimi"
+        assert raw["executor"]["harness"] == canonical
         assert raw["os_env"] == {"type": "caller_process", "sandbox": {"type": "none"}}
 
 

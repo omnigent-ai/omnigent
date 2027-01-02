@@ -12777,6 +12777,7 @@ def _build_spawn_env_from_spec(
             _build_codex_spawn_env,
             _build_copilot_spawn_env,
             _build_cursor_spawn_env,
+            _build_deepseek_spawn_env,
             _build_genie_spawn_env,
             _build_goose_spawn_env,
             _build_hermes_spawn_env,
@@ -12795,6 +12796,8 @@ def _build_spawn_env_from_spec(
                 if resource_registry is not None and session_id is not None
                 else ""
             )
+        elif harness == "deepseek":
+            env = _build_deepseek_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
         elif harness == "genie":
             env = _build_genie_spawn_env(effective_spec, cwd=cwd, workdir=workdir)
             mode = genie_permission_mode or GENIE_UNKNOWN_PERMISSION_MODE
