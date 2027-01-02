@@ -2887,8 +2887,11 @@ async def test_turn_usage_keeps_its_connection_and_legacy_usage_clears_the_bindi
 
 
 @pytest.mark.asyncio
-async def test_executor_adapter_forwards_model_override_to_config() -> None:
+async def test_executor_adapter_forwards_model_override_and_session_to_config() -> None:
     """``request.model_override`` is threaded into ``ExecutorConfig.model``.
+
+    The turn's Omnigent session id rides along as ``ExecutorConfig.session_id``,
+    whether or not telemetry binds it.
 
     Validates the harness-subprocess half of the ``/model`` slash
     command's wire contract: AP's ``the harness HTTP client`` puts the
@@ -2917,13 +2920,17 @@ async def test_executor_adapter_forwards_model_override_to_config() -> None:
         ):
             assert config is not None
             captured["model"] = config.model
+            captured["session_id"] = config.session_id
             yield TurnComplete(response="ok")
 
     adapter = ExecutorAdapter(executor_factory=lambda: _CaptureExecutor())
     import asyncio
 
     ctx = TurnContext(
-        response_id="resp_model", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+        response_id="resp_model",
+        event_queue=asyncio.Queue(),
+        cancelled=asyncio.Event(),
+        session_id="conv_model",
     )
     request = CreateResponseRequest(
         model="my_coding_agent",
@@ -2937,6 +2944,7 @@ async def test_executor_adapter_forwards_model_override_to_config() -> None:
     # — that request.model_override lands on the config it hands
     # to the executor.
     assert captured["model"] == "openai/gpt-5.4-mini"
+    assert captured["session_id"] == "conv_model"
 
 
 class _AcceptingInjectionExecutor:

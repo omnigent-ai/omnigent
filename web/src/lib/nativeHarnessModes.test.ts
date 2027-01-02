@@ -2,6 +2,8 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  ACP_DEFAULT_PERMISSION_MODE,
+  acpPermissionOptions,
   canonicalNativeHarness,
   genieCreatePermissionMode,
   harnessAccountKey,
@@ -65,7 +67,34 @@ describe("nativePermissionOptions", () => {
   );
 });
 
+describe("acpPermissionOptions", () => {
+  it("offers the antigravity-acp session modes, with the default first", () => {
+    const options = acpPermissionOptions("antigravity-acp");
+    expect(options.map((option) => option.value)).toEqual([
+      "default",
+      "acceptEdits",
+      "plan",
+      "bypassPermissions",
+    ]);
+    expect(options[0]?.value).toBe(ACP_DEFAULT_PERMISSION_MODE);
+    expect(options.every((option) => option.args.length === 0)).toBe(true);
+  });
+
+  it("offers nothing for a harness without a session mode, and keeps native lists unchanged", () => {
+    expect(acpPermissionOptions("claude-sdk")).toEqual([]);
+    expect(acpPermissionOptions(null)).toEqual([]);
+    expect(nativePermissionOptions("antigravity-acp")).toEqual([]);
+  });
+});
+
 describe("permissionModeConcept", () => {
+  it("maps antigravity-acp modes onto shared concepts", () => {
+    expect(permissionModeConcept("antigravity-acp", "default")).toBe("manual");
+    expect(permissionModeConcept("antigravity-acp", "acceptEdits")).toBe("edit-automatic");
+    expect(permissionModeConcept("antigravity-acp", "plan")).toBe("read-only");
+    expect(permissionModeConcept("antigravity-acp", "bypassPermissions")).toBe("full-access");
+  });
+
   it("maps Claude and Codex vocabularies onto shared concepts", () => {
     expect(permissionModeConcept("claude-native", "default")).toBe("manual");
     expect(permissionModeConcept("claude-native", "plan")).toBe("read-only");

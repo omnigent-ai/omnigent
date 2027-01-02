@@ -24,14 +24,14 @@ def _subprocess_env(value: str | None) -> dict[str, str]:
     return env
 
 
-def test_prompt_timeout_defaults_and_override() -> None:
+def test_prompt_timeout_is_off_by_default_and_overridable() -> None:
     assert (
         subprocess.check_output(
             [sys.executable, "-c", _PRINT_TIMEOUT],
             env=_subprocess_env(None),
             text=True,
         ).strip()
-        == "300.0"
+        == "None"
     )
     assert (
         subprocess.check_output(
