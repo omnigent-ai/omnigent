@@ -17,6 +17,7 @@ from sqlalchemy import (
     func,
     or_,
     select,
+    text,
     tuple_,
 )
 from sqlalchemy import update as sql_update
@@ -32,10 +33,12 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
 from omnigent.entities import InboxItem
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
     DuplicateInboxItemError,
@@ -129,6 +132,11 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.inbox_item_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.inbox_item_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
@@ -381,6 +389,88 @@ class SqlAlchemyInboxItemStore(InboxItemStore):
 
     def count_unread(self, user_id: str, *, limit: int) -> int:
         """See base class."""
+        if bounded_store_reads_p2_enabled():
+            if limit <= 0:
+                return 0
+            workspace_id = current_workspace_id()
+            unread_code = encode_inbox_item_status("unread")
+            dialect_name = self._engine.dialect.name
+            page_cap = 500
+            multi_page = limit > page_cap
+            # Cloudflare D1 executes each HTTP /raw call in autocommit mode, and CockroachDB
+            # runs application transactions at READ COMMITTED (SERIALIZABLE overrides are
+            # prohibited), so limits above one page use a single-statement index-covered
+            # bounded aggregate on those dialects to preserve snapshot consistency.
+            if multi_page and dialect_name in {"cloudflare_d1", "cockroachdb"}:
+                single_stmt_bounded = (
+                    select(SqlInboxItem.id)
+                    .where(
+                        SqlInboxItem.workspace_id == workspace_id,
+                        SqlInboxItem.user_id == user_id,
+                        SqlInboxItem.status == unread_code,
+                    )
+                    .order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc())
+                    .limit(limit)
+                    .subquery()
+                )
+                with self._session("count_unread_inbox_items") as session:
+                    return int(
+                        session.execute(
+                            select(func.count()).select_from(single_stmt_bounded)
+                        ).scalar_one()
+                    )
+            # Keep multi-page counts inside one physical read snapshot:
+            # - SQLite: begin sqlite3's DBAPI transaction explicitly (PRAGMA setup leaves
+            #   SQLAlchemy's wrapper in_transaction while sqlite3 itself is not yet in one).
+            # - PostgreSQL & MySQL: REPEATABLE READ.
+            if multi_page:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_page else self._session
+            counted = 0
+            cursor: tuple[int, str] | None = None
+            with session_maker("count_unread_inbox_items") as session:
+                if multi_page:
+                    if dialect_name == "postgresql":
+                        session.execute(
+                            text("SET LOCAL TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                        )
+                    elif dialect_name == "sqlite":
+                        raw_conn = session.connection().connection.dbapi_connection
+                        if raw_conn is not None and not getattr(raw_conn, "in_transaction", False):
+                            raw_conn.execute("BEGIN")
+                while counted < limit:
+                    page_limit = min(page_cap, limit - counted)
+                    stmt = (
+                        select(SqlInboxItem.created_at, SqlInboxItem.id)
+                        .with_hint(
+                            SqlInboxItem,
+                            "FORCE INDEX (ix_inbox_items_user_status_created)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            SqlInboxItem.workspace_id == workspace_id,
+                            SqlInboxItem.user_id == user_id,
+                            SqlInboxItem.status == unread_code,
+                        )
+                        .order_by(SqlInboxItem.created_at.desc(), SqlInboxItem.id.desc())
+                        .limit(page_limit)
+                    )
+                    if cursor is not None:
+                        stmt = stmt.where(
+                            keyset_after(
+                                dialect_name,
+                                (SqlInboxItem.created_at, SqlInboxItem.id),
+                                cursor,
+                                descending=True,
+                            )
+                        )
+                    page = list(session.execute(stmt).all())
+                    counted += len(page)
+                    if len(page) < page_limit:
+                        break
+                    cursor = (page[-1][0], page[-1][1])
+            return counted
+
         bounded = (
             select(SqlInboxItem.id)
             .where(
