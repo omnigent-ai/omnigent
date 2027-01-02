@@ -394,6 +394,16 @@ An absence check on the chat pane's indicator supports "the chat pane shows no
 working indicator", not "the session shows no activity". Check every such place
 before claiming that none shows the state.
 
+A page-wide text read checks no element on screen. `body.inner_text()`,
+`text_content()` and `page.content()` include panels the viewer cannot see: a
+collapsed right panel keeps its Files tab mounted in a zero-width rail, so its
+"Sandbox is offline" text is still in that dump. `to_be_visible()` ignores this
+clipping too. Before a caption names a panel's content, or says it changed or
+went away, open or scroll to that panel on camera. Then assert the element
+showing the text with `to_be_in_viewport()` or view a frame that shows it;
+otherwise drop the claim. Brightness statistics and scene-change times show when
+frames change, not what they show.
+
 ### Timed captions inside the video
 
 For every newly captured clip, **burn in step-by-step captions before declaring
