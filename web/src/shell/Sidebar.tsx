@@ -438,6 +438,7 @@ import {
   EXPANDED_AUTOMATION_FAMILIES_STORAGE_KEY,
   EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
   groupConversations,
+  groupSidebarFolderConversations,
   MAX_STORED_COLLAPSED_SESSION_FAMILIES,
   moveCustomOrder,
   placeForksBelowSources,
@@ -3681,14 +3682,13 @@ function ConversationList({
       /** Shown for shared automation runs; the viewer has no such project yet. */
       placeholder: boolean;
       conversations: Conversation[];
-    }[] = folders.map((folder) => {
+    }[] = groupSidebarFolderConversations(
+      folders,
+      folders.length === 0 ? [] : folderCandidates.filter((c) => !pinnedIdSet.has(c.id)),
+      viewerId,
+      includeSharedRuns,
+    ).map(({ folder, conversations: inProject }) => {
       const { id, name } = folder;
-      // Folders contain sessions filed by id and owned by the viewer.
-      const inProject = folderCandidates.filter(
-        (c) =>
-          sessionInSidebarFolder(c, { id, name }, viewerId, includeSharedRuns) &&
-          !pinnedIdSet.has(c.id),
-      );
       inProject.forEach((c) => filedIds.add(c.id));
       return {
         id,
