@@ -253,15 +253,24 @@ export function withoutAttachedMarkers(text: string): string {
  * :returns: ``true`` for a system marker, ``false`` for a real user message.
  */
 export function isSystemUserContent(content: MessageContentBlock[]): boolean {
+  return systemUserMessage(content) !== null;
+}
+
+/** Whether a user-role message is an interrupt record, which ends a turn rather than starting one. */
+export function isInterruptUserContent(content: MessageContentBlock[]): boolean {
+  return systemUserMessage(content)?.kind === "interrupted";
+}
+
+function systemUserMessage(content: MessageContentBlock[]): ParsedSystemMessage | null {
   const hasAttachments = content.some((c) => c.type === "input_image" || c.type === "input_file");
-  if (hasAttachments) return false;
+  if (hasAttachments) return null;
   const text = withoutAttachedMarkers(
     content
       .filter(isTextBlock)
       .map((c) => c.text)
       .join(""),
   );
-  return parseSystemMessage(text) !== null;
+  return parseSystemMessage(text);
 }
 
 /**
