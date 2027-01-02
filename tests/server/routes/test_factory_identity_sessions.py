@@ -173,6 +173,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         features: str | FeatureFlags,
         *,
         conversations: SqlAlchemyConversationStore | None = None,
+        projects: SqlAlchemyProjectStore | None = None,
         permissions: SqlAlchemyPermissionStore | None = None,
         scheduled_tasks: SqlAlchemyScheduledTaskStore | None = None,
         plane: str = "all",
@@ -205,7 +206,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             permission_store=(
                 (permissions or SqlAlchemyPermissionStore(db_uri)) if authenticated else None
             ),
-            project_store=SqlAlchemyProjectStore(db_uri),
+            project_store=projects or SqlAlchemyProjectStore(db_uri),
             scheduled_task_store=scheduled_tasks,
             host_store=HostStore(db_uri),
             auth_provider=(auth_provider or UnifiedAuthProvider(source="header"))
