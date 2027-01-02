@@ -30,10 +30,9 @@ import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
 import {
-  applyStoredUiFontSize,
-  applyUiFontFamily,
-  readUiFontFamily,
-} from "./lib/uiFontPreferences";
+  applyWebFontCapabilityFromServerInfo,
+  restoreFontPreferences,
+} from "./lib/restoreFontPreferences";
 import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginationPreferences";
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
@@ -109,10 +108,9 @@ markMissingHighlightInheritance(document.documentElement);
 // can never float it — on any route, chat or auth. No-op off the iOS shell.
 hideNativeChatTerminalBar();
 
-// Apply saved font preferences before first paint. Without a saved size, CSS
-// keeps its viewport-specific default.
-applyStoredUiFontSize();
-applyUiFontFamily(readUiFontFamily());
+// Apply saved font CSS before first paint. Downloadable fonts wait for the
+// server capability probe below.
+restoreFontPreferences();
 
 // The standalone sidebar font size control was removed. Clear its legacy value
 // so sidebar items follow the shared desktop interface size.
@@ -149,7 +147,14 @@ const bootIdentityGate = withBootTimeout<string | null>(bootIdentity, null);
 function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
   const [info, setInfo] = useState<ServerInfo | "loading">(initialInfo);
   // A throttled boot read renders on the fallback until a retry answers.
-  useEffect(() => followServerInfo(bootServerInfo.settled, setInfo), []);
+  useEffect(
+    () =>
+      followServerInfo(bootServerInfo.settled, (resolved) => {
+        applyWebFontCapabilityFromServerInfo(resolved);
+        setInfo(resolved);
+      }),
+    [],
+  );
   // While the pull request metadata catalog is off, its database is deleted.
   useEffect(() => followPullRequestMetadataGate(info), [info]);
   useEffect(() => {
