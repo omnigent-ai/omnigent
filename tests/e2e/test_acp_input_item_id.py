@@ -171,7 +171,8 @@ def test_acp_prompt_names_readable_input_item(tmp_path: Path) -> None:
             assert rows[0]["item"]["content"][0]["text"] == "first input"
             assert rows[1]["item"]["content"][0]["text"] == "queued input two"
             assert rows[0]["item"]["id"] != rows[1]["item"]["id"]
-            assert rows[1]["prompt"]["params"]["prompt"][0]["text"].endswith("queued input two")
+            queued_prompt = rows[1]["prompt"]["params"]["prompt"][0]["text"]
+            assert queued_prompt == "queued input one\n\nqueued input two"
 
             skill = client.post(
                 f"/v1/sessions/{chat}/events",
