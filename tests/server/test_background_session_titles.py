@@ -409,6 +409,65 @@ async def test_generated_title_is_normalized_before_rename(db_uri: str) -> None:
     assert store.get_conversation(session_id).title == "Debug authentication timeout"
 
 
+async def test_background_rename_is_published_on_the_session_stream(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import session_stream
+
+    published: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(
+        session_stream, "publish", lambda sid, event: published.append((sid, event)) or 1
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = _seed_session(store, "Investigate authentication timeout")
+
+    async def generator(_request: BackgroundTitleRequest) -> str:
+        return "Debug authentication timeout"
+
+    coordinator = BackgroundSessionTitleCoordinator(store, generator)
+    coordinator.schedule(
+        session_id=session_id,
+        prompt="please investigate the authentication timeout",
+        expected_seed_title="Investigate authentication timeout",
+    )
+    await coordinator.wait_for_idle()
+
+    titles = [
+        (event["conversation_id"], event["title"])
+        for _sid, event in published
+        if event.get("type") == "session.title"
+    ]
+    assert titles == [(session_id, "Debug authentication timeout")]
+    assert all(sid == session_id for sid, _ in published)
+
+
+async def test_lost_rename_race_publishes_nothing(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import session_stream
+
+    published: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        session_stream, "publish", lambda _sid, event: published.append(event) or 1
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    session_id = _seed_session(store, "Investigate authentication timeout")
+    store.update_conversation(session_id, title="My own name")
+
+    async def generator(_request: BackgroundTitleRequest) -> str:
+        return "Debug authentication timeout"
+
+    coordinator = BackgroundSessionTitleCoordinator(store, generator)
+    coordinator.schedule(
+        session_id=session_id,
+        prompt="please investigate the authentication timeout",
+        expected_seed_title="Investigate authentication timeout",
+    )
+    await coordinator.wait_for_idle()
+
+    assert [e for e in published if e.get("type") == "session.title"] == []
+
+
 async def test_title_normalizer_rejects_empty_and_oversized_output() -> None:
     assert normalize_background_title(None) is None
     assert normalize_background_title("   \n  ") is None
@@ -606,7 +665,15 @@ class _TitlesByPrompt:
 
 
 @pytest.mark.parametrize("initial", ["Review linked issue", None])
-async def test_first_reply_refines_the_generated_title(db_uri: str, initial: str | None) -> None:
+async def test_first_reply_refines_the_generated_title(
+    db_uri: str, initial: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.runtime import session_stream
+
+    published: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        session_stream, "publish", lambda _sid, event: published.append(event) or 1
+    )
     store = SqlAlchemyConversationStore(db_uri)
     session_id = _first_turn_session(store)
     generator = _TitlesByPrompt(initial)
@@ -623,6 +690,10 @@ async def test_first_reply_refines_the_generated_title(db_uri: str, initial: str
     await coordinator.wait_for_idle()
 
     assert store.get_conversation(session_id).title == "Fix flaky upload retries"
+    # Open clients see the refined title without reloading.
+    assert [e["title"] for e in published if e.get("type") == "session.title"][-1] == (
+        "Fix flaky upload retries"
+    )
     assert generator.prompts[1] == (
         f"User request:\n{_FIRST_MESSAGE}\n\nAgent reply:\nThe issue is a flaky upload retry."
     )
