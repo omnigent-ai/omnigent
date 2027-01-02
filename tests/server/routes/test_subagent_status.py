@@ -37,9 +37,10 @@ _BACKGROUND_TASK = BackgroundTaskInfo(status="running", description="Wait for CI
 
 async def _flush_live_state() -> None:
     """Wait for ordered persistence and parent fanout before inspecting their effects."""
-    done = threading.Event()
-    session_live_state.submit("test_barrier", done.set)
-    assert await asyncio.to_thread(done.wait, 10)
+    for fan_out in (False, True):
+        done = threading.Event()
+        session_live_state.submit("test_barrier", done.set, fan_out=fan_out)
+        assert await asyncio.to_thread(done.wait, 10)
 
 
 @dataclass
