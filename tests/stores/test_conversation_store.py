@@ -12465,6 +12465,292 @@ def test_clear_runner_liveness_without_not_after_still_clears_unconditionally(
     assert connectivity[conv.id].runner_last_seen is None
 
 
+def test_bounded_touch_runner_liveness_pages_via_union_all_and_stamps_by_pk(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Bounded touch_runner_liveness reads runner pages via UNION ALL and stamps <=200 PKs/txn."""
+    from sqlalchemy import insert as sa_insert
+    from sqlalchemy import select as sa_select
+    from sqlalchemy import update as sa_update
+
+    from omnigent.db.db_models import SqlConversationMetadata, workspace_scope
+
+    exact_runner = "runner-exact-200"
+    heavy_runner = "runner-heavy-450"
+    heavy_runner_mixed = "runner-Heavy-450"
+    empty_runner = "runner-empty"
+    mixed_runner = "runner-Mixed-Case"
+    unlisted_runner = "runner-unlisted"
+    small_runners = [f"runner-small-{idx:02d}" for idx in range(25)]
+
+    rows: list[dict[str, Any]] = []
+    seq = 1
+    for ws in (0, 7):
+        specs: list[tuple[str | None, int]] = [
+            (exact_runner, 200),
+            (mixed_runner, 5),
+            (mixed_runner.lower(), 5),
+            (unlisted_runner, 10),
+            (None, 10),
+            *((rid, (idx % 3) + 1) for idx, rid in enumerate(small_runners)),
+        ]
+        # Interleave mixed-case spellings across all 450 rows so continuation pages also
+        # exercise MySQL case-insensitive collation matching (450 rows = 200 + 200 + 50 on
+        # MySQL; 225 exact-case rows = 200 + 25 on case-sensitive SQLite/PostgreSQL).
+        for idx in range(450):
+            rows.append(
+                {
+                    "workspace_id": ws,
+                    "id": f"{seq:032x}",
+                    "kind": 1,
+                    "runner_id": heavy_runner if idx % 2 == 0 else heavy_runner_mixed,
+                    "runner_last_seen": None if seq % 3 == 0 else (7 if seq % 3 == 1 else 50),
+                }
+            )
+            seq += 1
+        for rid, cnt in specs:
+            for _ in range(cnt):
+                rows.append(
+                    {
+                        "workspace_id": ws,
+                        "id": f"{seq:032x}",
+                        "kind": 1,
+                        "runner_id": rid,
+                        "runner_last_seen": None if seq % 3 == 0 else (7 if seq % 3 == 1 else 50),
+                    }
+                )
+                seq += 1
+
+    with conversation_store._engine.begin() as conn:
+        for start in range(0, len(rows), 500):
+            conn.execute(sa_insert(SqlConversationMetadata), rows[start : start + 500])
+
+    def _snapshot() -> list[tuple[int, str, str | None, int | None]]:
+        with conversation_store._engine.connect() as conn:
+            return [
+                (r[0], r[1], r[2], r[3])
+                for r in conn.execute(
+                    sa_select(
+                        SqlConversationMetadata.workspace_id,
+                        SqlConversationMetadata.id,
+                        SqlConversationMetadata.runner_id,
+                        SqlConversationMetadata.runner_last_seen,
+                    ).order_by(SqlConversationMetadata.workspace_id, SqlConversationMetadata.id)
+                ).all()
+            ]
+
+    def _reset() -> None:
+        with conversation_store._engine.begin() as conn:
+            conn.execute(sa_update(SqlConversationMetadata).values(runner_last_seen=None))
+            for stamp in (7, 50):
+                for ws in (0, 7):
+                    ids = [
+                        r["id"]
+                        for r in rows
+                        if r["workspace_id"] == ws and r["runner_last_seen"] == stamp
+                    ]
+                    for start in range(0, len(ids), 500):
+                        conn.execute(
+                            sa_update(SqlConversationMetadata)
+                            .where(
+                                SqlConversationMetadata.workspace_id == ws,
+                                SqlConversationMetadata.id.in_(ids[start : start + 500]),
+                            )
+                            .values(runner_last_seen=stamp)
+                        )
+
+    def _capture(fn: Any) -> tuple[list[tuple[str, Any]], list[tuple[str, Any]]]:
+        with _capture_sql_with_params(conversation_store._engine) as stmts:
+            fn()
+        reads = [
+            (s, p)
+            for s, p in stmts
+            if "omnigent_conversation_metadata" in s
+            and s.lstrip().upper().startswith(("SELECT", "(SELECT"))
+        ]
+        writes = [
+            (s, p)
+            for s, p in stmts
+            if "omnigent_conversation_metadata" in s and s.lstrip().upper().startswith("UPDATE")
+        ]
+        return reads, writes
+
+    def _id_in_count(sql: str) -> int:
+        match = re.search(
+            r"omnigent_conversation_metadata\.id IN \((.+?)\)\s+AND",
+            sql,
+            flags=re.DOTALL,
+        )
+        assert match is not None, sql
+        return match.group(1).count(",") + 1
+
+    all_target_runners = [
+        empty_runner,
+        exact_runner,
+        heavy_runner,
+        mixed_runner.lower(),
+        *small_runners,
+        heavy_runner,
+    ]
+    dialect_name = conversation_store._engine.dialect.name
+
+    with serving_features(set()) as active:
+        # Compare whole-table outcome of flag OFF vs flag ON on realistic 29-runner batch.
+        active.discard(Feature.BOUNDED_STORE_READS)
+        off_reads, off_writes = _capture(
+            lambda: conversation_store.touch_runner_liveness(all_target_runners, 1_000)
+        )
+        expected_table = _snapshot()
+        assert off_reads == [] and len(off_writes) == 1
+        assert "FORCE INDEX" not in off_writes[0][0]
+        _reset()
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        on_reads, on_writes = _capture(
+            lambda: conversation_store.touch_runner_liveness(all_target_runners, 1_000)
+        )
+        assert _snapshot() == expected_table
+        # Confirm workspace 7 and unlisted/unbound rows stayed completely untouched.
+        assert all(ws == 0 for ws, _, _, stamp in expected_table if stamp == 1_000)
+        if dialect_name == "mysql":
+            # Both mixed-case spellings are collation-equal on MySQL (5 + 5 = 10 stamped).
+            mixed_stamped = sum(
+                1
+                for ws, _, rid, stamp in expected_table
+                if ws == 0 and rid and rid.lower() == mixed_runner.lower() and stamp == 1_000
+            )
+            assert mixed_stamped == 10
+
+        # Inspect emitted SQL bounds & hints (SQLite omits FOR UPDATE, so split by PK IN).
+        lock_reads = [(s, p) for s, p in on_reads if "omnigent_conversation_metadata.id IN (" in s]
+        scan_reads = [
+            (s, p) for s, p in on_reads if "omnigent_conversation_metadata.id IN (" not in s
+        ]
+        assert len([s for s, _ in scan_reads if "UNION ALL" in s]) == 2  # 20 + 9 runners
+        for stmt, params in scan_reads:
+            assert "runner_id IN" not in stmt
+            assert "ORDER BY omnigent_conversation_metadata.id" in stmt
+            limits = _extract_sql_limits(stmt, params)
+            assert limits and all(val == 200 for val in limits)
+            if dialect_name == "mysql":
+                assert "FORCE INDEX (ix_conversation_metadata_runner_id)" in stmt
+        assert on_writes and len(on_writes) == len(lock_reads)
+        for stmt, _ in lock_reads:
+            assert "ORDER BY omnigent_conversation_metadata.id" in stmt
+            assert 1 <= _id_in_count(stmt) <= 200
+            if dialect_name in {"mysql", "postgresql"}:
+                assert "FOR UPDATE" in stmt
+            if dialect_name == "mysql":
+                assert "FORCE INDEX (PRIMARY)" in stmt
+        for stmt, _ in on_writes:
+            assert "omnigent_conversation_metadata.id IN (" in stmt
+            assert 1 <= _id_in_count(stmt) <= 200
+            if dialect_name == "mysql":
+                assert "FORCE INDEX (PRIMARY)" in stmt
+
+        # Unknown runner with zero bound sessions produces zero writes.
+        _, noop_writes = _capture(
+            lambda: conversation_store.touch_runner_liveness([empty_runner], 2_000)
+        )
+        assert noop_writes == []
+
+        # Rebind race: inject the rebind at the DB boundary right after the read transaction
+        # ends (without replacing any production method); the rebound row keeps its new stamp.
+        rebind_from, rebind_to = "runner-rebind-src", "runner-rebind-dst"
+        kept_conv = conversation_store.create_conversation(runner_id=rebind_from)
+        moved_conv = conversation_store.create_conversation(runner_id=rebind_from)
+        rebind_fired = False
+
+        def _rebind_after_scan(_conn: Any) -> None:
+            nonlocal rebind_fired
+            if rebind_fired:
+                return
+            rebind_fired = True
+            with conversation_store._engine.begin() as conn:
+                conn.execute(
+                    sa_update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == 0,
+                        SqlConversationMetadata.id == moved_conv.id,
+                    )
+                    .values(runner_id=rebind_to, runner_last_seen=9_999)
+                )
+
+        event.listen(conversation_store._engine, "rollback", _rebind_after_scan)
+        try:
+            conversation_store.touch_runner_liveness([rebind_from], 5_555)
+        finally:
+            event.remove(conversation_store._engine, "rollback", _rebind_after_scan)
+        assert rebind_fired
+        conn_map = conversation_store.get_session_connectivity([kept_conv.id, moved_conv.id])
+        assert conn_map[kept_conv.id].runner_last_seen == 5_555
+        assert conn_map[moved_conv.id].runner_last_seen == 9_999
+
+        # Simulated Cloudflare D1 bind-budget check on SQLite: every SELECT and UPDATE stays
+        # <= 100 binds and all target rows receive the new timestamp while others stay unchanged.
+        if dialect_name == "sqlite":
+            d1_runners = [exact_runner, *small_runners[:19]]
+            d1_runner_set = set(d1_runners)
+            before_d1 = _snapshot()
+            with monkeypatch.context() as d1_mp:
+                d1_mp.setattr(conversation_store._engine.dialect, "name", "cloudflare_d1")
+                d1_reads, d1_writes = _capture(
+                    lambda: conversation_store.touch_runner_liveness(d1_runners, 3_333)
+                )
+            assert d1_reads and d1_writes
+            assert all(len(p) <= 100 for _, p in [*d1_reads, *d1_writes])
+            after_d1 = _snapshot()
+            expected_after_d1 = [
+                (ws, cid, rid, 3_333 if (ws == 0 and rid in d1_runner_set) else stamp)
+                for ws, cid, rid, stamp in before_d1
+            ]
+            assert after_d1 == expected_after_d1
+
+        # Verify workspace 7 scope stamps every targeted workspace-7 row and nothing else.
+        before_ws7 = _snapshot()
+        with workspace_scope(7):
+            conversation_store.touch_runner_liveness([exact_runner], 7_777)
+        expected_ws7 = [
+            (ws, cid, rid, 7_777 if (ws == 7 and rid == exact_runner) else stamp)
+            for ws, cid, rid, stamp in before_ws7
+        ]
+        assert _snapshot() == expected_ws7
+
+        # Verify shared_read_scope() releases the shared read checkout before paging/writing
+        # on a strict 1-connection pool (pool_size=1, max_overflow=0, pool_timeout=1), with
+        # the constrained engine wired BEFORE store construction so production __init__ runs
+        # unmodified.
+        if dialect_name == "sqlite":
+            from omnigent.db import utils as db_utils
+            from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+
+            pool_uri = f"sqlite:///{tmp_path / 'liveness_pool.db'}"
+            normalized_pool = db_utils.normalize_database_url(pool_uri)
+            pool_engine = create_small_pool_engine(pool_uri, pool_size=1, pool_timeout=1)
+            prev_pool = db_utils._engine_cache.pop(normalized_pool, None)
+            db_utils._engine_cache[normalized_pool] = pool_engine
+            try:
+                pool_store = SqlAlchemyConversationStore(pool_uri)
+                pool_conv = pool_store.create_conversation(runner_id="pool-runner")
+                with shared_read_scope():
+                    assert pool_store.get_conversation(pool_conv.id) is not None
+                    pool_store.touch_runner_liveness(["pool-runner"], 8_888)
+                    assert pool_store.get_conversation(pool_conv.id) is not None
+                assert (
+                    pool_store.get_session_connectivity([pool_conv.id])[
+                        pool_conv.id
+                    ].runner_last_seen
+                    == 8_888
+                )
+            finally:
+                db_utils._engine_cache.pop(normalized_pool, None)
+                if prev_pool is not None:
+                    prev_pool.dispose()
+                pool_engine.dispose()
+
+
 def test_live_state_writes_via_chokepoint_land_in_scoped_workspace(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -15648,3 +15934,230 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize("count", [0, 1, 199, 200, 201, 450])
+def test_touch_runner_liveness_page_parity_and_off_budget(
+    split_db_conversation_store: SqlAlchemyConversationStore, count: int
+) -> None:
+    from sqlalchemy import insert, select
+
+    from omnigent.db.db_models import SqlConversationMetadata, workspace_scope
+
+    store = split_db_conversation_store
+    table = SqlConversationMetadata.__table__
+    ws = 41
+    rows = [
+        {
+            "workspace_id": workspace,
+            "id": f"{index:032x}",
+            "runner_id": "target" if index <= count else "other",
+            "runner_last_seen": 10 if index % 2 else None,
+        }
+        for workspace in (ws, ws + 1)
+        for index in range(1, count + 2)
+    ]
+    expected = {
+        (row["workspace_id"], row["id"]): (
+            100
+            if row["workspace_id"] == ws + 1 and row["runner_id"] == "target"
+            else row["runner_last_seen"]
+        )
+        for row in rows
+    }
+
+    def snapshot() -> dict[tuple[int, str], int | None]:
+        with store._engine.connect() as conn:
+            return {
+                (workspace, cid): stamp
+                for workspace, cid, stamp in conn.execute(
+                    select(table.c.workspace_id, table.c.id, table.c.runner_last_seen)
+                )
+            }
+
+    engines = [store._engine, store._conv_engine]
+    stale_snapshots = []
+    with workspace_scope(ws + 1), serving_features(set()) as flags:
+        for bounded in (False, True):
+            if bounded:
+                flags.add(Feature.BOUNDED_STORE_READS)
+            with store._engine.begin() as conn:
+                if bounded:
+                    conn.execute(table.delete())
+                conn.execute(insert(table), rows)
+            with recorded_statements(engines=engines) as empty:
+                store.touch_runner_liveness([], now=100)
+            assert empty == []
+            with recorded_statements(engines=engines) as statements:
+                store.touch_runner_liveness(["target"], now=100)
+            if not bounded:
+                assert [sql.split()[0] for sql in statements] == [
+                    "PRAGMA",
+                    "PRAGMA",
+                    "BEGIN",
+                    "UPDATE",
+                ]
+                assert "UPDATE omnigent_conversation_metadata SET" in statements[-1]
+                assert all("FORCE INDEX" not in sql.upper() for sql in statements)
+            else:
+                assert sum(sql.startswith("UPDATE") for sql in statements) == (count + 199) // 200
+            assert snapshot() == expected
+            store.touch_runner_liveness(["target"], now=50)
+            stale_snapshots.append(snapshot())
+    assert stale_snapshots[0] == stale_snapshots[1]
+
+
+@pytest.mark.parametrize("bounded", [False, True], ids=["off", "on"])
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="Both paths overwrite newer stamps")
+def test_touch_runner_liveness_spares_newer_heartbeat(
+    conversation_store: SqlAlchemyConversationStore, bounded: bool
+) -> None:
+    store = conversation_store
+    cid = store.create_conversation(runner_id="runner").id
+    with serving_features({Feature.BOUNDED_STORE_READS} if bounded else set()):
+        store.touch_runner_liveness(["runner"], now=2_000)
+        store.touch_runner_liveness(["runner"], now=1_000)
+    assert store.get_session_connectivity([cid])[cid].runner_last_seen == 2_000
+
+
+def test_touch_runner_liveness_warmed_pool_and_mysql_hint_parity(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import insert, update
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    runners = [f"runner-{index}" for index in range(21)]
+    ids = [f"{index:032x}" for index in range(1, 203)]
+    table = SqlConversationMetadata.__table__
+    engine = db_utils.create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    compiled: list[str] = []
+
+    def compile_mysql(_conn: Any, statement: Any, *_args: Any) -> None:
+        if statement.is_select or statement.is_update:
+            compiled.append(str(statement.compile(dialect=mysql.dialect())))
+
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setitem(db_utils._engine_cache, db_utils.normalize_database_url(db_uri), engine)
+            store = SqlAlchemyConversationStore(db_uri)
+        with engine.begin() as conn:
+            conn.execute(
+                insert(table),
+                [{"id": cid, "runner_id": runners[0]} for cid in ids[:-1]]
+                + [{"id": ids[-1], "runner_id": runners[-1]}],
+            )
+        with serving_features(set()) as flags:
+            event.listen(engine, "before_execute", compile_mysql)
+            try:
+                store.touch_runner_liveness(runners, now=300)
+            finally:
+                event.remove(engine, "before_execute", compile_mysql)
+            assert len(compiled) == 1 and "FORCE INDEX" not in compiled[0]
+            expected = store.get_session_connectivity(ids)
+            assert set(expected) == set(ids)
+            assert all(row.runner_last_seen == 300 for row in expected.values())
+            with engine.begin() as conn:
+                conn.execute(update(table).values(runner_last_seen=None))
+            compiled.clear()
+            flags.add(Feature.BOUNDED_STORE_READS)
+            with db_utils.shared_read_scope():
+                assert store.get_session_connectivity(ids)[ids[0]].runner_last_seen is None
+                assert engine.pool.checkedout() == 1
+                event.listen(engine, "before_execute", compile_mysql)
+                try:
+                    store.touch_runner_liveness(runners, now=300)
+                finally:
+                    event.remove(engine, "before_execute", compile_mysql)
+                assert engine.pool.checkedout() == 0
+                assert store.get_session_connectivity(ids) == expected
+            assert engine.pool.checkedout() == 0
+        scans = [sql for sql in compiled if "LIMIT" in sql]
+        locks = [sql for sql in compiled if "FOR UPDATE" in sql]
+        writes = [sql for sql in compiled if sql.startswith("UPDATE")]
+        # 20 runners in batch 1 cap each write at 500 // 20 = 25 IDs (8 writes for first
+        # 200 IDs + 1 tail write + 1 write for runner 21 = 10 writes, all <=500 index probes).
+        assert len(scans) == 3
+        assert len(locks) == len(writes) == 10
+        for sql in scans:
+            assert sql.count("FORCE INDEX (ix_conversation_metadata_runner_id)") == 1 + sql.count(
+                "UNION ALL"
+            )
+        assert all("FORCE INDEX (PRIMARY)" in sql for sql in locks)
+        assert all(
+            sql.startswith("UPDATE omnigent_conversation_metadata FORCE INDEX (PRIMARY) SET ")
+            for sql in writes
+        )
+    finally:
+        engine.dispose()
+
+
+def test_touch_runner_liveness_d1_raw_request_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, insert, select, update
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import SqlConversationMetadata
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    table = SqlConversationMetadata.__table__
+    ids = [f"{index:032x}" for index in range(1, 106)]
+    runners = [f"runner-{index}" for index in range(20)]
+    writes: list[int] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params") or []
+        assert len(params) <= 100, sql
+        command = sql.split()[0].upper()
+        if command in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        if command == "UPDATE":
+            writes.append(cursor.rowcount)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            table.create(engine)
+            with monkeypatch.context() as scoped:
+                scoped.setitem(db_utils._engine_cache, uri, engine)
+                store = SqlAlchemyConversationStore(uri)
+            with engine.begin() as conn:
+                conn.execute(
+                    insert(table),
+                    [{"id": cid, "runner_id": runners[0]} for cid in ids],
+                )
+            with serving_features(set()) as flags:
+                for bounded in (False, True):
+                    if bounded:
+                        flags.add(Feature.BOUNDED_STORE_READS)
+                        with engine.begin() as conn:
+                            conn.execute(update(table).values(runner_last_seen=None))
+                    writes.clear()
+                    store.touch_runner_liveness(runners, now=400)
+                    assert sum(writes) == 105
+                    if bounded:
+                        assert len(writes) > 1
+                    else:
+                        assert writes == [105]
+                    with engine.connect() as conn:
+                        stamps = conn.execute(select(table.c.id, table.c.runner_last_seen))
+                        assert dict(stamps.all()) == dict.fromkeys(ids, 400)
+        finally:
+            engine.dispose()
