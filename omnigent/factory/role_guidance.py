@@ -254,8 +254,7 @@ report, post once, exactly to the returned `channel_id` and root `thread_ts`, ne
 a destination inferred from the permalink's hostname. For an update the project's rules
 want the whole channel to see, pass `top_level=true` and post once at the top level of
 the returned `channel_id`; it is the one post outside the request's own thread. The slot
-checks the live channel link, duplicates, and the limits of 10 replies per thread (or
-per channel top level) and 20 per project each hour.
+checks the live channel link, duplicates, and the project's hourly reply limits.
 If refused, do not post or work around it. After posting a ticket report, call
 `omnigent_factory__slack_thread_reply_record` with the returned reservation, `ok`, and
 Slack's `slack_ts` for a successful post. Pass `attempt` back only if the slot returned one.
