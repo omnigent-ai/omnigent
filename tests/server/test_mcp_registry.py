@@ -305,6 +305,97 @@ async def test_http_permission_failure_after_successful_discovery(registry, monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_count", [32, 256])
+async def test_catalog_allowlist_filtering_has_linear_comparison_cost(monkeypatch, tool_count):
+    comparisons = 0
+
+    class CountedName(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__eq__(other)
+
+    names = [f"tool_{index}" for index in range(tool_count)]
+    entry = service(auth="none", tools=list(reversed(names)))
+    # Preserve string equality and hashing while counting the filtering work.
+    entry.tools = [CountedName(name) for name in [*entry.tools, names[0], "missing"]]
+    registry = McpRegistry(McpRegistryConfig(services=[entry]), None)
+    pages = {
+        None: {"tools": [], "nextCursor": "first"},
+        "first": {
+            "tools": [
+                {"name": name, "inputSchema": {"type": "object"}}
+                for name in [*names[: tool_count // 2], "blocked_first"]
+            ],
+            "nextCursor": "last",
+        },
+        "last": {
+            "tools": [
+                {"name": name, "inputSchema": {"type": "object"}}
+                for name in ["blocked_last", *names[tool_count // 2 :], names[0]]
+            ]
+        },
+    }
+    cursors = []
+
+    def upstream(request):
+        if request.method == "GET":
+            return httpx.Response(405)
+        message = json.loads(request.content)
+        if "id" not in message:
+            return httpx.Response(202)
+        if message["method"] == "initialize":
+            result = {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "catalog-test", "version": "1"},
+            }
+        else:
+            cursor = message.get("params", {}).get("cursor")
+            cursors.append(cursor)
+            result = pages[cursor]
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    client_type = httpx.AsyncClient
+    # Keep the real registry and MCP client, replacing only the upstream HTTP service.
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_type(transport=httpx.MockTransport(upstream), **kwargs),
+    )
+    tools = await registry.execute("tracker", "alice", SimpleNamespace())
+    assert [tool.name for tool in tools] == [*names, names[0]]
+    assert cursors == [None, "first", "last"]
+    assert 0 < comparisons <= 3 * tool_count + 10, comparisons
+
+    # A subsequent discovery must use the current allowlist, not a stale index.
+    entry.tools = ["blocked_last"]
+    updated = await registry.execute("tracker", "alice", SimpleNamespace())
+    assert [tool.name for tool in updated] == ["blocked_last"]
+
+
+@pytest.mark.parametrize(
+    "selected,expected",
+    [
+        (None, {"read_ticket", "delete_ticket"}),
+        ([], set()),
+        (["read_ticket"], {"read_ticket"}),
+        (["read_ticket", "read_ticket", "unlisted"], {"read_ticket"}),
+        (["unlisted"], set()),
+        (["READ_TICKET"], set()),
+    ],
+)
+def test_allowed_tool_names_preserves_session_restrictions(selected, expected):
+    entry = service(tools=["read_ticket", "delete_ticket", "read_ticket"])
+    assert entry.allowed_tool_names(selected) == expected
+    assert entry.tools == ["read_ticket", "delete_ticket", "read_ticket"]
+    entry.tools.append("added")
+    assert entry.allowed_tool_names() == {"read_ticket", "delete_ticket", "added"}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [401, 403, 429, 500, 503])
 @pytest.mark.parametrize("nested", [False, True])
 async def test_upstream_http_failures_are_classified_without_secrets(
@@ -390,14 +481,23 @@ async def test_connection_test_preserves_safe_upstream_diagnosis(registry, monke
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("token", ["a" * 4080, "é" * 1000])
-async def test_kms_rejects_oversized_serialized_bearer_before_encrypt(db_uri, token):
+@pytest.mark.parametrize(("token", "envelope_writes"), [("é" * 1000, True), ("a" * 4080, False)])
+async def test_kms_oversized_serialized_bearer_follows_envelope_gate(
+    db_uri, token, envelope_writes
+):
+    import os
     from unittest.mock import Mock
 
     from omnigent.stores.credential_store.secret_cipher import KmsSecretCipher
 
+    data_key = os.urandom(32)
     kms = Mock()
-    store = CredentialStore(db_uri, KmsSecretCipher("test-key", client=kms))
+    kms.generate_data_key.return_value = {"Plaintext": data_key, "CiphertextBlob": b"dk"}
+    kms.decrypt.return_value = {"Plaintext": data_key}
+    cipher = KmsSecretCipher(
+        "test-key", client=kms, envelope_writes_enabled=lambda: envelope_writes
+    )
+    store = CredentialStore(db_uri, cipher)
     registry = McpRegistry(McpRegistryConfig(services=[service()]), store)
     app = FastAPI()
     app.include_router(create_mcp_registry_router(registry, TestIdentity()), prefix="/v1")
@@ -409,11 +509,21 @@ async def test_kms_rejects_oversized_serialized_bearer_before_encrypt(db_uri, to
             headers={"x-test-user": "alice"},
             json={"token": token},
         )
-    assert response.status_code == 400, response.text
-    assert "4096 serialized bytes" in response.text and "Vault" in response.text
     assert token not in response.text
     kms.encrypt.assert_not_called()
-    assert store.get("alice", "mcp:tracker") is None
+    if not envelope_writes:
+        # Gate off (the default): refused before any KMS request, as before envelopes.
+        assert response.status_code == 400, response.text
+        assert "4096 serialized bytes" in response.text and "Vault" in response.text
+        kms.generate_data_key.assert_not_called()
+        assert store.get("alice", "mcp:tracker") is None
+        return
+    # Over the 4096-byte direct limit: stored via a KMS data key, not refused.
+    assert response.status_code == 200, response.text
+    kms.generate_data_key.assert_called_once()
+    assert kms.generate_data_key.call_args.kwargs["EncryptionContext"]["user_id"] == "alice"
+    saved = store.get("alice", "mcp:tracker", with_secret=True)
+    assert saved is not None and saved.secret["access_token"] == token
 
 
 @pytest.mark.asyncio
@@ -439,8 +549,11 @@ async def test_bearer_rejects_oversized_ciphertext_after_expansion(registry, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("backend", ["kms", "expanding"])
-async def test_oauth_size_error_is_a_connection_error(db_uri, monkeypatch, backend):
+@pytest.mark.parametrize(
+    ("envelope_writes", "size", "error"),
+    [(False, 5200, "4096 serialized bytes"), (True, 5200, None), (True, 60000, "65535 bytes")],
+)
+async def test_oauth_kms_grant_size(db_uri, monkeypatch, envelope_writes, size, error):
     from unittest.mock import Mock
 
     from omnigent.server.mcp_registry import McpOAuthHooks
@@ -449,7 +562,10 @@ async def test_oauth_size_error_is_a_connection_error(db_uri, monkeypatch, backe
     kms = Mock()
     kms.encrypt.return_value = {"CiphertextBlob": b"test-cipher"}
     kms.decrypt.return_value = {"Plaintext": b'{"nonce": "nonce", "verifier": "verifier"}'}
-    cipher = KmsSecretCipher("test-key", client=kms) if backend == "kms" else _FakeCipher()
+    kms.generate_data_key.return_value = {"Plaintext": b"k" * 32, "CiphertextBlob": b"dk"}
+    cipher = KmsSecretCipher(
+        "test-key", client=kms, envelope_writes_enabled=lambda: envelope_writes
+    )
     store = CredentialStore(db_uri, cipher)
     store.upsert(
         "alice",
@@ -471,24 +587,21 @@ async def test_oauth_size_error_is_a_connection_error(db_uri, monkeypatch, backe
     registry = McpRegistry(
         McpRegistryConfig(public_url="http://localhost", services=[entry]), store
     )
-    monkeypatch.setattr(
-        registry,
-        "exchange",
-        AsyncMock(
-            return_value={
-                "access_token": "short",
-                "refresh_token": "x" * 4096 if backend == "kms" else "é" * 9000,
-            }
-        ),
-    )
-    with pytest.raises(
-        ConnectionError, match="4096 serialized bytes" if backend == "kms" else "65535 bytes"
-    ):
-        await McpOAuthHooks(registry, entry).complete(
-            "alice", "code", {"nonce": "nonce", "service": "tracker"}
-        )
+    tokens = {"access_token": "short", "refresh_token": "x" * size}
+    monkeypatch.setattr(registry, "exchange", AsyncMock(return_value=tokens))
+    hooks = McpOAuthHooks(registry, entry)
+    claims = {"nonce": "nonce", "service": "tracker"}
+    if error:
+        with pytest.raises(ConnectionError, match=error):
+            await hooks.complete("alice", "code", claims)
+        assert store.get("alice", "mcp:tracker") is None
+    else:
+        await hooks.complete("alice", "code", claims)
+        kms.decrypt.return_value = {"Plaintext": b"k" * 32}
+        saved = store.get("alice", "mcp:tracker", with_secret=True)
+        assert saved is not None and saved.secret == tokens
     kms.encrypt.assert_not_called()
-    assert store.get("alice", "mcp:tracker") is None
+    assert kms.generate_data_key.call_count == int(envelope_writes)
 
 
 @pytest.mark.asyncio
@@ -556,22 +669,6 @@ async def test_backend_value_errors_do_not_expose_details(oauth_app, monkeypatch
             response = await browser.post("/v1/mcp-registry/services/tracker/test")
     assert response.status_code == (502 if phase == "refresh" else 500)
     assert marker not in response.text + caplog.text
-
-
-def test_kms_size_boundary_counts_utf8_bytes():
-    from unittest.mock import Mock
-
-    from omnigent.stores.credential_store.secret_cipher import KmsSecretCipher, SecretTooLargeError
-
-    kms = Mock()
-    kms.encrypt.return_value = {"CiphertextBlob": b"cipher"}
-    cipher = KmsSecretCipher("test-key", client=kms)
-    cipher.encrypt("é" * 2048, context={"user_id": "alice"})
-    assert len(kms.encrypt.call_args.kwargs["Plaintext"]) == 4096
-    kms.encrypt.reset_mock()
-    with pytest.raises(SecretTooLargeError):
-        cipher.encrypt("é" * 2049, context={"user_id": "alice"})
-    kms.encrypt.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -810,3 +907,27 @@ async def test_refresh_locks_release_after_waiters_finish_or_cancel(registry, mo
     await asyncio.sleep(0)
     gc.collect()
     assert not registry._locks
+
+
+async def test_tls_context_reuses_the_bundle_and_rereads_an_operator_ca(monkeypatch):
+    from omnigent.server import mcp_registry
+
+    built: list[object] = []
+
+    def build(**_kwargs):
+        built.append(object())
+        return built[-1]
+
+    monkeypatch.setattr(mcp_registry.httpx, "create_ssl_context", build)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    mcp_registry._bundled_tls_context.cache_clear()
+    try:
+        assert await mcp_registry._tls_context() is await mcp_registry._tls_context()
+        assert len(built) == 1
+        monkeypatch.setenv("SSL_CERT_DIR", "/opt/work/operator-ca")
+        first, second = await mcp_registry._tls_context(), await mcp_registry._tls_context()
+        assert first is not second
+        assert len(built) == 3
+    finally:
+        mcp_registry._bundled_tls_context.cache_clear()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Any
 
 from omnigent.entities import Agent, PagedList
@@ -85,12 +86,15 @@ class AgentStore(ABC):
         """Read an agent's project scope, only after the caller passes the Factory gate."""
         return self.get(agent_id)
 
-    def get_many(self, agent_ids: builtins.list[str]) -> dict[str, Agent]:
+    def get_many(
+        self, agent_ids: builtins.list[str], *, include_project: bool = False
+    ) -> dict[str, Agent]:
         """Batch-fetch agent metadata, omitting missing ids.
 
-        Does not require ``session_id`` resolution; use ``get`` for session authorization.
+        Use ``include_project`` only after the Factory gate. Use ``get`` for session authorization.
         """
-        return {agent_id: agent for agent_id in set(agent_ids) if (agent := self.get(agent_id))}
+        lookup = self.get_for_factory if include_project else self.get
+        return {agent_id: agent for agent_id in set(agent_ids) if (agent := lookup(agent_id))}
 
     @abstractmethod
     def get_by_name(self, name: str) -> Agent | None:
@@ -289,6 +293,24 @@ class AgentStore(ABC):
         """
         raise NotImplementedError("this agent store does not support user agents")
 
+    def set_factory_available(self, available: Callable[[str | None], bool]) -> None:
+        """Note when Factory can run for an owner — the live, owner-resolved
+        gate Factory's runtime reads, never a "might be enabled" one — so a
+        personal listing that can hold project agents keeps them out of it.
+        Stores that never hold project agents ignore it."""
+        del available
+
+    def detach_project_agents(
+        self, project_id: str, *, owner: str | None, max_batches: int = 50
+    ) -> bool:
+        """Detach the project's agents — make them their owner's personal
+        ones, exactly what promotion does — one bounded batch per transaction.
+        ``False`` when the batch cap was reached and some may remain, so the
+        caller tries again and continues where this stopped. Stores that never
+        hold project agents are always done."""
+        del project_id, owner, max_batches
+        return True
+
     def list_user_agents(
         self,
         owner: str | None,
@@ -298,7 +320,10 @@ class AgentStore(ABC):
         """
         List *owner*'s own agents, newest first, each by its own id.
 
-        Returns originals, including project agents. Legacy fork and switch copies
+        Returns originals; while Factory is available on this server, project
+        agents — a role's own, or one the owner forked into a project — stay
+        out until promoted, since they exist for their project, not for the
+        owner's chats. Legacy fork and switch copies
         (a bundle stored under another id) are skipped. Names may repeat: callers
         address an agent by id. Reads a bounded number of rows per call, so a page may
         hold fewer than ``limit`` agents; ``last_id`` is the last row read and

@@ -293,6 +293,23 @@ def test_attach_verifies_through_the_fake_facet(facet: FakeGitLabFacet, repo: st
     assert [entry.url for entry in SessionPrRegistry("session").list()] == [MR]
 
 
+def test_an_association_attach_needs_only_the_facets_access_check(
+    facet: FakeGitLabFacet, repo: str
+) -> None:
+    """A provider whose check reads no status still links; the row's details load later."""
+    info = pr_resource.update_session_pr(repo, "session", MR, "attach", reply="association")
+
+    assert facet.calls == ["verify_accessible"]
+    assert info["selected_pr_url"] == MR
+    assert [(pr["url"], pr["provider"]) for pr in info["prs"]] == [(MR, "gitlab")]
+    assert "state" not in info["prs"][0]
+    with pytest.raises(ValueError, match="glab on the host"):
+        pr_resource.update_session_pr(
+            repo, "session", INACCESSIBLE_MR, "attach", reply="association"
+        )
+    assert [entry.url for entry in SessionPrRegistry("session").list()] == [MR]
+
+
 def test_unselected_titles_come_from_the_fake_facet(facet: FakeGitLabFacet, repo: str) -> None:
     SessionPrRegistry("session").record(
         [PullRequestRef.from_url(MR), PullRequestRef.from_url(OTHER_MR)],

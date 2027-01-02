@@ -96,6 +96,7 @@ vi.mock("@/lib/identity", () => ({
   resolveIdentity: vi.fn(async () => null),
 }));
 vi.mock("@/hooks/useHosts", () => ({
+  useHostFileMentions: () => null,
   useHosts: vi.fn(),
   useHostModelOptions: vi.fn(() => ({ data: [] })),
   useInstallHarness: vi.fn(() => ({ mutate: vi.fn(), isPending: false })),
@@ -137,6 +138,8 @@ vi.mock("@/hooks/useConversations", async (importOriginal) => ({
 }));
 vi.mock("@/lib/agentLabels", async (importOriginal) => ({
   ...(await importOriginal<typeof AgentLabelsModule>()),
+  // The harness-capability read is not under test here; keep it from fetching /v1/harnesses.
+  useWorkspaceTrustPreAnsweredHarnesses: () => new Set<string>(),
   useBrainHarnessLabels: () => ({}),
   // Stub so the setup dialog's hook doesn't fire its own /v1/harnesses fetch
   // (which would skew the create-flow call-count assertions here).
@@ -198,7 +201,10 @@ function setRepoIsGit(): void {
   });
 }
 
-function renderLanding(): { rerender: (ui: ReactNode) => void; unmount: () => void } {
+function renderLanding(onClose?: () => void): {
+  rerender: (ui: ReactNode) => void;
+  unmount: () => void;
+} {
   const info: ServerInfo = {
     accounts_enabled: false,
     single_user: false,
@@ -210,6 +216,7 @@ function renderLanding(): { rerender: (ui: ReactNode) => void; unmount: () => vo
     sandbox_provider: null,
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     smart_routing_sources: { external: false, oss: false },
@@ -228,7 +235,9 @@ function renderLanding(): { rerender: (ui: ReactNode) => void; unmount: () => vo
       </QueryClientProvider>
     );
   }
-  const { rerender, unmount } = render(<NewChatLandingScreen />, { wrapper: Wrapper });
+  const { rerender, unmount } = render(<NewChatLandingScreen onClose={onClose} />, {
+    wrapper: Wrapper,
+  });
   return { rerender, unmount };
 }
 
@@ -236,7 +245,10 @@ function renderLanding(): { rerender: (ui: ReactNode) => void; unmount: () => vo
  * Same as renderLanding, but with the managed-sandbox host option enabled.
  * `sandboxProviders` lists every offered provider; omitted means only the default.
  */
-function renderSandboxLanding(sandboxProviders?: string[]): { rerender: (ui: ReactNode) => void } {
+function renderSandboxLanding(
+  sandboxProviders?: string[],
+  onClose?: () => void,
+): { rerender: (ui: ReactNode) => void } {
   const info: ServerInfo = {
     accounts_enabled: false,
     single_user: false,
@@ -249,6 +261,7 @@ function renderSandboxLanding(sandboxProviders?: string[]): { rerender: (ui: Rea
     sandbox_providers: sandboxProviders,
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: false,
     smart_routing_sources: { external: false, oss: false },
@@ -267,7 +280,7 @@ function renderSandboxLanding(sandboxProviders?: string[]): { rerender: (ui: Rea
       </QueryClientProvider>
     );
   }
-  const { rerender } = render(<NewChatLandingScreen />, { wrapper: Wrapper });
+  const { rerender } = render(<NewChatLandingScreen onClose={onClose} />, { wrapper: Wrapper });
   return { rerender };
 }
 
@@ -284,6 +297,7 @@ function renderRoutingLanding(): { rerender: (ui: ReactNode) => void; unmount: (
     enabled_connections: [],
     sharing_mode: "on",
     public_sharing_enabled: true,
+    comment_sharing_enabled: false,
     server_version: null,
     smart_routing_enabled: true,
     smart_routing_sources: { external: true, oss: false },
@@ -372,6 +386,22 @@ afterEach(() => {
 });
 
 describe("NewChatLandingScreen project prefill", () => {
+  it.each([false, true])("forwards the toolbar close action (sandbox=%s)", async (sandbox) => {
+    const onClose = vi.fn();
+    if (sandbox) {
+      renderSandboxLanding(undefined, onClose);
+      fireEvent.pointerDown(screen.getByTestId("new-chat-landing-host-chip"), { button: 0 });
+      fireEvent.click(screen.getByTestId("new-chat-landing-sandbox-option"));
+      expect(await screen.findByTestId("new-chat-landing-repo-chip")).toBeInTheDocument();
+    } else {
+      renderLanding(onClose);
+      expect(await screen.findByTestId("new-chat-landing-workspace-chip")).toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Close new session composer" }));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(navigateMock).not.toHaveBeenCalled();
+  });
+
   it("discards project A's parked draft slots so project B's remount seeds B's defaults", async () => {
     const BETA_REPO = "/Users/corey/projects/beta";
     // Distinct stored defaults per project: Alpha pins ag_other + its repo,
@@ -411,7 +441,7 @@ describe("NewChatLandingScreen project prefill", () => {
     expect("workspace" in body).toBe(false);
   });
 
-  it("keeps the draft's picked agent on a same-project remount", async () => {
+  it("keeps the draft's prompt, attachment and picked agent on a same-project remount", async () => {
     // Same project back and forth: the draft is the user's in-progress
     // composition for THIS project, so an explicit agent pick must survive
     // the unmount/remount — only a project switch discards it.
@@ -421,9 +451,18 @@ describe("NewChatLandingScreen project prefill", () => {
       expect(screen.getByTestId("new-chat-landing-workspace-chip").textContent).toContain("alpha"),
     );
     selectAgent("ag_other");
+    fireEvent.change(screen.getByTestId("new-chat-landing-input"), {
+      target: { value: "Unsent project draft" },
+    });
+    fireEvent.change(screen.getByTestId("new-chat-landing-file-input"), {
+      target: { files: [new File(["data"], "diagram.png", { type: "image/png" })] },
+    });
+    expect(screen.getByAltText("diagram.png")).toBeInTheDocument();
     unmount();
 
     renderLanding();
+    expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("Unsent project draft");
+    expect(screen.getByAltText("diagram.png")).toBeInTheDocument();
     const body = await submitAndReadBody();
     // The explicit pick differs from the config agent, so it rides
     // explicitly; the untouched config workspace is omitted (default-fill).
@@ -1063,6 +1102,48 @@ describe("NewChatLandingScreen project prefill", () => {
       expect(screen.getByTestId("new-chat-landing-agent-select")).toHaveAccessibleName(/Codex/),
     );
   }
+
+  it("names the project's default custom agent ahead of its harness model", async () => {
+    setCodexAgentAndModels(["low", "medium", "high"]);
+    vi.mocked(useAvailableAgents).mockReturnValue({
+      data: [
+        agent(),
+        agent({
+          id: CODEX_AGENT_ID,
+          name: "codex-native-ui",
+          display_name: "Codex",
+          harness: "codex-native",
+        }),
+        agent({
+          id: "ag_reviewer",
+          name: "reviewer",
+          display_name: "Reviewer",
+          harness: "codex-native",
+          builtin: false,
+        }),
+      ],
+    } as ReturnType<typeof useAvailableAgents>);
+    setProjectConfig({ host_id: "host_1", agent_id: "ag_reviewer", model: "gpt-5.5" });
+    renderLanding();
+
+    const picker = screen.getByTestId("new-chat-landing-agent-select");
+    await waitFor(() =>
+      expect(screen.getByTestId("new-chat-landing-agent-name-value")).toHaveTextContent("Reviewer"),
+    );
+    expect(screen.getByTestId("new-chat-landing-agent-model-value")).toHaveTextContent("GPT-5.5");
+    fireEvent.focus(picker);
+    const tooltip = await screen.findByTestId("new-chat-landing-agent-tooltip");
+    expect(tooltip).toHaveTextContent("Agent: Reviewer");
+    expect(tooltip).toHaveTextContent("Harness: Codex");
+    fireEvent.blur(picker);
+
+    // The bare Codex harness is still shown by its glyph and model alone.
+    selectAgent(CODEX_AGENT_ID);
+    await waitFor(() =>
+      expect(screen.queryByTestId("new-chat-landing-agent-name-value")).not.toBeInTheDocument(),
+    );
+    expect(picker).toHaveAccessibleName(/^Codex, /);
+  });
 
   async function waitForClaudeAgent(): Promise<void> {
     await waitFor(() =>

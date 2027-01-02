@@ -111,29 +111,131 @@ describe("UI feature overrides", () => {
     expect(localStorage.getItem(key)).toBe('{"canvas":true,"session_overview":false}');
   });
 
-  it("ignores overrides for removed sidebar flags", () => {
+  it("ignores overrides for flags that are not listed", () => {
     localStorage.setItem(
       key,
-      JSON.stringify({
-        sidebar_saved_views: true,
-        sidebar_windowed_rows: false,
-        workspace_sidebar_v2: true,
-      }),
+      JSON.stringify({ chrome_browser: true, sidebar_owner_filter_all_default: false }),
     );
     expect(readUiFeatureOverrides()).toEqual({});
     const reported = info({
       quick_pick_palette: true,
-      sidebar_saved_views: false,
-      sidebar_windowed_rows: true,
-      workspace_sidebar_v2: false,
+      chrome_browser: false,
+      sidebar_owner_filter_all_default: true,
     });
-    expect(isFeatureEnabled(reported, "workspace_sidebar_v2")).toBe(false);
-    expect(isFeatureEnabled(reported, "sidebar_saved_views")).toBe(false);
-    expect(isFeatureEnabled(reported, "sidebar_windowed_rows")).toBe(true);
+    expect(isFeatureEnabled(reported, "chrome_browser")).toBe(false);
+    expect(isFeatureEnabled(reported, "sidebar_owner_filter_all_default")).toBe(true);
     expect(activeUiFeatureOverrides(reported)).toEqual([]);
-    expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(false);
-    expect(writeUiFeatureOverride("sidebar_saved_views", true)).toBe(false);
-    expect(writeUiFeatureOverride("sidebar_windowed_rows", false)).toBe(false);
+    expect(writeUiFeatureOverride("chrome_browser", true)).toBe(false);
+    expect(writeUiFeatureOverride("sidebar_owner_filter_all_default", false)).toBe(false);
+  });
+
+  it("overrides Workspace sidebar v2 and Pull Requests v2", () => {
+    const reported = info({
+      quick_pick_palette: true,
+      workspace_sidebar_v2: false,
+      pull_requests_v2: false,
+    });
+    expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(true);
+    expect(writeUiFeatureOverride("pull_requests_v2", true)).toBe(true);
+    expect(isFeatureEnabled(reported, "workspace_sidebar_v2")).toBe(true);
+    expect(isFeatureEnabled(reported, "pull_requests_v2")).toBe(true);
+    expect(
+      activeUiFeatureOverrides(reported).map(({ feature, value }) => [feature, value]),
+    ).toEqual([
+      ["workspace_sidebar_v2", true],
+      ["pull_requests_v2", true],
+    ]);
+  });
+
+  it.each([
+    { served: false, override: true },
+    { served: true, override: false },
+  ])(
+    "overrides Terminal theme colors from $served to $override and back to the server's value",
+    ({ served, override }) => {
+      const reported = info({ quick_pick_palette: true, terminal_theme_colors: served });
+      expect(isFeatureEnabled(reported, "terminal_theme_colors")).toBe(served);
+      expect(writeUiFeatureOverride("terminal_theme_colors", override)).toBe(true);
+      expect(isFeatureEnabled(reported, "terminal_theme_colors")).toBe(override);
+      expect(
+        activeUiFeatureOverrides(reported).map(({ feature, value }) => [feature, value]),
+      ).toEqual([["terminal_theme_colors", override]]);
+      expect(writeUiFeatureOverride("terminal_theme_colors", null)).toBe(true);
+      expect(isFeatureEnabled(reported, "terminal_theme_colors")).toBe(served);
+    },
+  );
+
+  it("gives a server-only flag no override of its own", () => {
+    localStorage.setItem(key, JSON.stringify({ spaces: true }));
+    expect(readUiFeatureOverrides()).toEqual({});
+    expect(writeUiFeatureOverride("spaces", true)).toBe(false);
+    const reported = info({ quick_pick_palette: true, spaces: false });
+    expect(isFeatureEnabled(reported, "spaces")).toBe(false);
+  });
+
+  it("keeps a server-only flag's value when a browser turns on Workspace sidebar v2", () => {
+    const reported = info({
+      quick_pick_palette: true,
+      workspace_sidebar_v2: false,
+      spaces: false,
+    });
+    expect(writeUiFeatureOverride("workspace_sidebar_v2", true)).toBe(true);
+    expect(isFeatureEnabled(reported, "workspace_sidebar_v2")).toBe(true);
+    expect(isFeatureEnabled(reported, "spaces")).toBe(false);
+  });
+
+  it("opens pull requests in Omnigent with a browser's Pull Requests v2, as the server would", () => {
+    // The server's v2 is off and its click policy follows it.
+    const reported = info({
+      quick_pick_palette: true,
+      pull_requests_v2: false,
+      pull_request_open_in_omnigent: false,
+    });
+    expect(writeUiFeatureOverride("pull_requests_v2", true)).toBe(true);
+    expect(isFeatureEnabled(reported, "pull_request_open_in_omnigent")).toBe(true);
+    expect(writeUiFeatureOverride("pull_requests_v2", null)).toBe(true);
+    expect(isFeatureEnabled(reported, "pull_request_open_in_omnigent")).toBe(false);
+  });
+
+  it.each([
+    { leader: true, follower: false, override: false },
+    { leader: false, follower: true, override: true },
+    { leader: false, follower: true, override: false },
+  ])(
+    "a follower keeps the server's value where the server set it explicitly: %o",
+    ({ leader, follower, override }) => {
+      // Values that differ prove the server set pull_request_open_in_omnigent itself.
+      const reported = info({
+        quick_pick_palette: true,
+        pull_requests_v2: leader,
+        pull_request_open_in_omnigent: follower,
+      });
+      expect(writeUiFeatureOverride("pull_requests_v2", override)).toBe(true);
+      expect(isFeatureEnabled(reported, "pull_requests_v2")).toBe(override);
+      expect(isFeatureEnabled(reported, "pull_request_open_in_omnigent")).toBe(follower);
+    },
+  );
+
+  it("can't tell an explicit follower equal to its leader, so the override drives it", () => {
+    // `-pull_requests_v2,-pull_request_open_in_omnigent` reaches the page just as following does.
+    const reported = info({
+      quick_pick_palette: true,
+      pull_requests_v2: false,
+      pull_request_open_in_omnigent: false,
+    });
+    expect(writeUiFeatureOverride("pull_requests_v2", true)).toBe(true);
+    expect(isFeatureEnabled(reported, "pull_request_open_in_omnigent")).toBe(true);
+  });
+
+  it("follows the leader's override only with the palette on and both flags reported", () => {
+    expect(writeUiFeatureOverride("pull_requests_v2", true)).toBe(true);
+    const both = { pull_requests_v2: false, pull_request_open_in_omnigent: false };
+    const follower = "pull_request_open_in_omnigent";
+    expect(isFeatureEnabled(info({ ...both, quick_pick_palette: false }), follower)).toBe(false);
+    expect(isFeatureEnabled(info({ quick_pick_palette: true, [follower]: false }), follower)).toBe(
+      false,
+    );
+    expect(isFeatureEnabled(info({ ...both, quick_pick_palette: true }), follower)).toBe(true);
   });
 
   it("does not read or write without a server identity", () => {

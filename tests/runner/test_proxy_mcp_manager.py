@@ -17,14 +17,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
 import httpx
 import pytest
 
+from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+from omnigent.policies.builtins.safety import PI_NATIVE_ASK_ONLY_PATH_TOOLS
 from omnigent.runner import mcp_execution_registry as mcp_execution_registry_mod
-from omnigent.runner import pending_approvals
+from omnigent.runner import pending_approvals, proxy_mcp_manager
 from omnigent.runner.mcp_execution_registry import (
     MCP_OPERATION_ID_PARAM,
     RUNNER_MCP_EXECUTION_DETACHED_CODE,
@@ -33,7 +38,9 @@ from omnigent.runner.mcp_execution_registry import (
 )
 from omnigent.runner.mcp_manager import McpSchemasResult
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
+from omnigent.runtime.tool_call_deadline import ToolCallDeadline, bind_tool_call_deadline
 from omnigent.spec.types import AgentSpec, MCPServerConfig
+from omnigent.util import http_retry
 
 # ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -125,6 +132,164 @@ def _make_manager(transport: _StubTransport) -> ProxyMcpManager:
     """
     client = httpx.AsyncClient(transport=transport, base_url="http://ap-server")
     return ProxyMcpManager(session_id="conv_test", ap_client=client)
+
+
+def _virtual_clock(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, float], list[float]]:
+    """Make rate-limit waits instant; return the clock and the pauses taken."""
+    clock = {"now": 0.0}
+    pauses: list[float] = []
+
+    async def pause(seconds: float) -> None:
+        pauses.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(http_retry, "_clock", lambda: clock["now"])
+    monkeypatch.setattr(http_retry, "_sleep", pause)
+    monkeypatch.setattr(proxy_mcp_manager, "monotonic", lambda: clock["now"])
+    return clock, pauses
+
+
+def _rate_limited() -> httpx.Response:
+    return httpx.Response(429, headers={"Retry-After": "2"})
+
+
+@pytest.mark.asyncio
+async def test_call_tool_waits_out_a_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 429 means the server didn't take the call: send it again once the limit allows."""
+    _, pauses = _virtual_clock(monkeypatch)
+    ok = _json_resp(
+        {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "done"}]}}
+    )
+    transport = _StubTransport([_rate_limited(), ok])
+
+    output = await _make_manager(transport).call_tool(None, "sys_timer_cancel", {"timer_id": "t"})
+
+    assert output == "done"
+    assert len(transport.calls) == 2
+    assert transport.calls[0].body == transport.calls[1].body
+    assert pauses and pauses[0] >= 2
+
+
+@pytest.mark.asyncio
+async def test_call_tool_rate_limited_past_the_budget_says_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A limit that outlasts the wait fails with a clear rate-limited error."""
+    clock, pauses = _virtual_clock(monkeypatch)
+    transport = _StubTransport([_rate_limited() for _ in range(100)])
+
+    with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match="rate limiting"):
+        await _make_manager(transport).call_tool(None, "sys_timer_cancel", {"timer_id": "t"})
+
+    assert len(transport.calls) == len(pauses) + 1
+    assert clock["now"] <= 60
+    [record] = [
+        r for r in caplog.records if getattr(r, "event_name", None) == "mcp_proxy_call_failed"
+    ]
+    assert record.attributes["http_status"] == 429
+    assert record.attributes["failure_phase"] == "http_status"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lost_by", ["detached_response", "transport_error"])
+async def test_call_tool_rate_limited_reattach_does_not_say_not_run(
+    monkeypatch: pytest.MonkeyPatch, lost_by: str
+) -> None:
+    """A limit that outlasts a reattach can't vouch for the first send, which may have run."""
+    _virtual_clock(monkeypatch)
+    sends = 0
+
+    class _LoseThenRateLimit(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            nonlocal sends
+            sends += 1
+            if sends > 1:
+                return _rate_limited()
+            # The first send reaches the server, then its server goes away.
+            pending_approvals.notify_server_reconnect()
+            if lost_by == "transport_error":
+                raise httpx.ReadError("server went away", request=request)
+            body = json.loads(request.content)
+            return _json_resp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "error": {"code": RUNNER_MCP_EXECUTION_DETACHED_CODE, "message": "detached"},
+                }
+            )
+
+    pending_approvals.reset_for_tests()
+    try:
+        async with httpx.AsyncClient(
+            transport=_LoseThenRateLimit(), base_url="http://ap-server"
+        ) as client:
+            manager = ProxyMcpManager(
+                session_id="conv_test", ap_client=client, execution_registry=McpExecutionRegistry()
+            )
+            with pytest.raises(RuntimeError) as raised:
+                await manager.call_tool(None, "sys_os_write", {"content": "x"})
+    finally:
+        pending_approvals.reset_for_tests()
+
+    assert sends > 2
+    assert "wasn't run" not in str(raised.value)
+    assert "Try again" not in str(raised.value)
+
+
+@pytest.mark.asyncio
+async def test_schemas_for_waits_out_a_rate_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 429 on tools/list is waited out, so the session keeps its tools."""
+    _, pauses = _virtual_clock(monkeypatch)
+    listed = _json_resp(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"tools": [{"name": "github__search", "inputSchema": {"type": "object"}}]},
+        }
+    )
+    transport = _StubTransport([_rate_limited(), listed])
+
+    result = await _make_manager(transport).schemas_for(_make_spec("github"))
+
+    assert result.failures == {}
+    assert "github__search" in result.tool_names
+    assert pauses and pauses[0] >= 2
+
+
+@pytest.mark.asyncio
+async def test_schemas_for_waits_out_a_sustained_limit_once_per_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under a sustained limit, discovery waits one budget in total, then fails open."""
+    clock, _ = _virtual_clock(monkeypatch)
+    sends: list[str] = []
+
+    class _AlwaysLimited(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            sends.append(request.url.path)
+            return _rate_limited()
+
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="github", transport="http", url="http://mcp/github"),
+            MCPServerConfig(name="jira", transport="registry"),
+            MCPServerConfig(name="tracker", transport="registry"),
+        ],
+    )
+    async with httpx.AsyncClient(
+        transport=_AlwaysLimited(), base_url="http://ap-server"
+    ) as client:
+        result = await ProxyMcpManager(session_id="conv_test", ap_client=client).schemas_for(spec)
+
+    # The session route and both registry services each fail open with their 429.
+    assert set(result.failures) == {"proxy", "jira", "tracker"}
+    assert result.tool_names == set()
+    # One 60 s budget for the pass, not one per service.
+    assert clock["now"] <= 60
+    # Once it's spent, each remaining service is sent once.
+    assert sends[-2:] == ["/v1/mcp/jira", "/v1/mcp/tracker"]
 
 
 # ── schemas_for ────────────────────────────────────────────────────────────
@@ -371,6 +536,63 @@ async def test_call_tool_happy_path_returns_text() -> None:
     assert call.body["method"] == "tools/call"
     assert call.body["params"]["name"] == "github__search"
     assert call.body["params"]["arguments"] == {"query": "asyncio"}
+
+
+@pytest.mark.asyncio
+async def test_call_tool_raises_relay_budget_to_the_servers_own_timeout() -> None:
+    """A relayed call to an MCP server with ``timeout: 900`` may run 900 s plus margin."""
+    result = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": False}}
+    transport = _StubTransport([_json_resp(result), _json_resp(result)])
+    manager = _make_manager(transport)
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name="slow", transport="stdio", command="slow-mcp", timeout=900),
+            MCPServerConfig(name="fast", transport="stdio", command="fast-mcp"),
+        ],
+    )
+    slow = ToolCallDeadline(300, margin=15, limit=7215)
+    fast = ToolCallDeadline(300, margin=15, limit=7215)
+
+    with bind_tool_call_deadline(slow):
+        await manager.call_tool(spec, "slow__wait", {})
+    with bind_tool_call_deadline(fast):
+        await manager.call_tool(spec, "fast__wait", {})
+
+    assert slow.seconds == 915
+    assert fast.seconds == 300
+
+
+@pytest.mark.parametrize(
+    ("servers", "tool_name", "expected"),
+    [
+        ([("team", 900), ("team__fast", None)], "team__fast__wait", 300),
+        ([("team", None), ("team__slow", 900)], "team__slow__wait", 915),
+        ([("team_", 900)], "team___wait", 915),
+    ],
+)
+@pytest.mark.asyncio
+async def test_call_tool_takes_the_timeout_of_the_server_routing_picks(
+    servers: list[tuple[str, int | None]], tool_name: str, expected: int
+) -> None:
+    """As in runner routing, the longest ``<server>__`` prefix owns the tool, timeout or not."""
+    result = {"jsonrpc": "2.0", "id": 1, "result": {"content": [], "isError": False}}
+    manager = _make_manager(_StubTransport([_json_resp(result)]))
+    spec = AgentSpec(
+        spec_version=1,
+        name="test-agent",
+        mcp_servers=[
+            MCPServerConfig(name=name, transport="stdio", command=f"{name}-mcp", timeout=timeout)
+            for name, timeout in servers
+        ],
+    )
+    deadline = ToolCallDeadline(300, margin=15, limit=7215)
+
+    with bind_tool_call_deadline(deadline):
+        await manager.call_tool(spec, tool_name, {})
+
+    assert deadline.seconds == expected
 
 
 @pytest.mark.asyncio
@@ -769,6 +991,7 @@ async def test_call_tool_server_reattach_failure_keeps_operation_evidence(
 
 def test_proxy_call_timeout_exceeds_forward_timeout() -> None:
     """The outer MCP proxy timeout must exceed the AP→runner timeout."""
+    from omnigent.harnesses.claude_native.bridge import _TOOL_CALL_MAX_TIMEOUT_S
     from omnigent.runner.tool_dispatch import (
         _OS_ENV_SHELL_DEFAULT_TIMEOUT_S,
         _RUNNER_EXECUTION_TIMEOUT_S,
@@ -788,6 +1011,10 @@ def test_proxy_call_timeout_exceeds_forward_timeout() -> None:
     assert MCP_PROXY_FORWARD_TIMEOUT_S < MCP_PROXY_CALL_TIMEOUT_S, (
         "Runner→AP outer timeout must exceed AP→runner forwarding timeout so "
         "the inner hop fails first with the useful runner-side error."
+    )
+    assert _RUNNER_EXECUTION_TIMEOUT_S < _TOOL_CALL_MAX_TIMEOUT_S < MCP_PROXY_FORWARD_TIMEOUT_S, (
+        "A native relay call raised to its tool's own timeout must still end "
+        "before the runner forwarding hop, after the runner's own execution limit."
     )
 
 
@@ -966,3 +1193,508 @@ async def test_reattach_uses_new_connection_without_disrupting_shared_requests()
             handler.cancel()
         await asyncio.gather(*handlers, return_exceptions=True)
         pending_approvals.reset_for_tests()
+
+
+_PI_ASK_SESSION_PATH = "/v1/sessions/conv_test/mcp/pi-ask"
+_PI_ASK_FACTORY_PATH = "/v1/factory/mcp/pi-ask"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server", ["older", "current"])
+@pytest.mark.parametrize(
+    ("tool", "path"),
+    [
+        (
+            tool,
+            _PI_ASK_FACTORY_PATH if tool.startswith(FACTORY_MCP_SERVICE) else _PI_ASK_SESSION_PATH,
+        )
+        for tool in sorted(PI_NATIVE_ASK_ONLY_PATH_TOOLS)
+    ],
+)
+async def test_a_pi_ask_relay_call_runs_only_where_the_server_asks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, server: str, tool: str, path: str
+) -> None:
+    """Pi's ask-mode calls take the runner relay to the server's ask-only path.
+
+    An older server answers that path with 404, so the call is refused unrun. A current
+    one asks once, and the approved retry, on the same path, runs it.
+    """
+    from omnigent.harnesses.claude_native.bridge import _TOOL_RELAY_FILE, start_tool_relay
+    from omnigent.harnesses.pi_native import bridge as pi_native_bridge
+
+    monkeypatch.setattr(pi_native_bridge, "_BRIDGE_ROOT", tmp_path / "pi-native")
+    bridge_dir = pi_native_bridge.prepare_bridge_dir("conv_test")
+    elicitation_id = "elicit_pi_ask"
+    asked = _json_resp(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "resultType": "input_required",
+                "inputRequests": {
+                    elicitation_id: {
+                        "method": "elicitation/create",
+                        "params": {"message": "Approve?", "requestedSchema": {"type": "object"}},
+                    }
+                },
+                "requestState": "state",
+            },
+        }
+    )
+    ran = _json_resp(
+        {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": "ran"}]}}
+    )
+    older = [httpx.Response(404, json={"detail": "Not Found"})]
+    transport = _StubTransport(older if server == "older" else [asked, ran])
+    manager = _make_manager(transport)
+    spec = AgentSpec(
+        spec_version=1,
+        name="pi",
+        mcp_servers=[MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry")],
+    )
+
+    async def execute(name: str, arguments: dict[str, Any]) -> str:
+        return await manager.call_tool(spec, name, arguments)
+
+    pending_approvals.reset_for_tests()
+    relay = start_tool_relay(
+        bridge_dir=bridge_dir,
+        tools=[{"name": tool}],
+        tool_executor=execute,
+        loop=asyncio.get_running_loop(),
+        ask_only_calls=True,
+    )
+    try:
+        info = json.loads((bridge_dir / _TOOL_RELAY_FILE).read_text(encoding="utf-8"))
+        async with httpx.AsyncClient(
+            base_url=info["url"],
+            headers={"Authorization": f"Bearer {info['token']}"},
+            trust_env=False,
+        ) as client:
+            call = asyncio.create_task(
+                client.post("/tool/pi-ask", json={"name": tool, "arguments": {}})
+            )
+            if server == "current":
+                while elicitation_id not in pending_approvals._pending:
+                    await asyncio.sleep(0.001)
+                assert pending_approvals.resolve(elicitation_id, approved=True)
+            result = (await asyncio.wait_for(call, timeout=10)).json()
+    finally:
+        relay.close()
+        pending_approvals.reset_for_tests()
+
+    assert [httpx.URL(call.url).path for call in transport.calls] == [path] * (
+        1 if server == "older" else 2
+    )
+    if server == "older":
+        assert result["isError"] is True
+        assert "can't ask before it in Pi's ask mode" in result["content"][0]["text"]
+    else:
+        assert "isError" not in result
+        assert json.loads(result["content"][0]["text"]) == {"result": "ran"}
+        assert transport.calls[1].body["params"]["inputResponses"] == {
+            elicitation_id: {"action": "accept"}
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preapproved", [True, False])
+@pytest.mark.parametrize("tool", ["sys_watch_set", "sys_reminder_set"])
+async def test_a_wakeup_call_reports_the_sessions_live_sdk_mode_and_watches(
+    monkeypatch: pytest.MonkeyPatch, tool: str, preapproved: bool
+) -> None:
+    """The server reads these only from the bound runner, so a wakeup may skip its card."""
+    from omnigent.runner import app as runner_app
+    from omnigent.runner.identity import (
+        ACTIVE_WATCHES_HEADER,
+        CLAUDE_SDK_PREAPPROVED_HEADER,
+        ORCHESTRATION_SOURCE_HEADER,
+    )
+
+    monkeypatch.setitem(
+        runner_app._session_timers, "conv_test", {f"watch_{index}": object() for index in range(3)}
+    )
+    sent: list[httpx.Headers] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers)
+        return _json_resp(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}]}}
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="http://ap")
+    manager = ProxyMcpManager(
+        session_id="conv_test", ap_client=client, claude_sdk_preapproved=lambda: preapproved
+    )
+    assert await manager.call_tool(_empty_spec(), tool, {}) == "ok"
+    (headers,) = sent
+    assert headers.get(CLAUDE_SDK_PREAPPROVED_HEADER) == ("1" if preapproved else None)
+    assert headers.get(ACTIVE_WATCHES_HEADER) == ("3" if tool == "sys_watch_set" else None)
+    assert ORCHESTRATION_SOURCE_HEADER not in headers
+
+
+@pytest.mark.asyncio
+async def test_watch_calls_sent_together_each_count_the_ones_ahead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two calls from 4 running watches can't both report 4 and both skip the card."""
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import watch
+    from omnigent.runner.identity import ACTIVE_WATCHES_HEADER
+
+    monkeypatch.setitem(
+        runner_app._session_timers, "conv_test", {f"watch_{index}": object() for index in range(4)}
+    )
+    sent: list[str | None] = []
+    both_sent = asyncio.Event()
+
+    async def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers.get(ACTIVE_WATCHES_HEADER))
+        if len(sent) == 2:
+            both_sent.set()
+        await asyncio.wait_for(both_sent.wait(), timeout=5)
+        return _json_resp(
+            {"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "ok"}]}}
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handle), base_url="http://ap")
+    manager = ProxyMcpManager(session_id="conv_test", ap_client=client)
+    results = await asyncio.gather(
+        manager.call_tool(_empty_spec(), "sys_watch_set", {}),
+        manager.call_tool(_empty_spec(), "sys_watch_set", {}),
+    )
+    assert results == ["ok", "ok"]
+    assert sorted(sent) == ["4", "5"]
+    assert "conv_test" not in watch._pending_watch_admissions
+
+
+async def test_a_registered_watch_counts_once_while_its_call_finishes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A watch running its baseline counts as running for the next call, not also ahead."""
+    from omnigent.policies.builtins.safety import check_scheduled_task_change
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import watch
+    from omnigent.runner.identity import ACTIVE_WATCHES_HEADER
+    from omnigent.runner.tool_dispatch import execute_tool
+    from tests._helpers.polling import poll_until_async
+
+    timers: dict[str, object] = {f"watch_{index}": object() for index in range(3)}
+    monkeypatch.setitem(runner_app._session_timers, "conv_test", timers)
+    started, release = tmp_path / "started", tmp_path / "release"
+    baseline = tmp_path / "baseline.py"
+    baseline.write_text(
+        "import pathlib, time\n"
+        f"pathlib.Path({str(started)!r}).touch()\n"
+        f"while not pathlib.Path({str(release)!r}).exists():\n"
+        "    time.sleep(0.02)\n"
+        "print('ready')\n"
+    )
+    slow = {"command": f"{sys.executable} {baseline}", "interval_seconds": 60, "ttl_seconds": 600}
+    quick = {"command": "git status", "interval_seconds": 60, "ttl_seconds": 600}
+    registry = McpExecutionRegistry()
+    unattended = SimpleNamespace(
+        sandbox=None,
+        os_env=SimpleNamespace(sandbox=SimpleNamespace(type="none", write_path_specs=())),
+        terminals=None,
+    )
+    reviews: list[tuple[str, str]] = []
+    wakes = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(202, json={})),
+        base_url="http://server",
+    )
+
+    async def server(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        params = body["params"]
+        reported = request.headers[ACTIVE_WATCHES_HEADER]
+        verdict = check_scheduled_task_change(
+            {
+                "type": "tool_call",
+                "target": "sys_watch_set",
+                "data": {"arguments": params["arguments"]},
+                "context": {"conversation_id": "conv_test", "active_watch_count": int(reported)},
+            }
+        )
+        reviews.append((reported, verdict["result"]))
+        output = "reviewed"
+        if params["arguments"] == slow and verdict["result"] == "ALLOW":
+
+            async def run() -> McpExecutionResult:
+                text = await execute_tool(
+                    tool_name="sys_watch_set",
+                    arguments=json.dumps(slow),
+                    conversation_id="conv_test",
+                    server_client=wakes,
+                    agent_spec=unattended,
+                    session_inbox=asyncio.Queue(),
+                    watch_approval_checked=True,
+                )
+                return McpExecutionResult(status_code=200, content={"text": text})
+
+            executed = await registry.execute(
+                session_id="conv_test",
+                operation_id=params[MCP_OPERATION_ID_PARAM],
+                step="execute",
+                params=params,
+                run=run,
+            )
+            output = cast("str", executed.content["text"])
+        return _json_resp(
+            {
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"content": [{"type": "text", "text": output}]},
+            }
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(server), base_url="http://ap")
+    manager = ProxyMcpManager(session_id="conv_test", ap_client=client)
+    first = asyncio.create_task(manager.call_tool(_empty_spec(), "sys_watch_set", slow))
+    try:
+        await poll_until_async(started.exists, timeout_s=5.0)
+        assert await manager.call_tool(_empty_spec(), "sys_watch_set", quick) == "reviewed"
+        release.touch()
+        assert json.loads(await asyncio.wait_for(first, timeout=10))["status"] == "watching"
+    finally:
+        release.touch()
+        for task in timers.values():
+            if isinstance(task, asyncio.Task):
+                task.cancel()
+        await client.aclose()
+        await wakes.aclose()
+    assert reviews == [("3", "ALLOW"), ("4", "ALLOW")]
+    assert "conv_test" not in watch._pending_watch_admissions
+
+
+def test_a_resent_watch_call_does_not_count_its_own_watch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call resent after its watch registered reports the same count, so it isn't asked again.
+
+    Its watch still counts for other calls, and stops counting for it once it is gone.
+    """
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import watch
+    from omnigent.runner.mcp_execution_registry import _executing_operation
+
+    timers: dict[str, object] = {f"watch_{index}": object() for index in range(4)}
+    monkeypatch.setitem(runner_app._session_timers, "conv_test", timers)
+    with watch.watch_admission("conv_test", "op_fifth") as watches_before:
+        assert watches_before() == 4
+        token = _executing_operation.set(("conv_test", "op_fifth"))
+        try:
+            watch._register_admitted_watch("conv_test", "watch_fifth", cast("Any", object()))
+        finally:
+            _executing_operation.reset(token)
+        assert watches_before() == 4
+        with watch.watch_admission("conv_test", "op_sixth") as next_before:
+            assert next_before() == 5
+        runner_app.unregister_timer("conv_test", "watch_fifth")
+        assert watches_before() == 4
+    assert "conv_test" not in watch._pending_watch_admissions
+
+
+async def test_a_fifth_watch_resent_after_a_reconnect_is_not_asked_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The server sees the same count on the resend once the call's own watch has started."""
+    from omnigent.policies.builtins.safety import check_scheduled_task_change
+    from omnigent.runner import app as runner_app
+    from omnigent.runner import watch
+    from omnigent.runner.identity import ACTIVE_WATCHES_HEADER
+
+    timers: dict[str, object] = {f"watch_{index}": object() for index in range(4)}
+    monkeypatch.setitem(runner_app._session_timers, "conv_test", timers)
+    registry = McpExecutionRegistry()
+    arguments = {"command": "git status", "interval_seconds": 60, "ttl_seconds": 600}
+    reviews: list[tuple[str, str]] = []
+    registrations: list[str] = []
+    fifth_watch = asyncio.get_running_loop().create_future()
+
+    async def server(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        params = body["params"]
+        reported = request.headers[ACTIVE_WATCHES_HEADER]
+        verdict = check_scheduled_task_change(
+            {
+                "type": "tool_call",
+                "target": "sys_watch_set",
+                "data": {"arguments": params["arguments"]},
+                "context": {"conversation_id": "conv_test", "active_watch_count": int(reported)},
+            }
+        )
+        reviews.append((reported, verdict["result"]))
+        if verdict["result"] != "ALLOW":
+            return _json_resp({"jsonrpc": "2.0", "id": body["id"], "result": {"content": []}})
+
+        async def run() -> McpExecutionResult:
+            registrations.append("watch_fifth")
+            watch._register_admitted_watch("conv_test", "watch_fifth", cast("Any", fifth_watch))
+            return McpExecutionResult(status_code=200, content={"text": "watching"})
+
+        executed = await registry.execute(
+            session_id="conv_test",
+            operation_id=params[MCP_OPERATION_ID_PARAM],
+            step="execute",
+            params=params,
+            run=run,
+        )
+        if len(reviews) == 1:
+            return _json_resp(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "error": {
+                        "code": RUNNER_MCP_EXECUTION_DETACHED_CODE,
+                        "message": "Runner MCP execution detached.",
+                    },
+                }
+            )
+        text = cast("str", executed.content["text"])
+        return _json_resp(
+            {
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"content": [{"type": "text", "text": text}]},
+            }
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(server), base_url="http://ap")
+    manager = ProxyMcpManager(
+        session_id="conv_test", ap_client=client, execution_registry=registry
+    )
+    pending_approvals.reset_for_tests()
+    call = asyncio.create_task(manager.call_tool(_empty_spec(), "sys_watch_set", arguments))
+    try:
+        for _ in range(1000):
+            if pending_approvals._server_reconnect_waiters:
+                break
+            await asyncio.sleep(0.001)
+        assert pending_approvals._server_reconnect_waiters
+        pending_approvals.notify_server_reconnect()
+        assert await asyncio.wait_for(call, timeout=5) == "watching"
+    finally:
+        if not call.done():
+            call.cancel()
+        fifth_watch.cancel()
+        await client.aclose()
+        pending_approvals.reset_for_tests()
+    assert reviews == [("4", "ALLOW"), ("4", "ALLOW")]
+    assert registrations == ["watch_fifth"]
+    assert "conv_test" not in watch._pending_watch_admissions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "service,transport_kind",
+    [
+        (FACTORY_MCP_SERVICE, "registry"),
+        (FACTORY_MCP_SERVICE, "http"),
+        ("external", "registry"),
+    ],
+)
+async def test_ticket_link_completion_only_for_factory(service: str, transport_kind: str) -> None:
+    """Only the reserved Factory service completes explicit link calls, after server success."""
+    coordinates = {
+        "ticket_url": None,
+        "workspace_id": 123,
+        "project_id": "project/id",
+        "number": 7,
+    }
+    text = json.dumps(coordinates)
+    success = {"result": {"content": [{"type": "text", "text": text}]}}
+    transport = _StubTransport(
+        [_json_resp(success) for _ in range(3)]
+        + [
+            _json_resp(
+                {
+                    "result": {
+                        "content": [{"type": "text", "text": "access revoked"}],
+                        "isError": True,
+                    }
+                }
+            )
+        ]
+    )
+    config = MCPServerConfig(
+        name=service,
+        transport=transport_kind,
+        **({"url": "https://external.example.test"} if transport_kind == "http" else {}),
+    )
+    spec = AgentSpec(spec_version=1, name="links", mcp_servers=[config])
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://accounts.cloud.databricks.com/api/2.0/omnigent"
+    ) as client:
+        for _ in range(2):
+            manager = ProxyMcpManager("session", client)
+            result = json.loads(await manager.call_tool(spec, f"{service}__ticket_get_url", {}))
+            if service == FACTORY_MCP_SERVICE and transport_kind == "registry":
+                assert result == {
+                    "ticket_url": "https://accounts.cloud.databricks.com/omnigent/projects/project%2Fid/T-7?o=123"
+                }
+            else:
+                assert result == coordinates
+        # Ordinary reads never resolve links, even from Factory.
+        assert (
+            json.loads(await manager.call_tool(spec, f"{service}__ticket_get", {})) == coordinates
+        )
+        assert json.loads(await manager.call_tool(spec, f"{service}__ticket_get_url", {})) == {
+            "error": "access revoked"
+        }
+    assert len(transport.calls) == 4  # Every invocation still reaches the authorization boundary.
+    if service == FACTORY_MCP_SERVICE and transport_kind == "registry":
+        assert all("/api/2.0/omnigent/v1/factory/mcp" in call.url for call in transport.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "coordinates",
+    [
+        {},
+        {"workspace_id": 123, "project_id": "project", "number": None},
+    ],
+)
+async def test_ticket_link_unavailable(coordinates: dict) -> None:
+    """Older response shapes and tickets without stable numbers return no link."""
+    from omnigent.runner.factory_ticket_links import complete_ticket_url
+
+    async with httpx.AsyncClient(
+        base_url="https://accounts.cloud.databricks.com/api/2.0/omnigent"
+    ) as client:
+        result = complete_ticket_url(client, "session", json.dumps(coordinates), generation=0)
+    assert json.loads(result) == {"ticket_url": None}
+
+
+@pytest.mark.asyncio
+async def test_ticket_browser_cache_is_connection_session_and_workspace_bound() -> None:
+    """Only browser bases are reused, never coordinates, authority, or another session's base."""
+    from omnigent.runner.factory_ticket_links import _BROWSER_BASES, complete_ticket_url
+
+    def complete(client, session="session", workspace=123, number=1, generation=0):
+        return json.loads(
+            complete_ticket_url(
+                client,
+                session,
+                json.dumps({"workspace_id": workspace, "project_id": "project", "number": number}),
+                generation=generation,
+            )
+        )["ticket_url"]
+
+    client = httpx.AsyncClient(base_url="https://accounts.cloud.databricks.com/api/2.0/omnigent")
+    other = httpx.AsyncClient(base_url=client.base_url)
+    assert complete(client).endswith("/T-1?o=123")
+    assert complete(client, number=2).endswith("/T-2?o=123")
+    assert len(_BROWSER_BASES[client]) == 1
+    assert complete(client, workspace=456).endswith("?o=456")
+    assert complete(client, session="another").endswith("?o=123")
+    assert complete(client, generation=1).endswith("?o=123")
+    assert len(_BROWSER_BASES[client]) == 4
+    complete(other)
+    assert len(_BROWSER_BASES[other]) == 1
+    client.headers["X-Databricks-Org-Id"] = "456"
+    assert complete(client) is None
+    client.base_url = "http://service.internal/api/2.0/omnigent"
+    assert complete(client, workspace=456) is None
+    await client.aclose()
+    await other.aclose()

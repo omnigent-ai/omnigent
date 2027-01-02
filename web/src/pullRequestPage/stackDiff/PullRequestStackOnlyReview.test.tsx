@@ -112,9 +112,9 @@ describe("PullRequestStackOnlyReview", () => {
     expect(showAll).toHaveBeenCalledOnce();
   });
 
-  it("finds as the other pull request reviews do: Find in changes, under their highlight names", () => {
+  it("finds as the other pull request reviews do: by ⌘F alone, under their highlight names", () => {
     renderReview();
-    expect(screen.getByRole("button", { name: "Find in changes" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Find in changes" })).toBeNull();
     expect(review.props!.source?.findHighlightNames).toEqual({
       all: "pr-find",
       current: "pr-find-active",

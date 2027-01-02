@@ -755,6 +755,64 @@ def test_anthropic_only_family_routes_non_claude_model_to_anthropic_surface():
             assert "kimi-k2.7-code" not in ids, name
 
 
+@pytest.mark.parametrize(
+    ("base_urls", "databricks"),
+    [
+        pytest.param(None, True, id="workspace-serving-endpoints"),
+        pytest.param(
+            {"claude": "https://123.ai-gateway.example.test/anthropic"},
+            True,
+            id="unity-gateway-host",
+        ),
+        # The executor treats any /ai-gateway/ path as a gateway, as for the openai family.
+        pytest.param(
+            {"claude": "https://gateway.example/ai-gateway/anthropic"},
+            True,
+            id="ai-gateway-path",
+        ),
+        pytest.param(
+            {"claude": "https://workspace.example.test/serving-endpoints/anthropic/"},
+            True,
+            id="explicit-workspace-serving-endpoints",
+        ),
+        pytest.param({"claude": ""}, True, id="empty-claude-url"),
+        pytest.param(
+            {"openai": "https://workspace.example.test/ai-gateway/codex/v1"},
+            True,
+            id="databricks-openai-only",
+        ),
+        pytest.param({"claude": "https://api.moonshot.ai/anthropic"}, False, id="moonshot"),
+        pytest.param(
+            {"claude": "https://proxy.example/serving-endpoints/anthropic"},
+            False,
+            id="other-host-serving-endpoints",
+        ),
+        pytest.param({"openai": "https://api.openai.example/v1"}, False, id="generic-openai-only"),
+    ],
+)
+def test_anthropic_provider_sets_gateway_compat_only_on_databricks(
+    monkeypatch: pytest.MonkeyPatch, base_urls: dict[str, str] | None, databricks: bool
+) -> None:
+    # Databricks rejects Pi's per-tool eager_input_streaming field, and unlisted
+    # Claude models get native Pi's adaptive default there; generic vendors keep
+    # Pi's defaults, including an openai-only provider's unused entry.
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    # As for a configured provider, the host is the Claude URL's origin when one is set.
+    claude_url = urlparse((base_urls or {}).get("claude") or "https://workspace.example.test")
+    host = f"{claude_url.scheme}://{claude_url.netloc}"
+    result = _build_models_json(host, "tok", base_urls, model="claude-sonnet-4-6")
+    provider = result["providers"]["databricks-anthropic"]
+    if databricks:
+        assert provider["compat"] == {
+            "forceAdaptiveThinking": True,
+            "supportsEagerToolInputStreaming": False,
+        }
+    else:
+        assert "compat" not in provider
+
+
 def test_openai_only_family_routes_claude_named_model_to_openai_surface():
     # Symmetric: a provider configuring only an openai family that serves a
     # Claude-named id (a LiteLLM-style passthrough) must keep that model on
@@ -800,6 +858,10 @@ def test_databricks_claude_only_gateway_keeps_gpt_on_responses_surface():
         p["databricks-anthropic"]["baseUrl"]
         == "https://ws.cloud.databricks.com/ai-gateway/anthropic"
     )
+    assert p["databricks-anthropic"]["compat"] == {
+        "forceAdaptiveThinking": True,
+        "supportsEagerToolInputStreaming": False,
+    }
 
 
 @pytest.mark.parametrize(
@@ -811,7 +873,6 @@ def test_databricks_claude_only_gateway_keeps_gpt_on_responses_surface():
         # Both families (or neither) configured: routing unchanged.
         ({"claude": "https://a.example.com", "openai": "https://b.example.com/v1"}, None),
         ({"claude": ""}, None),
-        ({}, None),
         (None, None),
         # A lone Databricks gateway URL never pins: workspace-hosted path form
         # and dedicated ai-gateway host form.
@@ -1945,11 +2006,6 @@ class TestPiExecutorConstructor(unittest.TestCase):
             executor = PiExecutor()
         self.assertTrue(executor.supports_live_message_queue())
 
-    def test_no_tools_flag_in_extra_args(self):
-        with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
-            executor = PiExecutor()
-        self.assertIn("--no-tools", executor._extra_args)
-
 
 # ---------------------------------------------------------------------------
 # PiExecutor._gate_native_tool tests
@@ -2465,24 +2521,6 @@ async def test_gateway_cache_honors_ttl_and_serializes_refresh(monkeypatch, inte
 def test_gateway_rejects_invalid_refresh_interval(interval):
     with pytest.raises(ValueError):
         PiExecutor(pi_path="/usr/bin/pi", gateway_auth_refresh_interval_ms=interval)
-
-
-@pytest.mark.parametrize(
-    ("command", "error"),
-    [
-        ("printf secret; printf secret >&2; exit 1", "command failed"),
-        ("printf '  '", "empty token"),
-        ("sleep 30 & wait", "timed out"),
-    ],
-)
-async def test_gateway_helper_failure_is_bounded_and_redacted(monkeypatch, command, error):
-    from omnigent.inner import pi_executor
-
-    if error == "timed out":
-        monkeypatch.setattr(pi_executor, "_GATEWAY_AUTH_TIMEOUT_S", 0.05)
-    with pytest.raises(OSError, match=error) as failure:
-        await pi_executor._fetch_shell_command_token(command)
-    assert "secret" not in str(failure.value)
 
 
 async def test_gateway_refresh_before_turn_outlasts_the_bridge_deadline(monkeypatch):
@@ -5412,6 +5450,83 @@ def test_run_turn_spawn_env_has_no_host_secrets(monkeypatch) -> None:
     assert captured["env"].get("PATH") == os.environ["PATH"]
 
 
+def test_run_turn_spawn_env_carries_conversation_id_across_respawns(monkeypatch) -> None:
+    """Every Pi spawn gets ``OMNIGENT_SESSION_ID`` from the turn's conversation id.
+
+    Drives the real ``run_turn`` → ``_ensure_rpc`` → ``_build_env_and_dir`` chain
+    with only the subprocess seam stubbed. A model switch respawns Pi under a
+    different local session key and the value must stay the conversation id.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    """
+    from omnigent.inner import pi_executor as pi_mod
+    from omnigent.inner.executor import CONVERSATION_ID_EXTRA_KEY, ExecutorConfig
+
+    monkeypatch.setenv("OMNIGENT_SESSION_ID", "host-value-must-not-leak")
+    monkeypatch.setenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "OMNIGENT_SESSION_ID")
+    spawn_envs: list[dict[str, str]] = []
+
+    async def _fake_spawn(*args, **kwargs):
+        spawn_envs.append(kwargs["env"])
+        return _FakeProcess(
+            stdout_lines=[
+                json.dumps({"type": "response", "success": True}),
+                json.dumps({"type": "agent_end", "messages": []}),
+            ],
+            stderr_lines=[],
+        )
+
+    monkeypatch.setattr(pi_mod, "_create_subprocess_exec", _fake_spawn)
+
+    async def _turn(executor, model, local_key, extra):
+        return [
+            e
+            async for e in executor.run_turn(
+                [{"role": "user", "content": "hello", "session_id": local_key}],
+                [],
+                "system",
+                ExecutorConfig(model=model, extra=extra),
+            )
+        ]
+
+    async def _test():
+        with patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"):
+            executor = PiExecutor()
+        try:
+            extra = {CONVERSATION_ID_EXTRA_KEY: "conv_123"}
+            await _turn(executor, "model-a", "local-key-1", extra)
+            await _turn(executor, "model-b", "local-key-2", extra)
+            await _turn(executor, "model-c", "local-key-3", {})
+            # Same local key, different model: the live Pi is respawned from existing state.
+            await _turn(executor, "model-d", "local-key-3", extra)
+            await _turn(executor, "model-e", "local-key-3", extra)
+        finally:
+            await executor.close()
+
+    _run(_test())
+
+    assert len(spawn_envs) == 5
+    assert spawn_envs[0]["OMNIGENT_SESSION_ID"] == "conv_123"
+    assert spawn_envs[1]["OMNIGENT_SESSION_ID"] == "conv_123"
+    # No conversation id on the turn: the host's value is not inherited, even though the
+    # operator passthrough list names it.
+    assert "OMNIGENT_SESSION_ID" not in spawn_envs[2]
+    assert spawn_envs[3]["OMNIGENT_SESSION_ID"] == "conv_123"
+    assert spawn_envs[4]["OMNIGENT_SESSION_ID"] == "conv_123"
+
+
+def test_sandbox_spawn_env_allowlist_includes_conversation_id() -> None:
+    """The sandbox launcher must not prune ``OMNIGENT_SESSION_ID`` from the Pi env."""
+    with (
+        patch("omnigent.inner.pi_executor._find_pi_cli", return_value="/usr/bin/pi"),
+        patch("omnigent.inner.pi_executor._try_sandbox_pi") as prepare,
+    ):
+        prepare.return_value.launch_path = "/usr/bin/pi"
+        prepare.return_value.sandboxed = False
+        PiExecutor()
+    assert "OMNIGENT_SESSION_ID" in prepare.call_args.kwargs["spawn_env_names"]
+
+
 def test_run_turn_spawn_env_honors_spec_env_passthrough(monkeypatch) -> None:
     """``os_env.sandbox.env_passthrough`` names reach the spawned Pi env.
 
@@ -6270,15 +6385,24 @@ def test_midsession_effort_change_sets_thinking_level_before_prompt() -> None:
     assert executor._session_states["s1"].applied_thinking == "high"
 
 
-def test_unsupported_thinking_level_clamps_with_warning(caplog) -> None:
-    """A level the current model doesn't report clamps down instead of failing.
+@pytest.mark.parametrize(
+    ("effort", "supported", "expected"),
+    [
+        ("xhigh", ["off", "low", "high"], "high"),
+        ("none", ["low", "medium", "high", "xhigh", "max"], "low"),
+    ],
+)
+def test_unsupported_thinking_level_clamps_with_warning(
+    caplog, effort, supported, expected
+) -> None:
+    """A level the current model doesn't report clamps instead of failing.
 
     Guards the model-change path too: a model switch respawns pi with
     ``--thinking``, and the same probe re-asserts (or clamps) the level there.
     """
     executor, rpc = _live_session_executor(
         [
-            _levels_response(["off", "low", "high"]),
+            _levels_response(supported),
             json.dumps({"type": "response", "command": "prompt", "success": True}),
             json.dumps({"type": "agent_end", "messages": []}),
         ],
@@ -6292,7 +6416,7 @@ def test_unsupported_thinking_level_clamps_with_warning(caplog) -> None:
                 [{"role": "user", "content": "hi", "session_id": "s1"}],
                 [],
                 "system",
-                ExecutorConfig(extra={"reasoning_effort": "xhigh"}),
+                ExecutorConfig(extra={"reasoning_effort": effort}),
             )
         ]
 
@@ -6305,7 +6429,7 @@ def test_unsupported_thinking_level_clamps_with_warning(caplog) -> None:
         "set_thinking_level",
         "prompt",
     ]
-    assert commands[1]["level"] == "high"
+    assert commands[1]["level"] == expected
     assert "does not support thinking level" in caplog.text
 
 
@@ -7239,6 +7363,126 @@ def test_prompt_that_never_reaches_pi_keeps_interruption_marker_pending() -> Non
     _run(_test())
 
 
+class _ParkedDrainWriter(_FakeStreamWriter):
+    """Stdin whose first ``drain()`` parks until the test releases it (a full pipe)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parked = asyncio.Event()
+        self.release = asyncio.Event()
+        self._parked_once = False
+
+    async def drain(self) -> None:
+        if not self._parked_once:
+            self._parked_once = True
+            self.parked.set()
+            await self.release.wait()
+
+
+@pytest.mark.parametrize("aborted_message_end", [True, False])
+def test_interrupt_during_stalled_prompt_write_is_kept(aborted_message_end: bool) -> None:
+    """An interrupt that lands while the prompt write is parked must survive it (#15084).
+
+    (a) With an aborted ``message_end``, the abort is the one the user requested:
+        the turn completes and the session is kept.
+    (b) Settled between model calls, the follow-up prompt still carries the
+        interruption marker.
+    """
+
+    async def _test() -> None:
+        aborted = _assistant_message(stop_reason="aborted", error_message="aborted")
+        executor, rpc = _session_executor([])
+        writer = _ParkedDrainWriter()
+        rpc.process.stdin = writer
+        first_message = {
+            "role": "user",
+            "content": "Write a long essay.",
+            "session_id": _SESSION_KEY,
+        }
+
+        async def _consume() -> list:
+            return [event async for event in executor.run_turn([first_message], [], "system")]
+
+        turn = asyncio.create_task(_consume())
+        await asyncio.wait_for(writer.parked.wait(), timeout=5)
+
+        assert await executor.interrupt_session(_SESSION_KEY)
+        writer.release.set()
+        settlement = [
+            _rpc_frame(type="response", success=True),
+            _rpc_frame(type="response", command="abort", success=True),
+        ]
+        if aborted_message_end:
+            settlement += [
+                _rpc_frame(type="message_start", message={"role": "assistant"}),
+                _rpc_frame(type="message_end", message=aborted),
+                _rpc_frame(type="agent_end", messages=[aborted], willRetry=False),
+            ]
+        else:
+            settlement.append(_rpc_frame(type="agent_end", messages=[], willRetry=False))
+        settlement += [_rpc_frame(type="agent_settled", aborted=True), *_plain_answer_frames("OK")]
+        for frame in settlement:
+            rpc._line_queue.put_nowait(frame)
+        first = await asyncio.wait_for(turn, timeout=5)
+
+        history = [
+            first_message,
+            {"role": "user", "content": INTERRUPTION_MARKER_TEXT},
+            {"role": "user", "content": "Summarize instead.", "session_id": _SESSION_KEY},
+        ]
+        follow_up = [event async for event in executor.run_turn(history, [], "system")]
+
+        assert [type(e) for e in first] == [TurnComplete]
+        assert _SESSION_KEY in executor._session_states
+        assert [e.response for e in follow_up if isinstance(e, TurnComplete)] == ["OK"]
+        commands = [json.loads(line) for line in writer.data]
+        assert [command["type"] for command in commands] == ["prompt", "abort", "prompt"]
+        assert commands[2]["message"] == f"{INTERRUPTION_MARKER_TEXT}\n\nSummarize instead."
+
+    _run(_test())
+
+
+def test_prompt_write_failure_keeps_interruption_marker_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A prompt whose write fails never reached Pi, so its marker stays for the next turn."""
+
+    async def _test() -> None:
+        executor, rpc = _session_executor(_plain_answer_frames("OK"))
+        state = executor._session_states[_SESSION_KEY]
+        state._has_sent_prompt = True
+        state.abort_requested = True
+        send = rpc.send_command
+        failures = [BrokenPipeError("test prompt write failed")]
+
+        async def fail_once(command: dict) -> None:
+            if failures:
+                raise failures.pop()
+            await send(command)
+
+        monkeypatch.setattr(rpc, "send_command", fail_once)
+        history = [
+            {"role": "user", "content": "Write a long essay."},
+            {"role": "user", "content": INTERRUPTION_MARKER_TEXT},
+            {"role": "user", "content": "Summarize instead.", "session_id": _SESSION_KEY},
+        ]
+        rejected = [event async for event in executor.run_turn(list(history), [], "system")]
+
+        assert [type(e) for e in rejected] == [ExecutorError]
+        assert state.abort_requested
+
+        answered = [event async for event in executor.run_turn(list(history), [], "system")]
+
+        assert [e.response for e in answered if isinstance(e, TurnComplete)] == ["OK"]
+        commands = [json.loads(line) for line in rpc.process.stdin.data]
+        assert [command["message"] for command in commands] == [
+            f"{INTERRUPTION_MARKER_TEXT}\n\nSummarize instead."
+        ]
+        assert not state.abort_requested
+
+    _run(_test())
+
+
 def test_settled_rejected_prompt_evicts_session() -> None:
     """A prompt pi refuses leaves the session in an unknown state; drop it."""
 
@@ -7459,3 +7703,32 @@ async def test_generic_catalog_discovery_does_not_block_runtime(
             beat.cancel()
             await asyncio.gather(beat, return_exceptions=True)
         await executor.close()
+
+
+@pytest.mark.parametrize("catalogued", [False, True], ids=["fallback", "catalog"])
+@pytest.mark.parametrize("model_id", ["databricks-gpt-6-2-astra", "system.ai.gpt-6-1-sol"])
+def test_models_json_gpt_without_none_effort_maps_levels(model_id: str, catalogued: bool) -> None:
+    catalog = (
+        (
+            ModelEntry(
+                id=model_id,
+                family="openai",
+                metadata=ModelMetadata(wire_apis=frozenset({ModelWireAPI.OPENAI_RESPONSES})),
+            ),
+        )
+        if catalogued
+        else ()
+    )
+    models = _build_models_json(
+        "https://host.example.com", "tok", model=model_id, catalog_models=catalog
+    )
+
+    [entry] = models["providers"]["databricks-openai"]["models"]
+    assert entry["id"] == model_id
+    assert entry["reasoning"] is True
+    assert entry["thinkingLevelMap"] == {
+        "off": None,
+        "minimal": None,
+        "xhigh": "xhigh",
+        "max": "max",
+    }

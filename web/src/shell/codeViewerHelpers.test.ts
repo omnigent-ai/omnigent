@@ -14,6 +14,8 @@ import {
   indexToLine,
   getModelFormat,
   hasNoTextDiff,
+  hasPreviewSourceToggle,
+  hasRichPreview,
   isBinaryPath,
   isImageFile,
   isModelFile,
@@ -44,6 +46,7 @@ describe("detectLang", () => {
     ["values.yml", "yaml"],
     ["pyproject.toml", "toml"],
     ["README.md", "markdown"],
+    ["page.mdx", "markdown"],
     ["run.sh", "bash"],
     ["profile.bash", "bash"],
     ["aliases.zsh", "bash"],
@@ -124,6 +127,51 @@ describe("isBinaryPath", () => {
   it("treats extension-less paths as non-binary", () => {
     expect(isBinaryPath("Dockerfile")).toBe(false);
   });
+});
+
+describe("hasRichPreview", () => {
+  const chartsOn = { chartsEnabled: true };
+  it.each([
+    ["page.html", null],
+    ["analysis.ipynb", null],
+    ["rows.csv", null],
+    ["rows.parquet", null],
+    ["book.xlsx", null],
+    ["clip.mp4", null],
+    ["guide.pdf", null],
+    ["README.md", null],
+    ["logo.svg", null],
+    ["part.stl", null],
+    ["lib.so", null],
+    ["noext", "image/png"],
+    ["chart.vl.json", null],
+  ])("previews %s (content type %s)", (path, contentType) => {
+    expect(hasRichPreview(path, contentType, chartsOn)).toBe(true);
+  });
+
+  it.each(["src/a.ts", "notes.txt", "data.json"])("leaves %s as source text", (path) => {
+    expect(hasRichPreview(path, null, chartsOn)).toBe(false);
+  });
+
+  it("previews a Vega-Lite file only while charts are on", () => {
+    expect(hasRichPreview("chart.vl.json", null, { chartsEnabled: false })).toBe(false);
+  });
+});
+
+describe("hasPreviewSourceToggle", () => {
+  it.each(["page.html", "analysis.ipynb", "rows.csv", "rows.tsv"])(
+    "gives %s a Preview/Source toggle",
+    (path) => {
+      expect(hasPreviewSourceToggle(path, { chartsEnabled: false })).toBe(true);
+    },
+  );
+
+  it.each(["README.md", "guide.pdf", "book.xlsx", "clip.mp4", "src/a.ts"])(
+    "gives %s no Preview/Source toggle",
+    (path) => {
+      expect(hasPreviewSourceToggle(path, { chartsEnabled: true })).toBe(false);
+    },
+  );
 });
 
 describe("isNotebookPath", () => {
@@ -228,35 +276,36 @@ describe("isPdfFile", () => {
 });
 
 // ---------------------------------------------------------------------------
-// isModelFile — 3D model preview detection (STL / 3MF / OBJ)
+// isModelFile — 3D model preview detection
 // ---------------------------------------------------------------------------
 
 describe("isModelFile", () => {
-  it.each(["part.stl", "assembly.3mf", "mesh.obj", "dir/nested/widget.STL", "MODEL.OBJ"])(
-    "classifies %s as a model by extension",
-    (path) => {
-      expect(isModelFile(path)).toBe(true);
-    },
-  );
-
   it.each([
-    "app.py",
-    "logo.png",
+    "part.stl",
+    "assembly.3mf",
+    "mesh.obj",
     "scene.gltf",
     "model.glb",
-    "part.step",
-    "part.stp",
-    "notes.txt",
-    "data.json",
-  ])("classifies %s as non-model (out of scope or unrelated)", (path) => {
-    expect(isModelFile(path)).toBe(false);
+    "dir/nested/widget.STL",
+    "MODEL.GLB",
+  ])("classifies %s as a model by extension", (path) => {
+    expect(isModelFile(path)).toBe(true);
   });
+
+  it.each(["app.py", "logo.png", "part.step", "part.stp", "notes.txt", "data.json"])(
+    "classifies %s as non-model (out of scope or unrelated)",
+    (path) => {
+      expect(isModelFile(path)).toBe(false);
+    },
+  );
 
   it("treats a recognized model content type as authoritative on an unknown extension", () => {
     expect(isModelFile("blob", "model/stl")).toBe(true);
     expect(isModelFile("download", "application/vnd.ms-pki.stl")).toBe(true);
     expect(isModelFile("blob", "model/3mf")).toBe(true);
     expect(isModelFile("blob", "model/obj")).toBe(true);
+    expect(isModelFile("blob", "model/gltf+json")).toBe(true);
+    expect(isModelFile("blob", "model/gltf-binary")).toBe(true);
   });
 
   it("ignores charset parameters on the content type", () => {
@@ -269,6 +318,8 @@ describe("isModelFile", () => {
     // raw-text paths.
     expect(isModelFile("part.stl", "application/octet-stream")).toBe(true);
     expect(isModelFile("mesh.obj", "text/plain")).toBe(true);
+    expect(isModelFile("scene.glb", "application/octet-stream")).toBe(true);
+    expect(isModelFile("scene.gltf", "text/plain")).toBe(true);
   });
 
   it("does not treat plain text (no model extension) as a model", () => {
@@ -289,6 +340,8 @@ describe("getModelFormat", () => {
     ["part.stl", "stl"],
     ["assembly.3mf", "3mf"],
     ["mesh.obj", "obj"],
+    ["scene.gltf", "gltf"],
+    ["model.glb", "gltf"],
     ["dir/WIDGET.STL", "stl"],
   ])("resolves %s to %s by extension", (path, format) => {
     expect(getModelFormat(path)).toBe(format);
@@ -301,6 +354,8 @@ describe("getModelFormat", () => {
     expect(getModelFormat("download.bin", "application/vnd.ms-pki.stl")).toBe("stl");
     expect(getModelFormat("blob", "model/3mf")).toBe("3mf");
     expect(getModelFormat("blob", "model/obj")).toBe("obj");
+    expect(getModelFormat("blob", "model/gltf+json")).toBe("gltf");
+    expect(getModelFormat("blob", "model/gltf-binary")).toBe("gltf");
   });
 
   it("prefers the MIME format over the extension when both are model types", () => {
@@ -311,6 +366,8 @@ describe("getModelFormat", () => {
   it("falls back to the extension for generic content types", () => {
     expect(getModelFormat("part.stl", "application/octet-stream")).toBe("stl");
     expect(getModelFormat("mesh.obj", "text/plain")).toBe("obj");
+    expect(getModelFormat("scene.glb", "application/octet-stream")).toBe("gltf");
+    expect(getModelFormat("scene.gltf", "text/plain")).toBe("gltf");
   });
 
   it("ignores charset parameters on the content type", () => {
@@ -319,7 +376,7 @@ describe("getModelFormat", () => {
 
   it("returns null for non-model files", () => {
     expect(getModelFormat("app.py")).toBeNull();
-    expect(getModelFormat("scene.gltf")).toBeNull();
+    expect(getModelFormat("scene.step")).toBeNull();
     expect(getModelFormat("readme.txt", "text/plain")).toBeNull();
     expect(getModelFormat("Dockerfile")).toBeNull();
   });
@@ -1003,6 +1060,7 @@ describe("getSelectionOffsets", () => {
 
 describe("large Markdown routing", () => {
   it.each([
+    ["markdown", "a".repeat(256 * 1024 + 1), false],
     ["markdown", "a".repeat(MAX_RICH_MARKDOWN_BYTES), false],
     ["markdown", "a".repeat(MAX_RICH_MARKDOWN_BYTES + 1), true],
     ["markdown", "é".repeat(MAX_RICH_MARKDOWN_BYTES / 2), false],
@@ -1035,20 +1093,23 @@ describe("resolveFileViewMode", () => {
 
   it.each([
     [{ preference: "editor" }, "editor"],
-    [{ preference: "preview" }, "preview"],
-    [{ preference: "source" }, "source"],
+    [{ preference: "preview" }, "editor"],
+    [{ preference: "source" }, "editor"],
+    [{ preference: "source", markdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", markdownVisitMode: "preview" }, "preview"],
     [{ preference: "preview", deepLinkedComment: true }, "editor"],
     [{ preference: "editor", largeMarkdown: true }, "preview"],
     [{ preference: "preview", largeMarkdown: true }, "preview"],
-    [{ preference: "source", largeMarkdown: true }, "source"],
+    [{ preference: "source", largeMarkdown: true }, "preview"],
     [{ preference: "preview", largeMarkdown: true, deepLinkedComment: true }, "source"],
-    [{ preference: "editor", largeMarkdown: true, largeMarkdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", largeMarkdown: true, markdownVisitMode: "source" }, "source"],
+    [{ preference: "editor", largeMarkdown: true, markdownVisitMode: "editor" }, "source"],
     [
       {
         preference: "source",
         largeMarkdown: true,
         deepLinkedComment: true,
-        largeMarkdownVisitMode: "preview",
+        markdownVisitMode: "preview",
       },
       "preview",
     ],

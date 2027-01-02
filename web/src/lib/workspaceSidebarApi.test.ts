@@ -8,7 +8,9 @@ const workspaceApi = vi.hoisted(() => ({
   searchTextViaWorkspaceApi: vi.fn(),
   resolveWorkingCopyBaseViaWorkspaceApi: vi.fn(),
   listWorkingCopyChangesViaWorkspaceApi: vi.fn(),
+  servesWorkingCopySnapshotsViaWorkspaceApi: vi.fn(),
   readBaseFileViaWorkspaceApi: vi.fn(),
+  readComparisonPatchViaWorkspaceApi: vi.fn(),
   readLinkTextViaWorkspaceApi: vi.fn(),
   listRepositoryRefsViaWorkspaceApi: vi.fn(),
   listBranchCommitsViaWorkspaceApi: vi.fn(),
@@ -90,6 +92,14 @@ describe("DEFAULT_WORKSPACE_SIDEBAR_API", () => {
     ["resolveWorkingCopyBase", "resolveWorkingCopyBaseViaWorkspaceApi", [comparison, signal]],
     ["listWorkingCopyChanges", "listWorkingCopyChangesViaWorkspaceApi", [comparison, signal]],
     ["readBaseFile", "readBaseFileViaWorkspaceApi", [baseFile, signal]],
+    [
+      "readComparisonPatch",
+      "readComparisonPatchViaWorkspaceApi",
+      [
+        { base: "b".repeat(40), head: "h".repeat(40), startAfter: "", ignoreWhitespace: false },
+        signal,
+      ],
+    ],
     ["readLinkText", "readLinkTextViaWorkspaceApi", ["link", signal]],
     ["listRepositoryRefs", "listRepositoryRefsViaWorkspaceApi", [signal]],
     [
@@ -99,6 +109,17 @@ describe("DEFAULT_WORKSPACE_SIDEBAR_API", () => {
     ],
     ["resolveRepositoryContext", "resolveRepositoryContextViaWorkspaceApi", [signal]],
   ] as const;
+
+  it.each([true, false])("passes on whether the host keeps snapshots (%s)", async (keeps) => {
+    workspaceApi.servesWorkingCopySnapshotsViaWorkspaceApi.mockResolvedValue(keeps);
+    await expect(
+      DEFAULT_WORKSPACE_SIDEBAR_API.servesWorkingCopySnapshots(SESSION, signal),
+    ).resolves.toBe(keeps);
+    expect(workspaceApi.servesWorkingCopySnapshotsViaWorkspaceApi).toHaveBeenCalledWith(
+      SESSION,
+      signal,
+    );
+  });
 
   it.each(GIT_METHODS)("reads %s through the workspace API", async (method, client, args) => {
     const answer = { from: client };

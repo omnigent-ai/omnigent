@@ -260,3 +260,44 @@ def test_permission_switch_confirmation_messages(message: str) -> None:
     """Both Codex confirmation spellings identify the selected label."""
     assert codex_permission_switch_confirmed(message, "Full Access")
     assert not codex_permission_switch_confirmed(message, "Read Only")
+
+
+# Captured from codex-cli 0.158.0 in a 44-column pane: the echo wraps unindented.
+_WRAPPED_APPROVE_FOR_ME_PANE = """\
+  Got an itch to fix a thing?
+
+• Permission selection requested: Approve
+for me
+
+
+
+› Ask Codex to do anything
+"""
+
+
+@pytest.mark.parametrize(
+    ("pane", "label"),
+    [
+        (_WRAPPED_APPROVE_FOR_ME_PANE, "Approve for me"),
+        ("• Permission selection\nrequested: Full Access\n", "Full Access"),
+        ("• Permissions updated to Approve for\nme   \n", "Approve for me"),
+    ],
+)
+def test_permission_switch_confirmation_wrapped_to_pane_width(pane: str, label: str) -> None:
+    """A narrow pane's wrapped echo still confirms the selected label."""
+    assert codex_permission_switch_confirmed(pane, label)
+    assert not codex_permission_switch_confirmed(pane, "Ask for approval")
+
+
+@pytest.mark.parametrize(
+    "pane",
+    [
+        "• Permission selection requested: Approve for me\n\n"
+        "• Permission selection requested: Full\nAccess\n",
+        "• Permission selection requested: Approve\n\nfor me\n",
+        "• Permission selection requested: Approve for me later\n",
+    ],
+)
+def test_permission_switch_unconfirmed_when_latest_echo_differs(pane: str) -> None:
+    """Only the latest echo counts, and it must end with the label."""
+    assert not codex_permission_switch_confirmed(pane, "Approve for me")

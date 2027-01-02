@@ -2,7 +2,7 @@
 // tab keeps its tree, scroll and edits as it moves. It renders once its host is in the page,
 // so nothing mounts detached and measures nothing.
 
-import { type ReactNode, useLayoutEffect, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useState } from "react";
 import { createPortal } from "react-dom";
 
 export function MovableTabPanel({
@@ -30,6 +30,8 @@ export function MovableTabPanel({
     if (host.parentElement !== target) target.appendChild(host);
     setPlaced(true);
   }, [host, target]);
-  useLayoutEffect(() => () => host.remove(), [host]);
+  // After the content's own cleanup, which still finds itself in the page: a space's frame
+  // leaves for the frame cache there, and a frame taken off the page first would be lost.
+  useEffect(() => () => host.remove(), [host]);
   return placed ? createPortal(children, host) : null;
 }

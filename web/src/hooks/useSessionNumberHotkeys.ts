@@ -6,6 +6,7 @@ import { useEffect, useRef } from "react";
 import { isMacPlatform } from "@/lib/hotkeys";
 import { useNavigate, useRebasePath } from "@/lib/routing";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
+import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
 import { matchedShortcutChordIndex, SESSION_NUMBER_DIGITS } from "@/lib/shortcuts/registry";
 
 /** Index → the digit that selects it. Shared with the sidebar's row hints so binding and label
@@ -42,6 +43,8 @@ export function useSessionNumberHotkeys(
       // The URL, not the rendered route: right after leaving a session the router still renders
       // it while the next page loads, and its digit must still go back to it.
       if (sessionIdAtPath(window.location.pathname, rebase) !== targetId) {
+        // As a sidebar row click does: a session still streaming shows at once, kept mounted.
+        switchSessionBeforeNavigate(targetId, rebase);
         navigate(`/c/${targetId}`);
       }
     };

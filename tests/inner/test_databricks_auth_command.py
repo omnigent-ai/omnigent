@@ -583,3 +583,36 @@ def test_the_generated_helper_retries_a_transient_mint_failure(tmp_path: Path) -
         ["sh", "-c", command], env=env, capture_output=True, text=True, check=False
     )
     assert result.stdout.strip() == "retried"
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize(
+    "template", ["x$(touch {marker})", "x`touch {marker}`", 'x"; touch {marker}; "']
+)
+def test_shell_metacharacters_in_the_selector_stay_literal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, template: str
+) -> None:
+    """A profile or host reaching ``sh -c`` must not run substitutions or commands."""
+    import subprocess
+
+    from omnigent.inner.databricks_executor import databricks_bearer_token_command
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "databricks"
+    stub.write_text('#!/bin/sh\necho \'{"access_token":"stub-token"}\'\n')
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+    monkeypatch.delenv("DATABRICKS_BEARER", raising=False)
+
+    marker = tmp_path / "marker"
+    hostile = template.format(marker=marker)
+    for command in (
+        databricks_bearer_token_command("https://workspace.example.com", hostile),
+        databricks_bearer_token_command(hostile, None),
+    ):
+        completed = subprocess.run(
+            ["sh", "-c", command], capture_output=True, text=True, timeout=30, check=False
+        )
+        assert completed.stdout.strip() == "stub-token"
+        assert not marker.exists(), "the selector was executed by the shell"

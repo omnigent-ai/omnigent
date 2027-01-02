@@ -1,6 +1,7 @@
 import userEvent from "@testing-library/user-event";
 import type { Element as HastElement, Root as HastRoot } from "hast";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -26,7 +27,6 @@ import {
   Message,
   MessageAction,
   MessageActions,
-  MessageContent,
   MessageResponse,
 } from "./message";
 
@@ -52,17 +52,6 @@ afterEach(() => {
   }
 });
 
-describe("MessageContent", () => {
-  it("uses the settings-driven interface text token", () => {
-    render(<MessageContent>Message text</MessageContent>);
-
-    const content = screen.getByText("Message text");
-    expect(content).toHaveClass("text-ui", "group-[.is-user]:px-3", "group-[.is-user]:py-2");
-    expect(content).not.toHaveClass("text-[0.8125rem]", "leading-[1.125rem]");
-    expect(content).not.toHaveClass("group-[.is-user]:px-4", "group-[.is-user]:py-3");
-  });
-});
-
 describe("Message", () => {
   it("keeps the message shrinkable", () => {
     render(<Message data-testid="message" from="assistant" />);
@@ -75,29 +64,6 @@ describe("Message", () => {
 
     const message = screen.getByTestId("message");
     expect(message).toHaveClass("min-w-0", "max-w-3xl");
-  });
-});
-
-describe("MessageAction", () => {
-  it("uses muted color by default and foreground color on hover", () => {
-    render(
-      <MessageAction label="Copy">
-        <svg aria-hidden />
-      </MessageAction>,
-    );
-
-    expect(screen.getByRole("button", { name: "Copy" })).toHaveClass(
-      "text-muted-foreground",
-      "hover:text-foreground",
-    );
-  });
-});
-
-describe("MessageActions", () => {
-  it("uses 12px spacing between actions", () => {
-    render(<MessageActions data-testid="message-actions">Actions</MessageActions>);
-
-    expect(screen.getByTestId("message-actions")).toHaveClass("gap-3");
   });
 });
 
@@ -349,6 +315,50 @@ describe("MessageResponse", () => {
     });
   });
 
+  // Each edit keeps the source positions of every Markdown element it touches.
+  it.each([
+    ["a paragraph", "Ran on abc1234 today.", "Ran on def5678 today.", "abc1234", "def5678"],
+    [
+      "a table cell",
+      "| Case | Pass |\n| --- | --- |\n| alerts | 72/75 |\n| pages | 20/20 |",
+      "| Case | Pass |\n| --- | --- |\n| alerts | 74/75 |\n| pages | 20/20 |",
+      "72/75",
+      "74/75",
+    ],
+    [
+      "a list item",
+      "- ran on abc1234\n- last item",
+      "- ran on def5678\n- last item",
+      "abc1234",
+      "def5678",
+    ],
+    ["a code block", "```\nrun abc1234\n```", "```\nrun def5678\n```", "abc1234", "def5678"],
+  ])("renders the new text of %s edited in place", async (_case, before, after, stale, fresh) => {
+    const { container, rerender } = render(<MessageResponse>{before}</MessageResponse>);
+    await waitFor(() => expect(container).toHaveTextContent(stale));
+
+    rerender(<MessageResponse>{after}</MessageResponse>);
+
+    await waitFor(() => expect(container).toHaveTextContent(fresh));
+    await act(async () => {});
+    expect(container).not.toHaveTextContent(stale);
+  });
+
+  it("renders the new start line of a code fence whose metadata is edited in place", async () => {
+    const { container, rerender } = render(
+      <MessageResponse>{"```js startLine=10\nrun abc1234\n```"}</MessageResponse>,
+    );
+    await waitFor(() =>
+      expect(container.querySelector("code")).toHaveStyle("counter-reset: line 9"),
+    );
+
+    rerender(<MessageResponse>{"```js startLine=20\nrun abc1234\n```"}</MessageResponse>);
+
+    await waitFor(() =>
+      expect(container.querySelector("code")).toHaveStyle("counter-reset: line 19"),
+    );
+  });
+
   it("explains an invalid mermaid fence instead of dumping the parser error", async () => {
     vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
     render(
@@ -369,6 +379,19 @@ describe("MessageResponse", () => {
     const { container } = render(<MessageResponse>same text</MessageResponse>);
 
     expect(container.firstElementChild).toHaveClass("wrap-anywhere");
+  });
+
+  it("closes unfinished emphasis only while the text streams", () => {
+    const { container, rerender } = render(
+      <MessageResponse isStreaming>{"Some **bold"}</MessageResponse>,
+    );
+    expect(container.querySelector("[data-streamdown=strong]")?.textContent).toBe("bold");
+
+    // The reply settles with the text its last delta already showed.
+    const text = 'The stray "__" mark.\n\nLast line.';
+    rerender(<MessageResponse isStreaming>{text}</MessageResponse>);
+    rerender(<MessageResponse>{text}</MessageResponse>);
+    expect(container.textContent).toMatch(/Last line\.$/);
   });
 
   it("keeps wrap-anywhere alongside a caller-supplied className", () => {
@@ -583,13 +606,15 @@ it("leaves Escape to the fullscreen diagram while a question waits", async () =>
           ]}
           onSubmit={vi.fn()}
           onReject={onReject}
-          keyboardActive
         />
       </>,
     );
-    await waitFor(() => expect(document.querySelector('svg[id^="mermaid-"]')).not.toBeNull(), {
-      timeout: 10_000,
-    });
+    await waitFor(
+      () => expect(document.querySelector('.chat-mermaid svg[id^="mermaid-"]')).not.toBeNull(),
+      {
+        timeout: 10_000,
+      },
+    );
     fireEvent.click(screen.getByTitle("View fullscreen"));
     expect(screen.getByTitle("Exit fullscreen")).toBeInTheDocument();
     // Focus stays on the page, outside the overlay.
@@ -623,7 +648,21 @@ it("preserves ordinary code fences in reasoning", () => {
 describe("MessageResponse table fullscreen", () => {
   const tableMarkdown = "| Name | Value |\n| --- | --- |\n| Alpha | One |";
 
-  it("opens inside the embed root and closes from the fullscreen control", async () => {
+  it("opens inside the embed root, copies the table as TSV, and closes from the fullscreen control", async () => {
+    class FakeClipboardItem {
+      data: Record<string, Blob>;
+      constructor(data: Record<string, Blob>) {
+        this.data = data;
+      }
+    }
+    const write = vi
+      .fn<(items: [FakeClipboardItem]) => Promise<void>>()
+      .mockResolvedValue(undefined);
+    vi.stubGlobal("ClipboardItem", FakeClipboardItem);
+    Object.defineProperty(Navigator.prototype, "clipboard", {
+      configurable: true,
+      value: { write },
+    });
     const embedRoot = document.createElement("div");
     document.body.appendChild(embedRoot);
     setEmbedRoot(embedRoot);
@@ -636,6 +675,12 @@ describe("MessageResponse table fullscreen", () => {
     expect(dialog).toHaveAttribute("data-fullscreen-overlay");
     expect(document.documentElement).toHaveAttribute("data-fullscreen-overlay-open");
     expect(within(dialog).getByRole("cell", { name: "Alpha" })).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Copy table" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "TSV" }));
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    const [item] = write.mock.calls[0]![0];
+    expect(await item.data["text/plain"]!.text()).toBe("Name\tValue\nAlpha\tOne");
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Exit fullscreen" }));
     expect(within(embedRoot).queryByRole("dialog", { name: "View fullscreen" })).toBeNull();
@@ -888,18 +933,18 @@ describe("MessageResponse shell drafts", () => {
       </ShellCommandContext.Provider>
     );
     const { rerender } = render(response(false));
-    expect(screen.queryByRole("button", { name: "Open in a new shell" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run in a new shell" })).toBeNull();
 
     rerender(response(true));
-    const button = await screen.findByRole("button", { name: "Open in a new shell" });
+    const button = await screen.findByRole("button", { name: "Run in a new shell" });
     expect(button.textContent).toBe("");
-    expect(button).toHaveAttribute("title", "Open in a new shell");
+    expect(button).toHaveAttribute("title", "Run in a new shell");
     fireEvent.click(button);
     expect(open).toHaveBeenCalledExactlyOnceWith(command, "bash");
     expect(screen.getByRole("button", { name: "Copy Code" })).toBeInTheDocument();
 
     rerender(response(true, "python"));
-    expect(screen.queryByRole("button", { name: "Open in a new shell" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Run in a new shell" })).toBeNull();
   });
 
   it("disables the action for streaming, incomplete, empty, or unavailable shell drafts", async () => {
@@ -919,7 +964,7 @@ describe("MessageResponse shell drafts", () => {
           </MessageResponse>
         </ShellCommandContext.Provider>,
       );
-      const button = await screen.findByRole("button", { name: "Open in a new shell" });
+      const button = await screen.findByRole("button", { name: "Run in a new shell" });
       expect(button).toBeDisabled();
       fireEvent.click(button);
     }

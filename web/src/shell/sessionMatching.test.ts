@@ -87,8 +87,33 @@ describe("matchSessions", () => {
     expect(ids(matchSessions(sessions, "acme/app#12101"))).toEqual(["linked"]);
   });
 
+  it.each(["#42", "PR 42", "pr#42", "  Pr #42  ", "pull request 42", "!42"])(
+    "matches %s against every linked PR by exact number, most recent session first",
+    (query) => {
+      const sessions = [
+        withPullRequest("first", 42),
+        withPullRequest("other", 7, { additional_pull_request_numbers: [42], updated_at: 2 }),
+        withPullRequest("longer", 420, { additional_pull_request_numbers: [142] }),
+        session("unlinked", { title: "Ticket 42" }),
+      ];
+      expect(ids(matchSessions(sessions, query))).toEqual(["other", "first"]);
+    },
+  );
+
+  it("ranks exact PR numbers before numeric title matches", () => {
+    const sessions = [
+      session("ticket", { title: "Ticket 42", updated_at: 3 }),
+      withPullRequest("other", 420),
+      withPullRequest("linked", 42),
+    ];
+    expect(ids(matchSessions(sessions, "42"))).toEqual(["linked", "ticket"]);
+  });
+
   it("finds the session linked to a pasted pull request link, including its sub-pages", () => {
-    const sessions = [withPullRequest("linked", 7), withPullRequest("other", 70)];
+    const sessions = [
+      withPullRequest("linked", 7),
+      withPullRequest("other", 70, { additional_pull_request_numbers: [7] }),
+    ];
     expect(ids(matchSessions(sessions, "https://github.com/acme/app/pull/7"))).toEqual(["linked"]);
     expect(ids(matchSessions(sessions, "https://GitHub.com/acme/app/pull/7/files?w=1"))).toEqual([
       "linked",
@@ -126,7 +151,9 @@ describe("matchSessions", () => {
     expect(isPullRequestLookup("https://GitLab.example.com/Acme/App/-/Merge_Requests/8")).toBe(
       true,
     );
-    expect(isPullRequestLookup("pr 8")).toBe(false);
+    expect(isPullRequestLookup("pr 8")).toBe(true);
+    expect(isPullRequestLookup("8")).toBe(false);
+    expect(isPullRequestLookup("PR 8 notes")).toBe(false);
     expect(isPullRequestLookup("#8 notes")).toBe(false);
     // Any other link is text to search for.
     expect(isPullRequestLookup("https://example.test/design")).toBe(false);

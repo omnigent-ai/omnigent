@@ -1,4 +1,4 @@
-// A selection's Open in Workspace Sidebar, Open on GitHub, Copy Links and Copy Branch Names, with
+// A selection's Open in workspace sidebar, Open on GitHub, Copy links and Copy branch names, with
 // what they do: opening each PR where a single one opens, asking first for many, saying which
 // ones a browser blocked, and copying with a toast that says whether it worked.
 
@@ -71,7 +71,7 @@ export function openSelectionLinks(
     id: toastId,
     duration: Infinity,
     action: {
-      label: blocked.length === links.length ? "Try Again" : "Open the Rest",
+      label: blocked.length === links.length ? "Try again" : "Open the rest",
       onClick: (event) => {
         // The retry settles the toast itself; blocked again, it must stay.
         event.preventDefault();
@@ -79,7 +79,7 @@ export function openSelectionLinks(
       },
     },
     cancel: {
-      label: "Copy Their Links",
+      label: "Copy their links",
       onClick: () =>
         copySelection({
           text: blocked.map((link) => link.href).join("\n"),

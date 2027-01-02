@@ -12,9 +12,9 @@ isn't a grant: it isn't stored or listed, and a Manager can't revoke or lower it
 Rules only the owner may use key on ``projects.user_id``, never on a level, since
 Managers hold MANAGE too.
 
-Callers consult the provider only while the ``factory`` release feature is on
-for the caller. With it off, project access stays owner-only, exactly as the
-project store scopes it, and the provider is never called.
+Access checks consult the provider only while the ``factory`` release feature is
+on for the caller. With it off, project access stays owner-only. Project deletion
+may still ask the provider to clean up grants.
 
 Servers with a project store default to the ``project_shares`` table. The
 :class:`DefaultProjectAccessProvider` needs no table: it gives the owner MANAGE
@@ -23,11 +23,14 @@ and nobody else a level. It can't share a project, so projects stay owner-only.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Generic, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Generic, Protocol, TypeVar, runtime_checkable
 
-from omnigent.entities import Project
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
+
+from omnigent.entities import Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
@@ -47,6 +50,7 @@ __all__ = [
     "Grant",
     "Page",
     "ProjectAccessProvider",
+    "ProjectGrantCleanup",
     "session_level_via_project",
 ]
 
@@ -138,11 +142,19 @@ class ProjectAccessProvider(Protocol):
         """
         ...
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
         """Return the session level each session's project gives *user_id*, leaving out the rest.
 
         Values come from :func:`session_level_via_project`, so they are READ or EDIT.
         Callers combine them with the session's own level using ``max``.
+        Optional *sessions* supplies already-loaded rows, with ``workspace``, for policy checks;
+        a supplied row without one counts as an unknown directory and isn't re-read.
         """
         ...
 
@@ -152,6 +164,20 @@ class ProjectAccessProvider(Protocol):
 
     def on_project_deleted(self, project: Project) -> None:
         """Drop provider state for a deleted project."""
+        ...
+
+
+@runtime_checkable
+class ProjectGrantCleanup(Protocol):
+    """Optional grant cleanup within the project deletion transaction."""
+
+    def cleanup_project_grants(self, project: Project, *, session: Session) -> bool:
+        """Clean up one batch of grants in the project deletion transaction.
+
+        Return True when finished. False commits the batch and asks the caller to
+        retry deletion. This hook must tolerate transaction retries; external
+        side effects belong in the provider's ``on_project_deleted`` after the commit.
+        """
         ...
 
 
@@ -197,8 +223,14 @@ class DefaultProjectAccessProvider:
         # Nothing was ever granted, so there is nothing to remove.
         del project, user_id, actor
 
-    def session_levels(self, user_id: str, session_ids: Sequence[str]) -> dict[str, int]:
-        del user_id, session_ids
+    def session_levels(
+        self,
+        user_id: str,
+        session_ids: Sequence[str],
+        *,
+        sessions: Mapping[str, Conversation] | None = None,
+    ) -> dict[str, int]:
+        del user_id, session_ids, sessions
         return {}
 
     def on_project_created(self, project: Project) -> None:
@@ -206,3 +238,7 @@ class DefaultProjectAccessProvider:
 
     def on_project_deleted(self, project: Project) -> None:
         del project
+
+    def cleanup_project_grants(self, project: Project, *, session: Session) -> bool:
+        del project, session
+        return True

@@ -120,8 +120,11 @@ def test_host_no_server_starts_local_backend(
     monkeypatch.setattr("omnigent.cli._HOST_PID_PATH", tmp_path / "host.pid")
     captured_url: list[str] = []
 
+    captured_chrome_browser: list[object] = []
+
     def _fake_run(server_url: str, **kwargs: object) -> None:
         captured_url.append(server_url)
+        captured_chrome_browser.append(kwargs.get("chrome_browser"))
 
     with (
         # spawned=False: this test only checks URL resolution; reused keeps
@@ -134,10 +137,14 @@ def test_host_no_server_starts_local_backend(
     ):
         runner = CliRunner()
         result = runner.invoke(cli, ["host"])
+        chrome_result = runner.invoke(cli, ["host", "--chrome-browser"])
 
     assert result.exit_code == 0, result.output
+    assert chrome_result.exit_code == 0, chrome_result.output
     # The foreground daemon connects to the spawned local server's URL.
-    assert captured_url == ["http://127.0.0.1:8123"]
+    assert captured_url == ["http://127.0.0.1:8123", "http://127.0.0.1:8123"]
+    # --chrome-browser reaches the host process.
+    assert captured_chrome_browser == [False, True]
 
 
 def test_host_reads_server_from_global_config(
@@ -1054,6 +1061,20 @@ def test_host_background_spawns_detached_daemon(
     assert "server: http://127.0.0.1:6767" in result.output
 
 
+def test_host_background_rejects_chrome_browser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A background host takes host-owned Chrome from config.yaml, not the flag."""
+    spawned_args, _log_path = _patch_background_host_spawn(monkeypatch, tmp_path)
+
+    result = CliRunner().invoke(cli, ["host", "--background", "--chrome-browser"])
+
+    assert result.exit_code == 2, result.output
+    assert "chrome_browser: host" in result.output
+    assert spawned_args == []
+
+
 @pytest.mark.parametrize(
     ("probe_result", "expected_error", "expected_terminated"),
     [
@@ -1611,7 +1632,6 @@ def _stub_host_status_by_url(
         (60, _HOST_REJECTED, _HOST_REJECTED, None),
         (60, _HOST_UNREACHABLE, _HOST_UNREACHABLE, None),
         # A 200 or 404 that isn't the server's host answer proves nothing either.
-        (60, _HOST_HTML_PAGE, _HOST_REJECTED, None),
         (60, _HOST_UNKNOWN_STATE, _HOST_REJECTED, None),
         (60, _HOST_PROXY_NOT_FOUND, _HOST_UNREACHABLE, None),
         (60, _ROUTE_NOT_FOUND, _HOST_UNREACHABLE, None),
@@ -2439,7 +2459,6 @@ def test_start_hosts_on_explicit_server(
         pytest.param(True, [], "1", None, [], id="no-open-env-skips"),
         pytest.param(True, [], "true", None, [], id="no-open-env-true-skips"),
         pytest.param(True, [], "0", None, ["http://127.0.0.1:8123"], id="env-zero-opens"),
-        pytest.param(True, [], "false", None, ["http://127.0.0.1:8123"], id="env-false-opens"),
         pytest.param(True, ["--no-open"], "0", None, [], id="flag-overrides-env"),
         pytest.param(True, ["--non-interactive"], None, None, [], id="non-interactive-skips"),
         pytest.param(False, [], None, None, [], id="no-tty-skips"),

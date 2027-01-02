@@ -21,6 +21,7 @@ const CONTEXT: ShortcutPageContext = {
   contentSearch: true,
   grids: true,
   splitTerminal: true,
+  panesView: false,
   siblingSessions: true,
   desktopCommands: false,
   alwaysSteer: false,
@@ -54,11 +55,7 @@ describe("filterShortcutPage", () => {
 
   it("finds rows by the keys the page shows", () => {
     expect(labels("esc")).toEqual(
-      expect.arrayContaining([
-        "Decline approval prompt",
-        "Cancel pending question",
-        "Stop response",
-      ]),
+      expect.arrayContaining(["Decline approval prompt", "Stop response"]),
     );
     expect(labels("esc")).not.toContain("Send message");
   });

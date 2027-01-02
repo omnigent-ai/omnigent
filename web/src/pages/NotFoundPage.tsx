@@ -1,3 +1,4 @@
+import { useDocumentTitle } from "@/lib/documentTitle";
 import { Link } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
 
@@ -9,6 +10,7 @@ import { Button } from "@/components/ui/button";
  * after the bundle boots — not on a server-rendered 404.
  */
 export function NotFoundPage() {
+  useDocumentTitle("Page not found");
   return (
     <div className="flex flex-1 items-center justify-center px-6">
       <div className="flex max-w-sm flex-col items-center gap-3 text-center">
