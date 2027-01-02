@@ -6141,6 +6141,7 @@ def create_app(
             auth_provider=auth_provider,
             permission_store=permission_store,
             feature_flags=resolved_feature_flags,
+            project_store=project_store,
         ),
         prefix="/v1",
         tags=["usage"],
