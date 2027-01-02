@@ -516,6 +516,9 @@ _HARNESS_NAME_TO_KEY: dict[str, str] = {
     "devin-native": DEVIN_KEY,
     "native-devin": DEVIN_KEY,
     GENIE_KEY: GENIE_KEY,
+    # Native Genie TUI (``genie-native``) wraps the same ``genie`` CLI.
+    "genie-native": GENIE_KEY,
+    "native-genie": GENIE_KEY,
 }
 
 

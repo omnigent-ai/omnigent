@@ -822,7 +822,7 @@ executor:
                                # cursor-native, opencode-native, goose,
                                # goose-native, kiro-native, antigravity,
                                # antigravity-native, copilot, devin-native,
-                               # qwen, qwen-native, kimi, kimi-native, hermes,
+                               # genie-native, qwen, qwen-native, kimi, kimi-native, hermes,
                                # hermes-native, pi, pi-native, grok, jcode,
                                # openai-agents, open-responses, acp:<slug>
 

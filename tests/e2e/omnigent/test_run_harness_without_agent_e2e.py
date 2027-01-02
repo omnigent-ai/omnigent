@@ -266,6 +266,11 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
     reads its workspace and model from its own onboarding, which CI cannot run.
     Its coverage is ``tests/inner/test_genie_executor.py`` plus the genie
     spawn-env, readiness, and background-title unit tests.
+
+    ``genie-native`` is excluded too: it drives the same ``genie`` binary as a
+    terminal-first TUI (tmux pane + bridge dir). Its coverage is the
+    genie-native bridge/launch/executor/forwarder unit tests.
+
     Builtin ACP CLI harnesses (every row of ``ACP_CLI_HARNESSES``) are excluded
     for the same reason as ``goose``: each wraps an own-auth vendor CLI, so its
     spawn env carries no gateway/profile probe vars for this matrix to drive.
@@ -294,6 +299,7 @@ def test_run_harness_live_matrix_covers_registered_coding_harnesses() -> None:
         "hermes-native",
         "devin-native",
         "genie",
+        "genie-native",
         *ACP_CLI_HARNESSES,
     }
     assert {probe.harness for probe in HARNESS_PROBES} == expected_live_harnesses
