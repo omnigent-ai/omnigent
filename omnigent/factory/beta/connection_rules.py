@@ -20,17 +20,19 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     require_decoded_limit,
 )
-from omnigent.factory.connectors.types import (
-    SOURCE_SCOPED_ITEM_IDS,
-    RuleProvider,
-    SourceOccurrence,
-)
-from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS
+from omnigent.factory.connection_ids import EVENT_IDS, SOURCE_SCOPED_ITEM_IDS
+from omnigent.factory.connectors.types import RuleProvider, SourceOccurrence
+from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS, first_line_source
 from omnigent.server.auth import canonical_owner
+from omnigent.server.routes.scheduled_task_permissions import (
+    ConnectionOwner,
+    scheduled_task_owner_id,
+)
 from omnigent.util.uuid import parse_uuid
 
 if TYPE_CHECKING:
-    from omnigent.entities import Project
+    from omnigent.entities import Project, ScheduledTask
+    from omnigent.factory.team import FactoryTeam
 
 _logger = logging.getLogger(__name__)
 
@@ -92,10 +94,21 @@ class ConnectionRule:
         return rule
 
 
-def connection_owner(project: Project | None) -> str | None:
-    """The user *project*'s connection rules belong to: its owner, or the local user on a
-    single-user server, as each rule's ``account_ref.principal_user_id`` records it."""
-    return canonical_owner(project.user_id) if project is not None else None
+def connection_owner(project: Project, team: FactoryTeam | None = None) -> ConnectionOwner:
+    """Who *project*'s connections belong to: its verified *team*, or else its owner, or the
+    local user on a single-user server, as each rule's ``account_ref.principal_user_id``
+    records it."""
+    if team is not None:
+        return ConnectionOwner("team", team.owner_team)
+    return ConnectionOwner("user", canonical_owner(project.user_id))
+
+
+def stored_connection_owner(principal: str | None, task: ScheduledTask | None) -> ConnectionOwner:
+    """Who a connection whose account names *principal* belongs to, once its project is gone:
+    its stored watcher *task*'s owner if *principal* created it, and otherwise *principal*."""
+    if task is not None and task.user_id == scheduled_task_owner_id(principal):
+        return ConnectionOwner.of(task)
+    return ConnectionOwner("user", principal)
 
 
 #: The ``source_scope`` field holding each provider's stable source id.
@@ -127,33 +140,40 @@ def source_scope_key(provider: str, source_scope: dict[str, Any]) -> str | None:
 def parse_first_line(rule: ConnectionRule, line: str) -> SourceOccurrence | None:
     """The occurrence a forward's first line names, or None when it isn't one of *rule*'s.
 
-    The URL is built from the rule, never taken from the line, whose text is untrusted.
+    The URL is built from the rule, never taken from the line, whose text is untrusted. An
+    event with its own id carries it after the event, and no other event carries one.
     """
     provider = PROVIDERS[rule.provider]
-    definition, name_field = provider.first_line, provider.source_name
-    source = rule.source_scope.get(name_field) if name_field is not None else None
-    if definition is None or not isinstance(source, str):
+    definition = provider.first_line
+    source = first_line_source(provider, rule.source_scope)
+    if definition is None or source is None:
         return None
     match = re.fullmatch(
         f"{re.escape(provider.name)} ({definition.source_pattern})"
-        f"{re.escape(definition.separator)}([1-9][0-9]{{0,9}}) ([a-z_]{{1,64}}) (\\S{{1,2048}})",
+        f"{re.escape(definition.separator)}([1-9][0-9]{{0,9}}) ([a-z_]{{1,64}})"
+        r"(?: (\S{1,128}))? (\S{1,2048})",
         line,
     )
     if match is None or match[1].casefold() != source.casefold() or match[3] not in rule.events:
         return None
-    number = match[2]
-    item = f"{source}{definition.separator}{number}"
-    url = definition.url(rule.source_scope, item, number)
-    if url is None or match[4].casefold() != url.casefold():
+    number, token = match[2], match[4]
+    ids = EVENT_IDS[rule.provider].get(match[3])
+    if ids is None or not ids.carries(token):
         return None
-    item_id = number if rule.provider in SOURCE_SCOPED_ITEM_IDS else item
+    item = f"{source}{definition.separator}{number}"
+    url = definition.url(rule.source_scope, rule.provider_instance, item, number, token)
+    if url is None or match[5].casefold() != url.casefold():
+        return None
+    item_id, occurrence_id = ids.ids(
+        token, number if rule.provider in SOURCE_SCOPED_ITEM_IDS else item
+    )
     source_id = rule.source_scope[SOURCE_ID_FIELDS[rule.provider]]
     return SourceOccurrence(
         rule.provider,
         rule.provider_instance,
         str(source_id),
         item_id,
-        item_id,
+        occurrence_id,
         match[3],
         None,
         "",

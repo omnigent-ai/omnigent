@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -20,7 +20,10 @@ _CHILD = "child-reviewer"
 _DISPATCH = "dispatch-review"
 _CHILDREN_PATH = f"/v1/sessions/{_PARENT}/child_sessions"
 _ITEMS_PATH = f"/v1/sessions/{_CHILD}/items"
-_ResponseHandler = Callable[[httpx.Request], httpx.Response | Awaitable[httpx.Response]]
+_ResponseHandler = (
+    Callable[[httpx.Request], httpx.Response]
+    | Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]
+)
 
 
 @pytest.fixture(autouse=True)
@@ -526,3 +529,121 @@ async def test_stale_server_dispatch_cannot_finish_a_newer_waiting_turn() -> Non
         assert entry.status == "waiting"
         assert entry.work_id == "dispatch-newer"
         assert entry.output is None
+
+
+@pytest.mark.parametrize("free_slots", [0, 1])
+async def test_overflow_recovery_waits_for_capacity_and_preserves_new_completions(
+    monkeypatch: pytest.MonkeyPatch, free_slots: int
+) -> None:
+    monkeypatch.setattr(subagent_work, "INBOX_CAP", 2)
+    children = [_child(f"child-{index}", dispatch_id=f"dispatch-{index}") for index in range(5)]
+    reads: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        reads.append(request.url.path)
+        if request.url.path == _CHILDREN_PATH:
+            return httpx.Response(200, json=_page(*children))
+        return httpx.Response(200, json=_page(_assistant_message("Recovered result")))
+
+    async with _recovery_harness(handler) as harness:
+        subagent_work._session_inboxes_ref[_PARENT] = asyncio.Queue()
+        subagent_work._subagent_recovery_done.add(_PARENT)
+        for child in children:
+            entry = subagent_work.register_subagent_work(
+                parent_session_id=_PARENT,
+                child_session_id=child["id"],
+                agent="reviewer",
+                title="review",
+                work_id=child["labels"][subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY],
+            )
+            subagent_work.mark_subagent_work_terminal(
+                entry.child_session_id, status="completed", output="Live result"
+            )
+        assert _PARENT not in subagent_work._subagent_recovery_done
+        inbox = subagent_work._session_inboxes_ref[_PARENT]
+        seen: list[str] = []
+
+        def drain() -> None:
+            for item in harness.drain():
+                seen.append(item["conversation_id"])
+                subagent_work.unregister_subagent_work(
+                    item["conversation_id"],
+                    work_id=item["work_id"],
+                    remember_drained_delivery=True,
+                )
+
+        if free_slots:
+            item = inbox.get_nowait()
+            seen.append(item["conversation_id"])
+            subagent_work.unregister_subagent_work(
+                item["conversation_id"], work_id=item["work_id"], remember_drained_delivery=True
+            )
+        # Recovery precedes draining, including when the inbox is already full.
+        await harness.recovery.recover_undrained_subagent_results(_PARENT)
+        assert inbox.qsize() == 2
+        assert _PARENT not in subagent_work._subagent_recovery_done
+        if not free_slots:
+            assert reads == []
+        drain()
+        for _ in range(3):
+            await harness.recovery.recover_undrained_subagent_results(_PARENT)
+            assert inbox.qsize() <= 2
+            drain()
+        assert sorted(seen) == sorted(child["id"] for child in children)
+        assert _PARENT in subagent_work._subagent_recovery_done
+        assert len(reads) < 12
+
+
+async def test_eviction_during_successful_scan_keeps_recovery_dirty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(subagent_work, "INBOX_CAP", 2)
+    history_started = asyncio.Event()
+    release_history = asyncio.Event()
+    oldest = "child-oldest"
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == _CHILDREN_PATH:
+            return httpx.Response(
+                200, json=_page(_child(oldest, dispatch_id="dispatch-oldest"), _child())
+            )
+        if request.url.path == _ITEMS_PATH:
+            history_started.set()
+            await release_history.wait()
+        return httpx.Response(200, json=_page(_assistant_message("Recovered result")))
+
+    async with _recovery_harness(handler) as harness:
+        subagent_work._session_inboxes_ref[_PARENT] = asyncio.Queue()
+        subagent_work.register_subagent_work(
+            parent_session_id=_PARENT,
+            child_session_id=oldest,
+            agent="reviewer",
+            title="review",
+            work_id="dispatch-oldest",
+        )
+        subagent_work.mark_subagent_work_terminal(
+            oldest, status="completed", output="Unread oldest result"
+        )
+        scan = harness.recovery.start_subagent_recovery(_PARENT)
+        await asyncio.wait_for(history_started.wait(), timeout=5)
+        for index in range(2):
+            child_id = f"live-child-{index}"
+            subagent_work.register_subagent_work(
+                parent_session_id=_PARENT,
+                child_session_id=child_id,
+                agent="reviewer",
+                title="review",
+            )
+            subagent_work.mark_subagent_work_terminal(
+                child_id, status="completed", output="New live result"
+            )
+        assert subagent_work.get_subagent_work(oldest) is None
+        assert len(harness.drain()) == 2
+        release_history.set()
+        await asyncio.wait_for(scan, timeout=5)
+        assert _PARENT not in subagent_work._subagent_recovery_done
+        assert [item["conversation_id"] for item in harness.drain()] == [_CHILD]
+
+        await harness.recovery.recover_undrained_subagent_results(_PARENT)
+        assert [item["conversation_id"] for item in harness.drain()] == [oldest]
+        assert _PARENT in subagent_work._subagent_recovery_done

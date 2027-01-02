@@ -14,9 +14,11 @@ kind an approval references become proposal cards only the owner can accept.
 
 - `session-prompt-answer`: the project's live router uses `session_prompt_answer`
   for a role or child prompt, including runners on other machines connected to the
-  same replica. The tool does not check consent; projects state any owner-approval
-  rule in their router's instructions. Answers use one-time payloads, record router
-  attribution in the session, and log only IDs, action and delivery outcome.
+  same replica. Except for Claude SDK prompts, the router can decline or cancel
+  prompts and answer plain questions;
+  the server refuses every other accept, and a person answers it.
+  Answers use one-time payloads, record router attribution in the session, and log
+  only IDs, action and delivery outcome.
   Cross-replica answering needs host-routed transport, which is not enabled by
   the default production plane constructor. Unsupported transports fail closed.
   Claude SDK question, MCP form and permission waiters belong to the harness scaffold;
@@ -66,8 +68,9 @@ kind an approval references become proposal cards only the owner can accept.
 - `role-placement`: In Team → Edit team (or a role's No session entry) →
   Agent & model, Team shows the assigned agent (or Project default) and its
   effective harness separately, plus the permission mode when available.
-  The owner's Agent picker also edits the harness; only the owner can change
-  the permission mode. Picking an agent with a different effective harness resets
+  The Agent picker also edits the harness. The owner, or a Manager on a team
+  project, can change the permission mode. Picking an agent with a different
+  effective harness resets
   Model, Effort and Permission mode to Project default, or to a supported mode
   when that harness requires an explicit choice. Plan → Codex resets to Project
   default. Picking another agent on the same harness preserves these values. The owner
@@ -92,8 +95,8 @@ kind an approval references become proposal cards only the owner can accept.
   A changed configured permission mode applies at the next initialization when it
   belongs to the session's harness and narrows its stored mode. Use the session's
   permission picker to widen its mode. Other settings apply at the next start. Unset agents
-  inherit the server default. Project placement stays owner-only; saving never
-  starts a session or moves a running one. Older servers show an unsupported message.
+  inherit the server default. Project placement is editable by the owner, or a
+  Manager on a team project; saving never starts a session or moves a running one. Older servers show an unsupported message.
   On phones, open Team from the project tool picker, then the same Edit team or
   No session entry. See the Team entry points in [Sessions](sessions.md).
 - `access`: Own access comes from settings. Only Managers/owners request shares;
@@ -108,7 +111,8 @@ kind an approval references become proposal cards only the owner can accept.
   for manual copying. Copying a link does not grant access.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
-  owner-only here, including the sandbox **Repository** editor. Config opens Share
+  editable by the owner, or a Manager on a team project, including the sandbox
+  **Repository** editor. Config opens Share
   from Ownership & access. Agent teams shows the routing summary above the team editor.
   Config hosts the existing Stages, project settings and dedicated Mandate
   dialogs. The header also opens the Mandate dialog.
@@ -160,10 +164,11 @@ kind an approval references become proposal cards only the owner can accept.
 The project router reads a role or child's `pending_elicitations` with
 `sys_session_get_info`, keeping the prompt's target session, elicitation ID and
 `generation`. It calls Factory `session_prompt_answer` with those IDs and an action.
-Question accepts include `content`. The tool does not check consent; put any
-owner-approval rule in the router's instructions. Check the returned delivery
-outcome and the session's router attribution. Structured outcome logs contain only
-IDs, action and outcome. Refresh pending prompts after a conflict.
+Except for Claude SDK prompts, the router can decline or cancel prompts and answer
+plain questions with `content`.
+The server refuses every other accept, and a person answers it. Check the returned
+delivery outcome and the session's router attribution. Structured outcome logs
+contain only IDs, action and outcome. Refresh pending prompts after a conflict.
 
 Open an enabled Factory project and select Config. Choose a section in Config's
 navigation, or use Copy URL in Ownership & access to share that section. A row of
@@ -260,8 +265,8 @@ Ask the Lead to change kinds or approvals; a change that needs the owner shows i
 proposal card in the Lead's chat for the owner to accept.
 
 For `session_prompt_answer`, open a prompt in a role or child session, read its
-generation as the project's router, and accept, decline or cancel it. Follow the
-project's router instructions for owner approval; the tool does not enforce consent.
+generation as the project's router, and answer a plain question. Verify that an
+accept on a non-question is refused and a decline on a non-Claude-SDK prompt still delivers.
 Check that the role receives the verdict, the reply reports delivery, and the
 session records router attribution. A non-router caller must fail without delivery.
 The route and transport journeys are in `tests/server/test_factory_session_prompts.py`.

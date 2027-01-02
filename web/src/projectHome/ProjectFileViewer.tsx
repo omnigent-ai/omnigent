@@ -1,6 +1,6 @@
 import { UNSAFE_NavigationContext } from "react-router-dom";
 import { isIOSShell } from "@/lib/nativeBridge";
-import { FileViewer } from "@/shell/FileViewer";
+import { FileViewer } from "@/shell/lazyWorkspaceViews";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 import {
   ProjectFileScopeContext,
@@ -15,9 +15,8 @@ import {
   useLocation,
   useReplaceSearchParams,
 } from "@/lib/routing";
-import { projectHomePath } from "./projectHomeNavigation";
 import { stripBasePath, withBasePath } from "@/lib/basePath";
-import { projectHrefWithoutSliceKey } from "@/lib/projectUrl";
+import { projectFileViewerUrl, projectHrefWithoutSliceKey } from "@/lib/projectUrl";
 import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
 import {
@@ -50,7 +49,7 @@ import {
 } from "@/lib/factoryApi";
 import { isProjectTextFile } from "@/lib/attachments";
 import { classifyImage, mimeEssence } from "@/lib/imageSource";
-import { projectLinkHref } from "@/lib/projectLinkUrl";
+import { openProjectLinkViewer, projectLinkHref } from "@/lib/projectLinkUrl";
 import {
   FileError,
   ProjectFileDelete,
@@ -259,21 +258,6 @@ interface ProjectReadRefusal {
   error: Error;
   queryHash: string;
   refusedAt: number;
-}
-
-/** The project home URL that opens one file in the viewer, under the deployment prefix. */
-function projectFileViewerUrl(
-  rebasePath: (path: string) => string,
-  projectName: string | undefined,
-  projectId: string,
-  fileId: string,
-): URL {
-  const link = new URL(
-    withBasePath(rebasePath(projectHomePath(projectName ?? projectId, projectId))),
-    document.baseURI,
-  );
-  link.searchParams.set("artifact", fileId);
-  return link;
 }
 
 function ProjectFileDialog({
@@ -1142,6 +1126,7 @@ function FileBody({
 }) {
   const canEdit = canEditBoard(level);
   const [linkAction, setLinkAction] = useState(initialAction);
+  const rebasePath = useRebasePath();
   const finishLinkAction = () =>
     ["view", "details"].includes(initialAction) ? setLinkAction("view") : onClose();
   const [folder, setFolder] = useState(file.folder);
@@ -1233,6 +1218,7 @@ function FileBody({
           {linkDestination ? (
             <a
               href={linkDestination}
+              onClick={(event) => openProjectLinkViewer(event, linkDestination, rebasePath)}
               target="_blank"
               rel="noopener noreferrer"
               className="min-w-0 flex-1 break-all text-sm underline"
