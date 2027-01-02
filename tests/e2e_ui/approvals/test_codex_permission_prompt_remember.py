@@ -186,12 +186,12 @@ def test_codex_mcp_approval_question_remembers_session_approval(
     nonce = uuid.uuid4().hex[:8]
     marker = f"mcpsession-{nonce}"
     done = f"mcpsession-done-{nonce}"
-    inbox_turns = [
+    project_list_turns = [
         {
             "tool_calls": [
                 {
-                    "call_id": f"inbox-{index}-{nonce}",
-                    "name": "sys_read_inbox",
+                    "call_id": f"projects-{index}-{nonce}",
+                    "name": "sys_project_list",
                     "namespace": "mcp__omnigent",
                     "arguments": "{}",
                 }
@@ -199,12 +199,12 @@ def test_codex_mcp_approval_question_remembers_session_approval(
         }
         for index in range(2)
     ]
-    _script_turn(mock_llm_server_url, marker, inbox_turns, done)
+    _script_turn(mock_llm_server_url, marker, project_list_turns, done)
     page = _open_chat(request, base_url, session_id)
-    _send(page, f"Context marker {marker}. Check your inbox twice, then reply: {done}")
+    _send(page, f"Context marker {marker}. List my projects twice, then reply: {done}")
 
     for answered in range(1, expected_prompts + 1):
-        card = page.locator(_PENDING_CARD).filter(has_text="sys_read_inbox").first
+        card = page.locator(_PENDING_CARD).filter(has_text="sys_project_list").first
         expect(card).to_be_visible(timeout=_CODEX_TURN_TIMEOUT_MS)
         expect(card.locator(_QUESTION_FORM)).to_have_count(0, timeout=_HOLD_MS)
         approve = card.get_by_role("button", name="Approve", exact=True)
@@ -222,6 +222,6 @@ def test_codex_mcp_approval_question_remembers_session_approval(
     expect(page.locator(_PENDING_CARD), "Codex asked again for the same tool").to_have_count(0)
     expect(reply).to_be_visible()
     outputs = _tool_outputs(mock_llm_server_url, marker)
-    for turn in inbox_turns:
+    for turn in project_list_turns:
         call_id = turn["tool_calls"][0]["call_id"]
-        assert "Inbox is empty" in outputs.get(call_id, ""), outputs
+        assert '"projects"' in outputs.get(call_id, ""), outputs
