@@ -353,6 +353,7 @@ class ExecutorSpec:
         base_url). Carried through so the omnigent spec translator
         can forward it into the child :class:`ExecutorSpec` without
         re-reading raw YAML.
+    :param history_window_turns: Maximum user turns per Pi model call. Zero keeps all turns.
     :param context_files: Pi context-file discovery override. None uses Pi's default.
     :param system_prompt_mode: Pi prompt delivery: append (default) or replace its base prompt.
     """
@@ -363,6 +364,7 @@ class ExecutorSpec:
     auth: object | None = None  # ApiKeyAuth | DatabricksAuth | None
     context_files: bool | None = None
     system_prompt_mode: str | None = None
+    history_window_turns: int | None = None
 
 
 # ---------------------------------------------------------------------------

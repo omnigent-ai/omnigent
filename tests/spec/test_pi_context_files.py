@@ -122,6 +122,38 @@ def test_system_prompt_mode_rejects_unsupported_harness(tmp_path: Path, harness:
         load(path)
 
 
+@pytest.mark.parametrize("directory", [False, True], ids=["yaml", "bundle"])
+@pytest.mark.parametrize("window", [0, 3])
+def test_history_window_survives_bundle_transport(
+    tmp_path: Path, directory: bool, window: int
+) -> None:
+    path = _write_agent(
+        tmp_path,
+        directory=directory,
+        executor={"harness": "pi", "model": "mock-pi", "history_window_turns": window},
+    )
+    spec = load(_bundle_agent(path), dest=tmp_path / "uploaded")
+    for candidate in (spec, agent_def_to_agent_spec(agent_spec_to_agent_def(spec))):
+        assert candidate.executor.config["history_window_turns"] == window
+
+
+@pytest.mark.parametrize("directory", [False, True], ids=["yaml", "bundle"])
+@pytest.mark.parametrize(
+    ("harness", "window"),
+    [("pi", -1), ("pi", True), ("pi", None), ("pi", "2"), ("pi", 1.5), ("pi-native", 2)],
+)
+def test_history_window_rejects_invalid_settings(
+    tmp_path: Path, directory: bool, harness: str, window: object
+) -> None:
+    path = _write_agent(
+        tmp_path,
+        directory=directory,
+        executor={"harness": harness, "history_window_turns": window},
+    )
+    with pytest.raises((OmnigentError, ValueError), match="history_window_turns"):
+        load(path)
+
+
 def test_inline_subagent_preserves_system_prompt_mode(tmp_path: Path) -> None:
     path = tmp_path / "agent.yaml"
     path.write_text(

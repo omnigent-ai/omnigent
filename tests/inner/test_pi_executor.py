@@ -10,6 +10,7 @@ import os
 import shlex
 import shutil
 import socket
+import subprocess
 import tempfile
 import textwrap
 import threading
@@ -463,6 +464,73 @@ def test_image_follow_up_after_interrupt_keeps_marker_and_image():
     message, images = _split_pi_prompt(prompt)
     assert message == f"{INTERRUPTION_MARKER_TEXT}\nwhat is in this image?"
     assert images == [{"type": "image", "data": "AAAA", "mimeType": "image/png"}]
+
+
+def test_history_window_keeps_current_input_and_default_preserves_replay():
+    history = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "previous answer"},
+        {"role": "user", "content": "latest"},
+    ]
+    replay = _build_pi_prompt(history, is_first_turn=True)
+    assert isinstance(replay, str) and "previous answer" in replay
+    assert _build_pi_prompt(history, is_first_turn=True, history_window_turns=1) == "latest"
+
+
+def test_history_window_expires_replayed_turns_individually(tmp_path: Path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("This test needs Node to run the Pi extension")
+    executor = PiExecutor(pi_path="/usr/bin/pi", cwd=str(tmp_path), history_window_turns=3)
+    history = [
+        {"role": "user", "content": "discard"},
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "answer to first"},
+        {"role": "user", "content": "second"},
+        {"role": "user", "content": "third"},
+    ]
+    prompt = _build_pi_prompt(
+        history,
+        is_first_turn=True,
+        history_window_turns=3,
+        replay_separator=executor._replay_separator,
+    )
+    assert isinstance(prompt, str)
+    assert "discard" not in prompt
+    config = executor._build_env_and_dir([], None, None, None)
+    try:
+        extension = next(arg for arg in config.extra_args if arg.endswith("omnigent_history.js"))
+        script = """
+            let context;
+            require(process.argv[1])({ on(name, fn) { if (name === "context") context = fn; } });
+            const messages = [
+                { role: "user", content: [{ type: "text", text: process.argv[2] }] },
+                { role: "assistant", content: "call" },
+                { role: "toolResult", content: "result" }
+            ];
+            const results = [context({ messages }).messages];
+            for (const content of ["fourth", "fifth", "sixth"]) {
+                messages.push({ role: "user", content });
+                results.push(context({ messages }).messages);
+            }
+            process.stdout.write(JSON.stringify(results));
+        """
+        result = subprocess.run(
+            [node, "-e", script, extension, prompt],
+            capture_output=True,
+            check=True,
+            text=True,
+            timeout=10,
+        )
+    finally:
+        shutil.rmtree(config.tmp_dir)
+    third, fourth, fifth, sixth = json.loads(result.stdout)
+    assert "answer to first" in third[0]["content"][0]["text"]
+    assert "first" not in fourth[0]["content"][0]["text"]
+    assert "second" in fourth[0]["content"][0]["text"]
+    assert fifth[0]["content"][0]["text"] == "third"
+    assert [msg["role"] for msg in fifth[1:3]] == ["assistant", "toolResult"]
+    assert [msg["content"] for msg in sixth] == ["fourth", "fifth", "sixth"]
 
 
 def test_split_pi_prompt_text_only_has_no_images():
