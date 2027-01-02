@@ -35,6 +35,7 @@ import {
 } from "./TerminalLinkProvider";
 import { TERMINAL_FIND_LIMIT, type TerminalFindResults } from "./terminalFind";
 import { parseTmuxRepliesMessage, suppressRepliesTmuxSends } from "./TerminalQueryReplies";
+import { SHIFT_ENTER_CSI_U } from "./terminalExtraKeysModel";
 
 const TERMINAL_BOLD_WEIGHT_OFFSET = 300;
 
@@ -275,8 +276,8 @@ export type TerminalActivityListener = () => void;
 /** Listener for user keyboard input sent to the terminal. */
 export type TerminalInputListener = () => void;
 
-/** Kitty Keyboard Protocol / CSI-u encoding for Shift+Enter. */
-export const SHIFT_ENTER_CSI_U = "\x1b[13;2u";
+// The constant lives with the pure key model; re-exported for existing callers.
+export { SHIFT_ENTER_CSI_U };
 
 /** Readline line-editing bytes for the macOS Cmd key mappings below. */
 export const CMD_BACKSPACE_LINE_KILL = "\x15"; // Ctrl-U: kill to line start
@@ -765,6 +766,14 @@ export class TerminalSession implements DraftTerminal {
   private pasting = false;
   /** ``performance.now()`` of the last output parsed onto the screen. */
   private lastOutputAt = 0;
+  private readonly onInput?: TerminalInputListener;
+  private readonly sendTerminalInput: (data: string) => void;
+  /**
+   * Rewrites each ``onData`` chunk before it is sent (the extra-keys row's
+   * sticky Ctrl/Alt/Shift). ``null`` while no modifier is active, so the idle
+   * hot path is a single null check.
+   */
+  private inputTransform: ((data: string) => string) | null = null;
   /** Guards {@link dispose} so calling it twice is a safe no-op. */
   private disposed = false;
   /**
@@ -827,6 +836,7 @@ export class TerminalSession implements DraftTerminal {
     this.clipboardEnabled = clipboardEnabled;
     this.focusOnConnect = focusOnConnect;
     this.onClipboardRequest = onClipboardRequest;
+    this.onInput = onInput;
     // Read the user's code-font preference (Settings → Appearance) at
     // construction; a mid-session change is applied live via setFont(). The
     // xterm.js defaults (15px, no theme) feel out of place inside the app
@@ -993,7 +1003,7 @@ export class TerminalSession implements DraftTerminal {
       { signal },
     );
 
-    const sendTerminalInput = (data: string) => {
+    this.sendTerminalInput = (data: string) => {
       if (this.ws.readyState !== WebSocket.OPEN) {
         if (!inputRefused) {
           toast.warning("Terminal is not connected. This input was not sent.", {
@@ -1016,13 +1026,12 @@ export class TerminalSession implements DraftTerminal {
       this.lastOutputAt = performance.now();
     });
 
+    // One onData chunk = one WS frame = one tmux `send-keys -H`. The harness
+    // tells Esc from Alt+key by that read boundary, so never split, merge or
+    // defer chunks here (no timers): a lone "\x1b" must stay its own frame.
     this.dataDispose = this.term.onData((typed) => {
-      const d = this.applyArmedCtrl(typed);
-      onInput?.();
-      // Stamp before the readyState guard so clipboard trust still reflects
-      // local input during a momentary WebSocket hiccup.
-      this.lastUserInputAt = performance.now();
-      sendTerminalInput(d);
+      const armed = this.applyArmedCtrl(typed);
+      this.sendUserInput(this.inputTransform ? this.inputTransform(armed) : armed);
     });
 
     this.term.attachCustomKeyEventHandler((e) => {
@@ -1033,9 +1042,7 @@ export class TerminalSession implements DraftTerminal {
       // the CSI-u sequence once, on keydown.
       if (e.type === "keydown") {
         e.preventDefault();
-        onInput?.();
-        this.lastUserInputAt = performance.now();
-        sendTerminalInput(payload);
+        this.sendUserInput(payload);
       }
       return false;
     });
@@ -1043,9 +1050,9 @@ export class TerminalSession implements DraftTerminal {
     // Replace xterm's lossy wheel→mouse-report conversion (trackpad deltas
     // are damped and capped to one report per event, which reads as
     // "scrolling doesn't work" on macOS trackpads) with the accumulating
-    // synthesis in wheelReportPayload. term.input routes the reports
-    // through the normal onData path above, so they hit the WS send and
-    // the input-activity bookkeeping like any keystroke.
+    // synthesis in wheelReportPayload. Reports go straight to sendUserInput —
+    // not through term.input/onData — so a sticky modifier never rewrites
+    // or gets consumed by a mouse report.
     this.term.attachCustomWheelEventHandler((e) => {
       const result = wheelReportPayload(
         e,
@@ -1058,7 +1065,7 @@ export class TerminalSession implements DraftTerminal {
       );
       this.wheelPartialLines = result.partial;
       if (!result.consume) return true;
-      if (result.data) this.term.input(result.data, true);
+      if (result.data) this.sendUserInput(result.data);
       e.preventDefault();
       return false;
     });
@@ -1310,6 +1317,33 @@ export class TerminalSession implements DraftTerminal {
     this.listenerCtl.signal.addEventListener("abort", cancel, { once: true });
     tryPaste();
     return cancel;
+  }
+
+  /**
+   * Install (or clear with ``null``) a rewrite applied to every ``onData``
+   * chunk before it is sent. Used by the extra-keys row to turn a typed
+   * ``c`` into Ctrl-C while a modifier is armed or locked.
+   */
+  setInputTransform(fn: ((data: string) => string) | null): void {
+    this.inputTransform = fn;
+  }
+
+  /**
+   * Send raw input as exactly one binary frame, bypassing the input transform
+   * (row keys and mouse reports must never be rewritten by a sticky modifier).
+   * Unlike ``sendInput``, it counts as local input (``onInput``, ``lastUserInputAt``).
+   */
+  sendUserInput(data: string): void {
+    this.onInput?.();
+    // Stamp before the readyState guard so clipboard trust still reflects
+    // local input during a momentary WebSocket hiccup.
+    this.lastUserInputAt = performance.now();
+    this.sendTerminalInput(data);
+  }
+
+  /** Whether the program enabled application cursor keys (DECCKM). */
+  applicationCursorKeys(): boolean {
+    return this.term.modes.applicationCursorKeysMode;
   }
 
   /**
