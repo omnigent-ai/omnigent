@@ -8419,11 +8419,14 @@ async function reconcileOnReconnect(
     // the durable equivalent of its FIFO acknowledgement. A message no human
     // typed (a /loop run) settles its own replayed entry, never the FIFO head.
     let pending = shellSettlement.pendingUserMessages;
+    const recoveredClaimants: [AnyBlock, string][] = [];
     for (const block of unseen) {
       if (block.type !== "user_message" || isSystemUserContent(block.content)) continue;
       if (block.origin === undefined) {
         const humanIndex = pending.findIndex((p) => p.origin === undefined);
         if (humanIndex !== -1) {
+          const acked = pending[humanIndex]!;
+          if (acked.claimsNextReply) recoveredClaimants.push([block, acked.tempId]);
           pending = pending.filter((_, index) => index !== humanIndex);
         }
       }
@@ -8463,6 +8466,10 @@ async function reconcileOnReconnect(
       nextBlocks =
         at >= 0 ? [...kept.slice(0, at), ...unseen, ...kept.slice(at)] : [...kept, ...unseen];
     }
+    for (const [input, tempId] of recoveredClaimants) {
+      nextBlocks = withInputAboveClaimedReply(nextBlocks, input, new Set([tempId]));
+    }
+    nextBlocks = withoutStaleReplyClaims(nextBlocks, pending);
     nextBlocks = withoutDeliveredSendFailureCards(
       nextBlocks,
       snapshotItemIds,
@@ -9180,6 +9187,23 @@ function withPendingSends(
   return blocks === s.blocks ? { pendingUserMessages } : { pendingUserMessages, blocks };
 }
 
+/** `blocks` with committed `input` moved above the first reply claimed by one of `claimants`. */
+function withInputAboveClaimedReply(
+  blocks: AnyBlock[],
+  input: AnyBlock,
+  claimants: ReadonlySet<string>,
+): AnyBlock[] {
+  const replyAt = blocks.findIndex(
+    (block) =>
+      block.type === "text_done" &&
+      block.answersPendingSend !== undefined &&
+      claimants.has(block.answersPendingSend),
+  );
+  const inputAt = blocks.indexOf(input);
+  if (replyAt === -1 || inputAt < replyAt) return blocks;
+  return [...blocks.slice(0, replyAt), input, ...blocks.slice(replyAt).filter((b) => b !== input)];
+}
+
 /** Input committed ahead of a claiming send owns the reply in flight, so it moves above it. */
 function withReplyOwnedBy(
   blocks: AnyBlock[],
@@ -9189,17 +9213,7 @@ function withReplyOwnedBy(
   const claimants = new Set(pending.filter((p) => p.claimsNextReply).map((p) => p.tempId));
   if (claimants.size === 0) return {};
   const unclaimed = pending.map((p) => (p.claimsNextReply ? { ...p, claimsNextReply: false } : p));
-  const replyAt = blocks.findIndex(
-    (block) =>
-      block.type === "text_done" &&
-      block.answersPendingSend !== undefined &&
-      claimants.has(block.answersPendingSend),
-  );
-  const inputAt = blocks.indexOf(input);
-  const ordered =
-    replyAt === -1 || inputAt < replyAt
-      ? blocks
-      : [...blocks.slice(0, replyAt), input, ...blocks.slice(replyAt).filter((b) => b !== input)];
+  const ordered = withInputAboveClaimedReply(blocks, input, claimants);
   return { pendingUserMessages: unclaimed, blocks: withoutStaleReplyClaims(ordered, unclaimed) };
 }
 
@@ -12020,22 +12034,22 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // sent) never gets a `session.input.consumed` on THIS conversation — the
       // runner moved to the new one — so its optimistic bubble would otherwise
       // spin forever. Drop it; resuming starts a fresh turn.
-      applyToNamedConversation(event.conversationId, { pendingUserMessages: [] });
+      applyToNamedConversation(event.conversationId, (s) => withPendingSends(s, []));
       return;
     case "session_btw_sidechat":
       // Transient /btw sidechat overlay: show the question + answer in a
       // dismissable panel. Guard on active conversation so late events from
       // switched-away streams don't hijack the UI. Clear pendingUserMessages
       // and activeResponse (mirroring superseded behavior) to reset state.
-      applyToNamedConversation(event.conversationId, {
+      applyToNamedConversation(event.conversationId, (s) => ({
         btwSidechat: {
           question: event.question,
           answer: event.answer,
           truncated: event.truncated,
         },
-        pendingUserMessages: [],
+        ...withPendingSends(s, []),
         activeResponse: null,
-      });
+      }));
       return;
     case "session_resource_created":
       if (event.resource.type === "terminal") {

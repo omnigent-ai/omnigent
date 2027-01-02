@@ -959,12 +959,13 @@ describe("chatStore — native reply ordering", () => {
   });
 
   it.each([
-    { receiptFirst: true, interrupted: false },
-    { receiptFirst: false, interrupted: false },
-    { receiptFirst: false, interrupted: true },
+    { receiptFirst: true, interrupted: false, recoveredFirst: false },
+    { receiptFirst: false, interrupted: false, recoveredFirst: false },
+    { receiptFirst: false, interrupted: true, recoveredFirst: false },
+    { receiptFirst: false, interrupted: true, recoveredFirst: true },
   ])(
-    "starts a new turn for a later send whose reply streams before its receipt (receipt first: $receiptFirst, missed chunk: $interrupted)",
-    async ({ receiptFirst, interrupted }) => {
+    "starts a new turn for a later send whose reply streams before its receipt (receipt first: $receiptFirst, missed chunk: $interrupted, reconcile first: $recoveredFirst)",
+    async ({ receiptFirst, interrupted, recoveredFirst }) => {
       const { sink, finish } = await afterFirstTurn();
       await useChatStore.getState().send("turn 2", "agent_xyz");
       if (interrupted) {
@@ -1005,34 +1006,59 @@ describe("chatStore — native reply ordering", () => {
         await vi.waitFor(landed);
         expect(transcript()).toEqual(answered);
       };
-      if (receiptFirst) {
-        await settle(receipt, receiptLanded);
-        await settle(done, replyLanded);
-      } else {
-        await settle(done, replyLanded);
-        await settle(receipt, receiptLanded);
-      }
-      if (releaseReconcile !== undefined) {
+      const reconcile = async () => {
         const beforeReconcile = useChatStore.getState().failedInputs;
-        releaseReconcile();
+        releaseReconcile!();
         // The reconcile replaces failedInputs from the snapshot.
         await vi.waitFor(() =>
           expect(useChatStore.getState().failedInputs).not.toBe(beforeReconcile),
         );
         expect(transcript()).toEqual(answered);
+      };
+      if (receiptFirst) {
+        await settle(receipt, receiptLanded);
+        await settle(done, replyLanded);
+      } else {
+        await settle(done, replyLanded);
+        // The snapshot acknowledges the send before its receipt arrives.
+        if (recoveredFirst) await reconcile();
+        await settle(receipt, receiptLanded);
       }
+      if (releaseReconcile !== undefined && !recoveredFirst) await reconcile();
       expect(useChatStore.getState().pendingUserMessages).toEqual([]);
       expect(replyClaims()).toEqual([]);
       await finish();
     },
   );
 
-  it.each([{ deniedBy: "send reply" }, { deniedBy: "policy event" }])(
-    "releases the reply a denied send had claimed (denied by: $deniedBy)",
-    async ({ deniedBy }) => {
+  it.each([
+    { droppedBy: "send reply", event: null },
+    {
+      droppedBy: "policy event",
+      event: sse("response.policy_denied", { reason: "blocked", phase: "input" }),
+    },
+    {
+      droppedBy: "session rotation",
+      event: sse("session.superseded", {
+        conversation_id: "conv_native_turns",
+        target_conversation_id: "conv_native_next",
+      }),
+    },
+    {
+      droppedBy: "side chat",
+      event: sse("session.btw_sidechat", {
+        conversation_id: "conv_native_turns",
+        question: "turn 2",
+        answer: "aside",
+        truncated: false,
+      }),
+    },
+  ])(
+    "releases the reply claimed by a send dropped without a receipt (dropped by: $droppedBy)",
+    async ({ event }) => {
       const { sink, finish } = await afterFirstTurn();
       let denyPost: (() => void) | undefined;
-      if (deniedBy === "send reply") {
+      if (event === null) {
         fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
           if (String(input).endsWith("/v1/sessions/conv_native_turns/events")) {
             return new Promise<Response>((resolve) => {
@@ -1046,13 +1072,13 @@ describe("chatStore — native reply ordering", () => {
       sink.push(preview("m2", "ast-2"));
       await vi.waitFor(() => expect(replyClaims()).toHaveLength(1));
 
-      if (deniedBy === "send reply") {
+      if (event === null) {
         await vi.waitFor(() => expect(denyPost).toBeDefined());
         denyPost!();
         await sending;
       } else {
         await sending;
-        sink.push(sse("response.policy_denied", { reason: "blocked", phase: "input" }));
+        sink.push(event);
         await vi.waitFor(() => expect(useChatStore.getState().pendingUserMessages).toEqual([]));
       }
       expect(useChatStore.getState().pendingUserMessages).toEqual([]);

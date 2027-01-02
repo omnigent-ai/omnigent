@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
-import time
 import uuid
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -32,7 +29,6 @@ from .test_native_claude_render_parity import (
 
 _TURNS = 3
 _SETTLE_MS = 2_000
-_EVIDENCE_DIR = os.environ.get("OMNIGENT_TURN_ORDER_EVIDENCE_DIR")
 
 # Records every committed bubble order, and how many animation frames each order was on screen.
 _ORDER_SAMPLER = """
@@ -130,14 +126,12 @@ def test_native_claude_reply_stays_below_its_prompt(
     base_url, session_id = native_claude_mock_session
     reset_mock_llm(mock_llm_server_url)
     page: Page = request.getfixturevalue("page")
-    page_created_epoch = time.time()
     page.add_init_script(f"({_ORDER_SAMPLER})()")
     page.goto(f"{base_url}/c/{session_id}")
     _open_terminal_view(page)
     _wait_terminal_connected(page)
     _ensure_chat_view(page)
     page.evaluate(_ORDER_SAMPLER)
-    time_origin_ms = page.evaluate("() => performance.timeOrigin")
 
     turns: list[dict[str, Any]] = []
     for index in range(1, _TURNS + 1):
@@ -169,7 +163,6 @@ def test_native_claude_reply_stays_below_its_prompt(
         turn["inversions"] = _inversions(
             samples, turn["user_marker"], turn["reply_token"], turn["sent_at"]
         )
-        turn["sent_epoch_s"] = (time_origin_ms + turn["sent_at"]) / 1000
 
     page.reload()
     _ensure_chat_view(page)
@@ -185,24 +178,6 @@ def test_native_claude_reply_stays_below_its_prompt(
         (str(item.get("role")), _item_text(item)[:160])
         for item in _ordered_message_items(base_url, session_id)
     ]
-
-    if _EVIDENCE_DIR:
-        out = Path(_EVIDENCE_DIR) / f"turn-order-{pacing}-{session_id}.json"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(
-            json.dumps(
-                {
-                    "session_id": session_id,
-                    "pacing": pacing,
-                    "page_created_epoch_s": page_created_epoch,
-                    "turns": turns,
-                    "reloaded_order": reloaded,
-                    "stored_order": stored,
-                    "sample_count": len(samples),
-                },
-                indent=1,
-            )
-        )
 
     expected = []
     for turn in turns:
