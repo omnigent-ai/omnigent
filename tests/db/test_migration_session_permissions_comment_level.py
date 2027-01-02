@@ -214,9 +214,12 @@ def test_interrupted_downgrade_resumes_without_touching_other_grants(db_uri: str
         _migrate_on_one_connection(engine, "head")
 
 
-def _revision(engine: sa.Engine) -> str:
+def _revisions(engine: sa.Engine) -> set[str]:
+    """Applied revisions; a fork's own migration branch may sit beside the chain under test."""
     with engine.connect() as connection:
-        return connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+        return set(
+            connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalars()
+        )
 
 
 @pytest.fixture
@@ -259,11 +262,11 @@ def test_upgrade_retries_after_interruption_before_rename(sqlite_engine: sa.Engi
     _insert(engine, seeded)
 
     _interrupt_before_rename(engine, _REVISION)
-    assert _revision(engine) == _PREVIOUS
+    assert _PREVIOUS in _revisions(engine)
 
     _migrate_on_one_connection(engine, _REVISION)
 
-    assert _revision(engine) == _REVISION
+    assert _REVISION in _revisions(engine)
     assert _levels(engine) == {(ws, user, _CONVERSATION): level for ws, user, level in seeded}
     _insert(engine, [(0, "commenter@example.com", 5)])
     with pytest.raises(_CHECK_VIOLATION):
@@ -277,14 +280,17 @@ def test_downgrade_retries_after_interruption_before_rename(sqlite_engine: sa.En
         (0, "commenter@example.com", 5),
         (17, "editor@example.com", 2),
     ]
+    # Start from this revision, not from head: a fork's own migration branch may
+    # be joined above it, and stays applied beside the chain under test.
+    _migrate_on_one_connection(engine, _REVISION, downgrade=True)
     _insert(engine, seeded)
 
     _interrupt_before_rename(engine, _PREVIOUS, downgrade=True)
-    assert _revision(engine) == _REVISION
+    assert _REVISION in _revisions(engine)
 
     _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
 
-    assert _revision(engine) == _PREVIOUS
+    assert _PREVIOUS in _revisions(engine)
     expected = {
         (ws, user, _CONVERSATION): 1 if level == 5 else level for ws, user, level in seeded
     }
