@@ -1428,6 +1428,66 @@ describe("side-chat interrupt", () => {
     });
   });
 
+  it.each([
+    [false, "add"],
+    [false, "remove"],
+    [true, "add"],
+    [true, "remove"],
+  ] as const)("keeps dictation after an attachment change (grid %s, %s)", async (grid, action) => {
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "idle" });
+    renderPane(
+      <SideChatPane childId={childId} fullSession={grid} gridComposer={grid ? {} : undefined} />,
+    );
+    const file = new File(["notes"], "notes.txt", { type: "text/plain" });
+    const attach = () =>
+      fireEvent.change(document.querySelector('input[type="file"]')!, {
+        target: { files: [file] },
+      });
+    if (action === "remove") attach();
+    act(() => mic.current!.onVoiceStart!());
+    act(() => mic.current!.onInterim!("partial"));
+    const finish = { action: "send" as const };
+    act(() => mic.current!.onFinishStart!(finish));
+    if (action === "add") attach();
+    else fireEvent.click(screen.getByRole("button", { name: "Remove notes.txt" }));
+    act(() => mic.current!.onTranscript("complete"));
+    act(() => mic.current!.onListeningChange!(false));
+    expect(finish.action).toBe("keep");
+    expect(screen.getByTestId("side-chat-input")).toHaveValue("complete");
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("side-chat-send"));
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledExactlyOnceWith(
+        "complete",
+        "agent_side",
+        action === "add" ? [file] : undefined,
+        expect.objectContaining({ pinnedConversationId: childId }),
+      ),
+    );
+  });
+
+  it("preserves a failed dictation partial across a retry", () => {
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "running" });
+    renderPane(<SideChatPane childId={childId} />);
+    act(() => mic.current!.onInterim!("first correction"));
+    act(() => mic.current!.onFinishStart!({ action: "send" }));
+    act(() => mic.current!.onListeningChange!(false));
+    act(() => mic.current!.onVoiceStart!());
+    act(() => mic.current!.onTranscript("second correction"));
+    expect(screen.getByTestId("side-chat-input")).toHaveValue("first correction second correction");
+  });
+
+  it("keeps finished dictation in a busy side chat without interrupting", () => {
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "running" });
+    renderPane(<SideChatPane childId={childId} />);
+    act(() => mic.current!.onVoiceStart!());
+    act(() => mic.current!.onTranscript("last sentence"));
+    act(() => mic.current!.onVoiceSend!());
+    expect(screen.getByTestId("side-chat-input")).toHaveValue("last sentence");
+    expect(sessionsApi.interrupt).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("waits for an observed native turn while showing immediate follow-up progress", async () => {
     conversationRegistry.acquire(childId).setState({
       sessionStatus: "idle",
@@ -2537,6 +2597,18 @@ describe("grid cell composer shares its session's draft", () => {
       pinnedConversationId: childId,
       replyDraft: queued.replyDraft,
     });
+  });
+
+  it("queues finished dictation in a busy full grid session", () => {
+    writeAlwaysSteer(false);
+    conversationRegistry.acquire(childId).setState({ sessionStatus: "running" });
+    gridCell();
+    act(() => mic.current!.onTranscript("follow up"));
+    act(() => mic.current!.onVoiceSend!());
+    expect(useChatStore.getState().queuedMessages).toEqual([
+      expect.objectContaining({ text: "follow up", conversationId: childId }),
+    ]);
+    expect(sessionsApi.interrupt).not.toHaveBeenCalled();
   });
 
   it("posts a cell's /side command into its busy session, and queues other messages", () => {

@@ -1,55 +1,18 @@
-// Shared composer glue for dictation transcripts.
-//
-// The mic button emits two kinds of text (see ComposerMicButton):
-//   - final utterances (onTranscript), pinned permanently, and
-//   - interim partials (onInterim, server dictation only), a revisable
-//     region that forms live while the user speaks and is rewritten on
-//     every update until an utterance finalizes.
-//
-// Text lands at the user's caret, not at the end of the draft: paste a block
-// of context, click above it, dictate, and the words go where the caret is.
-// The caret is read from the textarea itself at insert time: the browser
-// keeps selectionStart on the element across blur, so it survives the mic
-// button taking focus and needs no mirroring here. The composer only has to
-// report that the field has been focused (noteFocus): until then there is no
-// caret on screen to insert at, so text goes to the end of the draft, which
-// is what dictation always did.
-//
-// The hook takes the draft as a value rather than reading it inside a setDraft
-// updater. Transcripts arrive off a socket, where React batches and DEFERS the
-// updater, so anything the updater learned (where the text landed, where the
-// caret goes) would be written back too late for the next partial to use, and
-// a streaming interim region would append instead of revise. Taking the draft
-// as a value keeps every offset computable up front and leaves setDraft a
-// plain value assignment, pure by construction under StrictMode.
-//
-// Offsets this hook derives are only meaningful against the draft they were
-// measured in, so they live together in one "produced" record that is dropped
-// the moment a draft arrives that the hook didn't write. Ownership is tracked
-// rather than re-derived by comparing text: an edit away and back (an undo, or
-// the same string retyped) restores equality, and acting on that would slice a
-// spent interim span out of characters that by then belong to the user.
-// Dictation must never delete or displace text it didn't write.
-
+// Compute offsets synchronously because several transcripts can arrive before React renders.
+// Only revise a partial while we own its span in the draft.
 import { type RefObject, useCallback, useLayoutEffect, useRef, useState } from "react";
 import {
   isComposerTargetFocused,
   type ComposerTextTarget,
 } from "@/components/composer/engine/composerInput";
 
-/** The draft this hook produced, and how to keep building on it.
- *
- *  - ``region`` is the pending interim span (offset + exact text), or null
- *    once an utterance is pinned; a pending span is replaced in place by the
- *    next partial rather than walking down the draft.
- *  - ``tail`` is where that text ended, so a following utterance continues
- *    after it. Preferred over the DOM caret because several transcripts can
- *    land in one batch, before the caret this hook requested has been applied.
- *
- *  Valid only while the live draft still equals ``value``. */
+export interface DictationFinish {
+  action: "send" | "keep" | "cancel";
+}
+
 interface Produced {
   value: string;
-  region: { start: number; text: string } | null;
+  region: { start: number; text: string; newlines?: number } | null;
   tail: number;
 }
 
@@ -113,6 +76,22 @@ function regionAfterEdit(
   return null;
 }
 
+// A newline at the dictated caret belongs to the user. Keep only the words before it replaceable.
+function afterNewline(previous: Produced | null, draft: string): Produced | null {
+  if (!previous?.region) return null;
+  const { value, tail, region } = previous;
+  if (draft !== value.slice(0, tail) + "\n" + value.slice(tail)) return null;
+  return {
+    value: draft,
+    tail: tail + 1,
+    region: {
+      start: region.start,
+      text: value.slice(region.start, tail - (region.newlines ?? 0)),
+      newlines: (region.newlines ?? 0) + 1,
+    },
+  };
+}
+
 export function useDictationInsert(
   draft: string,
   /**
@@ -128,6 +107,9 @@ export function useDictationInsert(
   /** The input's text now, or null: an editor the setter writes through holds edits not rendered yet. */
   readDraft?: () => string | null,
 ): {
+  beginFinish: (finish: DictationFinish) => void;
+  keepPendingDraft: () => void;
+  deferSend: () => boolean;
   /** Pin a final utterance, replacing any pending interim region. */
   appendFinal: (text: string) => void;
   /** Replace the pending interim region ("" clears it). */
@@ -143,6 +125,7 @@ export function useDictationInsert(
   // win, and written on insert so a second transcript in the same batch
   // doesn't read a pre-render value.
   const draftRef = useRef(draft);
+  const finishing = useRef<DictationFinish | null>(null);
   // What this hook last wrote, or null when it doesn't own the draft. Ownership
   // is tracked rather than inferred by comparing text: an edit away and back
   // (an undo, or the same string retyped) restores equality, and trusting that
@@ -150,9 +133,11 @@ export function useDictationInsert(
   // and slice them out of the middle of the draft.
   const producedRef = useRef<Produced | null>(null);
   if (draftRef.current !== draft) {
+    if (finishing.current) finishing.current.action = "cancel";
     // The draft changed under us. Released here rather than in an effect so a
     // transcript arriving before effects flush can't act on a dead region.
-    if (producedRef.current?.value !== draft) producedRef.current = null;
+    if (producedRef.current?.value !== draft)
+      producedRef.current = afterNewline(producedRef.current, draft);
     draftRef.current = draft;
   }
   // Whether the textarea has EVER held focus. Until it has, its selectionStart
@@ -195,10 +180,12 @@ export function useDictationInsert(
       // the hook gives up the draft, as a render would, and builds on the text the input holds.
       const held = readDraft?.() ?? null;
       if (held !== null && held !== draftRef.current) {
-        producedRef.current = null;
+        if (finishing.current) finishing.current.action = "cancel";
+        producedRef.current = afterNewline(producedRef.current, held);
         wantCaretRef.current = null;
         draftRef.current = held;
       }
+      if (finishing.current?.action === "cancel") return;
       const current = draftRef.current;
       const mine = producedRef.current;
       const region = mine?.region ?? null;
@@ -220,10 +207,11 @@ export function useDictationInsert(
       const at = region?.start ?? (stale ? mine.tail : (live ?? base.length));
       const spliced = splice(base, at, text);
 
+      const newlines = region?.newlines ?? 0;
       const settled: Produced = {
         value: spliced.next,
-        region: pin || !text ? null : spliced.region,
-        tail: spliced.caret,
+        region: pin || (!text && !newlines) ? null : { ...spliced.region, newlines },
+        tail: spliced.caret + newlines,
       };
 
       // The draft already reads exactly like this. Two ways to get here: the
@@ -272,8 +260,9 @@ export function useDictationInsert(
       const body = written.slice(from, end);
       // The caret stays as far before the region's end as the splice put it, within the region.
       const gap = spliced.region.start + spliced.region.text.length - spliced.caret;
-      const caret = Math.min(Math.max(end - gap, from), end);
-      const owned = settled.region && body ? { start: from, text: body } : null;
+      const caret = Math.min(Math.max(end - gap, from), end) + newlines;
+      const owned =
+        settled.region && (body || newlines) ? { start: from, text: body, newlines } : null;
       producedRef.current = { value: written, region: owned, tail: caret };
       wantCaretRef.current = caret;
       setInterimPending(owned !== null);
@@ -282,12 +271,26 @@ export function useDictationInsert(
   );
 
   return {
+    beginFinish: useCallback((finish: DictationFinish) => {
+      finishing.current = finish;
+    }, []),
+    // A changed attachment tray needs fresh consent, but the transcript can still finish.
+    keepPendingDraft: useCallback(() => {
+      if (finishing.current?.action === "send") finishing.current.action = "keep";
+    }, []),
+    deferSend: useCallback(() => {
+      const finish = finishing.current;
+      if (!finish || finish.action === "cancel") return false;
+      finish.action = "send";
+      return true;
+    }, []),
     appendFinal: useCallback((text: string) => insert(text, true), [insert]),
     replaceInterim: useCallback((text: string) => insert(text, false), [insert]),
     noteFocus: useCallback(() => {
       focusedRef.current = true;
     }, []),
     release: useCallback(() => {
+      finishing.current = null;
       producedRef.current = null;
       wantCaretRef.current = null;
       setInterimPending(false);

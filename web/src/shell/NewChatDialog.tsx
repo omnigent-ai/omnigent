@@ -3063,6 +3063,7 @@ function NewChatLandingContent({
   // Composer text captured when voice dictation starts, so Esc can revert to it.
   const voiceSnapshotRef = useRef("");
   // Stable, so typing doesn't re-render the memoized mic button.
+  const handleVoiceSend = useStableCallback(() => void handleCreate());
   const handleVoiceStart = useStableCallback(() => {
     voiceSnapshotRef.current = message;
   });
@@ -3122,6 +3123,8 @@ function NewChatLandingContent({
         : undefined,
     chipTokens: () => chipTokensRef.current(),
   });
+  const { keepPendingDraft } = dictation;
+  useLayoutEffect(() => keepPendingDraft(), [files, keepPendingDraft]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   // The panel's prompt takes the keyboard each time the panel does, after any kept draft.
   useEffect(() => {
@@ -7213,6 +7216,7 @@ function NewChatLandingContent({
   };
 
   async function handleCreate() {
+    if (dictation.deferSend()) return;
     if (siblingSource && draftState.nestedProvisional !== nestedProvisional) return;
     // Captured before any await: a newer prompt link can replace the kept record
     // while an earlier submit is still waiting on a pre-create check.
@@ -9385,6 +9389,11 @@ function NewChatLandingContent({
                       className="size-8 md:size-7"
                       enableHotkey
                       disabled={creating}
+                      onFinishStart={dictation.beginFinish}
+                      onListeningChange={(listening) => {
+                        if (!listening) dictation.release();
+                      }}
+                      onVoiceSend={handleVoiceSend}
                       onVoiceStart={handleVoiceStart}
                       onVoiceDiscard={handleVoiceDiscard}
                       inputRef={textareaRef}

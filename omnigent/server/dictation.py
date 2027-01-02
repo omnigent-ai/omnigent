@@ -555,7 +555,7 @@ class _RemoteStream:
         self._lock = threading.Lock()
         self._partial = ""
         self._finals: list[str] = []
-        self._tail = ""
+        self._tail: str | None = None
         self._dead = False
         self._stopped = threading.Event()
         threading.Thread(target=self._read_loop, daemon=True).start()
@@ -578,7 +578,9 @@ class _RemoteStream:
                         self._finals.append(str(event.get("text", "")))
                         self._partial = ""
                     elif kind == "stopped":
-                        self._tail = str(event.get("text", ""))
+                        tail = event.get("text")
+                        if isinstance(tail, str):
+                            self._tail = tail
                         break
                     elif kind == "error":
                         self._dead = True
@@ -601,12 +603,17 @@ class _RemoteStream:
 
     def finish(self) -> str:
         """Ask the worker to flush; return its tail utterance."""
-        with contextlib.suppress(Exception):
+        try:
             self._ws.send(json.dumps({"type": "stop"}))
-        self._stopped.wait(timeout=_REMOTE_STOP_TIMEOUT_S)
-        self.close()
-        with self._lock:
-            return self._tail
+            if not self._stopped.wait(timeout=_REMOTE_STOP_TIMEOUT_S):
+                raise TimeoutError("dictation worker did not confirm stop")
+            with self._lock:
+                if self._tail is None:
+                    raise RuntimeError("dictation worker closed without confirming stop")
+                # Finals received since the last feed have no other way back to the client.
+                return " ".join(text for text in (*self._finals, self._tail) if text).strip()
+        finally:
+            self.close()
 
     def close(self) -> None:
         """Close the worker socket, releasing its capacity slot.

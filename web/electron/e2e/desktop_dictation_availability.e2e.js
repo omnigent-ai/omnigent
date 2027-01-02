@@ -206,7 +206,8 @@ describe(
             assert.fail(`transcript did not land; composer: ${text}`);
           }
 
-          await mic.click();
+          // Keep the transcript in the home composer without creating a session.
+          await window.keyboard.press("ControlOrMeta+Alt+KeyV");
           const stopped = await pollUntil(
             window,
             async () => (await mic.getAttribute("aria-pressed")) === "false",

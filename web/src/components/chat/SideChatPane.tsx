@@ -1324,6 +1324,8 @@ function SideChatComposer({
     [activeTextId, composerKey, editText, reconcileVoiceEdits],
   );
   const dictation = useDictationInsert(activeText, setActiveText, textareaRef);
+  const { keepPendingDraft } = dictation;
+  useLayoutEffect(() => keepPendingDraft(), [files, keepPendingDraft]);
   const composerEngine = useRequestedComposerEngine();
   // An engine switch replaces every input; keep the active one current even without focus.
   const rebindActiveInput = useCallback((target: ComposerTextTarget) => {
@@ -1606,7 +1608,7 @@ function SideChatComposer({
   };
 
   const submit = ({ queue = false }: ComposerSendOptions = {}) => {
-    if (settingsSavePending()) return;
+    if (dictation.deferSend() || settingsSavePending()) return;
     const trimmed = outgoingText;
     const refused = () => {
       if (highlight.refusal === null) return false;
@@ -2014,6 +2016,13 @@ function SideChatComposer({
               <ComposerMicButton
                 className="size-8 md:size-7"
                 disabled={!ready}
+                onFinishStart={dictation.beginFinish}
+                onListeningChange={(listening) => {
+                  if (!listening) dictation.release();
+                }}
+                onVoiceSend={() => {
+                  if (fullSession || !busy) submit();
+                }}
                 onVoiceStart={() => voiceEditsRef.current.clear()}
                 onVoiceDiscard={() => {
                   reconcileVoiceEdits(

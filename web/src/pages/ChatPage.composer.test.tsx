@@ -442,6 +442,13 @@ const CLAUDE_MODEL_OPTIONS = [
   { id: "haiku", displayName: "Haiku" },
 ];
 
+/** The hidden attachment file <input> (the paperclip button proxies to it). */
+function fileInput(): HTMLInputElement {
+  const el = document.querySelector('input[type="file"]') as HTMLInputElement | null;
+  if (!el) throw new Error("file input not found");
+  return el;
+}
+
 /** The composer textarea, located by its aria-label. */
 function textarea() {
   return screen.getByLabelText("Message the agent") as HTMLTextAreaElement;
@@ -8256,30 +8263,134 @@ describe("Composer reply quotes", () => {
     expect(tooltipKeys(tooltip)).toEqual(["Esc"]);
   });
 
-  it("drops Esc from the Interrupt tooltip while dictation listens, which takes Esc", async () => {
-    const recognizer: { start?: () => void } = {};
-    vi.stubGlobal(
-      "SpeechRecognition",
-      class {
-        lang = "en-US";
-        continuous = false;
-        interimResults = false;
-        start = vi.fn();
-        stop = vi.fn();
-        abort = vi.fn();
-        addEventListener(type: string, handler: () => void) {
-          if (type === "start") recognizer.start = handler;
-        }
-        removeEventListener() {}
-      },
-    );
+  function startVoiceDuringTurn(running = true) {
+    const recognizer = Object.assign(new EventTarget(), { start: vi.fn(), stop: vi.fn() });
+    vi.stubGlobal("SpeechRecognition", function SpeechRecognition() {
+      return recognizer;
+    });
     onTestFinished(() => {
       vi.unstubAllGlobals();
     });
-    const props = composerProps({ status: "streaming", isWorking: true });
+    const props = composerProps(running ? { status: "streaming", isWorking: true } : {});
     renderWithTooltips(<Composer {...props} />);
     fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
-    act(() => recognizer.start?.());
+    act(() => {
+      recognizer.dispatchEvent(new Event("start"));
+    });
+    return { recognizer, props };
+  }
+
+  it("cancels a dictation send when the user replaces the draft before speech ends", async () => {
+    const { recognizer, props } = startVoiceDuringTurn(false);
+    fireEvent.change(textarea(), { target: { value: "prefix" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(recognizer.stop).toHaveBeenCalledOnce();
+    fireEvent.change(textarea(), { target: { value: "replacement" } });
+    await act(async () => {
+      recognizer.dispatchEvent(new Event("end"));
+    });
+    expect(props.onSend).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("replacement");
+  });
+
+  it.each(["add", "remove"])(
+    "keeps dictation for review after a file %s during finish",
+    async (action) => {
+      const { recognizer, props } = startVoiceDuringTurn(false);
+      const file = new File(["hello"], "notes.txt", { type: "text/plain" });
+      const attach = () =>
+        fireEvent.change(fileInput(), {
+          target: { files: [file] },
+        });
+      fireEvent.change(textarea(), { target: { value: "prefix" } });
+      if (action === "remove") attach();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(recognizer.stop).toHaveBeenCalledOnce();
+      if (action === "add") attach();
+      else fireEvent.click(screen.getByRole("button", { name: "Remove notes.txt" }));
+      await act(async () => {
+        recognizer.dispatchEvent(
+          Object.assign(new Event("result"), {
+            resultIndex: 0,
+            results: [{ isFinal: true, 0: { transcript: "tail" } }],
+          }),
+        );
+        recognizer.dispatchEvent(new Event("end"));
+      });
+      expect(props.onSend).not.toHaveBeenCalled();
+      expect(textarea()).toHaveValue("prefix tail");
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(props.onSend).toHaveBeenCalledExactlyOnceWith(
+        "prefix tail",
+        action === "add" ? [file] : undefined,
+      );
+    },
+  );
+
+  it("holds ordinary Send until the pending dictation tail arrives", async () => {
+    const { recognizer, props } = startVoiceDuringTurn(false);
+    fireEvent.change(textarea(), { target: { value: "prefix" } });
+    fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(props.onSend).not.toHaveBeenCalled();
+    await act(async () => {
+      recognizer.dispatchEvent(
+        Object.assign(new Event("result"), {
+          resultIndex: 0,
+          results: [{ isFinal: true, 0: { transcript: "tail" } }],
+        }),
+      );
+      recognizer.dispatchEvent(new Event("end"));
+    });
+    expect(props.onSend).toHaveBeenCalledExactlyOnceWith("prefix tail", undefined);
+  });
+
+  it("keeps dictation live through IME confirmation and absorbs Enter repeats until end", async () => {
+    localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, "false");
+    const { recognizer, props } = startVoiceDuringTurn();
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "prefix" } });
+    act(() => input.focus());
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(recognizer.stop).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter", repeat: true });
+    expect(recognizer.stop).toHaveBeenCalledTimes(1);
+    expect(props.onSend).not.toHaveBeenCalled();
+    await act(async () => {
+      recognizer.dispatchEvent(
+        Object.assign(new Event("result"), {
+          resultIndex: 0,
+          results: [{ isFinal: true, 0: { transcript: "tail" } }],
+        }),
+      );
+      recognizer.dispatchEvent(new Event("end"));
+    });
+    expect(props.onSend).toHaveBeenCalledExactlyOnceWith("prefix tail", undefined);
+  });
+
+  it("sends the final dictation once without interrupting a running turn in Mod+Enter mode", async () => {
+    localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, "true");
+    const { recognizer, props } = startVoiceDuringTurn();
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    await act(async () => {
+      recognizer.dispatchEvent(
+        Object.assign(new Event("result"), {
+          resultIndex: 0,
+          results: [{ isFinal: true, 0: { transcript: "last sentence" } }],
+        }),
+      );
+      recognizer.dispatchEvent(new Event("end"));
+    });
+    expect(props.onStop).not.toHaveBeenCalled();
+    expect(props.onSend).toHaveBeenCalledExactlyOnceWith("last sentence", undefined);
+    expect(textarea()).toHaveValue("");
+  });
+
+  it("drops Esc from the Interrupt tooltip while dictation listens, which takes Esc", async () => {
+    const { props } = startVoiceDuringTurn();
     fireEvent.pointerMove(screen.getByRole("button", { name: "Interrupt" }), {
       pointerType: "mouse",
     });
@@ -10182,13 +10293,6 @@ describe("Composer file-attachment focus", () => {
     cleanup();
     vi.restoreAllMocks();
   });
-
-  /** The hidden attachment file <input> (the paperclip button proxies to it). */
-  function fileInput(): HTMLInputElement {
-    const el = document.querySelector('input[type="file"]') as HTMLInputElement | null;
-    if (!el) throw new Error("file input not found");
-    return el;
-  }
 
   it("keeps the file input laid out inside the + trigger's wrapper, invisible and out of the way", async () => {
     render(<Composer {...composerProps()} />);

@@ -95,10 +95,14 @@ def test_dictation_streams_transcript_into_composer(
             timeout=_TRANSCRIPT_TIMEOUT_MS,
         )
 
+        # A second click finishes the take and sends it once. The composer
+        # clears and the dictated sentence is the user message.
         mic.click()
         expect(mic).to_have_attribute("aria-pressed", "false")
-        # Stopping must not clobber the finalized text.
-        expect(composer).to_have_value(re.compile(re.escape(_FAKE_SCRIPT)))
+        expect(composer).to_have_value("")
+        messages = page.get_by_test_id("user-message-content").filter(has_text=_FAKE_SCRIPT)
+        expect(messages).to_have_count(1)
+        expect(messages).to_be_visible()
     finally:
         context.close()
 
@@ -149,9 +153,10 @@ def test_speech_service_denial_falls_back_to_client_audio(
     assert page.evaluate("window.speechRecognitionStarts") == 1
     expect(composer).to_have_value(_FAKE_SCRIPT, timeout=_TRANSCRIPT_TIMEOUT_MS)
     expect(mic).to_have_attribute("aria-pressed", "true")
-    page.keyboard.press("Enter")
+    # Cancel the fallback take without creating a session or side chat.
+    page.keyboard.press("Escape")
     expect(mic).to_have_attribute("aria-pressed", "false")
-    expect(composer).to_have_value(_FAKE_SCRIPT)
+    expect(composer).to_have_value("")
 
 
 def test_hotkey_toggles_dictation(
@@ -178,22 +183,29 @@ def test_hotkey_toggles_dictation(
 
         # Start via the hotkey — server handshake flips aria-pressed once
         # audio flows.
-        page.keyboard.press("Control+Alt+KeyV")
+        page.keyboard.press("ControlOrMeta+Alt+KeyV")
         expect(mic).to_have_attribute("aria-pressed", "true", timeout=_TRANSCRIPT_TIMEOUT_MS)
+        composer = page.get_by_placeholder("Send a message…")
+        expect(composer).to_have_value(
+            re.compile(re.escape(_FAKE_SCRIPT)),
+            timeout=_TRANSCRIPT_TIMEOUT_MS,
+        )
 
-        # Stop via the hotkey.
-        page.keyboard.press("Control+Alt+KeyV")
+        # The chord ends the take and keeps the text. It does not send;
+        # the mic button and Enter do that.
+        page.keyboard.press("ControlOrMeta+Alt+KeyV")
         expect(mic).to_have_attribute("aria-pressed", "false")
+        expect(composer).to_have_value(re.compile(re.escape(_FAKE_SCRIPT)))
     finally:
         context.close()
 
 
-def test_enter_while_listening_commits_text(
+def test_enter_while_listening_sends_text(
     browser: Browser,
     browser_context_args: dict[str, Any],
     seeded_session: tuple[str, str],
 ) -> None:
-    """Enter ends dictation but keeps the dictated text in the composer."""
+    """Enter ends dictation, sends the dictated text once, and clears the composer."""
     base_url, session_id = seeded_session
     context, page = _open_server_dictation_page(
         browser, browser_context_args, base_url, session_id
@@ -212,12 +224,22 @@ def test_enter_while_listening_commits_text(
             timeout=_TRANSCRIPT_TIMEOUT_MS,
         )
 
-        # Enter commits: dictation ends and the text stays. The capture-phase
-        # handler also preempts the composer's Enter-to-send, so the draft is
-        # not submitted — asserting the text is still present proves both.
+        # A focused button would normally turn modified Enter into a click.
+        for count, chord in enumerate(("Shift+Enter", "Alt+Enter"), start=1):
+            mic.focus()
+            page.keyboard.press(chord)
+            expect(composer).to_be_focused()
+            expect(composer).to_have_value(_FAKE_SCRIPT + "\n" * count)
+            expect(mic).to_have_attribute("aria-pressed", "true")
+
+        # Enter flushes the take and sends once. The capture-phase handler
+        # owns the key, so the composer does not also submit it.
         page.keyboard.press("Enter")
         expect(mic).to_have_attribute("aria-pressed", "false")
-        expect(composer).to_have_value(re.compile(re.escape(_FAKE_SCRIPT)))
+        expect(composer).to_have_value("")
+        messages = page.get_by_test_id("user-message-content").filter(has_text=_FAKE_SCRIPT)
+        expect(messages).to_have_count(1)
+        expect(messages).to_be_visible()
     finally:
         context.close()
 
@@ -246,7 +268,7 @@ def test_transcript_lands_at_the_caret(
         # Paste a block of context, then put the caret at the very top.
         composer.fill("PASTED CONTEXT")
         composer.click()
-        page.keyboard.press("Control+Home")
+        composer.evaluate("input => input.setSelectionRange(0, 0)")
 
         mic = page.get_by_role("button", name="Voice dictation")
         mic.click()
@@ -256,27 +278,26 @@ def test_transcript_lands_at_the_caret(
             timeout=_TRANSCRIPT_TIMEOUT_MS,
         )
 
-        mic.click()
-        expect(mic).to_have_attribute("aria-pressed", "false")
-        # The dictated words lead and the pasted block still trails them.
+        # While the take is live the dictated words lead the pasted block.
+        # A second click would send; Escape discards back to the snapshot,
+        # which is what this test needs in order to dictate again.
         expect(composer).to_have_value(f"{_FAKE_SCRIPT} PASTED CONTEXT")
+        page.keyboard.press("Escape")
+        expect(mic).to_have_attribute("aria-pressed", "false")
+        expect(composer).to_have_value("PASTED CONTEXT")
 
-        # Second take with the caret moved back to the top: the caret must be
-        # honoured again rather than the text chaining onto the first take.
-        # (The related empty-interim-clear regression can't be reached here —
-        # the fake engine always finalizes a non-empty tail, so the mic takes
-        # the onTranscript branch instead of onInterim(""). That path is
-        # covered in web/src/hooks/useDictationInsert.test.tsx.)
+        # The second take must honor the caret at the start again.
         composer.click()
-        page.keyboard.press("Control+Home")
+        composer.evaluate("input => input.setSelectionRange(0, 0)")
         mic.click()
         expect(mic).to_have_attribute("aria-pressed", "true")
         expect(composer).to_have_value(
-            f"{_FAKE_SCRIPT} {_FAKE_SCRIPT} PASTED CONTEXT",
+            f"{_FAKE_SCRIPT} PASTED CONTEXT",
             timeout=_TRANSCRIPT_TIMEOUT_MS,
         )
-        mic.click()
+        page.keyboard.press("Escape")
         expect(mic).to_have_attribute("aria-pressed", "false")
+        expect(composer).to_have_value("PASTED CONTEXT")
     finally:
         context.close()
 

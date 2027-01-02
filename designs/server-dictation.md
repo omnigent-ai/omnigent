@@ -218,7 +218,11 @@ converts Float32 → Int16, posting 100 ms chunks) → binary WS frames via
 terminal-attach and session-updates sockets ride, so embed hosts and the
 Vite dev proxy keep working). Callbacks: `onPartial`, `onFinal`, `onError`;
 `stop()` sends `{"type":"stop"}`, resolves with the flushed tail, and
-releases the mic tracks and audio context.
+releases the mic tracks and audio context. An acknowledged empty tail is
+valid. A missing worklet flush or server acknowledgment returns `null`
+and leaves the draft for review without sending. The remote relay requires
+a worker acknowledgment and includes any finals received since the last
+feed in its response.
 
 Availability comes from the existing `/v1/info` capability context
 (`useServerInfo().dictation_available`) — no extra request.
@@ -239,11 +243,29 @@ Chrome never permanently downgrades the page. With no constructor at all
 
 New optional prop `onInterim?: (text: string) => void`. In server mode the
 button emits `onInterim` for partial frames and the existing
-`onTranscript` for finals. Both composers (`ChatPage`, `NewChatDialog`)
-share a small hook, `useDictationInsert(setValue)`, that appends finals and
-maintains a replaceable trailing interim region in the textarea value, so
-text forms live while speaking. When `onInterim` is absent (Web Speech
-mode), behavior is exactly today's.
+`onTranscript` for finals. The composers (`ChatPage`, `NewChatDialog`,
+`SideChatPane`) share a small hook, `useDictationInsert`, that appends
+finals and maintains a replaceable interim region in the textarea value, so
+text forms live while speaking. The mic requests submission after React
+renders the final transcript so validation and sending see the same draft.
+
+While a take is live, clicking the mic or pressing Enter (including
+Cmd/Ctrl+Enter) flushes the tail once, calls optional `onVoiceSend`, and
+turns the mic off. The parent sends that draft once and does not use the
+agent Interrupt control. A busy side chat keeps the draft for later.
+If multiple mics listen, the focused mic or its editor owns Enter and
+Escape. With neutral page focus the most recent visible take owns the keys.
+Other controls, terminals and the host page keep their initial keypresses.
+A held Enter stays consumed until release or window blur. While the tail
+is pending, ordinary Send waits for the same finish.
+Changing attachments while waiting keeps the completed draft for review.
+Replacing text cancels submission and drops the pending tail. A failed flush
+leaves the draft unsent. Results after a send are ignored.
+
+Escape cancels the take without interrupting the agent. New Chat and the
+main textarea restore the snapshot. The main document editor only reverts
+an untouched take. Shift+Enter and Alt+Enter insert newlines. In main chat
+and New Chat, ⌘⌥V (Ctrl+Alt+V elsewhere) stops and keeps the text.
 
 ## Testing
 

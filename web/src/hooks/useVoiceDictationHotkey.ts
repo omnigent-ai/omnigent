@@ -1,13 +1,5 @@
-// ⌘⌥V (Ctrl+Alt+V on Win/Linux) toggles voice dictation — the same action as
-// clicking the composer mic button, reachable from anywhere in the app so you
-// can start/stop talking without leaving the keyboard (WhisperFlow-style).
-//
-// Why this chord: single-modifier letter combos collide with OS/browser
-// defaults (⌘M minimizes the window on macOS; most ⌘⇧-letter combos are browser
-// shortcuts). Adding ⌥ dodges both — it shares the browser-safe ⌘⌥ chord used by
-// the sidebar-toggle (⌘⌥[ / ⌘⌥]) and pinned-session (⌘⌥1–0) hotkeys. Like its
-// siblings it bails when focus sits in a surface that owns its own keys (xterm
-// terminals, the Monaco editor).
+// ⌘⌥V (Ctrl+Alt+V on Win/Linux) toggles voice dictation from the keyboard.
+// The chord keeps the text. A mic click or Enter while listening sends.
 
 import { useEffect, useRef } from "react";
 

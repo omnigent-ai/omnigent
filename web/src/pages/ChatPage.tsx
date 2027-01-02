@@ -3289,6 +3289,8 @@ function ComposerImpl(
         : undefined,
     chipTokens: () => chipTokensRef.current(),
   });
+  const { keepPendingDraft } = dictation;
+  useLayoutEffect(() => keepPendingDraft(), [files, keepPendingDraft]);
   const filesRef = useRef(files);
   filesRef.current = files;
   // The restore effects below key off conversation state and reach the
@@ -4718,7 +4720,7 @@ function ComposerImpl(
     command?: string;
   } & ComposerSendOptions = {}) => {
     // The /btw overlay locks the composer — never send while it's open.
-    if (composerLockedByBtw) return;
+    if (composerLockedByBtw || dictation.deferSend()) return;
     const trimmed = (command ?? fullText).trim();
     // Allow send if there's text, attached files, OR "@"-tagged paths.
     if (
@@ -5289,6 +5291,7 @@ function ComposerImpl(
   };
 
   // One identity each for the memoized controls below, so a keystroke doesn't re-render them.
+  const handleVoiceSend = useStableCallback(() => submit({ resetNativeInputSession: true }));
   const handleVoiceStart = useStableCallback(() => {
     dictation.release();
     voiceSnapshotRef.current = value;
@@ -5924,6 +5927,8 @@ function ComposerImpl(
                 className="size-8 md:size-7"
                 enableHotkey
                 disabled={disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw}
+                onFinishStart={dictation.beginFinish}
+                onVoiceSend={handleVoiceSend}
                 onVoiceStart={handleVoiceStart}
                 onVoiceDiscard={handleVoiceDiscard}
                 onListeningChange={handleListeningChange}
