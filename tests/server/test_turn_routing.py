@@ -974,10 +974,17 @@ async def test_discarding_a_held_prompt_cancels_its_recovery_and_drops_the_recor
     _mark(tmp_path)
     write_pending_replay(tmp_path, session_id="conv_1", prompt="hello", blocked_turn_id="t1")
     client = _FakeServerClient(items=[])
+    waiting = asyncio.Event()
+
+    def _not_ready() -> bool:
+        waiting.set()
+        return False
+
     task = schedule_pending_replay_recovery(
-        "conv_1", bridge_dir=tmp_path, server_client=client, ready=lambda: False
+        "conv_1", bridge_dir=tmp_path, server_client=client, ready=_not_ready
     )
     assert task is not None
+    await asyncio.wait_for(waiting.wait(), timeout=5)
     assert discard_pending_replay("conv_other") is False
     assert discard_pending_replay("conv_1") is True
     await asyncio.wait([task], timeout=5)
