@@ -347,3 +347,67 @@ def test_manager_uses_the_write_connection(
     assert provider.level(project, VIEWER) == (
         LEVEL_EDIT if has_lead and operation == "grant" else None
     )
+
+
+@pytest.mark.parametrize(
+    "case,count", [("at-limit", 98), ("over-limit", 99), ("flag-off", 120), ("sqlite", 120)]
+)
+def test_cached_session_project_levels_d1_bind_limit(
+    db_uri, provider, make_project, monkeypatch, case, count
+):
+    """D1 bind-limit batches preserve every cached session's project grant."""
+    from omnigent.factory.runtime import FactoryRuntime
+    from omnigent.server.feature_flags import Feature
+    from omnigent.server.session_sharing import (
+        factory_session_policy_scope,
+        project_policy_read_scope,
+        session_policy_projects,
+    )
+    from tests._helpers.bind_limits import record_bound_statements
+    from tests._helpers.import_host_harness import serving_features
+
+    projects = [make_project() for _ in range(count)]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    ids = []
+    for project in projects:
+        provider.grant(project, VIEWER, LEVEL_READ, actor=OWNER)
+        ids.append(conversations.create_conversation(project_id=project.id).id)
+    rows = conversations.get_conversations(ids)
+    project_store = SqlAlchemyProjectStore(db_uri)
+    runtime = FactoryRuntime(
+        db_uri, enabled_for=lambda _: True, access_provider=provider, project_store=project_store
+    )
+    monkeypatch.setattr(
+        provider._engine.dialect, "name", "sqlite" if case == "sqlite" else "cloudflare_d1"
+    )
+    try:
+        with (
+            serving_features(set()) as active,
+            factory_session_policy_scope(runtime),
+            project_policy_read_scope(),
+        ):
+            session_policy_projects(project_store, [p.id for p in projects])
+            assert all(runtime.project_active(project) for project in projects)
+            with record_bound_statements([provider._engine]) as baseline:
+                expected = provider.session_levels(VIEWER, ids, sessions=rows)
+            if case != "flag-off":
+                active.add(Feature.BOUNDED_STORE_READS)
+            with record_bound_statements([provider._engine]) as statements:
+                actual = provider.session_levels(VIEWER, ids, sessions=rows)
+        assert actual == expected == dict.fromkeys(ids, LEVEL_READ)
+        reads = [
+            s
+            for s in statements
+            if s.sql.startswith("SELECT") and SqlProjectShare.__tablename__ in s.sql
+        ]
+        if case in ("at-limit", "over-limit"):
+            assert max(len(s.parameters) for s in statements) <= 100
+        if case in ("flag-off", "sqlite", "at-limit"):
+            assert [(s.sql, s.parameters) for s in statements] == [
+                (s.sql, s.parameters) for s in baseline
+            ]
+            assert len(reads) == 1
+        else:
+            assert len(reads) == 2
+    finally:
+        runtime.close()

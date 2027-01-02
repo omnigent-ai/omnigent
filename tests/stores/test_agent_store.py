@@ -30,6 +30,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
+from tests.stores.conftest import requires_sqlite_d1_simulation
 
 
 def test_create_and_get(agent_store: SqlAlchemyAgentStore) -> None:
@@ -1505,3 +1506,63 @@ def test_get_by_name_reads_at_most_two_rows_and_refuses_a_duplicate(
             agent_store.get_by_name("shared-native")
     lookups = [statement for statement in statements if "FROM agents" in statement]
     assert lookups and all("LIMIT" in statement.upper() for statement in lookups), lookups
+
+
+@pytest.mark.parametrize(
+    "include_project,case,count",
+    [
+        (include_project, case, count)
+        for include_project in (False, True)
+        for case, count in (
+            ("at-limit", 99),
+            ("over-limit", 100),
+            ("flag-off", 120),
+            ("sqlite", 120),
+        )
+        if case not in ("flag-off", "sqlite") or include_project
+    ]
+    + [(True, "project", 101)],
+)
+@requires_sqlite_d1_simulation
+def test_agents_get_many_d1_bind_limit(agent_store, monkeypatch, include_project, case, count):
+    """D1 bind-limit batches preserve agents, including project fields."""
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.bind_limits import record_bound_statements
+    from tests._helpers.import_host_harness import serving_features
+
+    agents = [
+        agent_store.create(
+            agent_id=f"{i + 1:032x}", name=f"Agent {i}", bundle_location=f"bundle/{i}"
+        )
+        for i in range(count - 1 - (case == "project"))
+    ]
+    if case == "project":
+        project_id = _project(agent_store.storage_location)
+        agents.append(_in_project(agent_store, "project-agent", project_id))
+    ids = [a.id for a in agents] + ["f" * 32]
+    monkeypatch.setattr(
+        agent_store._engine.dialect, "name", "sqlite" if case == "sqlite" else "cloudflare_d1"
+    )
+    with serving_features(set()) as active:
+        with record_bound_statements([agent_store._engine]) as baseline:
+            expected = agent_store.get_many(ids, include_project=include_project)
+        if case != "flag-off":
+            active.add(Feature.BOUNDED_STORE_READS)
+        with record_bound_statements([agent_store._engine]) as statements:
+            actual = agent_store.get_many(ids, include_project=include_project)
+    assert actual == expected == {a.id: a for a in agents}
+    if case == "project":
+        assert actual[agents[-1].id].project_id == project_id
+    reads = [s for s in statements if s.sql.startswith("SELECT")]
+    if case == "at-limit":
+        assert [(s.sql, s.parameters) for s in statements] == [
+            (s.sql, s.parameters) for s in baseline
+        ]
+    if case in ("at-limit", "over-limit", "project"):
+        assert max(len(s.parameters) for s in statements) <= 100
+        assert len(reads) == (1 if count == 99 else 2)
+    else:
+        assert [(s.sql, s.parameters) for s in statements] == [
+            (s.sql, s.parameters) for s in baseline
+        ]
+        assert len(reads) == 1

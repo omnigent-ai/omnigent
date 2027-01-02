@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -13,6 +14,11 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+
+requires_sqlite_d1_simulation = pytest.mark.skipif(
+    not (os.environ.get("OMNIGENT_TEST_DB_URI") or "sqlite").startswith("sqlite"),
+    reason="D1 bind-limit simulation requires SQLite",
+)
 
 
 @pytest.fixture()

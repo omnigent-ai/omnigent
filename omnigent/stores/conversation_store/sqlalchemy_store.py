@@ -51,6 +51,10 @@ from omnigent.chrome_browser_desktop_binding import (
     RETIRED_PROVENANCE_TRACKED_LABEL_KEY,
 )
 from omnigent.db.account_authority import AccountAuthority, require_active_account
+from omnigent.db.bind_limits import (
+    D1_MAX_BOUND_PARAMETERS as _D1_MAX_BOUND_PARAMETERS,
+)
+from omnigent.db.bind_limits import d1_ids_per_statement
 from omnigent.db.compression import encode as compress_text
 from omnigent.db.converters import sql_agent_to_entity
 from omnigent.db.db_models import (
@@ -1866,7 +1870,6 @@ def _read_pending_input_statuses(
 
 # Per-query bound-parameter ceilings: Cloudflare D1 caps a single query at
 # 100 binds; SQLite's floor is 999 on pre-3.32 builds (MySQL allows 65535).
-_D1_MAX_BOUND_PARAMETERS = 100
 _SQLITE_MAX_BOUND_PARAMETERS = 999
 # Reads bind the workspace alongside the IDs.
 _D1_IDS_PER_STATEMENT = _D1_MAX_BOUND_PARAMETERS - 1
@@ -3049,9 +3052,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         self, conversation_ids: list[str]
     ) -> dict[str, SessionConnectivity]:
         """
-        Return connectivity fields for a batch of sessions in one query.
+        Return connectivity fields with D1 bind-limit batches when enabled.
 
-        Two bulk ``SELECT`` s — one over ``conversations`` for the
+        Bulk ``SELECT`` s — over ``conversations`` for the
         runner/host binding, one over ``conversation_labels`` for the
         fork-source connectivity marker — instead of the per-id
         ``get_conversation`` + labels fan-out the sidebar online-dot used
@@ -3065,9 +3068,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not conversation_ids:
             return {}
         unique_ids = list(set(conversation_ids))
-        # runner_id and host_id are in the Omnigent DB (metadata).
-        with self._session("get_session_connectivity") as session:
-            meta_rows = session.execute(
+
+        def read_metadata(session: Session, ids: list[str]) -> Sequence[Any]:
+            return session.execute(
                 select(
                     SqlConversationMetadata.id,
                     SqlConversationMetadata.runner_id,
@@ -3075,24 +3078,49 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationMetadata.runner_last_seen,
                 ).where(
                     SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id.in_(unique_ids),
+                    SqlConversationMetadata.id.in_(ids),
                 )
             ).all()
-        # Connectivity markers are in the AP DB. Both signal on presence:
-        # the fork-source label forces an unbound clone to pick a workspace;
-        # the import-source label marks a transcript with no live executor.
-        with self._conv_session("get_session_connectivity") as ap_sess:
-            label_rows = ap_sess.execute(
+
+        def read_labels(session: Session, ids: list[str]) -> Sequence[Any]:
+            return session.execute(
                 select(
                     SqlConversationLabel.conversation_id,
                     SqlConversationLabel.key,
                     SqlConversationLabel.value,
                 ).where(
                     SqlConversationLabel.workspace_id == current_workspace_id(),
-                    SqlConversationLabel.conversation_id.in_(unique_ids),
+                    SqlConversationLabel.conversation_id.in_(ids),
                     SqlConversationLabel.key.in_([FORK_SOURCE_LABEL_KEY, IMPORT_SOURCE_LABEL_KEY]),
                 )
             ).all()
+
+        with self._session("get_session_connectivity") as session:
+            if (
+                self._engine.dialect.name == "cloudflare_d1"
+                and bounded_store_reads_enabled()
+                and len(unique_ids) > d1_ids_per_statement(1)
+            ):
+                meta_rows = [
+                    row
+                    for chunk in batched(unique_ids, d1_ids_per_statement(1))
+                    for row in read_metadata(session, list(chunk))
+                ]
+            else:
+                meta_rows = read_metadata(session, unique_ids)
+        with self._conv_session("get_session_connectivity") as ap_sess:
+            if (
+                self._conv_engine.dialect.name == "cloudflare_d1"
+                and bounded_store_reads_enabled()
+                and len(unique_ids) > d1_ids_per_statement(3)
+            ):
+                label_rows = [
+                    row
+                    for chunk in batched(unique_ids, d1_ids_per_statement(3))
+                    for row in read_labels(ap_sess, list(chunk))
+                ]
+            else:
+                label_rows = read_labels(ap_sess, unique_ids)
         needs_workspace_ids = {
             row.conversation_id for row in label_rows if row.key == FORK_SOURCE_LABEL_KEY
         }
@@ -3211,9 +3239,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 _SELECT_CONVERSATION_ROWS,
                 {"workspace_id": workspace_id, "conversation_ids": list(set(conversation_ids))},
             ).all()
-            # Batch the labels in the same session so the bulk fetch sees a
-            # consistent snapshot and avoids the per-row label fan-out that
-            # get_conversation incurs.
+            # Batch labels in the same session to avoid per-row label reads.
+            # The snapshot is consistent off D1; D1 statements can see separate snapshots.
             labels_by_conv = _fetch_labels_bulk(session, [row.id for row in rows], keys=label_keys)
         meta_rows: Sequence[Any] = []
         if rows:

@@ -8,6 +8,7 @@ import threading
 import weakref
 from collections import OrderedDict
 from collections.abc import Callable
+from itertools import batched
 from typing import cast
 
 import sqlalchemy as sa
@@ -16,6 +17,7 @@ from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from omnigent.db.bind_limits import d1_ids_per_statement
 from omnigent.db.converters import sql_agent_to_entity
 from omnigent.db.db_models import (
     SqlAgent,
@@ -37,6 +39,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
+from omnigent.server.feature_flags import bounded_store_reads_enabled
 from omnigent.stores.agent_store import _UNSET, AgentStore, is_original_agent
 
 # ponytail: fixed read cap per "my agents" call. A user with more fork/switch
@@ -430,16 +433,30 @@ class SqlAlchemyAgentStore(AgentStore):
         """Batch-fetch agents in the current workspace, omitting missing ids."""
         if not agent_ids:
             return {}
-        statement = select(SqlAgent).where(
-            SqlAgent.workspace_id == current_workspace_id(),
-            SqlAgent.id.in_(agent_ids),
-        )
-        if include_project:
-            from sqlalchemy.orm import undefer
 
-            statement = statement.options(undefer(SqlAgent.project_id))
-        with self._session("load_agents") as session:
+        def read(session: Session, ids: builtins.list[str]) -> dict[str, Agent]:
+            statement = select(SqlAgent).where(
+                SqlAgent.workspace_id == current_workspace_id(),
+                SqlAgent.id.in_(ids),
+            )
+            if include_project:
+                from sqlalchemy.orm import undefer
+
+                statement = statement.options(undefer(SqlAgent.project_id))
             return {row.id: sql_agent_to_entity(row) for row in session.scalars(statement)}
+
+        with self._session("load_agents") as session:
+            if (
+                self._engine.dialect.name == "cloudflare_d1"
+                and bounded_store_reads_enabled()
+                and len(agent_ids) > d1_ids_per_statement(1)
+            ):
+                return {
+                    agent_id: agent
+                    for chunk in batched(dict.fromkeys(agent_ids), d1_ids_per_statement(1))
+                    for agent_id, agent in read(session, list(chunk)).items()
+                }
+            return read(session, agent_ids)
 
     def get_names(self, agent_ids: builtins.list[str]) -> dict[str, str]:
         """

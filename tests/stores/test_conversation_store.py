@@ -76,6 +76,7 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.import_host_harness import serving_features
 from tests._helpers.statements import is_write_statement, recorded_statements
+from tests.stores.conftest import requires_sqlite_d1_simulation
 
 _SEARCHER = "searcher@example.com"
 
@@ -15648,3 +15649,93 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize(
+    "store_fixture,case,count",
+    [
+        (store_fixture, case, count)
+        for store_fixture in ("conversation_store", "split_db_conversation_store")
+        for case, count in (
+            ("at-limit", 97),
+            ("labels-over", 98),
+            ("metadata-at-limit", 99),
+            ("both-over", 100),
+            ("flag-off", 120),
+            ("sqlite", 120),
+        )
+        if case not in ("flag-off", "sqlite") or store_fixture == "split_db_conversation_store"
+    ]
+    + [("split_db_conversation_store", "split-labels-d1", 98)],
+)
+@requires_sqlite_d1_simulation
+def test_session_connectivity_d1_bind_limit(request, monkeypatch, store_fixture, case, count):
+    """D1 bind-limit batches preserve connectivity and both label markers."""
+    from omnigent.server.feature_flags import Feature
+    from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
+    from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY
+    from tests._helpers.bind_limits import record_bound_statements
+    from tests._helpers.import_host_harness import serving_features
+
+    store = request.getfixturevalue(store_fixture)
+    host_id = "b" * 32
+    _register_host(store.storage_location, host_id)
+    ids = [
+        store.create_conversation(
+            runner_id=f"runner_{i}", host_id=host_id, workspace="/workspace"
+        ).id
+        for i in range(count - 1)
+    ]
+    label_all = case in ("split-labels-d1", "labels-over", "both-over")
+    if label_all:
+        for cid in ids:
+            store.set_labels(
+                cid, {FORK_SOURCE_LABEL_KEY: "source", IMPORT_SOURCE_LABEL_KEY: "transcript"}
+            )
+    else:
+        store.set_labels(ids[0], {FORK_SOURCE_LABEL_KEY: "source"})
+        store.set_labels(ids[-1], {IMPORT_SOURCE_LABEL_KEY: "transcript"})
+    query_ids = [*ids, "f" * 32]
+    engines = list(dict.fromkeys([store._engine, store._conv_engine]))
+    for engine in engines:
+        monkeypatch.setattr(
+            engine.dialect,
+            "name",
+            "sqlite"
+            if case == "sqlite" or (case == "split-labels-d1" and engine is store._engine)
+            else "cloudflare_d1",
+        )
+    with serving_features(set()) as active:
+        with (
+            record_bound_statements(engines) as baseline,
+            record_bound_statements([store._engine]) as metadata_baseline,
+        ):
+            expected = store.get_session_connectivity(query_ids)
+        if case != "flag-off":
+            active.add(Feature.BOUNDED_STORE_READS)
+        with (
+            record_bound_statements(engines) as statements,
+            record_bound_statements([store._engine]) as metadata_statements,
+        ):
+            actual = store.get_session_connectivity(query_ids)
+    assert actual == expected
+    assert set(actual) == set(ids)
+    for i, cid in enumerate(ids):
+        assert actual[cid].runner_id == f"runner_{i}"
+        assert actual[cid].host_id == host_id
+        assert actual[cid].needs_workspace == (label_all or cid == ids[0])
+        assert actual[cid].imported == (label_all or cid == ids[-1])
+    reads = [s for s in statements if s.sql.startswith("SELECT")]
+    if case == "split-labels-d1":
+        assert [(s.sql, s.parameters) for s in metadata_statements] == [
+            (s.sql, s.parameters) for s in metadata_baseline
+        ]
+    if case not in ("flag-off", "sqlite"):
+        assert max(len(s.parameters) for s in statements) <= 100
+    if case in ("flag-off", "sqlite", "at-limit"):
+        assert [(s.sql, s.parameters) for s in statements] == [
+            (s.sql, s.parameters) for s in baseline
+        ]
+        assert len(reads) == 2
+    else:
+        assert len(reads) == (count + 98) // 99 + (count + 96) // 97
