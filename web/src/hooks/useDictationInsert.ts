@@ -149,7 +149,14 @@ export function useDictationInsert(
   // would resurrect a spent region whose characters are by then the user's own
   // and slice them out of the middle of the draft.
   const producedRef = useRef<Produced | null>(null);
-  if (draftRef.current !== draft) {
+  // Inserts made, and those rendered. React 18 can render the older draft once more before the
+  // render that carries an insert, so until then an unchanged draft isn't an edit.
+  const insertsRef = useRef(0);
+  const [rendered, setRendered] = useState(0);
+  const renderedDraftRef = useRef(draft);
+  const awaitsInsert = rendered !== insertsRef.current && draft === renderedDraftRef.current;
+  renderedDraftRef.current = draft;
+  if (draftRef.current !== draft && !awaitsInsert) {
     // The draft changed under us. Released here rather than in an effect so a
     // transcript arriving before effects flush can't act on a dead region.
     if (producedRef.current?.value !== draft) producedRef.current = null;
@@ -171,7 +178,8 @@ export function useDictationInsert(
   // exists in the DOM after the render that carries it.
   useLayoutEffect(() => {
     const position = wantCaretRef.current;
-    if (position === null) return;
+    // An insert that hasn't rendered yet leaves its caret for the render that carries it.
+    if (position === null || draftRef.current !== draft) return;
     wantCaretRef.current = null;
     const ta = textareaRef?.current;
     // A caret asked for in a draft edited since this hook's write would land inside that edit.
@@ -248,6 +256,8 @@ export function useDictationInsert(
         insert: spliced.region.text,
       };
       const written = setDraft(spliced.next, change, pin) ?? spliced.next;
+      insertsRef.current += 1;
+      setRendered(insertsRef.current);
       draftRef.current = written;
       // A refused write changed nothing, so what this hook owned still stands.
       if (written === current) return;

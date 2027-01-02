@@ -10,7 +10,8 @@
 // it (focus + setSelectionRange) the way a user's click would.
 
 import { act, render, renderHook } from "@testing-library/react";
-import { StrictMode, useRef, useState, type ReactNode } from "react";
+import { startTransition, StrictMode, useRef, useState, type ReactNode } from "react";
+import { flushSync } from "react-dom";
 import { afterEach, describe, expect, it } from "vitest";
 import { useDictationInsert } from "./useDictationInsert";
 import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
@@ -377,6 +378,54 @@ describe("useDictationInsert", () => {
       });
       expect(composer.value).toBe("One. Two. TAIL");
     });
+  });
+});
+
+describe("useDictationInsert when an insert isn't in the next render", () => {
+  function renderHeld(initial: string) {
+    const held: { draft: string; written: string; api: Api | null } = {
+      draft: initial,
+      written: initial,
+      api: null,
+    };
+    function Composer() {
+      const ref = useRef<HTMLTextAreaElement>(null);
+      const api = useDictationInsert(held.draft, (next) => void (held.written = next), ref);
+      held.api = api;
+      return <textarea ref={ref} value={held.draft} onChange={() => {}} onFocus={api.noteFocus} />;
+    }
+    const { container, rerender } = render(<Composer />);
+    const ta = container.querySelector("textarea")!;
+    act(() => {
+      ta.focus();
+      ta.setSelectionRange(0, 0);
+    });
+    return { held, ta, rerender: () => rerender(<Composer />) };
+  }
+
+  it("revises the partial in place and keeps the caret after it", () => {
+    const { held, ta, rerender } = renderHeld("PASTED CONTEXT");
+    const say = (insert: () => void) => {
+      act(() => {
+        startTransition(insert);
+        // An urgent render still has the older draft, as React 18 renders a store update first.
+        flushSync(rerender);
+        held.draft = held.written;
+      });
+      rerender();
+    };
+    say(() => held.api!.replaceInterim("server"));
+    say(() => held.api!.replaceInterim("server dictation"));
+    say(() => held.api!.appendFinal("server dictation test"));
+    expect(ta.value).toBe("server dictation test PASTED CONTEXT");
+    expect(ta.selectionStart).toBe("server dictation test".length);
+  });
+
+  it("drops an insert the setter never applied", () => {
+    const { held } = renderHeld("PASTED CONTEXT");
+    act(() => held.api!.appendFinal("lost"));
+    act(() => held.api!.appendFinal("kept"));
+    expect(held.written).toBe("kept PASTED CONTEXT");
   });
 });
 
