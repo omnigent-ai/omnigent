@@ -25,6 +25,12 @@ export interface GithubConnectionStatus {
   connected_at: number | null;
   /** The App's install URL, or null when no slug is configured. */
   install_url: string | null;
+  /** How the token was connected: ``app``, ``gh_cli`` or ``pat``; absent from older servers. */
+  source?: "app" | "gh_cli" | "pat" | null;
+  /** Whether the GitHub App sign-in is available; absent (treat as true) from older servers. */
+  app_connect?: boolean;
+  /** Whether users may connect with their own token through ``omnigent github connect``. */
+  token_import?: boolean;
 }
 
 /** Fetch the current user's GitHub connection status. */

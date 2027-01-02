@@ -132,3 +132,63 @@ def test_resolver_fault_degrades_to_connected_false() -> None:
     resp = tc.get("/v1/hosts/host1/credentials/github", headers=_HDR)
     assert resp.status_code == 200
     assert resp.json() == {"connected": False}
+
+
+def test_imported_gh_login_reaches_managed_host_without_github_app(
+    db_uri: str, monkeypatch
+) -> None:
+    """Happy path with no GitHub App: a user imports their gh login, and their
+    managed host's credential request receives it."""
+    import httpx
+
+    from omnigent.server.github_app import GITHUB_USER_TOKENS_ENV
+    from omnigent.server.github_app_client import GitHubAppClient
+    from omnigent.server.routes.connections_github import create_connections_github_router
+
+    monkeypatch.setenv(GITHUB_USER_TOKENS_ENV, "1")
+    github_calls: list[str] = []
+
+    def github_api(request: httpx.Request) -> httpx.Response:
+        github_calls.append(f"{request.method} {request.url.path}")
+        assert request.headers["authorization"] == "Bearer gho_cli_login"
+        return httpx.Response(
+            200,
+            json={"login": "octocat", "id": 42},
+            headers={"x-oauth-scopes": "gist, read:org, repo"},
+        )
+
+    class _HeaderAuth:
+        def get_user_id(self, request) -> str | None:
+            return request.headers.get("x-test-user")
+
+    store = GithubConnectionStore(db_uri, SecretBox("enc-secret"))
+    client = GitHubAppClient(None, transport=httpx.MockTransport(github_api))
+    app = FastAPI()
+    app.state.github_store = store
+    app.state.github_client = client
+    app.include_router(
+        create_connections_github_router(None, store, auth_provider=_HeaderAuth(), client=client),
+        prefix="/v1",
+    )
+    hs = _FakeHostStore("host1", "launch-tok", "alice@example.com")
+    app.include_router(create_host_credentials_router(hs), prefix="/v1")  # type: ignore[arg-type]
+    tc = TestClient(app)
+
+    imported = tc.post(
+        "/v1/connections/github/token",
+        json={"token": "gho_cli_login"},
+        headers={"X-Test-User": "alice@example.com"},
+    )
+    assert imported.status_code == 200
+    assert imported.json()["source"] == "gh_cli"
+    assert github_calls == ["GET /user"]
+
+    resp = tc.get("/v1/hosts/host1/credentials/github", headers=_HDR)
+    assert resp.status_code == 200
+    assert resp.json() == {
+        "connected": True,
+        "owner": "alice@example.com",
+        "username": "x-access-token",
+        "token": "gho_cli_login",
+        "login": "octocat",
+    }

@@ -12,6 +12,10 @@ sink in separate modules is deliberate. See
 
 from __future__ import annotations
 
+import calendar
+import time
+from dataclasses import dataclass
+
 import httpx
 
 from omnigent.server.github_app import (
@@ -38,6 +42,45 @@ _BRANCHES_MAX_PAGES = 3
 
 _HTTP_TIMEOUT_S = 15.0
 
+# Expiry GitHub reports for an expiring token, e.g. "2026-05-01 13:47:06 UTC".
+_TOKEN_EXPIRY_HEADER = "github-authentication-token-expiration"
+_TOKEN_EXPIRY_FORMATS = ("%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%d %H:%M:%S %z")
+
+
+class GitHubTokenRejectedError(GitHubAppError):
+    """GitHub answered ``401``: the token is invalid, expired or revoked."""
+
+
+@dataclass(frozen=True)
+class GitHubTokenInfo:
+    """What GitHub reports about a user-supplied token.
+
+    :param login: The token owner's login, e.g. ``"octocat"``.
+    :param user_id: The token owner's numeric GitHub id.
+    :param scopes: Granted OAuth scopes, comma-separated as GitHub sends them
+        (e.g. ``"gist, read:org, repo"``), or ``None`` for a fine-grained token,
+        which has no scopes header.
+    :param expires_at: Unix epoch seconds the token expires at, or ``None``.
+    """
+
+    login: str
+    user_id: int
+    scopes: str | None
+    expires_at: int | None
+
+
+def _parse_token_expiry(raw: str | None) -> int | None:
+    """Parse GitHub's token-expiry header to epoch seconds, ``None`` if absent or unknown."""
+    if not raw:
+        return None
+    for fmt in _TOKEN_EXPIRY_FORMATS:
+        try:
+            parsed = time.strptime(raw.strip(), fmt)
+        except ValueError:
+            continue
+        return calendar.timegm(parsed)
+    return None
+
 
 class GitHubAppClient:
     """Async HTTP client for the GitHub App user + app flows.
@@ -48,8 +91,14 @@ class GitHubAppClient:
     """
 
     def __init__(
-        self, config: GitHubAppConfig, *, transport: httpx.AsyncBaseTransport | None = None
+        self,
+        config: GitHubAppConfig | None,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
+        # ``None`` when no App is configured and connections come only from
+        # user-supplied tokens: the user-token reads still work, the OAuth
+        # exchange and refresh do not.
         self._config = config
         # Injectable transport for tests (httpx.MockTransport); None uses
         # the real network.
@@ -66,7 +115,7 @@ class GitHubAppClient:
         :returns: The resulting token set.
         :raises GitHubAppError: When GitHub rejects the exchange.
         """
-        return await self._token_request(self._config.code_exchange_fields(code))
+        return await self._token_request(self._app_config().code_exchange_fields(code))
 
     async def refresh_token(self, refresh_token: str) -> GitHubTokenSet:
         """Exchange a refresh token for a fresh user access token.
@@ -75,7 +124,7 @@ class GitHubAppClient:
         :returns: The refreshed token set.
         :raises GitHubAppError: When GitHub rejects the refresh.
         """
-        return await self._token_request(self._config.token_refresh_fields(refresh_token))
+        return await self._token_request(self._app_config().token_refresh_fields(refresh_token))
 
     async def fetch_login(self, access_token: str) -> tuple[str, int]:
         """Fetch the authenticated user's ``(login, id)``.
@@ -83,6 +132,17 @@ class GitHubAppClient:
         :param access_token: A valid user access token.
         :returns: The GitHub login and numeric user id.
         :raises GitHubAppError: When the API call fails.
+        """
+        info = await self.inspect_token(access_token)
+        return info.login, info.user_id
+
+    async def inspect_token(self, access_token: str) -> GitHubTokenInfo:
+        """Read who *access_token* belongs to, its OAuth scopes and its expiry.
+
+        :param access_token: A user access token, OAuth token or PAT.
+        :returns: The owner, scopes and expiry GitHub reports.
+        :raises GitHubTokenRejectedError: When GitHub answers ``401``.
+        :raises GitHubAppError: When the call fails otherwise.
         """
         async with self._http_client() as client:
             resp = await client.get(
@@ -92,6 +152,8 @@ class GitHubAppClient:
                     "Accept": "application/vnd.github+json",
                 },
             )
+        if resp.status_code == 401:
+            raise GitHubTokenRejectedError("GitHub rejected the token")
         if resp.status_code != 200:
             raise GitHubAppError(f"GitHub /user returned {resp.status_code}")
         data = resp.json()
@@ -99,7 +161,12 @@ class GitHubAppClient:
         user_id = data.get("id")
         if not login or user_id is None:
             raise GitHubAppError("GitHub /user response missing login/id")
-        return str(login), int(user_id)
+        return GitHubTokenInfo(
+            login=str(login),
+            user_id=int(user_id),
+            scopes=resp.headers.get("x-oauth-scopes"),
+            expires_at=_parse_token_expiry(resp.headers.get(_TOKEN_EXPIRY_HEADER)),
+        )
 
     async def list_repos(self, access_token: str) -> tuple[list[dict[str, object]], bool]:
         """List repos the authenticated user can access, App-scoped.
@@ -191,6 +258,12 @@ class GitHubAppClient:
                 if len(batch) < _BRANCHES_PER_PAGE:
                     break
         return branches
+
+    def _app_config(self) -> GitHubAppConfig:
+        """The App config the OAuth exchange and refresh need."""
+        if self._config is None:
+            raise GitHubAppError("no GitHub App is configured")
+        return self._config
 
     async def _token_request(self, fields: dict[str, str]) -> GitHubTokenSet:
         """POST the given form fields to the token endpoint and parse the reply."""

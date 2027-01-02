@@ -72,6 +72,9 @@ def test_connection_status_reads_metadata_and_preserves_disconnect(tmp_path: Pat
             "login": "owner",
             "scopes": "repo",
             "install_url": None,
+            "app_connect": True,
+            "token_import": False,
+            "source": "app",
         }
         statements = [
             statement
