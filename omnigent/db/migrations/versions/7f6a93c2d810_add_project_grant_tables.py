@@ -49,9 +49,19 @@ def _publish_schema_changes() -> None:
 
 
 def _check_sql(expression: str) -> str:
-    # Reflection adds quoting, parentheses and integer casts on different engines.
-    expression = re.sub(r":::+(?:int[248]|integer|bigint)", "", expression, flags=re.I)
-    return re.sub(r'[\s()`"]', "", expression).lower().replace("octet_length", "length")
+    # Only the native digest checks need dialect-specific spelling changes.
+    candidate = re.sub(r"\s", "", expression).lower().replace("octet_length", "length")
+    candidate = re.sub(r"\b32:{2,3}(?:int[248]|integer|bigint)\b", "32", candidate)
+    for column in ("grant_id_digest", "operation_id_digest", "pending_operation_id_digest"):
+        candidate = candidate.replace(f'"{column}"', column).replace(f"`{column}`", column)
+        comparison = f"length({column})=32"
+        if re.fullmatch(rf"\(*{re.escape(comparison)}\)*", candidate):
+            return comparison
+        if column == "pending_operation_id_digest" and re.fullmatch(
+            rf"\(*{column}isnull\)*or\(*{re.escape(comparison)}\)*", candidate
+        ):
+            return f"{column}isnullor{comparison}"
+    return expression.strip()
 
 
 def _create_table(name: str, *elements: sa.Column[Any] | sa.Constraint) -> None:
@@ -113,6 +123,20 @@ def _create_table(name: str, *elements: sa.Column[Any] | sa.Constraint) -> None:
         for check in expected.constraints
         if isinstance(check, sa.CheckConstraint)
     }
+    if bind.dialect.name in {"sqlite", "cloudflare_d1"}:
+        # SQLite reflection omits expression indexes; include all uniqueness restrictions.
+        unique_indexes = {
+            index["name"]
+            for index in bind.exec_driver_sql(f"PRAGMA index_list({name})").mappings()
+            if index["unique"] and index["origin"] != "pk"
+        }
+    else:
+        unique_indexes = {
+            index["name"] for index in inspector.get_indexes(name) if index["unique"]
+        }
+    allowed_unique_indexes = {_SEQUENCE_INDEX} if name == "project_grant_events" else set()
+    if unique_indexes - allowed_unique_indexes:
+        raise RuntimeError(f"{name} has unexpected unique indexes")
     # MySQL reflects our unique index as a constraint too.
     unique_constraints = [
         (constraint["name"], constraint["column_names"])

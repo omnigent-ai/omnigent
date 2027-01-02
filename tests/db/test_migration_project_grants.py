@@ -119,7 +119,7 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
     try:
         migrate(_PREVIOUS)
         before = _schema(engine)
-        migrate("head")
+        migrate(_REVISION)
         after = _schema(engine)
         assert set(after) - set(before) == set(_PRIMARY_KEYS)
         assert {name: shape for name, shape in after.items() if name in before} == before
@@ -183,7 +183,7 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
                 sa.text("UPDATE alembic_version SET version_num = :revision"),
                 {"revision": _PREVIOUS},
             )
-        migrate("head")
+        migrate(_REVISION)
         assert _schema(engine) == after
         with engine.connect() as connection:
             assert connection.execute(sa.select(grants)).mappings().one() == grant_row
@@ -209,7 +209,7 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
         with pytest.raises(
             RuntimeError, match="uq_project_grant_events_sequence has a conflicting definition"
         ):
-            migrate("head")
+            migrate(_REVISION)
         assert _schema(engine) == conflicting
         conflicting_index.drop(engine)
         sequence_index.create(engine)
@@ -217,7 +217,7 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
             connection.exec_driver_sql("ALTER TABLE project_grants ADD COLUMN unexpected INTEGER")
         conflicting = _schema(engine)
         with pytest.raises(RuntimeError, match="project_grants has conflicting columns"):
-            migrate("head")
+            migrate(_REVISION)
         assert _schema(engine) == conflicting
         with engine.connect() as connection:
             assert connection.execute(sa.select(grants)).mappings().one() == grant_row
@@ -228,21 +228,16 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
         engine.dispose()
 
 
-@pytest.mark.parametrize("schema", ["migration", "metadata"])
-def test_sqlite_digest_storage(tmp_path: Path, schema: str) -> None:
+def test_sqlite_digest_storage(tmp_path: Path) -> None:
     """Raw SQL must store every digest as 32 bytes, with only pending nullable."""
     engine = sa.create_engine(f"sqlite:///{tmp_path / 'digests.db'}")
     try:
-        if schema == "metadata":
-            for model in _MODELS:
-                model.__table__.create(engine)
-        else:
-            migration = importlib.import_module(
-                "omnigent.db.migrations.versions.7f6a93c2d810_add_project_grant_tables"
-            )
-            with engine.begin() as connection:
-                with Operations.context(MigrationContext.configure(connection)):
-                    migration.upgrade()
+        migration = importlib.import_module(
+            "omnigent.db.migrations.versions.7f6a93c2d810_add_project_grant_tables"
+        )
+        with engine.begin() as connection:
+            with Operations.context(MigrationContext.configure(connection)):
+                migration.upgrade()
         for table, row in _ROWS.items():
             insert = sa.text(
                 f"INSERT INTO {table} ({', '.join(row)}) "
@@ -268,6 +263,69 @@ def test_sqlite_digest_storage(tmp_path: Path, schema: str) -> None:
                                     connection.execute(insert, row | {column: value})
                         finally:
                             connection.rollback()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    ("table_name", "conflict"),
+    [
+        ("project_grants", "check"),
+        ("project_grants", "unique"),
+        ("project_grant_events", "unique"),
+        ("project_grant_events", "missing-sequence"),
+        ("project_grants", "expression-unique"),
+    ],
+)
+def test_replay_refuses_conflicting_checks_and_unique_indexes(
+    tmp_path: Path, table_name: str, conflict: str
+) -> None:
+    """Refuse real conflicting SQLite schemas without changing their rows or DDL."""
+    migration = importlib.import_module(
+        "omnigent.db.migrations.versions.7f6a93c2d810_add_project_grant_tables"
+    )
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'conflicting.db'}")
+    metadata = sa.MetaData()
+    for model in _MODELS:
+        model.__table__.to_metadata(metadata)
+    rows = {name: dict(row) for name, row in _ROWS.items()}
+    if conflict == "check":
+        check = next(
+            constraint
+            for constraint in metadata.tables[table_name].constraints
+            if isinstance(constraint, sa.CheckConstraint)
+            and constraint.name == "ck_project_grants_grant_id_digest"
+        )
+        check.sqltext = sa.text("length(grant_id_digest = 32)")
+        rows[table_name]["grant_id_digest"] = b"g" * 20_000
+    try:
+        metadata.create_all(engine)
+        tables = {name: sa.Table(name, sa.MetaData(), autoload_with=engine) for name in rows}
+        schema_query = sa.text("SELECT name, type, sql FROM sqlite_master ORDER BY name")
+        with engine.begin() as connection:
+            for name, table in tables.items():
+                connection.execute(table.insert(), rows[name])
+            if conflict == "missing-sequence":
+                connection.exec_driver_sql(f"DROP INDEX {_SEQUENCE_INDEX[0]}")
+            if conflict != "check":
+                workspace = (
+                    "workspace_id + 0" if conflict == "expression-unique" else "workspace_id"
+                )
+                connection.exec_driver_sql(
+                    f"CREATE UNIQUE INDEX unexpected_unique ON {table_name} "
+                    f"({workspace}, project_id)"
+                )
+            before = connection.execute(schema_query).all()
+        with pytest.raises(
+            RuntimeError, match=r"conflicting constraints|unexpected unique indexes"
+        ):
+            with engine.begin() as connection:
+                with Operations.context(MigrationContext.configure(connection)):
+                    migration.upgrade()
+        with engine.connect() as connection:
+            assert connection.execute(schema_query).all() == before
+            for name, table in tables.items():
+                assert connection.execute(sa.select(table)).mappings().one() == rows[name]
     finally:
         engine.dispose()
 
@@ -299,6 +357,31 @@ def test_replay_preserves_rows_on_configured_backend(db_uri: str, engine: sa.Eng
                 sa.text("UPDATE alembic_version SET version_num = :revision"),
                 {"revision": original_revision},
             )
+
+
+def test_native_digest_check_spellings_preserve_structure() -> None:
+    migration = importlib.import_module(
+        "omnigent.db.migrations.versions.7f6a93c2d810_add_project_grant_tables"
+    )
+    simple = "length(grant_id_digest) = 32"
+    pending = "pending_operation_id_digest IS NULL OR length(pending_operation_id_digest) = 32"
+    for reflected, expected in (
+        ('((length("grant_id_digest") = 32))', simple),
+        (
+            "((`pending_operation_id_digest` IS NULL) OR "
+            "(length(`pending_operation_id_digest`) = 32))",
+            pending,
+        ),
+        ("(octet_length(grant_id_digest) = 32:::INT8)", simple),
+        (
+            "((pending_operation_id_digest IS NULL) OR "
+            "(octet_length(pending_operation_id_digest) = 32::integer))",
+            pending,
+        ),
+    ):
+        assert migration._check_sql(reflected) == migration._check_sql(expected)
+    assert migration._check_sql("length(grant_id_digest = 32)") != migration._check_sql(simple)
+    assert migration._check_sql('"length(grant_id_digest)=32"') != migration._check_sql(simple)
 
 
 def test_cockroach_catalog_consumes_rows_and_checks_integer_widths(
