@@ -118,7 +118,9 @@ be able to write resources without a separate Omnigent account.
 
 ## How to get to it (user POV)
 
-**CLI sign-in:** `omnigent login <server-url>`.
+**CLI sign-in:** `omnigent login <server-url>`. On an accounts server
+`--username` with `--password-stdin`, or `OMNIGENT_LOGIN_USERNAME` with
+`OMNIGENT_LOGIN_PASSWORD`, sign in without a terminal.
 
 **Host:** `omnigent host <server-url>` (or `--server`), `omnigent host ""` for a
 local server, `--background`, `--no-open`, `--open-in-desktop` (or
