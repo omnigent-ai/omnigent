@@ -85,9 +85,10 @@ Journal responses resolve the newest plan's legacy graph on read and return its
 earliest unchanged position as a numeric `graph_revision`, without changing stored content.
 This keeps completion accurate when a client's loaded history skips replans.
 
-Limits: a plan has at most 100 steps and 32 KiB of JSON, and its name at most 80
+Limits: a plan has at most 100 steps and 64 KiB of JSON, and its name at most 80
 characters; status text is required except for `started`; a note is at most 4
-KiB. Every stored entry is at most 16,383 bytes after compression, and a
+KiB. Every stored entry is at most 16,383 bytes after compression, so a plan of
+prose, which compresses about threefold, fits up to about 45 KiB. A
 session's journal holds at most 10,000 entries: an append past that is refused
 with `journal_full`. Step names,
 goals, status text and the agent's questions have no length limit of their own;

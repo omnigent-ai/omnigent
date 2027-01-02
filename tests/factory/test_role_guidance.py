@@ -33,6 +33,7 @@ from omnigent.factory.role_guidance import (
     home_space_section,
 )
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.factory.stall import parse_wait
 from omnigent.spec.skill_sources import FRAMEWORK_SKILLS_DIR
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
@@ -170,7 +171,12 @@ def test_setup_asks_about_moving_work_and_plans_an_import_and_new_item_intake() 
     """Guard the move-from-another-queue question, its plan options and the Lead's part."""
     skill = (FRAMEWORK_SKILLS_DIR / "setup-project" / "SKILL.md").read_text()
     ask = _flat(skill.split("## 2. Ask the owner\n", 1)[1].split("## 3.", 1)[0])
-    assert ask.index("**Scope:**") < ask.index("**Moving work:**") < ask.index("**Review:**")
+    assert (
+        ask.index("**Scope:**")
+        < ask.index("**Moving work:**")
+        < ask.index("**Review:**")
+        < ask.index("**Workflow:**")
+    )
     assert "which items come over and which side is the source of truth" in ask
     plan = _flat(skill.split("## 4. Suggest the team\n", 1)[1].split("## 5.", 1)[0])
     for required in (
@@ -187,6 +193,7 @@ def test_setup_asks_about_moving_work_and_plans_an_import_and_new_item_intake() 
         assert required in plan
     setup = _flat(skill.split("## 5. Set up the stages and team\n", 1)[1].split("## 6.", 1)[0])
     assert "with its source link in the ticket description" in setup
+    assert "only when the agreed stages differ from the current ones" in setup
     assert "at the interval the owner chose" in setup
     lead = _flat(LEAD_SKILL)
     assert "run its import yourself and file each open item only once" in lead
@@ -370,8 +377,12 @@ def test_each_session_gets_the_guidance_for_its_role(db_uri: str, runtime: Facto
     assert found.endswith(f"{mandate}\n\n{router}\n\n{_guided(routed)}")
     assert _parts(found) == ["routing", "ticket work"]
     assert PROMPT_ANSWER_POLICY in found
-    assert "owner's own OK for that exact action and that one prompt" in _flat(found)
-    assert "Blanket permission, agent comments and role messages never count" in _flat(found)
+    assert "Decline or cancel a prompt, or answer a plain question" in _flat(found)
+    assert "The server refuses any other accept" in _flat(found)
+    assert (
+        "some prompts can't be answered by the router at all; a person must answer those"
+        in _flat(found)
+    )
     assert (
         "If the tool refuses a prompt as over budget, ask the owner to answer it in person."
         in _flat(found)
@@ -675,3 +686,20 @@ def test_roles_follow_human_ticket_priorities(text: str) -> None:
         "Filing at a requester's stated priority counts as that request",
     ):
         assert required in flat
+
+
+def test_lead_names_each_blocker_assigns_new_tickets_and_proposes_stages() -> None:
+    """Guard the timed wait example, prompt assignment and Lead-only stage proposals."""
+    lead = _flat(LEAD_SKILL)
+    check = lead.split("### Keep work moving", 1)[1].split("###", 1)[0]
+    assert "set a new time at least 30 minutes ahead, and further each time" in check
+    # The example the Lead copies must be a wait the stall scanner can time.
+    example = check.split("such as `", 1)[1].split("`", 1)[0]
+    assert parse_wait([{"key": "waiting", "value": example}]) is not None
+    router = _flat(ROUTER_GUIDANCE)
+    for text in (lead, router):
+        assert "If the only fitting role is busy, assign it anyway" in text
+    stages = lead.split("### Changing stages", 1)[1].split("###", 1)[0]
+    assert "propose a layout to the owner yourself" in stages
+    assert "Apply it only after the owner's own yes" in stages
+    assert "propose a layout" not in router

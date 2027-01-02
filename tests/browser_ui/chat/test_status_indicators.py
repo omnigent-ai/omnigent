@@ -656,9 +656,15 @@ def test_background_task_popover_stays_interactive_and_within_viewport(
 
     activate(expand_command)
     expect(collapse_command).to_have_attribute("aria-expanded", "true")
+    if width == 375:
+        expect(panel).to_have_css("animation-name", "none")
+
+    # Mobile glass has no native exit animation. Supply one so both viewports
+    # still exercise reopening and moving focus during a delayed unmount.
     exit_animation = page.add_style_tag(
-        content='[data-slot="popover-content"][data-state="closed"] '
-        "{ animation-duration: 5s !important; }"
+        content="@keyframes test-popover-exit { from { opacity: 1 } to { opacity: 0 } } "
+        '[data-slot="popover-content"][data-state="closed"] '
+        "{ animation: test-popover-exit 5s !important; }"
     )
     activate(pill)
     expect(panel).to_have_attribute("data-state", "closed")
@@ -666,19 +672,19 @@ def test_background_task_popover_stays_interactive_and_within_viewport(
     expect(panel).to_have_attribute("data-state", "open")
     expect(expand_command).to_have_attribute("aria-expanded", "false")
     compact_command_height()
-    exit_animation.evaluate("element => element.remove()")
 
     composer = page.get_by_label("Message the agent")
-    exit_animation = page.add_style_tag(
-        content='[data-slot="popover-content"][data-state="closed"] '
-        "{ animation-duration: 5s !important; }"
-    )
     page.keyboard.press("Escape")
     expect(panel).to_have_attribute("data-state", "closed")
     activate(composer)
     expect(composer).to_be_focused()
-    exit_animation.evaluate("element => element.remove()")
+    # Radix checks the current animation name when the exit ends.
+    panel.evaluate(
+        "element => element.getAnimations()"
+        ".find(a => a.animationName === 'test-popover-exit').finish()"
+    )
     expect(panel).to_have_count(0)
+    exit_animation.evaluate("element => element.remove()")
     expect(composer).to_be_focused()
 
     draft = "Keep watching while I review."

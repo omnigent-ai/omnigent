@@ -1315,6 +1315,47 @@ async def test_forward_pane_signals_fails_and_interrupts_a_rejected_api_retry(
     assert len(sent_keys) == 3
 
 
+@pytest.mark.asyncio
+async def test_rejected_api_retry_and_its_turn_end_post_one_report(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A turn's StopFailure after its rejected API retry was reported, the Escape lost, posts
+    under that report's id, so the parent takes the turn once. The next prompt's turn end
+    posts under its own."""
+    bridge_dir, panes, _sent_keys = _fake_tmux_pane(monkeypatch, tmp_path, failed_send_keys=1)
+    calls, transport = _btw_recording_client_calls()
+    dedupe = forwarder._ForwardDedupeState()
+    hook_state = forwarder.HookForwardState(event_cursor=0, byte_offset=0)
+
+    async def _hook(event: str) -> None:
+        nonlocal hook_state
+        record_hook_event(bridge_dir, {"hook_event_name": event})
+        hook_state = await forwarder._forward_available_status_events(
+            client=client,
+            session_id="conv1",
+            bridge_dir=bridge_dir,
+            state=hook_state,
+            retry_tracker=forwarder._PostRetryTracker(),
+            dedupe=dedupe,
+            task_subjects={},
+            task_statuses={},
+            task_order=[],
+        )
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://ap") as client:
+        await _hook("UserPromptSubmit")
+        panes.append(_claude_pane(f"✻ {_BUDGET_RETRY_ERROR} · Retrying in 2s · attempt 3/10"))
+        await forwarder._forward_pane_signals(
+            client, session_id="conv1", bridge_dir=bridge_dir, dedupe=dedupe
+        )
+        for event in ("StopFailure", "UserPromptSubmit", "Stop"):
+            await _hook(event)
+
+    reports = [call["data"] for call in calls if call["type"] == "external_session_status"]
+    assert [report["status"] for report in reports] == ["failed", "failed", "idle"]
+    assert reports[0]["report_id"] == reports[1]["report_id"] != reports[2]["report_id"]
+
+
 @pytest.mark.parametrize(
     "status_row",
     [

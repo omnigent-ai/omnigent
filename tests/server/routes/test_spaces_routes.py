@@ -38,11 +38,12 @@ from omnigent.server.auth import (
     UnifiedAuthProvider,
 )
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.spaces import service as space_service
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-from omnigent.stores.space_store.local import LocalSpaceStore
+from omnigent.stores.space_store.local import LocalSpaceFiles, LocalSpaceStore
 from omnigent.telemetry.anon import anon_user_id
 from omnigent.telemetry.installation_id import get_installation_id
 from omnigent.util.uuid import normalize_uuid
@@ -700,6 +701,116 @@ async def test_an_agent_writes_only_from_a_private_session(
         assert refused.json()["error"]["code"] == "PERMISSION_DENIED"
     # Alice herself, outside the agent, still reads them.
     assert (await client.get(f"/v1/spaces/{space_id}", headers=_as(ALICE))).status_code == 200
+
+
+async def test_an_agent_pages_through_every_record_with_its_authors(
+    client: httpx.AsyncClient, stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Who wrote each record lengthens a page that was already full; it still fits the answer
+    limit without reading the records again, and the next page starts after the last record
+    returned. A browser's page names no one."""
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+    granted = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 2}, headers=_as(ALICE)
+    )
+    assert granted.status_code == 200, granted.text
+    versions: list[str] = []
+    for index in range(200):
+        made = await client.post(
+            f"{base}/rpc",
+            json=_rpc(
+                space,
+                "create",
+                id=f"record-{index:03d}",
+                value={"title": "x" * 60},
+                operation_id=f"o{index}",
+            ),
+            headers=_as(BOB),
+        )
+        assert made.status_code == 200, made.text
+        versions.append(made.json()["result"]["version"])
+    # Positions a page counts but returns nothing for.
+    for index in range(10):
+        gone = await client.post(
+            f"{base}/rpc",
+            json=_rpc(
+                space,
+                "delete",
+                id=f"record-{index:03d}",
+                if_version=versions[index],
+                operation_id=f"d{index}",
+            ),
+            headers=_as(ALICE),
+        )
+        assert gone.status_code == 200, gone.text
+
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    reads: list[str] = []
+    real = LocalSpaceFiles.read_json_raw
+
+    def counting(self: LocalSpaceFiles, path: str) -> tuple[dict, bytes]:
+        reads.append(path)
+        return real(self, path)
+
+    monkeypatch.setattr(LocalSpaceFiles, "read_json_raw", counting)
+    browser = await client.post(
+        f"{base}/rpc", json=_rpc(space, "list", limit=200), headers=_as(ALICE)
+    )
+    full = browser.json()["result"]
+    assert "authors_note" not in full and all("authors" not in item for item in full["items"])
+    record_reads = sorted(path for path in reads if "record-" in path)
+    assert record_reads
+
+    read: list[dict] = []
+    cursor: str | None = None
+    while True:
+        reads.clear()
+        page = await client.post(
+            f"{base}/rpc", json=_rpc(space, "list", limit=200, cursor=cursor), headers=agent
+        )
+        if cursor is None:
+            assert len(page.json()["result"]["items"]) < len(full["items"])
+            assert sorted(path for path in reads if "record-" in path) == record_reads
+        assert page.status_code == 200, page.text
+        read += page.json()["result"]["items"]
+        cursor = page.json()["result"]["next_cursor"]
+        if cursor is None:
+            break
+    assert [item["id"] for item in read] == [f"record-{index:03d}" for index in range(10, 200)]
+    assert all(item["authors"]["created_by"] == {"you": False, "name": BOB} for item in read)
+
+    # A last page the labels make too long gets a cursor too, and the rest still comes once.
+    before: str | None = None
+    while True:
+        listed = await client.post(
+            f"{base}/rpc", json=_rpc(space, "list", limit=20, cursor=before), headers=_as(ALICE)
+        )
+        if listed.json()["result"]["next_cursor"] is None:
+            break
+        before = listed.json()["result"]["next_cursor"]
+    tail = [item["id"] for item in listed.json()["result"]["items"]]
+    assert before is not None and len(tail) > 1
+    monkeypatch.setattr(space_service, "_AGENT_PAGE_BYTES", 2 * 1024)
+    read = []
+    cursor = before
+    while True:
+        page = await client.post(
+            f"{base}/rpc", json=_rpc(space, "list", limit=20, cursor=cursor), headers=agent
+        )
+        assert page.status_code == 200, page.text
+        if cursor == before:
+            assert 0 < len(page.json()["result"]["items"]) < len(tail)
+            assert page.json()["result"]["next_cursor"] is not None
+        read += page.json()["result"]["items"]
+        cursor = page.json()["result"]["next_cursor"]
+        if cursor is None:
+            break
+    assert [item["id"] for item in read] == tail
 
 
 async def test_an_agent_reads_no_spaces_once_its_session_is_shared_for_comment(

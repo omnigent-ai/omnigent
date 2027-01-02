@@ -2008,9 +2008,10 @@ async def test_stage_condition_routes_panel_asks_and_stage_removal(
             # Source-stage Technical review stays owed in the recorded ask after the move.
             assert ask["reason"] == "approved" and set(ask["responders"]) == {ALICE, BOB}
             assert ask["deciders"] == [ALICE]
+            # A Manager in person answers an approved ask; their agent's reply doesn't.
             replied = await client.post(
                 ticket + "/comments",
-                headers=AS_BOB,
+                headers=_from_agent(db_uri, BOB),
                 json={"text": "The release looks good to me."},
             )
             assert replied.status_code == 200, replied.text
