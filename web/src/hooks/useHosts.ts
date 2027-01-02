@@ -6,6 +6,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
+import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
 import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
 import { reducedUiPollingEnabled } from "@/lib/capabilities";
 import { authenticatedFetch } from "@/lib/identity";
@@ -247,6 +248,8 @@ async function fetchHostModelOptions(
 
 // A shared request may start from an inactive observer while another needs retries.
 const modelCatalogPollers = new WeakMap<QueryClient, Map<string, number>>();
+const MODEL_CATALOG_POLL_MS = 15_000;
+const REDUCED_MODEL_CATALOG_POLL_MS = 60_000;
 
 /** Model choices available before launch, resolved on the selected host. */
 export function useHostModelOptions(
@@ -256,6 +259,7 @@ export function useHostModelOptions(
   { poll = true }: { poll?: boolean } = {},
 ) {
   const queryClient = useQueryClient();
+  const reducedPolling = useReducedUiPolling();
   const canRefresh = enabled && hostId !== null && poll;
   const server = getOmnigentServerIdentity();
   const pollerKey = JSON.stringify([hostId, harness, server]);
@@ -279,10 +283,17 @@ export function useHostModelOptions(
     queryKey: ["host-model-options", hostId, harness, server],
     queryFn: () => fetchHostModelOptions(hostId as string, harness),
     enabled: enabled && hostId !== null,
-    // Poll the active picker for provider changes; inactive harnesses can
-    // fetch eagerly without periodic refreshes or background retries.
-    staleTime: 15_000,
-    refetchInterval: canRefresh ? 15_000 : false,
+    // Keep boot and error recovery fast; populated catalogs need fewer provider checks.
+    staleTime: MODEL_CATALOG_POLL_MS,
+    refetchInterval: ({ state }) => {
+      if (!canRefresh) return false;
+      return reducedPolling &&
+        state.status === "success" &&
+        state.fetchFailureCount === 0 &&
+        (state.data?.length ?? 0) > 0
+        ? REDUCED_MODEL_CATALOG_POLL_MS
+        : MODEL_CATALOG_POLL_MS;
+    },
     ...(!poll && { refetchOnWindowFocus: false, refetchOnReconnect: false }),
     // Retry boot-probe races while any picker uses this catalog. Persistent
     // failures surface after bounded backoff (~22 s).

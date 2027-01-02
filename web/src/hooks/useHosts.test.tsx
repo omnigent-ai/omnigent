@@ -23,6 +23,7 @@ import {
 } from "./useHosts";
 import * as host from "@/lib/host";
 import * as capabilities from "@/lib/capabilities";
+import * as polling from "./useReducedUiPolling";
 import { applyHarnessFixResult } from "@/lib/harnessFix";
 import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { ApiError } from "@/lib/sessionsApi";
@@ -818,6 +819,10 @@ describe("useInstallHarness + useInstallingHarnesses (concurrent installs)", () 
 });
 
 describe("useHostModelOptions", () => {
+  beforeEach(() => {
+    vi.spyOn(polling, "useReducedUiPolling").mockReturnValue(false);
+  });
+
   it("loads the selected host's pre-launch catalog", async () => {
     fetchMock.mockResolvedValueOnce(
       mockResponse({
@@ -899,6 +904,94 @@ describe("useHostModelOptions", () => {
 
       await vi.advanceTimersByTimeAsync(15_000);
       await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("paces populated catalogs at 60 s and follows live polling policy changes", async () => {
+    const policy = vi.mocked(polling.useReducedUiPolling).mockReturnValue(true);
+    fetchMock.mockResolvedValue(mockResponse({ models: [{ id: "example-model" }] }));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { result, rerender } = renderHook(
+        () => useHostModelOptions("host_1", "claude-native"),
+        { wrapper },
+      );
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      await act(async () => vi.advanceTimersByTimeAsync(59_000));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      policy.mockReturnValue(false);
+      rerender();
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      policy.mockReturnValue(true);
+      rerender();
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+
+      await act(async () => result.current.refetch());
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+      await act(async () => vi.advanceTimersByTimeAsync(16_000));
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(5);
+    } finally {
+      focusManager.setFocused(undefined);
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps empty catalog recovery at 15 s before switching to the populated cadence", async () => {
+    vi.mocked(polling.useReducedUiPolling).mockReturnValue(true);
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ models: [] }))
+      .mockResolvedValue(mockResponse({ models: [{ id: "example-model" }] }));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { result } = renderHook(() => useHostModelOptions("host_1", "claude-native"), {
+        wrapper,
+      });
+      await waitFor(() => expect(result.current.data).toEqual([]));
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+      expect(result.current.data).toEqual([{ id: "example-model" }]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await act(async () => vi.advanceTimersByTimeAsync(59_000));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      await act(async () => vi.advanceTimersByTimeAsync(1_000));
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps failed populated catalog recovery at 15 s", async () => {
+    vi.mocked(polling.useReducedUiPolling).mockReturnValue(true);
+    fetchMock.mockResolvedValue(mockResponse({ models: [{ id: "example-model" }] }));
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { result } = renderHook(() => useHostModelOptions("host_1", "claude-native"), {
+        wrapper,
+      });
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      fetchMock.mockResolvedValue(mockResponse({ detail: "catalog unavailable" }, 502));
+      act(() => {
+        void result.current.refetch();
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(23_000));
+      expect(result.current.isError).toBe(true);
+      expect(result.current.data).toEqual([{ id: "example-model" }]);
+
+      const reads = fetchMock.mock.calls.length;
+      fetchMock.mockResolvedValue(mockResponse({ models: [{ id: "recovered-model" }] }));
+      await act(async () => vi.advanceTimersByTimeAsync(15_000));
+      expect(fetchMock).toHaveBeenCalledTimes(reads + 1);
+      expect(result.current.data).toEqual([{ id: "recovered-model" }]);
     } finally {
       vi.useRealTimers();
     }
