@@ -200,8 +200,8 @@ const SNAPSHOT_JS = `(() => {
     }
     const tag = el.tagName && el.tagName.toLowerCase();
     // A button-like input is named by its value; a field's value is its state (below), as
-    // is a select's chosen option.
-    if (tag === 'select') return '';
+    // is a dropdown's chosen option.
+    if (tag === 'select' || (depth === 0 && el.getAttribute && el.getAttribute('role') === 'combobox')) return '';
     if (tag === 'input' && el.value && /^(submit|button|reset)$/i.test(el.type)) return String(el.value).slice(0, 80);
     let text = '';
     for (const node of el.childNodes) {
@@ -224,7 +224,14 @@ const SNAPSHOT_JS = `(() => {
   // the start of what renders: then that is the name.
   function nameOf(el, role) {
     const name = getName(el);
-    if (!NAMED_BY_CONTENT.has(role) || typeof el.innerText !== 'string') return name;
+    if (typeof el.innerText !== 'string') return name;
+    // A clickable box the page doesn't name is named by what it shows, if that fits: a name
+    // cut short would hide the rest, which then keeps lines of its own.
+    if (role === 'generic' && !['aria-label', 'aria-labelledby', 'title'].some((attr) => el.getAttribute(attr))) {
+      const text = el.innerText.trim().replace(/\\s+/g, ' ');
+      return text.length > 80 ? '' : text;
+    }
+    if (!NAMED_BY_CONTENT.has(role)) return name;
     const shown = el.innerText.trim().replace(/\\s+/g, ' ').slice(0, 80);
     return !name || (shown.length > name.length && shown.startsWith(name)) ? shown : name;
   }
@@ -249,8 +256,9 @@ const SNAPSHOT_JS = `(() => {
     let value = '';
     if (field) value = el.value && !masked(el) ? String(el.value) : '';
     else if (tag === 'select') value = Array.from(el.selectedOptions, (option) => option.label || option.value).join(', ');
-    // A custom dropdown's choice is the text it shows (not a field or list it holds).
-    else if (role === 'combobox' && typeof el.innerText === 'string' && !el.querySelector('input, [role="listbox"]')) {
+    // A custom dropdown's choice is the text it shows: not while open, nor a field or list it holds.
+    else if (role === 'combobox' && typeof el.innerText === 'string' && el.getAttribute('aria-expanded') !== 'true' &&
+      !el.querySelector('input, [role="listbox"], [role="menu"], [role="option"], [role="tree"], [role="grid"], [role="dialog"]')) {
       value = el.innerText.trim().replace(/\\s+/g, ' ');
     }
     if (value) return ' [value=' + JSON.stringify(value.length > 2000 ? value.slice(0, 2000) + '…' : value) + ']';
@@ -325,11 +333,14 @@ const SNAPSHOT_JS = `(() => {
     });
   }
 
-  // A select's options, which show only while it's open: what browser_select_option can set
-  // it to. Read, not acted on, they count as text; at most this many a select.
+  // A select's options, which show only while it's open (not ones it hides): what
+  // browser_select_option can set it to. Read, not acted on, they count as text; at most this
+  // many a select.
   const MAX_OPTIONS = 20;
   function addOptions(select, depth, parent, side) {
-    const options = Array.from(select.options).filter((option) => !option.hidden);
+    const shows = (node) => !node.hidden && window.getComputedStyle(node).display !== 'none';
+    const options = Array.from(select.options)
+      .filter((option) => shows(option) && (option.parentElement === select || shows(option.parentElement)));
     for (const option of options.slice(0, MAX_OPTIONS)) {
       const label = (option.label || option.value).slice(0, MAX_TEXT_RUN);
       entries.push({ el: null, parent, side, text: true, chars: label.length, line: '  '.repeat(depth) + '- option ' + JSON.stringify(label) });
@@ -343,7 +354,7 @@ const SNAPSHOT_JS = `(() => {
   // Every element with a line, in page order, with the index of the nearest one above it
   // (-1 for none). Lines and refs are given once it's known which fit (see below).
   const entries = [];
-  function walk(el, depth, parent, namedAbove, shown) {
+  function walk(el, depth, parent, namedAbove, shown, pointerClaimed) {
     if (!(el instanceof Element)) return;
     const style = window.getComputedStyle(el);
     // A display: contents box has no box of its own (a 0x0 rect); its children still show,
@@ -351,26 +362,24 @@ const SNAPSHOT_JS = `(() => {
     const contents = style.display === 'contents';
     if (!contents && !isVisible(el, style)) return;
     const found = getRole(el);
-    // A box the page makes clickable but gives no role (a custom menu's item), where its
-    // pointer cursor starts (what it holds inherits it), unless a named control already says it.
-    const clickable = (found === null || found === 'generic') && style.cursor === 'pointer' &&
-      !(shown && shown.name && !CONTAINERS.has(shown.role)) &&
-      !(el.parentElement && window.getComputedStyle(el.parentElement).cursor === 'pointer');
+    // A box the page makes clickable but gives no role (a custom menu's item), unless a
+    // control around it already has the pointer it inherits, or a name that says it.
+    const clickable = (found === null || found === 'generic') && style.cursor === 'pointer' && !pointerClaimed &&
+      !(shown && shown.name && !CONTAINERS.has(shown.role));
     const role = clickable ? 'generic' : found;
     const listed = clickable || (role !== null && !UNLISTED.has(role));
-    // A clickable box's name cut short leaves what it holds to lines of their own.
-    let name = listed ? nameOf(el, role) : '';
-    if (clickable && name.length >= 80) name = '';
+    const name = listed ? nameOf(el, role) : '';
     // Left out though they have a role: a live region with nothing in it now (pages keep
     // visually hidden ones for screen readers), and an image with no name inside a named
     // control or region, which says what it shows ("Night meal, 12,50 €").
     const picked = listed && !(!name && (role === 'status' || (IMAGE.has(role) && namedAbove)));
     let index = parent;
+    const state = picked ? getState(el, role) : '';
     if (picked) {
       index = entries.length;
       let line = '  '.repeat(depth) + '- ' + role;
       if (name) line += ' ' + JSON.stringify(name);
-      line += getState(el, role);
+      line += state;
       if (clickable) line += ' [cursor=pointer]';
       const side = sideOf(el, contents);
       if (side) line += ' [' + side + ']';
@@ -379,14 +388,17 @@ const SNAPSHOT_JS = `(() => {
     }
     const childDepth = picked ? depth + 1 : depth;
     const childNamed = picked ? !!name : namedAbove;
-    const childShown = picked ? { role, name } : shown;
+    // A dropdown's value says the text it shows, as a name would.
+    const childShown = picked ? { role, name: name || (role === 'combobox' ? state : '') } : shown;
+    const childClaimed = style.cursor === 'pointer' && (pointerClaimed || (picked && !CONTAINERS.has(role)));
     for (const child of el.childNodes) {
       if (child.nodeType === 3) addText(child, el, childDepth, index, childShown, contents, style);
-      else walk(child, childDepth, index, childNamed, childShown);
+      else walk(child, childDepth, index, childNamed, childShown, childClaimed);
     }
   }
 
-  if (document.body) walk(document.body, 0, -1, false, null);
+  // A cursor the page sets on its body (for taps) makes nothing clickable.
+  if (document.body) walk(document.body, 0, -1, false, null, true);
 
   // At most this much tree. On a bigger page, what's on screen goes first, then the rest
   // in page order while it fits, each with the lines above it, so the tree keeps its

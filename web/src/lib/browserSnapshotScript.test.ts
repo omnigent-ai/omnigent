@@ -70,7 +70,10 @@ describe("the page snapshot", () => {
       '<textarea aria-label="Note">Hi</textarea>' +
       '<input type="password" aria-label="Secret" value="hunter2">' +
       '<span id="env">Env</span><div role="combobox" aria-labelledby="env" tabindex="0">staging</div>' +
-      '<div role="combobox" aria-label="Search"><input aria-label="Query" value="x"></div>';
+      '<div role="combobox" aria-label="Search"><input aria-label="Query" value="x"></div>' +
+      '<div role="combobox" tabindex="0">staging</div>' +
+      '<div role="combobox" aria-label="Stage" aria-expanded="true">dev<div>dev</div><div>prod</div></div>' +
+      '<div role="combobox" aria-label="Pick"><div role="option">a</div></div>';
     const tree = snapshot();
     expect(tree).toContain('- checkbox "Agree" [checked] [ref=1]');
     expect(tree).toContain('- radio "Small" [unchecked] [ref=2]');
@@ -80,6 +83,8 @@ describe("the page snapshot", () => {
     expect(tree).toContain('- textbox "Secret" [ref=6]');
     expect(tree).toContain('- combobox "Env" [value="staging"] [ref=7]');
     expect(tree).toContain('- combobox "Search" [ref=8]');
+    expect(tree).toContain('- combobox [value="staging"] [ref=10]\n- combobox "Stage" [ref=11]');
+    expect(tree).toMatch(/- combobox "Pick" \[ref=\d+\]\n/);
     expect(tree).not.toContain("hunter2");
   });
 
@@ -105,11 +110,17 @@ describe("the page snapshot", () => {
   });
 
   it("lists a clickable box with no role once, where its pointer cursor starts", () => {
+    // What a box holds inherits its cursor, as in a browser.
     document.body.innerHTML =
-      "<style>.item { cursor: pointer; }</style>" +
+      "<style>.item, .item * { cursor: pointer; }</style>" +
       '<div class="item"><span>Deploy</span> <b>now</b></div>' +
       '<button><span class="item">Save</span></button>' +
-      `<div class="item"><h3>Canary</h3><span>${"failed at stage canary ".repeat(5)}</span></div>`;
+      `<div class="item"><h3>Canary</h3><span>${"failed at stage canary ".repeat(5)}</span></div>` +
+      `<div class="item">${"x".repeat(80)}</div>` +
+      '<div role="menu" class="item"><div>dev</div><div>prod</div></div>' +
+      '<div class="item" id="account">Account<div style="display: none">Profile</div></div>';
+    // jsdom renders nothing: innerText leaves out what a browser hides.
+    Object.defineProperty(document.getElementById("account")!, "innerText", { value: "Account" });
     expect(snapshot()).toBe(
       [
         '- generic "Deploy now" [cursor=pointer] [ref=1]',
@@ -118,15 +129,32 @@ describe("the page snapshot", () => {
         "- generic [cursor=pointer] [ref=3]",
         '  - heading "Canary" [ref=4]',
         `  - text "${"failed at stage canary ".repeat(5).trim()}"`,
+        `- generic "${"x".repeat(80)}" [cursor=pointer] [ref=5]`,
+        '- menu "devprod" [ref=6]',
+        '  - generic "dev" [cursor=pointer] [ref=7]',
+        '  - generic "prod" [cursor=pointer] [ref=8]',
+        '- generic "Account" [cursor=pointer] [ref=9]',
       ].join("\n"),
     );
+  });
+
+  it("makes nothing clickable for a cursor the page sets on its body", () => {
+    document.body.style.cursor = "pointer";
+    try {
+      document.body.innerHTML =
+        "<style>body * { cursor: pointer; }</style><div>Home</div><button>Go</button>";
+      expect(snapshot()).toBe(['- text "Home"', '- button "Go" [ref=1]'].join("\n"));
+    } finally {
+      document.body.style.cursor = "";
+    }
   });
 
   it("names a field by its label, and lists a select's options without refs", () => {
     const countries = Array.from({ length: 25 }, (_, i) => `<option>Country ${i}</option>`);
     document.body.innerHTML =
       '<label for="q">Query</label><input id="q" placeholder="Search">' +
-      "<label>Size <select><option>small</option><option hidden>medium</option><option>large</option></select></label>" +
+      "<label>Size <select><option>small</option><option hidden>medium</option><option>large</option>" +
+      '<option style="display: none">huge</option><optgroup hidden><option>tiny</option></optgroup></select></label>' +
       `<select><option value="">Pick one</option></select><select aria-label="Country">${countries.join("")}</select>`;
     const lines = snapshot().split("\n");
     expect(lines.slice(0, 9)).toEqual([
@@ -339,10 +367,13 @@ describe("the page snapshot", () => {
       Array.from(
         { length: 30 },
         (_, i) => `<p>${String(i).padStart(3, "0")}${"b".repeat(197)}</p>`,
-      ).join("");
-    const texts = snapshot()
-      .split("\n")
-      .filter((line) => line.startsWith("- text "));
+      ).join("") +
+      `<select aria-label="Late"><option>${"o".repeat(200)}</option></select>`;
+    const tree = snapshot();
+    // A select's options are text too: past the budget, the select keeps only its own line.
+    expect(tree).toContain(`- combobox "Late" [value="${"o".repeat(200)}"] [ref=1]`);
+    expect(tree).not.toContain("- option ");
+    const texts = tree.split("\n").filter((line) => line.startsWith("- text "));
     expect(texts[0]).toBe(`- text "${"a".repeat(200)}…"`);
     expect(texts.at(-1)).toBe('- text "…truncated"');
     const listed = texts
