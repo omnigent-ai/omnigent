@@ -1543,19 +1543,15 @@ describe("trigger header", () => {
     expect(body).toContain("Never start the Lead");
   });
 
-  it("rejects a malformed Factory destination or one on a non-Slack template", () => {
-    for (const [source, projectId] of [
-      ["slack", "invalid"],
-      ["jira", "invalid"],
-      ["jira", "a".repeat(32)],
+  it("reads any provider's Factory destination and rejects a malformed one", () => {
+    for (const [source, factoryTarget, valid] of [
+      ["slack", { projectId: "invalid", bindingId: "b".repeat(32) }, false],
+      ["jira", { projectId: "a".repeat(32), ruleId: "invalid" }, false],
+      ["jira", { projectId: "a".repeat(32) }, false],
+      ["jira", { projectId: "a".repeat(32), ruleId: "b".repeat(32) }, true],
     ] as const) {
-      const prompt = encodeTriggerPrompt(
-        config(source, {
-          factoryTarget: { projectId, bindingId: "b".repeat(32) },
-        }),
-        CTX,
-      );
-      expect(decodeTriggerPrompt(prompt)).toBeNull();
+      const saved = config(source, { factoryTarget });
+      expect(decodeTriggerPrompt(encodeTriggerPrompt(saved, CTX))).toEqual(valid ? saved : null);
     }
   });
 

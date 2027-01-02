@@ -19,7 +19,8 @@ from mcp.types import CallToolResult, TextContent, Tool
 from omnigent.db.account_authority import AccountAuthority, account_authority_scope
 from omnigent.db.db_models import SqlHost
 from omnigent.db.utils import get_or_create_engine
-from omnigent.errors import OmnigentError
+from omnigent.entities import Project
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.beta.slack_manager import manager_configuration
 from omnigent.factory.slack_manager_sessions import check_private_manager_host
 from omnigent.factory.slack_trigger import MANAGER_SENDER_FACTS_NOTE, TEAM_SLACK_READ_NOTE
@@ -27,6 +28,7 @@ from omnigent.factory.team import (
     TEAM_EXECUTION_UNAVAILABLE,
     FactoryTeam,
     family_root,
+    project_team,
     watcher_records_a_team,
 )
 from omnigent.host.frames import HostHelloFrame
@@ -54,7 +56,9 @@ from omnigent.server.scheduled.source_session import run_prompt_text
 from omnigent.spec.types import MCPServerConfig
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 from omnigent.stores.host_store import HostStore
+from tests._helpers.factory_team import team_hook
 from tests._helpers.statements import recorded_statements
+from tests.factory._beta_helpers import record_project_team
 from tests.server.scheduled.test_fire import FakeHostRegistry, _task
 from tests.server.test_factory_beta_slack_forwarding import _fake_runner
 from tests.server.test_factory_beta_slack_link import (
@@ -158,19 +162,6 @@ def _real_registry(app: Any, monkeypatch: pytest.MonkeyPatch, host_id: str) -> _
     return tunnel
 
 
-def _team_hook(factory: Any, team: FactoryTeam | None, project_id: str | None = None) -> list[str]:
-    """Set the deployment's team hook to answer *team* for every project, or only for
-    *project_id*; returns the ids of the projects it's asked about."""
-    calls: list[str] = []
-
-    def hook(project: Any) -> FactoryTeam | None:
-        calls.append(project.id)
-        return team if project_id in (None, project.id) else None
-
-    factory.factory_team = hook
-    return calls
-
-
 def _deps(
     db_uri: str,
     host_id: str,
@@ -194,7 +185,12 @@ def _deps(
         connection.execute(
             sa.update(SqlHost).where(SqlHost.host_id == host_id).values(**registered)
         )
-    project = SimpleNamespace(id=uuid.uuid4().hex, user_id=OWNER)
+    project = SimpleNamespace(
+        id=uuid.uuid4().hex,
+        user_id=OWNER,
+        owner_team=team.owner_team if team else None,
+        team_read=True,
+    )
     factory = SimpleNamespace(
         project=lambda _project_id, refresh_gate: project,
         live_router_session=lambda _project: (
@@ -405,6 +401,28 @@ async def test_a_watchers_pin_is_checked_for_its_recorded_team_before_any_host_r
     assert asked == ([PRINCIPAL if owner_team else None] if allowed else [])
 
 
+def test_only_a_team_row_asks_the_hook_and_only_its_team_answers() -> None:
+    """A personal project's row asks no team hook. A team row the hook doesn't confirm is
+    refused, never read as personal or as another team, and so is a read without the row's
+    team, as the project store's own reads are."""
+    runtime = SimpleNamespace()
+    calls = team_hook(runtime, TEAM)
+    unread = Project(id=uuid.uuid4().hex, name="Example", user_id=OWNER, created_at=1)
+    personal = replace(unread, team_read=True)
+    assert project_team(runtime, personal) is None and calls == []
+    team_row = replace(personal, owner_team=TEAM.owner_team)
+    assert project_team(runtime, team_row) == TEAM and calls == [personal.id]
+    for answer in (None, replace(TEAM, owner_team="team-b")):
+        team_hook(runtime, answer)
+        with pytest.raises(OmnigentError) as refused:
+            project_team(runtime, team_row)
+        assert refused.value.code == ErrorCode.STORAGE_UNAVAILABLE
+    calls = team_hook(runtime, TEAM)
+    with pytest.raises(OmnigentError) as refused:
+        project_team(runtime, unread)
+    assert (refused.value.code, calls) == (ErrorCode.STORAGE_UNAVAILABLE, [])
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["slack_link", "rule"])
 @pytest.mark.parametrize(
@@ -439,7 +457,8 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
                 .values(sandbox_provider="example")
             )
     tunnel = _real_registry(app, monkeypatch, host)
-    calls = _team_hook(factory, FactoryTeam("team-a", PRINCIPAL, host) if team else None)
+    calls = team_hook(factory, FactoryTeam("team-a", PRINCIPAL, host) if team else None)
+    record_project_team(db_uri, project, "team-a" if team else None)
     factory.slack_bot_in_channel = lambda _project, _channel: True
     if kind == "slack_link":
         saved = await _link(client, project)
@@ -508,6 +527,13 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
     selected = [sql.split(".", 1)[0] for sql in statements]
     counts = (len(calls), selected.count("SELECT projects"), selected.count("SELECT hosts"))
     assert counts == (team, team, 2), selected
+    # A watcher left without a host pin can't fire until Repair pins one.
+    with pytest.raises(OmnigentError) as unpinned:
+        await asyncio.to_thread(
+            factory.slack_manager_create_session, replace(task, host_id=None), manager_project
+        )
+    name = "Slack" if kind == "slack_link" else "GitHub"
+    assert unpinned.value.message == f"Start the Lead, then Repair the {name} manager."
     if team:
         # A host that fails its stat leaves the caller's own scope in place.
         tunnel.failing = True
@@ -533,7 +559,7 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
     if team:
         # Filed into its owner's personal project, a team watcher's session stays its team's.
         personal = (await client.post("/v1/projects", json={"name": "Personal"})).json()["id"]
-        calls = _team_hook(factory, FactoryTeam("team-a", PRINCIPAL, host), project)
+        calls = team_hook(factory, FactoryTeam("team-a", PRINCIPAL, host), project)
         filed = await client.patch(
             f"/v1/sessions/{task.session_id}", json={"project_id": personal}
         )
@@ -546,7 +572,7 @@ async def test_a_saved_watcher_prepares_on_its_projects_host_and_fires_only_if_p
     assert (app.state.mcp_gateway_backend.asked == []) is team
     if not team:
         # With a team hook set, a deleted automation's kept session stays its owner's.
-        _team_hook(factory, None)
+        team_hook(factory, None)
         app.state.scheduled_task_store.delete(task.id)
         assert app.state.scheduled_task_store.get(task.id) is None
         text = {"type": "input_text", "text": "Summarize the channel."}
@@ -650,7 +676,8 @@ async def test_a_team_projects_lead_uses_no_personal_mcp_service(
     service lists its tools without asking for its team."""
     app, client, project, _ = await make("factory", opted_in=True, people=True)
     factory = app.state.factory
-    calls = _team_hook(factory, FactoryTeam("team-a", PRINCIPAL, TEAM_HOST) if team else None)
+    calls = team_hook(factory, FactoryTeam("team-a", PRINCIPAL, TEAM_HOST) if team else None)
+    record_project_team(db_uri, project, "team-a" if team else None)
     app.state.mcp_registry = _slack_registry()
     app.state.mcp_gateway_backend = _OneTool()
     lead = factory.live_router_session(factory.project(project))
@@ -682,7 +709,8 @@ async def test_a_team_projects_lead_uses_no_personal_mcp_service(
             ), answer.text
             assert team or reached in answer.text, answer.text
             reads = [sql for sql in statements if sql.startswith("SELECT projects.")]
-            assert (len(calls), len(reads)) == (1, 1), method
+            # Only a team project's row sends its read to the team hook.
+            assert (len(calls), len(reads)) == (int(team), 1), method
         # The session's own route asks once too, before it calls the service.
         body = {
             "jsonrpc": "2.0",
@@ -698,7 +726,7 @@ async def test_a_team_projects_lead_uses_no_personal_mcp_service(
             not team,
         ), answer.text
         reads = [sql for sql in statements if sql.startswith("SELECT projects.")]
-        assert (len(calls), len(reads)) == (1, 1)
+        assert (len(calls), len(reads)) == (int(team), 1)
     request = SimpleNamespace(app=app)
     assert await team_session(request, lead) is team
     # A session whose project is gone can't show it's personal, so it's refused too.
@@ -733,7 +761,7 @@ async def test_team_checks_read_no_session_twice(
     conversations = factory.conversation_store
     app.state.mcp_registry = _slack_registry()
     app.state.mcp_gateway_backend = _OneTool()
-    _team_hook(factory, None)
+    team_hook(factory, None)
     hook = factory.factory_team
     lead = factory.live_router_session(factory.project(project))
     task = app.state.scheduled_task_store.create(

@@ -1277,13 +1277,16 @@ class HostStore:
                 hosts.update((row.host_id, _row_to_host(row)) for row in rows)
         return hosts
 
-    def get_host(self, host_id: str, *, include_deleted: bool = False) -> Host | None:
+    def get_host(
+        self, host_id: str, *, include_deleted: bool = False, user_id: str | None = None
+    ) -> Host | None:
         """
         Fetch a single host by ID.
 
         :param host_id: Host identifier, e.g.
             ``"host_a1b2c3d4..."``.
         :param include_deleted: Also return tombstoned hosts awaiting sandbox cleanup.
+        :param user_id: When supplied, require this owner in the current workspace.
         :returns: The :class:`Host` if found, otherwise ``None``.
         """
         with self._session("select_host_by_id") as session:
@@ -1291,6 +1294,7 @@ class HostStore:
                 select(SqlHost).where(
                     SqlHost.workspace_id == current_workspace_id(),
                     SqlHost.host_id == host_id,
+                    true() if user_id is None else SqlHost.user_id == user_id,
                     true() if include_deleted else SqlHost.deleted_at.is_(None),
                 )
             ).scalar_one_or_none()
