@@ -599,3 +599,204 @@ def test_merge_file_metadata_changes_one_nested_dict_of_a_session_file(
     with pytest.raises(ValueError, match="too large"):
         _merge(file_store, saved.id, session_id, "factory", {"folder": "x" * 100}, max_bytes=50)
     assert file_store.get(saved.id) == top
+
+
+@pytest.mark.parametrize(
+    ("count", "batch_sizes"),
+    [(0, []), (1, [1]), (199, [199]), (200, [200]), (201, [200, 1]), (450, [200, 200, 50])],
+)
+@workspace_scope(41)
+def test_delete_all_for_session_bounded_parity(
+    file_store: SqlAlchemyFileStore, count: int, batch_sizes: list[int]
+) -> None:
+    from omnigent.db.db_models import SqlFile, current_workspace_id
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests._helpers.statements import recorded_statements
+
+    engine = file_store.transaction_engine
+    files = SqlFile.__table__
+    ws = current_workspace_id()
+    other_session = "a" * 32
+    source = file_store.create("source", 1, session_id=other_session)
+    shared_id = f"{4:032x}"
+    file_store.create("fork", 1, session_id=other_session, blob_key=shared_id)
+    file_store.create("unscoped", 1)
+    with workspace_scope(ws + 1):
+        # Same session and primary-key suffix, but this reference cannot save our blob.
+        file_store.create("collision", 1, session_id=_SID, file_id=f"{1:032x}")
+        file_store.create("foreign", 1, session_id=_SID)
+
+    def snapshot() -> list[Any]:
+        statement = files.select().order_by(files.c.workspace_id, files.c.id)
+        with engine.connect() as connection:
+            return list(connection.execute(statement))
+
+    survivors = snapshot()
+    ids = [f"{i:032x}" for i in range(1, count + 1)]
+    duplicate = "b" * 32
+    # With timestamps tied, the last copy falls in a later batch for 201 and 450 files.
+    keys: dict[str, str] = {}
+    expected = set(ids)
+    if count >= 5:
+        keys = {ids[1]: source.id, ids[2]: duplicate, shared_id: shared_id, ids[-1]: duplicate}
+        expected.difference_update(keys)
+        expected.add(duplicate)
+    # create() substitutes the file ID for None. Insert actual pre-migration NULLs.
+    rows = [
+        {
+            "id": file_id,
+            "session_id": _SID,
+            "created_at": 100,
+            "filename": file_id,
+            "bytes": 1,
+            "blob_key": keys.get(file_id),
+        }
+        for file_id in ids
+    ]
+
+    def seed() -> None:
+        if rows:
+            with engine.begin() as connection:
+                connection.execute(files.insert(), rows)
+
+    seed()
+    with serving_features(set()), recorded_statements(engines=[engine]) as statements:
+        orphaned_off = file_store.delete_all_for_session(_SID)
+    surviving_off = snapshot()
+    assert surviving_off == survivors
+
+    # One full read, one ORM executemany for nonempty sessions, one probe per distinct key.
+    queries = [sql for sql in statements if not sql.startswith(("PRAGMA ", "BEGIN IMMEDIATE"))]
+    distinct_keys = len(set(ids).difference(keys)) + len(set(keys.values()))
+    assert [sql.split()[0] for sql in queries] == (
+        ["SELECT"] + (["DELETE"] if count else []) + ["SELECT"] * distinct_keys
+    )
+    assert "files.source_metadata" in queries[0] and "LIMIT" not in queries[0]
+    assert all(
+        "FORCE INDEX" not in sql and "/*+ INDEX(files PRIMARY) */" not in sql for sql in statements
+    )
+
+    deleted: list[int] = []
+
+    def record_batch(_conn: Any, cursor: Any, sql: str, *_args: Any) -> None:
+        if sql.startswith("DELETE"):
+            assert "files.id IN (" in sql
+            deleted.append(cursor.rowcount)
+
+    seed()
+    event.listen(engine, "after_cursor_execute", record_batch)
+    try:
+        with serving_features({Feature.BOUNDED_STORE_READS_P2}):
+            orphaned_on = file_store.delete_all_for_session(_SID)
+    finally:
+        event.remove(engine, "after_cursor_execute", record_batch)
+    assert deleted == batch_sizes
+    assert set(orphaned_off) == set(orphaned_on) == expected
+    assert len(orphaned_off) == len(orphaned_on) == len(expected)
+    assert snapshot() == surviving_off
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_delete_all_for_session_mysql_hints(
+    file_store: SqlAlchemyFileStore, enabled: bool
+) -> None:
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    file = file_store.create("file", 1, session_id=_SID)
+    statements: list[str] = []
+
+    def compile_mysql(_conn: Any, clause: Any, *_args: Any) -> None:
+        statements.append(" ".join(str(clause.compile(dialect=mysql.dialect())).split()))
+
+    engine = file_store.transaction_engine
+    event.listen(engine, "before_execute", compile_mysql)
+    try:
+        with serving_features({Feature.BOUNDED_STORE_READS_P2} if enabled else set()):
+            assert file_store.delete_all_for_session(_SID) == [file.id]
+    finally:
+        event.remove(engine, "before_execute", compile_mysql)
+
+    read, probe = [sql for sql in statements if sql.startswith("SELECT")]
+    (delete,) = [sql for sql in statements if sql.startswith("DELETE")]
+    if not enabled:
+        assert all("FORCE INDEX" not in sql and "/*+ INDEX(" not in sql for sql in statements)
+        return
+
+    assert read.startswith(
+        "SELECT files.id, files.blob_key, files.created_at FROM files "
+        "FORCE INDEX (ix_files_session_id_created_at)"
+    )
+    assert "ORDER BY files.created_at ASC, files.id ASC LIMIT" in read
+    assert "FORCE INDEX" not in probe
+    assert delete.startswith("DELETE /*+ INDEX(files PRIMARY) */ FROM files WHERE ")
+    assert "files.workspace_id = %s AND files.id IN (" in delete
+    assert "FORCE INDEX" not in delete
+
+
+def test_delete_all_for_session_d1_bind_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlFile, current_workspace_id
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    deletes: list[list[Any]] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql = body["sql"]
+        params = body.get("params") or []
+        assert len(params) <= 100, sql
+        operation = sql.lstrip().split()[0].upper()
+        if operation in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if operation == "DELETE":
+            assert "files.id IN (" in sql
+            deletes.append(params)
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        uri = "cloudflare_d1://acct:token@db"
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            SqlFile.__table__.create(engine)
+            # Use the isolated D1 engine without running the application's full migrations.
+            monkeypatch.setattr(
+                "omnigent.stores.file_store.sqlalchemy_store.get_or_create_engine",
+                lambda *_args, **_kwargs: engine,
+            )
+            store = SqlAlchemyFileStore(uri)
+            ids = {store.create(f"f{i}", 1, session_id=_SID).id for i in range(105)}
+            with serving_features({Feature.BOUNDED_STORE_READS_P2}):
+                orphaned = store.delete_all_for_session(_SID)
+            assert set(orphaned) == ids
+            assert store.list(_SID).data == []
+        finally:
+            engine.dispose()
+
+    assert [len(params) for params in deletes] == [100, 7]
+    assert all(params[0] == current_workspace_id() for params in deletes)
+    batches = [[base64.b64decode(key).hex() for key in params[1:]] for params in deletes]
+    assert [len(batch) for batch in batches] == [99, 6]
+    assert set(batches[0] + batches[1]) == ids
