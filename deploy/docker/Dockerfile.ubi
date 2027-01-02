@@ -218,6 +218,12 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH="/opt/venv/bin:${PATH}"
 
+# The base image points these at its own venv's activate script, so the bash
+# entrypoint would put that venv's `python` ahead of /opt/venv.
+ENV BASH_ENV= \
+    ENV= \
+    PROMPT_COMMAND=
+
 USER 0
 
 # curl-minimal and ca-certificates are preinstalled in UBI9;
