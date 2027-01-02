@@ -586,11 +586,12 @@ async def test_relay_counts_the_usage_of_every_turn_end(db_uri: str, outcome: st
     assert refreshed.session_usage.get("output_tokens") == 40
     assert usage_event is not None, "the turn end published no session.usage event"
     assert usage_event["total_cost_usd"] == 0.25
-    assert (
-        usage_event["rate_limits"]
-        == refreshed.session_usage["rate_limits"]
-        == [{"used_percent": 42}]
-    )
+    assert usage_event["rate_limits"] == [{"used_percent": 42}]
+    assert refreshed.session_usage["rate_limits"] == [
+        {"used_percent": 100 if outcome == "failed" else 42}
+    ]
+    assert refreshed.session_usage["total_cost_usd"] == 0.25
+    assert refreshed.session_usage["by_model"]["claude-sonnet-5"]["total_tokens"] == 340
     assert usage_event["usage_by_model"]["claude-sonnet-5"]["input_tokens"] == 300
     completed = outcome == "completed"
     assert refreshed.labels.get("omnigent.last_context_tokens") == (

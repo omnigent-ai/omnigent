@@ -2506,7 +2506,11 @@ def _accumulate_session_usage(
     input_tokens = _sane_relay_token_count(usage_obj.get("input_tokens", 0))
     output_tokens = _sane_relay_token_count(usage_obj.get("output_tokens", 0))
     total_tokens = _sane_relay_token_count(usage_obj.get("total_tokens", 0))
+    limits = rate_limit_windows(usage_obj.get("rate_limits"))
     if not any((input_tokens, output_tokens, total_tokens)):
+        # A rejected turn can update the plan windows without incurring usage.
+        if limits:
+            conversation_store.increment_session_usage(session_id, {"rate_limits": limits})
         return None
 
     cache_read_input_tokens = _sane_relay_token_count(usage_obj.get("cache_read_input_tokens", 0))
@@ -2628,7 +2632,7 @@ def _accumulate_session_usage(
             model_delta["total_cost_usd"] = cost_delta
         delta["by_model"] = {llm_model: model_delta}
 
-    if limits := rate_limit_windows(usage_obj.get("rate_limits")):
+    if limits:
         delta["rate_limits"] = limits
     new_current = conversation_store.increment_session_usage(session_id, delta)
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
