@@ -289,7 +289,11 @@ the header menu), and each place is a separate entry point.
   labels. On servers with ticket filters, **Group** splits the stage columns into
   the lanes the server lists: Owner lanes, where the database compares owner ids
   exactly, or configured Kind lanes, with **No kind** for tickets without an indexed
-  kind. **None** returns to the stage board. Each cell pages on its own with
+  kind. **None** returns to the stage board. **Filter → Assignee** narrows the board
+  to one role, retired ones included, or **No role** for tickets assigned to a person,
+  to no one, or not yet indexed. It applies with Needs filters and is set aside during
+  search; Owner, Kind and Group stay off while it is on
+  (`web/src/projectHome/FactoryTicketAssigneeFilter.test.tsx`). Each cell pages on its own with
   **Load more**, and **Load more lanes** fetches the next lanes. Lanes past the
   eighth start collapsed and load when
   expanded; folded end stages show as one Finished column there too, reading none
@@ -1101,9 +1105,10 @@ browser.
   board controls row, or choose **New ticket**. The same row holds view navigation
   and, beside **Group**, the **Filter tickets** funnel. Its menu filters by
   up to 100 **Owner** selections (**Yours**, other owners, or **No owner**) and
-  **Ticket action** (**Needs you** or **Needs input**);
+  **Ticket action** (**Needs you** or **Needs input**), and, where the server
+  offers it, **Assignee** (a role or **No role**);
   with nothing checked the board shows every ticket, and **Clear filters** unchecks
-  them all. In the phone layout the menu lists both categories in place.
+  them all. In the phone layout the menu lists its categories in place.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select **Total spend** to open its seven-day

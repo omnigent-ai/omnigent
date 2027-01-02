@@ -176,7 +176,7 @@ RELATED_IDS_MAX = 32
 #: Rows each delete transaction removes.
 DELETE_BATCH = 200
 #: The fields tickets filter on, each with its own index.
-FILTER_FIELDS = ("owner", "kind")
+FILTER_FIELDS = ("owner", "kind", "assignee")
 #: The filter value that selects tickets without one (SQL NULL). No owner id is empty, so
 #: it can't collide with a real value.
 FILTER_NULL = ""
@@ -292,10 +292,26 @@ class FilterLanes:
     has_more: bool
 
 
-def ticket_filter(*, owner: OwnerSelection = None, kind: str | None = None) -> TicketFilter | None:
-    """One indexed filter in its stored form; an empty value selects SQL NULL."""
-    if owner is not None and kind is not None:
+def ticket_filter(
+    *, owner: OwnerSelection = None, kind: str | None = None, assignee: str | None = None
+) -> TicketFilter | None:
+    """One indexed filter in its stored form; an empty value selects SQL NULL.
+
+    *assignee* names a role by its API id (the Lead's included); empty selects tickets
+    assigned to no role.
+    """
+    if sum(value is not None for value in (owner, kind, assignee)) > 1:
         raise TicketStoreError("give one indexed ticket filter")
+    if assignee is not None:
+        if assignee == FILTER_NULL:
+            return TicketFilter("assignee", None)
+        # Import locally: the identity store imports this module.
+        from omnigent.factory.identity_store import identity_key
+
+        stored = identity_key(assignee)
+        if stored is None:
+            raise TicketStoreError("assignee is not a role id")
+        return TicketFilter("assignee", stored)
     if kind is not None:
         if kind == FILTER_NULL:
             return TicketFilter("kind", None)
@@ -968,8 +984,13 @@ class SqlAlchemyProjectTicketStore:
         return exact
 
     def filter_groups(self) -> tuple[str, ...]:
-        """Exact indexed groups; Kind ids are constrained to canonical lowercase ASCII."""
-        return FILTER_FIELDS if self.owner_comparisons_exact() else ("kind",)
+        """Exact indexed groups; Kind ids are constrained to canonical lowercase ASCII and
+        assignees are binary role ids."""
+        return (
+            FILTER_FIELDS
+            if self.owner_comparisons_exact()
+            else tuple(field for field in FILTER_FIELDS if field != "owner")
+        )
 
     # ── Tickets ─────────────────────────────────────────────────────────────
 
@@ -1411,6 +1432,7 @@ class SqlAlchemyProjectTicketStore:
         order: Literal["newest", "priority"] = "newest",
         owner: OwnerSelection = None,
         kind: str | None = None,
+        assignee: str | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
         limit: int = 50,
@@ -1423,6 +1445,7 @@ class SqlAlchemyProjectTicketStore:
             order=order,
             owner=owner,
             kind=kind,
+            assignee=assignee,
             stage_ids=stage_ids,
             after=after,
             limit=limit,
@@ -1668,6 +1691,7 @@ class SqlAlchemyProjectTicketStore:
         order: Literal["newest", "priority"] = "newest",
         owner: OwnerSelection = None,
         kind: str | None = None,
+        assignee: str | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
         limit: int = 50,
@@ -1679,6 +1703,7 @@ class SqlAlchemyProjectTicketStore:
             order=order,
             owner=owner,
             kind=kind,
+            assignee=assignee,
             stage_ids=stage_ids,
             after=after,
             limit=limit,
@@ -1693,6 +1718,7 @@ class SqlAlchemyProjectTicketStore:
         order: Literal["newest", "priority"] = "newest",
         owner: OwnerSelection = None,
         kind: str | None = None,
+        assignee: str | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
         limit: int = 50,
@@ -1703,7 +1729,7 @@ class SqlAlchemyProjectTicketStore:
         Newest first by default; priority order requires a stage and no lane, and merges
         bounded ranges of ``ix_project_tickets_stage_priority`` in work order.
         Unfiltered, served by ``ix_project_tickets_stage`` or ``ix_project_tickets_created``.
-        With *owner* or *kind* (see :func:`ticket_filter`), each stage is one range of
+        With *owner*, *kind* or *assignee* (see :func:`ticket_filter`), each stage is one range of
         the corresponding filter index: *stage_id*, or else each of the project's
         *stage_ids* (at most :data:`~omnigent.factory.stages.STAGES_MAX`), whose keys are
         merged before the page's rows are read. A row that leaves the listing between those
@@ -1717,14 +1743,14 @@ class SqlAlchemyProjectTicketStore:
         if order not in ("newest", "priority"):
             raise TicketStoreError("Choose newest or priority order")
         if order == "priority":
-            if stage_id is None or owner is not None or kind is not None:
+            if stage_id is None or any(value is not None for value in (owner, kind, assignee)):
                 raise TicketStoreError(
-                    "priority order requires stage_id and no owner or kind filter"
+                    "priority order requires stage_id and no owner, kind or assignee filter"
                 )
             return self._list_by_priority(
                 project_id, stage_id, after, limit, include_roles=include_roles
             )
-        lane = ticket_filter(owner=owner, kind=kind)
+        lane = ticket_filter(owner=owner, kind=kind, assignee=assignee)
         cursor = None
         if after is not None:
             created_at, last_id = _split_cursor(after, 2)
@@ -3892,6 +3918,7 @@ def owner_filter_id(requested_by: str | None) -> str | None:
 _FILTER_INDEXES: dict[str, tuple[Any, str]] = {
     "owner": (SqlProjectTicket.owner_id, "ix_project_tickets_owner"),
     "kind": (SqlProjectTicket.kind, "ix_project_tickets_kind"),
+    "assignee": (SqlProjectTicket.assignee_id, "ix_project_tickets_assignee"),
 }
 
 

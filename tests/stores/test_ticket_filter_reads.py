@@ -22,6 +22,7 @@ from omnigent.db.db_models import (
     workspace_scope,
 )
 from omnigent.factory import ticket_store
+from omnigent.factory.identity_store import identity_key
 from omnigent.factory.ticket_store import (
     EventActor,
     Page,
@@ -41,6 +42,8 @@ PEOPLE = ("pat@example.com", "Sam@Example.com")
 #: Requesters of seeded tickets, three in a row each, in creation order.
 OWNERS = (*PEOPLE, None)
 INDEX = "ix_project_tickets_owner"
+#: Assignee API ids: the Lead and another role, by the id the API shows.
+ROLES = ("orchestrator", "0123456789abcdef0123456789abcdef")
 PRIMARY_KEYS = {
     "mysql": "PRIMARY",
     "postgresql": "project_tickets_pkey",
@@ -114,14 +117,20 @@ def _seed(
                 stage_id=STAGES[index % 3],
                 actor=ACTOR,
                 requested_by=requester,
-                labels=(
-                    [{"key": "kind", "value": ("bug", "feature")[index // 3 % 3]}]
-                    if group == "kind" and index // 3 % 3 < 2
-                    else []
-                ),
+                labels=_labels(group, index // 3 % 3),
             )
             seeded.append((ticket, requester))
     return seeded
+
+
+def _labels(group: str, block: int) -> list[dict[str, str]]:
+    """Seeded labels: two blocks carry a kind or a role, and the third none or a person."""
+    if group == "kind" and block < 2:
+        return [{"key": "kind", "value": ("bug", "feature")[block]}]
+    if group == "assignee":
+        stored = identity_key(ROLES[block]) if block < 2 else None
+        return [{"key": "assignee", "value": f"identity:{stored}" if stored else PEOPLE[0]}]
+    return []
 
 
 def _walk(fetch: Callable[[str | None], Page[Ticket]]) -> list[list[str]]:
@@ -186,6 +195,27 @@ def test_filtered_pages_hold_every_match_once(
         assert stage == "empty" or expected
 
 
+def test_an_assignee_filter_selects_a_role_by_its_api_id(
+    store: SqlAlchemyProjectTicketStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = uuid.uuid4().hex
+    seeded = _seed(store, project, monkeypatch, count=9, group="assignee")
+    by_block = [
+        [ticket.id for ticket, _ in seeded[block * 3 : block * 3 + 3]] for block in range(3)
+    ]
+    # The Lead by its API id, another role by its id, and "" for a person or no assignee.
+    for value, expected in ((ROLES[0], by_block[0]), (ROLES[1], by_block[1]), ("", by_block[2])):
+        page = store.list_tickets(project, stage_ids=STAGES, assignee=value)
+        assert sorted(ticket.id for ticket in page.items) == sorted(expected), value
+    counts = store.filter_counts(project, "assignee", [ROLES[0], ""], ["open"], cap=5)
+    assert counts == {(ROLES[0], "open"): 1, ("", "open"): 1}
+    with recorded_statements(db_uri) as statements:
+        for refused in ({"assignee": "Lead"}, {"assignee": ROLES[0], "kind": "bug"}):
+            with pytest.raises(TicketStoreError):
+                store.list_tickets(project, stage_id="open", **refused)
+    assert statements == []
+
+
 def test_an_owner_filter_takes_a_value_some_ticket_can_hold(
     store: SqlAlchemyProjectTicketStore, db_uri: str
 ) -> None:
@@ -208,7 +238,7 @@ def test_an_owner_filter_takes_a_value_some_ticket_can_hold(
             with pytest.raises(TicketStoreError):
                 store.list_tickets(project, **arguments)
         # Only the supported indexed columns are filters.
-        for field in ("stage", "assignee"):
+        for field in ("stage", "priority"):
             with pytest.raises(TicketStoreError, match="unknown filter"):
                 store.filter_lanes(project, field)
             with pytest.raises(TicketStoreError, match="unknown filter"):
@@ -379,7 +409,7 @@ def test_owners_are_exact_canonical_ids(
     if not store.owner_comparisons_exact():
         # MySQL's default collation folds case and accents: Owner isn't offered there until
         # the owner column compares exactly, so on such a column this checks the gate only.
-        assert store._dialect == "mysql" and store.filter_groups() == ("kind",)
+        assert store._dialect == "mysql" and store.filter_groups() == ("kind", "assignee")
         return
     project = uuid.uuid4().hex
     _ensure_project(store, project)
@@ -411,7 +441,7 @@ def test_owner_exactness_follows_the_column_collation(
     lookups = [statement for statement in statements if "information_schema" in statement]
     if store._dialect != "mysql":
         assert (verdicts, lookups) == ([True, True], [])
-        assert store.filter_groups() == ("owner", "kind")
+        assert store.filter_groups() == ("owner", "kind", "assignee")
         return
     with store._engine.connect() as connection:
         collation = connection.exec_driver_sql(
@@ -455,7 +485,9 @@ def test_mysql_owner_exactness_takes_the_exact_collation_and_caches_it(
     monkeypatch.setattr(ticket_store.time, "monotonic", lambda: clock[0])
     assert [store.owner_comparisons_exact() for _ in range(2)] == [exact, exact]
     assert len(lookups) == 1 and "owner_id" in lookups[0]
-    assert store.filter_groups() == (("owner", "kind") if exact else ("kind",))
+    assert store.filter_groups() == (
+        ("owner", "kind", "assignee") if exact else ("kind", "assignee")
+    )
     clock[0] += ticket_store.OWNER_COLLATION_TTL_SECONDS
     store.owner_comparisons_exact()
     assert len(lookups) == 2
@@ -472,7 +504,7 @@ def test_a_failed_owner_collation_lookup_counts_as_inexact(
     monkeypatch.setattr(type(store), "_dialect", property(lambda self: "mysql"))
     monkeypatch.setattr(store, "_session", failing)
     assert store.owner_comparisons_exact() is False
-    assert store.filter_groups() == ("kind",)
+    assert store.filter_groups() == ("kind", "assignee")
 
 
 def test_cell_counts_stop_one_past_the_cap(
@@ -515,7 +547,7 @@ def _filtered_reads(
     store: SqlAlchemyProjectTicketStore, project: str, group: str = "owner"
 ) -> None:
     """Each indexed read: cells, a resumed cell, merged stages, lanes and counts."""
-    value = PEOPLE[0] if group == "owner" else "bug"
+    value = {"owner": PEOPLE[0], "kind": "bug", "assignee": ROLES[0]}[group]
     for lane in (value, ""):
         first = store.list_tickets(project, stage_id="open", limit=1, **{group: lane})
         if first.next_cursor is not None:
@@ -526,6 +558,8 @@ def _filtered_reads(
     lanes = store.filter_lanes(project, group)
     if group == "kind":
         assert set(lanes.values) == {"bug", "feature"} and lanes.has_none
+    if group == "assignee":
+        assert set(lanes.values) == {identity_key(role) for role in ROLES} and lanes.has_none
     store.filter_counts(project, group, [value, ""], ["open"], cap=5)
 
 
@@ -604,7 +638,7 @@ def _plan_problems(dialect: str, plan: Any, index: str) -> list[str]:
     ] + ([] if details else ["no project_tickets search"])
 
 
-@pytest.mark.parametrize("group", ["owner", "kind"])
+@pytest.mark.parametrize("group", ["owner", "kind", "assignee"])
 def test_filtered_reads_use_their_index_without_sorting(
     store: SqlAlchemyProjectTicketStore, monkeypatch: pytest.MonkeyPatch, group: str
 ) -> None:
@@ -746,6 +780,11 @@ def test_priority_pages_use_bounded_index_ranges(
     for order, after in (("newest", first.next_cursor), ("priority", newest.next_cursor)):
         with pytest.raises(TicketStoreError, match="cursor"):
             store.list_tickets(project, stage_id="open", order=order, after=after)
-    for filters in ({}, {"stage_id": "open", "owner": ""}, {"stage_id": "open", "kind": ""}):
+    for filters in (
+        {},
+        {"stage_id": "open", "owner": ""},
+        {"stage_id": "open", "kind": ""},
+        {"stage_id": "open", "assignee": ""},
+    ):
         with pytest.raises(TicketStoreError, match="requires stage_id"):
             store.list_tickets(project, order="priority", **filters)

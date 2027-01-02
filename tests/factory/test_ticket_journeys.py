@@ -1125,7 +1125,11 @@ async def test_filter_routes_bind_capabilities_lanes_and_counts(
     call = board.request
     settings_path = f"/v1/projects/{board.project}/factory"
     settings = (await board.client.get(settings_path, headers=AS_ALICE)).json()
-    assert settings["ticket_filters"] and settings["ticket_filter_groups"] == ["owner", "kind"]
+    assert settings["ticket_filters"] and settings["ticket_filter_groups"] == [
+        "owner",
+        "kind",
+        "assignee",
+    ]
     # Capability values must match the filters clients can safely offer.
     assert settings["ticket_action_filters"] == {
         "needs": ["you", "input"],
@@ -1414,6 +1418,107 @@ async def test_kind_grouping_pages_counts_and_gates(
         assert legacy.id not in {r["id"] for r in refreshed["data"]}
     if scenario == "reader":
         await call("PATCH", "/" + seeds[0][0].id, user=user, status=403, title="Forbidden")
+
+
+@pytest.mark.parametrize("scenario", ["plain", "needs"])
+async def test_assignee_filter_lists_counts_and_lanes_by_role(
+    board: Any, db_uri: str, scenario: str
+) -> None:
+    """Guards the assignee filter's lanes, counts, pages and refusals."""
+    from urllib.parse import urlencode
+
+    call = board.request
+    _share(db_uri, board.project, LEVEL_EDIT)
+    identities = f"/v1/projects/{board.project}/identities"
+    created = await board.client.post(identities, headers=AS_ALICE, json={"name": "Builder"})
+    assert created.status_code == 200, created.text
+    role = created.json()["id"]
+    seeds: list[tuple[str, str, str, bool]] = []
+    for index, assignee in enumerate(["Builder"] * 4 + ["Lead"] * 2 + [None] * 2):
+        asked = scenario == "needs" and index % 2 == 0
+        labels = [{"key": "assignee", "value": assignee}] if assignee else []
+        if asked:
+            labels.append({"key": "needs-human", "value": f"@{BOB} please answer"})
+        stage = "review" if index % 4 == 3 else "open"
+        filed = await call("POST", title=f"Assigned {index}", labels=labels, stage_id=stage)
+        value = {"Builder": role, "Lead": "orchestrator", None: ""}[assignee]
+        seeds.append((filed["id"], value, stage, asked))
+    user = AS_BOB
+    settings = (
+        await board.client.get(f"/v1/projects/{board.project}/factory", headers=user)
+    ).json()
+    assert "assignee" in settings["ticket_filter_groups"]
+    lanes = await call("GET", "/lanes?group=assignee", user=user)
+    names = (await board.client.get(identities, headers=user)).json()["data"]
+    assert {lane["value"]: lane["label"] for lane in lanes["lanes"][:-1]} == {
+        identity["id"]: identity["name"]
+        for identity in names
+        if identity["id"] in (role, "orchestrator")
+    }
+    assert len(lanes["lanes"]) == 3
+    assert lanes["lanes"][-1] == {"value": "", "no_value": True}
+    action = {"needs": "you"} if scenario == "needs" else {}
+    eligible = [
+        (ticket, value, stage) for ticket, value, stage, asked in seeds if asked or not action
+    ]
+    counted = await call(
+        "GET",
+        "/counts?"
+        + urlencode(
+            [
+                ("group", "assignee"),
+                *(("value", v) for v in (role, "orchestrator", "")),
+                *action.items(),
+            ]
+        ),
+        user=user,
+    )
+    for lane in counted["lanes"]:
+        for stage in lane["stages"]:
+            expected = sum(
+                value == lane["value"] and at == stage["id"] for _, value, at in eligible
+            )
+            assert (stage["count"], stage["more"]) == (expected, False), lane["value"]
+    params = {"stage_id": "open", "assignee": role, "limit": 1, **action}
+    ids, page = [], await call("GET", "?" + urlencode(params), user=user)
+    while True:
+        assert (page["group"], page["value"]) == ("assignee", role)
+        ids.extend(row["id"] for row in page["data"])
+        if page["next_cursor"] is None:
+            break
+        page = await call(
+            "GET", "?" + urlencode({**params, "after": page["next_cursor"]}), user=user
+        )
+    expected_ids = [
+        ticket for ticket, value, stage in eligible if value == role and stage == "open"
+    ]
+    assert sorted(ids) == sorted(expected_ids) and len(set(ids)) == len(ids) and expected_ids
+    lead = await call(
+        "GET", "?" + urlencode({**params, "assignee": "orchestrator", "limit": 50}), user=user
+    )
+    assert {row["id"] for row in lead["data"]} == {
+        ticket for ticket, value, stage in eligible if value == "orchestrator" and stage == "open"
+    }
+    no_role = await call(
+        "GET", "?" + urlencode({**params, "assignee": "", "limit": 50}), user=user
+    )
+    assert (no_role["group"], no_role["value"]) == ("assignee", "")
+    assert {row["id"] for row in no_role["data"]} == {
+        ticket for ticket, value, stage in eligible if value == "" and stage == "open"
+    }
+    if scenario == "needs":
+        return
+    # Refusals don't depend on Needs, so one scenario covers them.
+    for refused in (
+        {"assignee": "Builder"},
+        {"assignee": role, "kind": "bug"},
+        {"assignee": role, "owner": ALICE},
+        {"assignee": role, "completed_since": 1},
+        {"assignee": role, "order": "priority"},
+    ):
+        await call("GET", "?" + urlencode({"stage_id": "open", **refused}), user=user, status=400)
+    await call("GET", f"/counts?group=assignee&value={role}&owner={ALICE}", user=user, status=400)
+    await call("GET", "/counts?group=assignee&value=Builder", user=user, status=400)
 
 
 @pytest.mark.parametrize("header", [ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER, None])

@@ -7,14 +7,16 @@ import {
 } from "@/lib/factoryApi";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 
+const NO_VALUE_LABELS: Record<TicketGroup, string> = {
+  owner: "No owner",
+  kind: "No kind",
+  // Tickets assigned to a person, or to no one, have no role.
+  assignee: "No role",
+};
+
 export function ticketLaneLabel(group: TicketGroup, lane: TicketGroupLane): string {
-  return lane.no_value
-    ? group === "kind"
-      ? "No kind"
-      : "No owner"
-    : group === "kind"
-      ? (lane.label ?? lane.value)
-      : lane.value;
+  if (lane.no_value) return NO_VALUE_LABELS[group];
+  return group === "owner" ? lane.value : (lane.label ?? lane.value);
 }
 
 /** Each page sorts by heading, with the lane without a value last, as on the board. */
