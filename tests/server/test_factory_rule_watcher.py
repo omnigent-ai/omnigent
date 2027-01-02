@@ -371,18 +371,12 @@ _NARROWED = {
         "Jira assignee_changed events can't be narrowed by status",
     ),
     # Jira's watcher reads no assignee filter yet, so no stored value can reach its prompt.
-    **{
-        name: (
-            "jira",
-            ["assignee_changed"],
-            {"assignee_id": value},
-            "This server can't narrow Jira rules by assignee_id",
-        )
-        for name, value in {
-            "its_filter": ASSIGNEE["assignee_id"],
-            "its_filter_newline": "x\ny",
-        }.items()
-    },
+    "its_filter": (
+        "jira",
+        ["assignee_changed"],
+        ASSIGNEE,
+        "This server can't narrow Jira rules by assignee_id",
+    ),
     "an_event_without_it": (
         "jira",
         ["issue_created", "assignee_changed"],
@@ -398,7 +392,6 @@ _NARROWED = {
         )
         for value in ("me", "currentUser()", "@me")
     },
-    "unknown_event": ("jira", ["issue_closed"], {}, "Jira rules can't watch issue_closed"),
     "numeric_author": ("github", ["issue_opened"], {"author_id": "583231"}, None),
     # The watcher is told the value, so it must be the whole id and nothing more.
     **{
@@ -435,7 +428,8 @@ def test_a_rule_takes_only_filters_that_narrow_each_of_its_events_by_an_id(case:
 @pytest.mark.asyncio
 async def test_a_rules_filter_is_stored_and_its_watcher_reads_it(make: Any) -> None:
     """A filter the rule's events take is stored and told to its watcher. One they don't take
-    gets a 422 that names it, and nothing is stored."""
+    gets a 422 that names it, an event the provider doesn't have gets the save's 409, and
+    neither stores anything."""
     app, client, project = await rule_project(make)
     author = {"author_id": "583231"}
     response = await save(client, project, _body(filters=author))
@@ -453,8 +447,15 @@ async def test_a_rules_filter_is_stored_and_its_watcher_reads_it(make: Any) -> N
     assert refused.status_code == 422, refused.text
     message = "Value error, GitHub issue_opened events can't be narrowed by assignee_id"
     assert [error["msg"] for error in refused.json()["detail"]] == [message]
+    unknown = await save(
+        client, project, _body("save-3", source_scope=other, events=["issue_closed"])
+    )
+    assert (unknown.status_code, unknown.json()["error"]["message"]) == (
+        409,
+        "GitHub rules can't watch issue_closed",
+    )
     assert [item.id for item in rules.list_by_project(project).items] == [rule.id]
-    assert [watcher.id for watcher in watchers(app)] == [task.id]
+    assert [item.id for item in app.state.scheduled_task_store.list()] == [task.id]
 
 
 @pytest.mark.asyncio

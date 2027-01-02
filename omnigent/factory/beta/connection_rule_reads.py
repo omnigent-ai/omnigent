@@ -255,9 +255,11 @@ class RuleBody(ReplySettingsBody):
 
     @model_validator(mode="after")
     def _watchable(self) -> RuleBody:
-        """Refuse, by name, an event or filter the provider's rules can't take."""
-        refusal = PROVIDERS[self.provider].rule_refusal(self.events, self.filters)
-        if refusal is not None:
+        """Refuse, by name, a filter the provider's rules can't take. The save refuses an event
+        they can't watch with its 409, as it always has."""
+        provider = PROVIDERS[self.provider]
+        refusal = provider.rule_refusal(self.events, self.filters)
+        if refusal is not None and provider.rule_refusal(self.events, {}) is None:
             raise ValueError(refusal)
         return self
 
@@ -420,8 +422,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         factory = request.app.state.factory
         rule = _new_rule(caller, body, int(factory.beta.now()))
         provider = PROVIDERS[rule.provider]
-        if watcher_configuration(rule_target(rule), rule_payload(rule)) is None:
-            raise OmnigentError(unsupported_watcher(provider), code=ErrorCode.CONFLICT)
+        unknown = provider.rule_refusal(rule.events, {})
+        if (
+            unknown is not None
+            or watcher_configuration(rule_target(rule), rule_payload(rule)) is None
+        ):
+            raise OmnigentError(unknown or unsupported_watcher(provider), code=ErrorCode.CONFLICT)
         placement: ManagerPlacement | None = None
         agent: tuple[str, tuple[str, ...]] | None = None
         # As Slack's link save does, a retry whose watcher's task still exists checks no host.
