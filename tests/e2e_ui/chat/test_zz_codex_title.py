@@ -23,7 +23,9 @@ def _slow_prompt_hook() -> Any:
         hooks = server_tmp / "source-codex-home" / "hooks.json"
         text = hooks.read_text(encoding="utf-8")
         assert "/usr/bin/true" in text
-        hooks.write_text(text.replace("/usr/bin/true", "/bin/sleep 12"), encoding="utf-8")
+        hooks.write_text(
+            text.replace("/usr/bin/true", "grep -q user_message || sleep 12"), encoding="utf-8"
+        )
         return original(server_tmp, *args, **kwargs)
 
     fixtures._write_codex_unknown_version_shim = write
