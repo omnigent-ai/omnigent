@@ -84,9 +84,11 @@ export function missingHarnessCredentialCopy(
     ? "ChatGPT account or API key"
     : canonicalHarness === "claude-native" || canonicalHarness === "claude"
       ? "Claude subscription or API key"
-      : harnessCredentialFamily(harness) !== null
-        ? "API key or gateway credential"
-        : "credentials";
+      : isCopilotHarness(harness)
+        ? "GitHub Copilot token or provider credential"
+        : harnessCredentialFamily(harness) !== null
+          ? "API key or gateway credential"
+          : "credentials";
   return `No ${credential} on ${hostName}, so new sessions can’t use ${harnessName}.`;
 }
 
@@ -226,6 +228,11 @@ export function isSdkHarness(harness: string): boolean {
 /** Whether `harness` is a Codex spelling. */
 export function isCodexHarness(harness: string): boolean {
   return harness === "codex" || harness === "codex-native" || harness === "native-codex";
+}
+
+/** Whether `harness` is a GitHub Copilot spelling. */
+export function isCopilotHarness(harness: string): boolean {
+  return harness === "copilot" || harness === "github-copilot";
 }
 
 /** Sigil used to invoke a skill in *harness*: `$` for codex-native, `/` for all others. */

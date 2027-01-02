@@ -15,12 +15,12 @@ import type { HarnessInventory, HostMcpServer } from "@/hooks/useHarnessInventor
 import { toast } from "sonner";
 import { ApiError } from "@/lib/sessionsApi";
 import type { HarnessStartup, Host } from "@/hooks/useHosts";
-import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
 import { SettingsHarnessesSection } from "./SettingsHarnessesSection";
 import {
   HARNESS_PLUGIN_ENTRIES,
   HARNESS_SKILL_ENTRIES,
   MCP_SERVER_LIST_ENTRIES,
+  SETTINGS_HARNESS_IDS,
 } from "./search/catalog/harnesses";
 import { settingsItemPath } from "./search/settingsControl";
 import { useSettingsOverlayParts } from "./search/settingsOwnership";
@@ -324,10 +324,24 @@ describe("Harnesses grid", () => {
 
   it("says so when the deployment offers no harness", () => {
     hosts = [ONLINE];
-    curatedOut = new Set(NATIVE_CODING_AGENTS.map((spec) => spec.harness));
+    curatedOut = new Set(SETTINGS_HARNESS_IDS);
     renderHarnesses();
 
     expect(screen.getByText("This server offers no harnesses to set up.")).toBeInTheDocument();
+  });
+
+  it("renders Copilot on the grid and opens its detail page", () => {
+    hosts = [
+      { ...ONLINE, configured_harnesses: { ...ONLINE.configured_harnesses, copilot: true } },
+    ];
+    renderHarnesses();
+
+    expect(card("copilot")).toBeInTheDocument();
+    expect(within(card("copilot")).getByText("Copilot")).toBeInTheDocument();
+
+    cleanup();
+    renderHarnesses("copilot");
+    expect(screen.getByRole("heading", { name: "Copilot" })).toBeInTheDocument();
   });
 
   it("requests accounts only for a selected capable host while setup is enabled", () => {

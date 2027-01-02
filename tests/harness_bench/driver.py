@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import shutil
 import uuid
@@ -12,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from omnigent.onboarding.copilot_auth import copilot_sdk_install_issue, copilot_sdk_installed
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 from tests.e2e._harness_probes import cli_unavailable_reason
 from tests.harness_bench.profile import BenchProfile
@@ -190,6 +192,22 @@ def fill_snapshot_cost(result: TurnResult, snapshot: dict[str, Any]) -> None:
         result.total_cost_usd = float(cost)
 
 
+def required_module_unavailable_reason(module: str | None) -> str | None:
+    """Return why an optional Python SDK module cannot run, or ``None`` if ready."""
+    if module is None:
+        return None
+    if module == "copilot":
+        if not copilot_sdk_installed():
+            return (
+                copilot_sdk_install_issue()
+                or "Python module 'copilot' (microsoft-copilot-sdk 2.x) is not installed"
+            )
+        return None
+    if importlib.util.find_spec(module) is None:
+        return f"Python module {module!r} is not installed"
+    return None
+
+
 class SdkInprocDriver:
     """Drive turns through a harness wrap subprocess."""
 
@@ -218,7 +236,7 @@ class SdkInprocDriver:
             reason = cli_unavailable_reason(profile.cli_binary)
             if reason is not None:
                 return reason
-        return None
+        return required_module_unavailable_reason(profile.required_module)
 
     async def __aenter__(self) -> SdkInprocDriver:
         self._tmp_parent = Path("/tmp") / f"omni-bench-{uuid.uuid4().hex[:8]}"

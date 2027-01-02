@@ -52,6 +52,13 @@ interface HarnessCatalogRow {
     workspace_file_mentions?: boolean | null;
     workspace_trust_preanswered?: boolean | null;
     parent_answerable_questions?: boolean | null;
+    images?: boolean | null;
+    steering?: boolean | null;
+    live_queue?: boolean | null;
+    streaming?: boolean | null;
+    interrupt?: boolean | null;
+    compaction?: boolean | null;
+    subagents?: boolean | null;
   } | null;
 }
 

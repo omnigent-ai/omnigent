@@ -144,6 +144,7 @@ export type ConversationIconKind =
   | "kimi"
   | "hermes"
   | "devin"
+  | "copilot"
   | "nessie"
   | null;
 
@@ -165,6 +166,9 @@ export function getConversationIconKind(conversation: Conversation): Conversatio
   const nativeAgent = nativeCodingAgentForWrapper(wrapper);
   if (nativeAgent != null) return nativeAgent.iconKind;
   if (conversation.agent_name === "nessie") return "nessie";
+  if (conversation.harness === "copilot" || conversation.harness === "github-copilot") {
+    return "copilot";
+  }
   return null;
 }
 

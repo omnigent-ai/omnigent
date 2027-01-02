@@ -7,21 +7,34 @@ import type { ReactNode } from "react";
 import ClaudeCodeColor from "@lobehub/icons/es/ClaudeCode/components/Color";
 import CodexColor from "@lobehub/icons/es/Codex/components/Color";
 import CursorMono from "@lobehub/icons/es/Cursor/components/Mono";
+import { CopilotIcon } from "@/components/icons/CopilotIcon";
 import { NATIVE_CODING_AGENTS, type NativeCodingAgentIconKind } from "@/lib/nativeCodingAgents";
 import { cn } from "@/lib/utils";
 
 /** Harnesses with a brand glyph, keyed like `NATIVE_CODING_AGENTS`. */
 export type BrandHarness = Extract<NativeCodingAgentIconKind, "claude" | "codex" | "cursor">;
 
+/** All harnesses with a brand icon and label, including SDK harnesses. */
+export type HarnessBrandKey = BrandHarness | "copilot";
+
 export const BRAND_HARNESSES: readonly BrandHarness[] = ["claude", "codex", "cursor"];
 
-export function HarnessBrandIcon({ harness, size }: { harness: BrandHarness; size: number }) {
+export const HARNESS_BRAND_COLORS: Readonly<Record<HarnessBrandKey, string>> = {
+  claude: "#D97757",
+  codex: "#7A9DFF",
+  cursor: "#171717",
+  copilot: "#8B5CF6",
+};
+
+export function HarnessBrandIcon({ harness, size }: { harness: HarnessBrandKey; size: number }) {
   if (harness === "claude") return <ClaudeCodeColor size={size} />;
   if (harness === "codex") return <CodexColor size={size} />;
+  if (harness === "copilot") return <CopilotIcon size={size} />;
   return <CursorMono size={size} />;
 }
 
-export function harnessDisplayName(harness: BrandHarness): string {
+export function harnessDisplayName(harness: HarnessBrandKey): string {
+  if (harness === "copilot") return "Copilot";
   return NATIVE_CODING_AGENTS.find((agent) => agent.key === harness)?.displayName ?? harness;
 }
 
