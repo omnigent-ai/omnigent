@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import contextlib
+import dataclasses
 import importlib.metadata
 import io
 import json
@@ -23,6 +24,7 @@ import sys
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from itertools import pairwise
 from pathlib import Path
@@ -15187,6 +15189,274 @@ def test_connect_fallback_pins_deployment_gateway_model(
     assert config is not None
     # The deployment override wins over the (stubbed) catalog default.
     assert config.model == "databricks-claude-sonnet-4-6"
+
+
+def _connect_broker_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A managed connect host with no configured default model or deployment pin."""
+    _isolate_to_connect_fallback(monkeypatch)
+    monkeypatch.delenv("OMNIGENT_DATABRICKS_GATEWAY_MODEL", raising=False)
+    monkeypatch.setattr(claude_native, "_broker_claude_discovery", {})
+    monkeypatch.setattr(claude_native, "_broker_claude_last_catalog", {})
+    from omnigent.host import databricks_credential as dc
+
+    cfg = tmp_path / ".databrickscfg"
+    monkeypatch.setenv("DATABRICKS_CONFIG_FILE", str(cfg))
+    monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    workspace_url = "https://ws.example"
+    dc._write_profile(cfg, workspace_url)
+    dc._write_sidecar(cfg, "https://srv", "hid", "launch-tok", workspace_url)
+    return workspace_url
+
+
+@pytest.mark.parametrize("fable_enabled", [False, True])
+def test_pin_served_claude_families(fable_enabled: bool) -> None:
+    """Served families are pinned without overriding existing pins, and Opus leads."""
+    env = {"ANTHROPIC_DEFAULT_SONNET_MODEL": "system.ai.claude-sonnet-pinned"}
+    families = {
+        "fable": "system.ai.claude-fable-5",
+        "opus": "system.ai.claude-opus-5-6",
+        "sonnet": "system.ai.claude-sonnet-5-6",
+    }
+
+    default = claude_native._pin_served_claude_families(env, families, fable_enabled=fable_enabled)
+
+    assert default == "system.ai.claude-opus-5-6"
+    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-5-6"
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "system.ai.claude-sonnet-pinned"
+    assert ("ANTHROPIC_DEFAULT_FABLE_MODEL" in env) is fable_enabled
+    assert claude_native._pin_served_claude_families({}, {}, fable_enabled=True) is None
+    # The cached newer Sonnet generation keeps its own picker slot.
+    env = {}
+    claude_native._pin_served_claude_families(
+        env, {"sonnet_5": "system.ai.claude-sonnet-5"}, fable_enabled=False
+    )
+    assert env["ANTHROPIC_CUSTOM_MODEL_OPTION"] == "system.ai.claude-sonnet-5"
+
+
+@pytest.mark.parametrize("outcome", ["served", "none-served", "failed"])
+def test_connect_broker_defaults_to_live_served_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    """Without a cached model, discover the served models with the broker bearer.
+
+    A gateway that serves no Claude model, or an unreachable one, leaves the launch
+    without a model, so it fails clearly instead of guessing an id.
+    """
+    workspace_url = _connect_broker_host(tmp_path, monkeypatch)
+
+    seen: list[tuple[str, str]] = []
+
+    def discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        seen.append((host, token))
+        if outcome == "failed":
+            raise httpx.ConnectError("unreachable")
+        if outcome == "none-served":
+            return DatabricksClaudeCatalog(families={}, model_ids=())
+        return DatabricksClaudeCatalog(
+            families={
+                "sonnet": "system.ai.claude-sonnet-5-6",
+                "haiku": "system.ai.claude-haiku-5",
+            },
+            model_ids=("system.ai.claude-sonnet-5-6", "system.ai.claude-haiku-5"),
+        )
+
+    monkeypatch.setattr("omnigent.host.databricks_credential.broker_bearer", lambda host: "bearer")
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog", discover
+    )
+
+    config = claude_native.resolve_native_claude_config(spec=None, refresh_models=True)
+
+    assert config is not None
+    assert seen == [(workspace_url, "bearer")]
+    if outcome == "served":
+        assert config.model == "system.ai.claude-sonnet-5-6"
+        assert config.env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] == "system.ai.claude-haiku-5"
+        assert config.routable_models == (
+            "system.ai.claude-sonnet-5-6",
+            "system.ai.claude-haiku-5",
+        )
+    else:
+        assert config.model is None
+        assert not config.catalog_stale
+        assert config.require_model
+        with pytest.raises(click.ClickException, match="No Claude model is configured"):
+            claude_native._claude_terminal_request(
+                (),
+                command="claude",
+                bridge_dir=_test_bridge_dir(tmp_path, monkeypatch),
+                claude_config=config,
+            )
+    # The next resolve reuses the recent result (or failure hold) instead of refetching.
+    monkeypatch.setattr(
+        claude_native, "_live_discovery_max_age_s", ContextVar("age", default=300.0)
+    )
+    claude_native.resolve_native_claude_config(spec=None, refresh_models=True)
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("fable_enabled", [False, True])
+def test_live_served_default_honors_fable_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fable_enabled: bool
+) -> None:
+    """A Fable-only live catalog launches only when the persisted opt-in enables Fable."""
+    workspace_url = _connect_broker_host(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        claude_native,
+        "_broker_live_claude_catalog",
+        lambda host: DatabricksClaudeCatalog(
+            families={"fable": "system.ai.claude-fable-5"},
+            model_ids=("system.ai.claude-fable-5",),
+        ),
+    )
+    defaults = claude_native._BrokerConnectDefaults(workspace_url, {}, fable_enabled, False)
+
+    live = claude_native._live_served_claude_default(defaults)
+
+    assert live is not None
+    env, model, served, stale = live
+    assert not stale
+    if fable_enabled:
+        assert model == "system.ai.claude-fable-5"
+        assert env["ANTHROPIC_DEFAULT_FABLE_MODEL"] == "system.ai.claude-fable-5"
+        assert served == ("system.ai.claude-fable-5",)
+    else:
+        assert model is None
+        assert env == {}
+        assert served == ()
+
+
+@pytest.mark.parametrize("custom_served", [False, True])
+def test_live_served_default_replaces_adopted_family_pins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, custom_served: bool
+) -> None:
+    """A refresh pins the live family inventory: families it no longer serves are dropped."""
+    workspace_url = _connect_broker_host(tmp_path, monkeypatch)
+    model_ids = ("system.ai.claude-opus-5-6", "system.ai.claude-sonnet-5-6")
+    if custom_served:
+        model_ids += ("system.ai.claude-sonnet-5",)
+    monkeypatch.setattr(
+        claude_native,
+        "_broker_live_claude_catalog",
+        lambda host: DatabricksClaudeCatalog(
+            families={
+                "opus": "system.ai.claude-opus-5-6",
+                "sonnet": "system.ai.claude-sonnet-5-6",
+            },
+            model_ids=model_ids,
+        ),
+    )
+    adopted = {
+        "ANTHROPIC_BASE_URL": f"{workspace_url}/ai-gateway/anthropic",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL": "system.ai.claude-opus-retired",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL": "system.ai.claude-haiku-retired",
+        "ANTHROPIC_CUSTOM_MODEL_OPTION": "databricks-claude-sonnet-5",
+        "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME": "Sonnet 5",
+    }
+    defaults = claude_native._BrokerConnectDefaults(workspace_url, adopted, False, False)
+
+    live = claude_native._live_served_claude_default(defaults)
+
+    assert live is not None
+    env, model, _, _ = live
+    assert model == "system.ai.claude-opus-5-6"
+    assert env["ANTHROPIC_BASE_URL"] == adopted["ANTHROPIC_BASE_URL"]
+    assert env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-5-6"
+    assert env["ANTHROPIC_DEFAULT_SONNET_MODEL"] == "system.ai.claude-sonnet-5-6"
+    assert "ANTHROPIC_DEFAULT_HAIKU_MODEL" not in env
+    assert (env.get("ANTHROPIC_CUSTOM_MODEL_OPTION") == "databricks-claude-sonnet-5") is (
+        custom_served
+    )
+    assert ("ANTHROPIC_CUSTOM_MODEL_OPTION_NAME" in env) is custom_served
+
+
+def _connect_with_cached_families(
+    monkeypatch: pytest.MonkeyPatch, families: dict[str, str]
+) -> None:
+    """Make the broker connect default from *families*, as if cached at host boot."""
+    real_connect = claude_native._connect_broker_claude_config
+
+    def connect():  # type: ignore[no-untyped-def]
+        config = real_connect()
+        assert config is not None
+        env = dict(config.env)
+        model = claude_native._pin_served_claude_families(env, families, fable_enabled=False)
+        defaults = claude_native._broker_connect_defaults.get()
+        assert defaults is not None
+        claude_native._broker_connect_defaults.set(
+            dataclasses.replace(defaults, cached_default=True)
+        )
+        return dataclasses.replace(config, env=env, model=model)
+
+    monkeypatch.setattr(claude_native, "_connect_broker_claude_config", connect)
+
+
+@pytest.mark.parametrize("refresh", ["served", "failed"])
+def test_connect_broker_refreshes_cached_families(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refresh: str
+) -> None:
+    """A launch refreshes a default taken from cached families; a failed refresh keeps
+    the cached one, marked stale so a resumed Default keeps its reported model."""
+    _connect_broker_host(tmp_path, monkeypatch)
+    _connect_with_cached_families(monkeypatch, {"opus": "system.ai.claude-opus-retired"})
+    live = DatabricksClaudeCatalog(
+        families={"opus": "system.ai.claude-opus-5-6"}, model_ids=("system.ai.claude-opus-5-6",)
+    )
+    monkeypatch.setattr(
+        claude_native,
+        "_broker_live_claude_catalog",
+        lambda host: live if refresh == "served" else None,
+    )
+
+    config = claude_native.resolve_native_claude_config(spec=None, refresh_models=True)
+
+    assert config is not None
+    if refresh == "served":
+        assert config.model == "system.ai.claude-opus-5-6"
+        assert config.env["ANTHROPIC_DEFAULT_OPUS_MODEL"] == "system.ai.claude-opus-5-6"
+        assert config.routable_models == ("system.ai.claude-opus-5-6",)
+        assert not config.catalog_stale
+    else:
+        assert config.model == "system.ai.claude-opus-retired"
+        assert config.catalog_stale
+    # Without a refresh, the cached default stands as before.
+    unrefreshed = claude_native.resolve_native_claude_config(spec=None, refresh_models=False)
+    assert unrefreshed is not None
+    assert unrefreshed.model == "system.ai.claude-opus-retired"
+    assert not unrefreshed.catalog_stale
+
+
+def test_connect_broker_keeps_last_catalog_when_refresh_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed refresh keeps the last discovered catalog, marked stale."""
+    _connect_broker_host(tmp_path, monkeypatch)
+    calls: list[str] = []
+
+    def discover(host: str, token: str) -> DatabricksClaudeCatalog:
+        calls.append(host)
+        if len(calls) > 1:
+            raise httpx.ConnectError("unreachable")
+        return DatabricksClaudeCatalog(
+            families={"sonnet": "system.ai.claude-sonnet-5-6"},
+            model_ids=("system.ai.claude-sonnet-5-6",),
+        )
+
+    monkeypatch.setattr("omnigent.host.databricks_credential.broker_bearer", lambda host: "bearer")
+    monkeypatch.setattr(
+        "omnigent.models.databricks_model_discovery.discover_databricks_claude_catalog", discover
+    )
+    monkeypatch.setattr(claude_native, "_live_discovery_max_age_s", ContextVar("age", default=0.0))
+
+    fresh = claude_native.resolve_native_claude_config(spec=None, refresh_models=True)
+    stale = claude_native.resolve_native_claude_config(spec=None, refresh_models=True)
+
+    assert len(calls) == 2
+    assert fresh is not None and stale is not None
+    assert fresh.model == stale.model == "system.ai.claude-sonnet-5-6"
+    assert not fresh.catalog_stale
+    assert stale.catalog_stale
+    assert stale.routable_models == ("system.ai.claude-sonnet-5-6",)
 
 
 def test_resolve_native_claude_config_declines_without_broker_sidecar(

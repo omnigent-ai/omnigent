@@ -6089,6 +6089,66 @@ async def test_model_catalog_prewarm_requires_both_catalogs(
     assert await _REAL_PREWARM_MODEL_OPTIONS(host) is expected
 
 
+@pytest.mark.parametrize(
+    ("catalog_known", "managed_route"),
+    [(True, False), (False, False), (True, True)],
+    ids=["served-none", "discovery-failed", "managed-route"],
+)
+async def test_handle_model_options_lists_an_empty_served_claude_catalog(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, catalog_known: bool, managed_route: bool
+) -> None:
+    """A workspace that serves no Claude model lists none of the CLI's own rows.
+
+    An unknown catalog (discovery failed with nothing known) still lists them, and so
+    does a route Claude Code's managed settings send to another gateway, whose
+    inventory the workspace's does not describe.
+    """
+    from omnigent.harnesses.claude_native import main as claude_native
+    from omnigent.models.databricks_model_discovery import DatabricksClaudeCatalog
+    from tests.harnesses.claude_native.test_claude_native import _connect_broker_host
+
+    _connect_broker_host(tmp_path, monkeypatch)
+    managed_settings = ()
+    if managed_route:
+        settings_file = tmp_path / "managed-settings.json"
+        settings_file.write_text(
+            json.dumps(
+                {
+                    "apiKeyHelper": "printf placeholder",
+                    "env": {"ANTHROPIC_BASE_URL": "https://other-gateway.example/anthropic"},
+                }
+            )
+        )
+        managed_settings = (settings_file,)
+    monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", managed_settings)
+    catalog = DatabricksClaudeCatalog(families={}, model_ids=()) if catalog_known else None
+    monkeypatch.setattr(claude_native, "_broker_live_claude_catalog", lambda host: catalog)
+    # A pin from the user's own Claude Code settings, which the workspace does not serve.
+    settings_row = {
+        "id": "opus",
+        "model": "databricks-claude-opus-4-1",
+        "displayName": "Opus 4.1",
+    }
+
+    async def _probe(_config: object) -> claude_native.ClaudeModelProbe:
+        return claude_native.ClaudeModelProbe(alias_rows=[settings_row], default_model=None)
+
+    monkeypatch.setattr(claude_native, "probe_claude_model_options", _probe)
+    host = _make_host_process()
+
+    result = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="req_1", harness="claude-native"),
+    )
+
+    assert result == HostModelOptionsResultFrame(
+        request_id="req_1",
+        status="ok",
+        models=[] if catalog_known and not managed_route else [settings_row],
+        routable_models=[],
+    )
+    _cleanup_host(host)
+
+
 async def test_model_catalog_prewarm_failure_does_not_block_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

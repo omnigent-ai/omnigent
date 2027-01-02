@@ -48,6 +48,7 @@ if sys.platform != "win32":
     import tty
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -523,6 +524,9 @@ class ClaudeNativeUcodeConfig:
     :param subscription_auth: Use the selected claude.ai login without inherited
         API keys or bearer tokens. Claude still owns its model configuration.
     :param catalog_stale: Model discovery failed and the provider models are cached.
+    :param served_models_known: ``routable_models`` is the endpoint's enumerated
+        inventory, so an empty one means it serves no Claude model rather than
+        that its models are unknown.
     """
 
     env: dict[str, str]
@@ -532,6 +536,7 @@ class ClaudeNativeUcodeConfig:
     model_overrides: dict[str, str] = field(default_factory=dict)
     subscription_auth: bool = False
     catalog_stale: bool = False
+    served_models_known: bool = False
 
     @property
     def require_model(self) -> bool:
@@ -1534,6 +1539,7 @@ def claude_catalog_fingerprint(claude_config: ClaudeNativeUcodeConfig | None) ->
         claude_config.api_key_helper if claude_config is not None else None,
         claude_config.model if claude_config is not None else None,
         sorted(claude_config.routable_models) if claude_config is not None else None,
+        claude_config.served_models_known if claude_config is not None else False,
         claude_config.subscription_auth if claude_config is not None else False,
         command,
         launch_args,
@@ -1564,6 +1570,13 @@ async def claude_model_catalog(
     :param claude_config: The resolved launch config, or ``None``.
     :returns: Catalog rows, or ``None`` when the probe failed.
     """
+    if (
+        claude_config is not None
+        and claude_config.served_models_known
+        and not claude_config.routable_models
+    ):
+        # The CLI would still list its own aliases and settings pins, none served.
+        return []
     probe = await probe_claude_model_options(claude_config)
     if probe is None:
         return None
@@ -4051,6 +4064,187 @@ def _connect_broker_default_model() -> str | None:
     return os.environ.get(_DATABRICKS_GATEWAY_MODEL_ENV, "").strip() or None
 
 
+#: Claude Code's per-family model pins, in default-model precedence.
+_CLAUDE_FAMILY_PIN_ENVS: tuple[tuple[str, str], ...] = (
+    ("opus", _ANTHROPIC_DEFAULT_OPUS_MODEL_ENV),
+    ("sonnet", _ANTHROPIC_DEFAULT_SONNET_MODEL_ENV),
+    ("haiku", _ANTHROPIC_DEFAULT_HAIKU_MODEL_ENV),
+    ("fable", _ANTHROPIC_DEFAULT_FABLE_MODEL_ENV),
+)
+
+
+@dataclass
+class _BrokerClaudeDiscovery:
+    started_at: float
+    result: Future[DatabricksClaudeCatalog | None] = field(default_factory=Future)
+    completed_at: float = 0.0
+    retry_after: float = 0.0
+
+
+#: The latest broker-authenticated discovery per workspace host. Concurrent resolves
+#: share its in-flight attempt instead of each running a broker and discovery round trip.
+_broker_claude_discovery: dict[str, _BrokerClaudeDiscovery] = {}
+#: The latest successful discovery per workspace host, reused while a refresh fails.
+_broker_claude_last_catalog: dict[str, DatabricksClaudeCatalog] = {}
+_broker_claude_discovery_lock = threading.Lock()
+
+
+@dataclass(frozen=True)
+class _BrokerConnectDefaults:
+    """
+    What a broker connect resolved before choosing a served default.
+
+    :param workspace_host: The connected workspace origin the launch routes to.
+    :param env: The launch env before any served-family pins.
+    :param fable_enabled: Whether the user opted into the Fable family.
+    :param cached_default: Whether the default came only from families cached at
+        host boot, which a live refresh replaces.
+    """
+
+    workspace_host: str
+    env: Mapping[str, str]
+    fable_enabled: bool
+    cached_default: bool
+
+
+#: The defaults of the latest broker connect in this context.
+_broker_connect_defaults: ContextVar[_BrokerConnectDefaults | None] = ContextVar(
+    "omnigent_broker_connect_defaults", default=None
+)
+
+
+def _pin_served_claude_families(
+    env: dict[str, str], families: Mapping[str, str], *, fable_enabled: bool
+) -> str | None:
+    """
+    Pin each served Claude family in *env* and return the default served model.
+
+    :param env: Launch env to update; existing pins win.
+    :param families: Served model per family, e.g. ``{"opus": "system.ai.claude-opus-5"}``.
+    :param fable_enabled: Whether the user opted into the Fable family.
+    :returns: The first served family model by precedence, or ``None`` when none is served.
+    """
+    default_model: str | None = None
+    for family, env_var in _CLAUDE_FAMILY_PIN_ENVS:
+        model_id = families.get(family)
+        if not model_id or (family == "fable" and not fable_enabled):
+            continue
+        env.setdefault(env_var, model_id)
+        default_model = default_model or model_id
+    custom_model_id = families.get(LEGACY_CUSTOM_SLOT_ROW_ID)
+    if custom_model_id:
+        # Host boot caches the newer Sonnet generation for the picker's custom slot.
+        env.setdefault(_ANTHROPIC_CUSTOM_MODEL_OPTION_ENV, custom_model_id)
+        env.setdefault(_ANTHROPIC_CUSTOM_MODEL_OPTION_NAME_ENV, "Sonnet 5")
+    return default_model
+
+
+def _broker_live_claude_catalog(workspace_host: str) -> DatabricksClaudeCatalog | None:
+    """
+    The connected workspace's live Claude catalog, authenticated by the broker bearer.
+
+    Concurrent resolves share one attempt. A catalog is reused within the caller's max
+    age, and a failed attempt holds for 60 seconds before retrying.
+
+    :param workspace_host: The connected workspace origin, e.g. ``"https://example.com"``.
+    :returns: The discovered catalog, or ``None`` when the bearer or discovery is
+        unavailable, or a shared attempt does not finish in time.
+    """
+    from omnigent.host.databricks_credential import broker_bearer
+    from omnigent.models.databricks_model_discovery import discover_databricks_claude_catalog
+
+    now = time.monotonic()
+    with _broker_claude_discovery_lock:
+        attempt = _broker_claude_discovery.get(workspace_host)
+        if attempt is not None and attempt.result.done():
+            catalog = attempt.result.result()
+            if (
+                catalog is not None
+                and now - attempt.completed_at < _live_discovery_max_age_s.get()
+            ):
+                return catalog
+        shared = attempt is not None and (
+            (
+                not attempt.result.done()
+                and now - attempt.started_at < _LIVE_DISCOVERY_ABANDON_AFTER_S
+            )
+            or now < attempt.retry_after
+        )
+        if not shared:
+            attempt = _BrokerClaudeDiscovery(started_at=now)
+            _broker_claude_discovery[workspace_host] = attempt
+    assert attempt is not None
+    if shared:
+        try:
+            return attempt.result.result(timeout=_LIVE_DISCOVERY_WAIT_TIMEOUT_S)
+        except FutureTimeoutError:
+            return None
+    catalog: DatabricksClaudeCatalog | None = None
+    try:
+        bearer = broker_bearer(workspace_host)
+        if bearer:
+            catalog = discover_databricks_claude_catalog(workspace_host, bearer)
+    except Exception as exc:
+        _logger.warning(
+            "native-claude connect: live Databricks model discovery failed (%s)",
+            exc,
+            exc_info=_logger.isEnabledFor(logging.DEBUG),
+        )
+    with _broker_claude_discovery_lock:
+        # A superseded attempt records its outcome on its own object, which no later
+        # resolve reads, so only the current attempt's outcome takes effect.
+        attempt.completed_at = time.monotonic()
+        if catalog is None:
+            attempt.retry_after = attempt.completed_at + _FAILED_LIVE_DISCOVERY_HOLD_S
+        elif _broker_claude_discovery.get(workspace_host) is attempt:
+            _broker_claude_last_catalog[workspace_host] = catalog
+    attempt.result.set_result(catalog)
+    return catalog
+
+
+def _live_served_claude_default(
+    defaults: _BrokerConnectDefaults,
+) -> tuple[dict[str, str], str | None, tuple[str, ...], bool] | None:
+    """
+    Pin the connected workspace's served Claude families for a broker launch.
+
+    The catalog is the family inventory: pins for families it no longer serves are
+    dropped. A workspace that serves none yields no model, which a launch refuses.
+
+    :param defaults: The broker connect's workspace, pre-pin env and Fable opt-in.
+    :returns: The pinned env, the default served model (``None`` when none is
+        served), every servable Claude id, and whether the catalog is a stale one
+        kept after a failed refresh; or ``None`` when discovery is unavailable and
+        none succeeded before.
+    """
+    from omnigent.models.claude_model_vocabulary import normalized_model_id
+
+    catalog = _broker_live_claude_catalog(defaults.workspace_host)
+    stale = catalog is None
+    if catalog is None:
+        with _broker_claude_discovery_lock:
+            catalog = _broker_claude_last_catalog.get(defaults.workspace_host)
+        if catalog is None:
+            return None
+    families = dict(catalog.families)
+    if not defaults.fable_enabled:
+        families.pop("fable", None)
+    served = tuple(
+        model_id
+        for model_id in catalog.model_ids
+        if defaults.fable_enabled or "fable" not in model_id.lower()
+    )
+    family_pin_envs = {env_var for _, env_var in _CLAUDE_FAMILY_PIN_ENVS}
+    env = {key: value for key, value in defaults.env.items() if key not in family_pin_envs}
+    served_normalized = {normalized_model_id(model_id) for model_id in served}
+    custom_model_id = env.get(_ANTHROPIC_CUSTOM_MODEL_OPTION_ENV)
+    if custom_model_id and normalized_model_id(custom_model_id) not in served_normalized:
+        env.pop(_ANTHROPIC_CUSTOM_MODEL_OPTION_ENV)
+        env.pop(_ANTHROPIC_CUSTOM_MODEL_OPTION_NAME_ENV, None)
+    model = _pin_served_claude_families(env, families, fable_enabled=defaults.fable_enabled)
+    return env, model, served, stale
+
+
 def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
     """Gateway config for a managed host connected via the credential broker.
 
@@ -4148,6 +4342,18 @@ def _connect_broker_claude_config() -> ClaudeNativeUcodeConfig | None:
         )
     env[_CLAUDE_CODE_API_KEY_HELPER_TTL_ENV] = str(_BROKER_APIKEY_HELPER_TTL_MS)
     model = model or env.get(_ANTHROPIC_MODEL_ENV) or _connect_broker_default_model()
+    fable_enabled = workspace_state is not None and workspace_state.fable_enabled
+    unpinned_env = dict(env)
+    cached_default = False
+    if model is None and workspace_state is not None:
+        # The families cached at host boot can exist before a default does.
+        model = _pin_served_claude_families(
+            env, workspace_state.claude_models, fable_enabled=fable_enabled
+        )
+        cached_default = model is not None
+    _broker_connect_defaults.set(
+        _BrokerConnectDefaults(workspace_host, unpinned_env, fable_enabled, cached_default)
+    )
     return ClaudeNativeUcodeConfig(env=env, api_key_helper=api_key_helper, model=model)
 
 
@@ -4283,6 +4489,34 @@ def resolve_native_claude_config(
     #    spec branch, where _resolve_provider_for_build also returns None for it).
     if not api_key_auth_precludes_broker(spec):
         broker_config = _connect_broker_claude_config()
+        defaults = _broker_connect_defaults.get()
+        if (
+            broker_config is not None
+            and defaults is not None
+            and refresh_models
+            and (broker_config.model is None or defaults.cached_default)
+        ):
+            # Without a configured default, launch on a model the gateway serves. A
+            # failed refresh keeps earlier families, marked stale; when none are
+            # served or known, the launch still fails for want of a model.
+            live = _live_served_claude_default(defaults)
+            if live is not None:
+                env, model, served, stale = live
+                broker_config = replace(
+                    broker_config,
+                    env=env,
+                    model=model,
+                    routable_models=served,
+                    model_overrides=served_canonical_overrides(served),
+                    catalog_stale=stale,
+                    # Managed settings that route elsewhere make the workspace's
+                    # inventory not the one Claude Code will use.
+                    served_models_known=not claude_managed_gateway_routes(
+                        _managed_settings_paths()
+                    ),
+                )
+            elif broker_config.model is not None:
+                broker_config = replace(broker_config, catalog_stale=True)
         if broker_config is not None:
             log_info_once(
                 _logger,
