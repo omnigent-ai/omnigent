@@ -1,4 +1,4 @@
-"""The session-init message carries the registered providers' text to the runner."""
+"""Session init carries providers' text to the runner, which keeps launch and update text."""
 
 from __future__ import annotations
 
@@ -144,6 +144,39 @@ async def test_paired_and_plain_providers_keep_both_texts_on_failure(
     )
     assert runner_instructions.latest_session_instructions(session.id) == launch_text
     assert runner_instructions.latest_session_update_instructions(session.id) == update_text
+
+
+def test_init_without_update_text_resends_checkpoint_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An older server's full text remains both launch and update text across checkpoints."""
+    from omnigent.runner import session_instructions as runner_instructions
+
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
+        monkeypatch.setattr(runner_instructions, state, {})
+    session = _conversation()
+    for launch_text in (
+        "Project guidance.\n\n## Saved role working state\n\nEarlier checkpoint.",
+        "Project guidance.\n\n## Saved role working state\n\nLatest checkpoint.",
+    ):
+        payload = build_runner_session_init_payload(session, server_version="1.0")
+        init = payload[SESSION_INIT_PAYLOAD_KEY]
+        assert isinstance(init, dict)
+        init["session_instructions"] = launch_text
+        assert "session_update_instructions" not in init
+        envelope = parse_runner_session_init_envelope(payload)
+        assert envelope is not None and envelope.session_update_instructions is None
+        runner_instructions.remember_session_instructions(
+            session.id, envelope.session_instructions, envelope.session_update_instructions
+        )
+        assert runner_instructions.latest_session_instructions(session.id) == launch_text
+        assert runner_instructions.latest_session_update_instructions(session.id) == launch_text
+        if "Earlier checkpoint." in launch_text:
+            runner_instructions.remember_given_instructions(session.id, launch_text)
+            assert runner_instructions.session_instructions_update(session.id) is None
+    update = runner_instructions.session_instructions_update(session.id)
+    assert update is not None and launch_text in update
+    assert "Latest checkpoint." in update
 
 
 async def test_without_a_provider_the_init_message_is_unchanged(register: _Register) -> None:

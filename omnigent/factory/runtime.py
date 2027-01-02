@@ -60,6 +60,7 @@ from omnigent.factory.project_settings import (
     SqlAlchemyFactorySettingsStore,
     factory_enabled,
     factory_settings,
+    team_project,
 )
 from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
@@ -93,7 +94,6 @@ from omnigent.stores.project_store.access import (
     Page,
     ProjectAccessProvider,
 )
-from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
@@ -376,7 +376,7 @@ class FactoryToolProvider(Protocol):
 
 
 class _ProjectReader:
-    """Reads a project by id in the current workspace, whoever owns it."""
+    """Reads a project by id in the current workspace, whoever owns it, with its owning team."""
 
     def __init__(self, storage_location: str) -> None:
         self._session = make_named_managed_session_maker(
@@ -384,27 +384,36 @@ class _ProjectReader:
         )
 
     def get(self, project_id: str) -> Project | None:
+        from sqlalchemy.orm import undefer
+
         parsed = parse_id(project_id)
         if parsed is None:
             return None
         with self._session("select_factory_project") as session:
-            row = session.get(SqlProject, (current_workspace_id(), parsed))
-            return project_entity(row) if row is not None else None
+            row = session.get(
+                SqlProject,
+                (current_workspace_id(), parsed),
+                options=[undefer(SqlProject.owner_team)],
+            )
+            return team_project(row) if row is not None else None
 
     def get_many(self, project_ids: Iterable[str]) -> dict[str, Project]:
         """Read distinct project primary keys in the current workspace for any owner."""
         from sqlalchemy import select
+        from sqlalchemy.orm import undefer
 
         parsed = {value for project_id in project_ids if (value := parse_id(project_id))}
         if not parsed:
             return {}
         with self._session("select_factory_projects") as session:
             rows = session.scalars(
-                select(SqlProject).where(
+                select(SqlProject)
+                .options(undefer(SqlProject.owner_team))
+                .where(
                     SqlProject.workspace_id == current_workspace_id(), SqlProject.id.in_(parsed)
                 )
             )
-            return {row.id: project_entity(row) for row in rows}
+            return {row.id: team_project(row) for row in rows}
 
 
 IDENTITY_START_TIMEOUT_SECONDS = 300
@@ -585,7 +594,7 @@ class FactoryRuntime:
         self.slack_reply_instructions: Callable[[Conversation, str, bool], str | None] | None = (
             None
         )
-        # The deployment's verified team for a project, read only through factory_team().
+        # The deployment's verified team for a project, read only through project_team().
         # It may make bounded blocking reads, so a caller on the event loop runs it in a
         # worker thread. ``None`` makes every project personal; a raise never reads as one.
         self.factory_team: Callable[[Project], FactoryTeam | None] | None = None
