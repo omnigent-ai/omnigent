@@ -418,21 +418,21 @@ wheels = [
 
 [[package]]
 name = "boxlite"
-version = "0.13.0"
+version = "0.17.4"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2b/51/d159cee9a19cf44d267d4826787535c17bbcd950473dbdb0de078e01b72e/boxlite-0.13.0-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:65dda87beff713e291d45b097d97e33b8d4072703db564c3826cb9c24cce6f74", size = 41403096, upload-time = "2026-11-11T17:40:55.736Z" },
-    { url = "https://files.pythonhosted.org/packages/a7/0b/4470e7f90042256177a9c3dc808b8ce626e4d172a0bd0536446885bbec08/boxlite-0.13.0-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:384ca41fe86b87d97c50aaec4b8f637284557a76b24b2faaf243505a938121c1", size = 43704366, upload-time = "2026-11-11T17:40:58.842Z" },
-    { url = "https://files.pythonhosted.org/packages/8c/5e/5ce9c22c54f6075030b3e76adda3d93f0db7b74bd5c30c0f1143debd5f66/boxlite-0.13.0-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:1419a343599df439e8d59904046fda484b7336f0a6177ac34a4be406ea426535", size = 40065112, upload-time = "2026-11-11T17:41:01.764Z" },
-    { url = "https://files.pythonhosted.org/packages/63/b5/8f63cf775447b85aaf29de1ff61582cc56959c3ca673ffa0654774f636c0/boxlite-0.13.0-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:c9d5f01af6dc18611db37940534be7f2ea415562c14aff6959a4fe8154e65395", size = 41402772, upload-time = "2026-11-11T17:41:05.126Z" },
-    { url = "https://files.pythonhosted.org/packages/2a/bb/341712f50e78171406017cbad091ccbecef7f4262fcc9b786c65aef7f128/boxlite-0.13.0-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:c050c53ba3a6d28ea8384c6a449847680d4635ba976c37e36e0fbcb472befd83", size = 43702300, upload-time = "2026-11-11T17:41:08.104Z" },
-    { url = "https://files.pythonhosted.org/packages/4a/4b/c0fabc00d2205c839403c519d559a75642e77e48d04a3b9140ef4bc8c32f/boxlite-0.13.0-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:a4441f56bb7d8320f172705a8f76737cbbed1054e262c8b8fc1295c5df6efa60", size = 40063353, upload-time = "2026-11-11T17:41:11.164Z" },
-    { url = "https://files.pythonhosted.org/packages/00/0d/05791dfd40d9c8f46b4e82c57d3afcc9b1de9d6d02c3d955133f72dc80c8/boxlite-0.13.0-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:df4ab20d9238228bcf42a9becb2ce44102373aae14312f382d4a759f1548116c", size = 41403127, upload-time = "2026-11-11T17:41:14.523Z" },
-    { url = "https://files.pythonhosted.org/packages/b3/91/ea130a584c38300c5655350e0c4f8f37f6e7ddd8b2be3aac3dd6619b76dc/boxlite-0.13.0-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:796587b3a8ab0e487f59a12f2a885c9a3bc08effa2859260ebfdf5ede1cf7667", size = 43704339, upload-time = "2026-11-11T17:41:17.697Z" },
-    { url = "https://files.pythonhosted.org/packages/95/da/f349b42cca0901de5c60929f7c6a47e2df46b241f73abd43dcaff4458ea0/boxlite-0.13.0-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:81a16b65f54faffe446062e71f9b04b5187e8705b24898ecd8cff05e94fad585", size = 40061562, upload-time = "2026-11-11T17:41:20.806Z" },
-    { url = "https://files.pythonhosted.org/packages/2e/04/64eba0316a101a213e0c7d59c577865006a83a2410f0ee7784bbeda11418/boxlite-0.13.0-cp314-cp314t-macosx_14_0_arm64.whl", hash = "sha256:b0f4e89148c609d8aff64c51c5f8a3b903258afea0c4f1871f51ba1b83968ca8", size = 41396344, upload-time = "2026-11-11T17:41:23.818Z" },
-    { url = "https://files.pythonhosted.org/packages/27/da/43c0d7098fac4eab1993a2a306ac3283b2908f737586c976b4244f3e75d6/boxlite-0.13.0-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:94565fc44cc3ec6e9d951969e39e346672081d023e48739050b6a904005d9cc3", size = 43704600, upload-time = "2026-11-11T17:41:26.813Z" },
-    { url = "https://files.pythonhosted.org/packages/cd/5e/aecf4eeb690dcee748d0eddc820b79947b393e23dae0cc660fec04e66453/boxlite-0.13.0-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:2107306ddc0a4be98e787acce2001f2b508b0023896f4cd13c5e8d16318112c2", size = 40064129, upload-time = "2026-11-11T17:41:30.028Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/04/1e1b0990228677d34a710f0214e360d05ada068265281e9194a56e059973/boxlite-0.17.4-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:6b1825a4d3a8eff8a482f798371788ec190031b760f2bf0776b3331b4253149b", size = 39252389, upload-time = "2026-12-23T01:24:09.194Z" },
+    { url = "https://files.pythonhosted.org/packages/1c/9d/84a876916c16c3d54c7f6fc6e52847b81ba9d565fa876fe200f35dd7d65e/boxlite-0.17.4-cp312-cp312-manylinux_2_28_aarch64.whl", hash = "sha256:cd22d94b220f013bb4d2db5a667aa639e6f023f5ce71a22fd5d07c779ef1f581", size = 39992942, upload-time = "2026-12-23T01:24:13.431Z" },
+    { url = "https://files.pythonhosted.org/packages/a4/7e/ec039bc9f7c72afe6b1bdfd70a2e372600b83e39b85d64ff23fe27bfe6ae/boxlite-0.17.4-cp312-cp312-manylinux_2_28_x86_64.whl", hash = "sha256:1603c78da5ac389bd9c3e0faab1650d90510418fe4f76d2119d19b2400bbc9bc", size = 39265229, upload-time = "2026-12-23T01:24:17.7Z" },
+    { url = "https://files.pythonhosted.org/packages/10/d5/9c6f21f273c702c29a8b63c359b63a4343d96c3f6b04ea8572e2d4b1e67e/boxlite-0.17.4-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:1499379a5eee421a761feb852e5161d03615d7146042c501e0316756ca9e7b9b", size = 39252779, upload-time = "2026-12-23T01:24:22.433Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/a6/a8ebff00f6e520df45722bd8985a8a13609a59ef0ac2454c52f678bc14b4/boxlite-0.17.4-cp313-cp313-manylinux_2_28_aarch64.whl", hash = "sha256:d8f3d1150c171030fd34cc3f0134f2df0dd644a2010139ab789bb0a111415a81", size = 39992940, upload-time = "2026-12-23T01:24:26.927Z" },
+    { url = "https://files.pythonhosted.org/packages/54/b5/caa89ab612e01769a9495773939d95df3830667b0ce7b1cb233f3365be5f/boxlite-0.17.4-cp313-cp313-manylinux_2_28_x86_64.whl", hash = "sha256:a02174ecaf36c6cdcaa923aeacfda39b8623b6455881edecf3b15512991b29f8", size = 39266116, upload-time = "2026-12-23T01:24:31.371Z" },
+    { url = "https://files.pythonhosted.org/packages/77/ef/c8af44bc2e62750662835f47205d989b5e4c15d9bf451fe85bf3147d9258/boxlite-0.17.4-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:5c3380045ea2c7150ed889c421554532945dff64f5cc39ecb9dd6dd6065f23d7", size = 39256527, upload-time = "2026-12-23T01:24:35.505Z" },
+    { url = "https://files.pythonhosted.org/packages/f9/93/f39347107c60ab2937222dfe88aca5326f9ea1b30acf11ab96bababe7479/boxlite-0.17.4-cp314-cp314-manylinux_2_28_aarch64.whl", hash = "sha256:1cd2842a6ff5215cd3ab4716699e2acf06711ad90c0d8a2b8803de183a528d12", size = 40003405, upload-time = "2026-12-23T01:24:39.873Z" },
+    { url = "https://files.pythonhosted.org/packages/df/ba/c9d95afaf7bf67bfc808a6e9e020c1c2275d34e1d02ed4d93e89504e0cb5/boxlite-0.17.4-cp314-cp314-manylinux_2_28_x86_64.whl", hash = "sha256:56152c16320debd634c2d7cf4a8f8fe822a18e0608f31a8142b0dc4bc9a5dfff", size = 39273932, upload-time = "2026-12-23T01:24:43.887Z" },
+    { url = "https://files.pythonhosted.org/packages/1d/bc/47eae1cc15b05672a196da4590f5d1456c6eeb8af4de728da017d147308a/boxlite-0.17.4-cp314-cp314t-macosx_14_0_arm64.whl", hash = "sha256:656d19c716d76e22d8478e8a4e6d2dd6ffefd7136f456379d3ccf39995a42fc8", size = 39262668, upload-time = "2026-12-23T01:24:47.869Z" },
+    { url = "https://files.pythonhosted.org/packages/2b/ca/c6f907a0aca3eb87b2e6fa94158e59c1ce610e7adc289c951f3187f24513/boxlite-0.17.4-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:073d51e9e2231a44fa03e16bf110bacd4c7d9df6b128039f96094fcb93738334", size = 40009797, upload-time = "2026-12-23T01:24:52.452Z" },
+    { url = "https://files.pythonhosted.org/packages/e2/17/fabe6b913c2e870ba5196e35707e1e08c346665743e11c7dc083397ded19/boxlite-0.17.4-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:383946d6b46b0d2c90fd4e1b9a824a96f19d0a7a5f7315af39d41d44c382c0bb", size = 39284860, upload-time = "2026-12-23T01:24:56.871Z" },
 ]
 
 [[package]]
@@ -3141,7 +3141,7 @@ wheels = [
 
 [[package]]
 name = "omnigent"
-version = "0.28.0.dev0"
+version = "0.28.0.dev20270102"
 source = { editable = "." }
 default-groups = []
 dependencies = [
@@ -3556,7 +3556,7 @@ test = [
 
 [[package]]
 name = "omnigent-client"
-version = "0.28.0.dev0"
+version = "0.28.0.dev20270102"
 source = { editable = "sdks/python-client" }
 dependencies = [
     { name = "httpx" },
@@ -3600,7 +3600,7 @@ dev = [
 
 [[package]]
 name = "omnigent-slack"
-version = "0.28.0.dev0"
+version = "0.28.0.dev20270102"
 source = { editable = "integrations/slack" }
 dependencies = [
     { name = "aiohttp" },
@@ -3625,7 +3625,7 @@ requires-dist = [
 
 [[package]]
 name = "omnigent-ui-sdk"
-version = "0.28.0.dev0"
+version = "0.28.0.dev20270102"
 source = { editable = "sdks/ui" }
 dependencies = [
     { name = "omnigent-client" },
@@ -3636,7 +3636,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "omnigent-client", specifier = "==0.28.0.dev0" },
+    { name = "omnigent-client", specifier = "==0.28.0.dev20270102" },
     { name = "prompt-toolkit", specifier = ">=3" },
     { name = "pyyaml", specifier = ">=6.0,<7" },
     { name = "rich", specifier = ">=13" },
@@ -4448,7 +4448,7 @@ name = "protobuf-py"
 version = "0.7.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "protobuf-py-ext", marker = "platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin' or (platform_machine == 'aarch64' or platform_machine == 'x86_64') and platform_python_implementation == 'CPython' and sys_platform == 'linux' or (platform_machine == 'AMD64' or platform_machine == 'ARM64') and platform_python_implementation == 'CPython' and sys_platform == 'win32'" },
+    { name = "protobuf-py-ext", marker = "(platform_machine == 'arm64' and platform_python_implementation == 'CPython' and sys_platform == 'darwin') or (platform_machine == 'aarch64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'x86_64' and platform_python_implementation == 'CPython' and sys_platform == 'linux') or (platform_machine == 'AMD64' and platform_python_implementation == 'CPython' and sys_platform == 'win32') or (platform_machine == 'ARM64' and platform_python_implementation == 'CPython' and sys_platform == 'win32')" },
     { name = "protobuf-py-pure" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/f2/fd/905856e412bd77c9e64948547fdf4441e21871912b9df3d42a41b61d48e8/protobuf_py-0.7.0.tar.gz", hash = "sha256:2cec47c0462f8d0bfc1a1cbbe9cf766ec65ca95130700f0afeb962e9d7d3454f", size = 8396, upload-time = "2026-10-22T05:40:37.533Z" }
