@@ -113,6 +113,8 @@ def test_alt_drag_selects_a_column_and_the_palette_grows_it(
     page.keyboard.up("Alt")
     # Column select down grows the dragged box itself, not only its last line.
     run_palette(page, "Column select down")
+    # The closing palette hands focus back a moment after it disappears.
+    expect(editor.locator(".cm-content")).to_be_focused()
     page.keyboard.type("# ")
     expect(lines).to_have_text(
         ["# alpha = 1", "# beta = 2", "# gamma = 3", "# delta = 4", ""], timeout=10_000
@@ -121,6 +123,7 @@ def test_alt_drag_selects_a_column_and_the_palette_grows_it(
     # From one cursor, the palette's Column select up grows a box over the line above.
     lines.nth(3).click(position={"x": 1, "y": 5})
     run_palette(page, "Column select up")
+    expect(editor.locator(".cm-content")).to_be_focused()
     page.keyboard.type("! ")
     expect(lines).to_have_text(
         ["# alpha = 1", "# beta = 2", "! # gamma = 3", "! # delta = 4", ""], timeout=10_000

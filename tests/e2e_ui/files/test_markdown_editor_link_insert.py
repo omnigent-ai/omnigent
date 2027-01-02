@@ -172,6 +172,8 @@ def test_link_inserted_at_caret_uses_its_own_text(
     page = _open_editor(request, base_url, session_id)
 
     _editor(page).get_by_text("Read the rollout guide").click()
+    # ProseMirror may set the caret back 20 ms after focus; this later timer ends after that.
+    page.evaluate("() => new Promise((done) => setTimeout(done, 20))")
     page.keyboard.press("End")
     page.keyboard.type(" Track it in ", delay=40)
     _file_viewer(page).get_by_role("button", name="Link", exact=True).click()

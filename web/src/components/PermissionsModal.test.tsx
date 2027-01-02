@@ -2833,7 +2833,12 @@ describe("PermissionsModal", () => {
     };
 
     it("in template mode grants only template use and offers the template link", async () => {
-      const template = { ...space, share_mode: "template" as const, template_id: "tpl-1" };
+      const template = {
+        ...space,
+        share_mode: "template" as const,
+        template_id: "tpl-1",
+        published_revision: "rev-1",
+      };
       listSpaceMock.mockResolvedValue(grantList([grantee("bob@example.com", 0, "Bob")]));
       grantShareMock.mockResolvedValue(grantee("carol@example.com", 0));
 
@@ -2853,8 +2858,13 @@ describe("PermissionsModal", () => {
       expect(screen.queryByText(/Can view lets people use it/)).toBeNull();
       expect(screen.queryByText(/Can manage also lets/)).toBeNull();
       expect(
-        screen.getByText(/make a space of their own from its page and defaults/),
+        screen.getByText(
+          /make a space of their own from its published page, guide and sample data/,
+        ),
       ).toBeInTheDocument();
+      expect(screen.getByText("Its code and guide are copied")).toBeInTheDocument();
+      expect(screen.getByText(/live records aren't copied/)).toBeInTheDocument();
+      expect(screen.queryByText("They will see its records")).toBeNull();
       fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
         target: { value: "carol@example.com" },
       });
@@ -2961,7 +2971,11 @@ describe("PermissionsModal", () => {
     it("in space mode offers view, edit and manage, not template use", async () => {
       listSpaceMock.mockResolvedValue(grantList([grantee("bob@example.com", 1, "Bob")]));
       render(
-        <PermissionsModal space={{ ...space, share_mode: "space" }} open onOpenChange={() => {}} />,
+        <PermissionsModal
+          space={{ ...space, share_mode: "space", published_revision: "rev-1" }}
+          open
+          onOpenChange={() => {}}
+        />,
         {
           wrapper: createInfoWrapper(TEMPLATES),
         },
@@ -2973,6 +2987,8 @@ describe("PermissionsModal", () => {
       fireEvent.keyDown(trigger, { key: "Enter" });
       expect(await screen.findByRole("option", { name: "Can manage" })).toBeInTheDocument();
       expect(screen.queryByRole("option", { name: "Can use as template" })).toBeNull();
+      expect(screen.getByText("They will see its records")).toBeInTheDocument();
+      expect(screen.getByText(/can see its records and comments/)).toBeInTheDocument();
     });
 
     it("doesn't offer template sharing on a server that doesn't say it supports it", async () => {
@@ -2987,6 +3003,8 @@ describe("PermissionsModal", () => {
       fireEvent.keyDown(trigger, { key: "Enter" });
       expect(await screen.findByRole("option", { name: "Can view" })).toBeInTheDocument();
       expect(screen.queryByRole("option", { name: "Can use as template" })).toBeNull();
+      // Nothing is published here, so there is no data to warn about.
+      expect(screen.queryByText("They will see its records")).toBeNull();
     });
 
     it("names the owner and asks before a manager gives up their own access", async () => {
