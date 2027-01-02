@@ -22,6 +22,7 @@ from omnigent.db.enum_codecs import (
     encode_policy_scope,
     encode_policy_type,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     SchemaPolicy,
     get_or_create_engine,
@@ -31,6 +32,8 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import Policy
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.stores import policy_store as policy_store_module
 from omnigent.stores.policy_store import (
     ManagedSessionPolicy,
@@ -38,6 +41,9 @@ from omnigent.stores.policy_store import (
     SessionPolicyLimitExceeded,
     SessionPolicyNameConflict,
 )
+
+# Keyset page size for bounded duplicate-name checks in ``create``.
+_INSERT_POLICY_NAME_PAGE_SIZE = 500
 
 
 def _to_entity(row: SqlPolicy) -> Policy:
@@ -173,13 +179,52 @@ class SqlAlchemyPolicyStore(PolicyStore):
         encoded_params = json.dumps(factory_params) if factory_params else None
 
         def write(session: Session) -> Policy:
-            existing = session.scalar(_name_taken_query(name, session_id=session_id))
-            if existing is not None:
-                raise IntegrityError(
-                    "Duplicate session policy name",
-                    params={"name": name},
-                    orig=Exception(f"UNIQUE constraint: name={name!r}"),
-                )
+            if bounded_store_reads_p1_enabled():
+                workspace_id = current_workspace_id()
+                session_scope = encode_policy_scope("session")
+                target_cksum = policy_name_cksum(name)
+                dialect_name = self._engine.dialect.name
+                max_scan_rows = 10_000
+                examined = 0
+                after_id: str | None = None
+                while True:
+                    page_limit = min(_INSERT_POLICY_NAME_PAGE_SIZE, max_scan_rows - examined + 1)
+                    stmt = (
+                        select(SqlPolicy.id, SqlPolicy.name_cksum)
+                        .with_hint(SqlPolicy, "FORCE INDEX (ix_policies_scope_session)", "mysql")
+                        .where(
+                            SqlPolicy.workspace_id == workspace_id,
+                            SqlPolicy.scope == session_scope,
+                            SqlPolicy.session_id == session_id,
+                        )
+                    )
+                    if after_id is not None:
+                        stmt = stmt.where(keyset_after(dialect_name, (SqlPolicy.id,), (after_id,)))
+                    stmt = stmt.order_by(asc(SqlPolicy.id)).limit(page_limit)
+                    page = list(session.execute(stmt).all())
+                    if any(row.name_cksum == target_cksum for row in page):
+                        raise IntegrityError(
+                            "Duplicate session policy name",
+                            params={"name": name},
+                            orig=Exception(f"UNIQUE constraint: name={name!r}"),
+                        )
+                    examined += len(page)
+                    if len(page) < page_limit:
+                        break
+                    if examined > max_scan_rows:
+                        raise OmnigentError(
+                            "Too many session policies to verify unique name",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    after_id = page[-1].id
+            else:
+                existing = session.scalar(_name_taken_query(name, session_id=session_id))
+                if existing is not None:
+                    raise IntegrityError(
+                        "Duplicate session policy name",
+                        params={"name": name},
+                        orig=Exception(f"UNIQUE constraint: name={name!r}"),
+                    )
             row = SqlPolicy(
                 id=policy_id,
                 name=name,
