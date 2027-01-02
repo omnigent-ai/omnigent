@@ -160,6 +160,7 @@ from omnigent.models.claude_model_vocabulary import (
     CUSTOM_MODEL_OPTION_ENV_VAR,
     CUSTOM_MODEL_OPTION_NAME_ENV_VAR,
     LEGACY_CUSTOM_SLOT_ROW_ID,
+    approved_model_pins,
     claude_model_alias,
     served_canonical_overrides,
 )
@@ -4208,14 +4209,24 @@ def resolve_native_claude_config(
             inference_config, "claude-native", spec.executor.auth if spec is not None else None
         )
         assert bound is not None
-        resolve_bound_model(
+        selected = resolve_bound_model(
             inference_config, "claude-native", spec.executor.model if spec is not None else None
         )
-        resolved = _native_claude_config_from_entry(bound, refresh_models=refresh_models)
+        pinned = bound.kind == "databricks" and inference_config.get("model_policy") is True
+        resolved = _native_claude_config_from_entry(
+            bound, refresh_models=refresh_models and not pinned
+        )
         if resolved is None:
             raise ValueError(f"Configured provider {bound.name!r} cannot route Claude Code.")
         if binding.model_allowlist is not None:
             resolved = replace(resolved, routable_models=binding.model_allowlist)
+        if pinned and binding.model_allowlist and selected:
+            resolved = replace(
+                resolved,
+                model=selected,
+                env={**resolved.env, **approved_model_pins(binding.model_allowlist, selected)},
+                model_overrides=served_canonical_overrides(binding.model_allowlist),
+            )
         return resolved
 
     # 1. Spec-driven: reuse the harness routing precedence verbatim. A

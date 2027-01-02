@@ -76,6 +76,7 @@ from omnigent.llms.adapters._content import parse_data_uri as _parse_replay_data
 from omnigent.models import model_catalog
 from omnigent.models.claude_model_vocabulary import (
     ALIAS_MODEL_ENV_VARS,
+    approved_model_pins,
     served_alias_pins,
     served_canonical_overrides,
 )
@@ -1964,6 +1965,7 @@ class _GatewayModelVocabulary(NamedTuple):
 
     alias_pins: dict[str, str]
     model_overrides: dict[str, str]
+    authoritative: bool = False
 
 
 _EMPTY_GATEWAY_VOCABULARY = _GatewayModelVocabulary(alias_pins={}, model_overrides={})
@@ -3947,6 +3949,28 @@ class ClaudeSDKExecutor(Executor):
         base_url = env.get("ANTHROPIC_BASE_URL")
         if not self._gateway or not base_url:
             return {}
+        if self._gateway_vocabulary is None and os.environ.get("OMNIGENT_INFERENCE_CONFIG"):
+            from omnigent.inference_config import (
+                binding_for_harness,
+                load_runtime_inference_config,
+                resolve_bound_provider,
+            )
+
+            config = load_runtime_inference_config({})
+            binding = binding_for_harness(config, "claude-sdk")
+            if (
+                config.get("model_policy") is True
+                and binding
+                and binding.model_allowlist
+                and binding.default_model
+                and (provider := resolve_bound_provider(config, "claude-sdk")) is not None
+                and provider.kind == "databricks"
+            ):
+                self._gateway_vocabulary = _GatewayModelVocabulary(
+                    alias_pins=approved_model_pins(binding.model_allowlist, binding.default_model),
+                    model_overrides=served_canonical_overrides(binding.model_allowlist),
+                    authoritative=True,
+                )
         if self._gateway_vocabulary is None:
             access = self._prepared_cli.model_access if self._prepared_cli is not None else None
             if access is not None:
@@ -3963,8 +3987,11 @@ class ClaudeSDKExecutor(Executor):
                     _gateway_model_vocabulary, base_url, auth_command, static_api_key
                 )
         assert self._gateway_vocabulary is not None
-        for var, model_id in self._gateway_vocabulary.alias_pins.items():
-            env.setdefault(var, model_id)
+        if self._gateway_vocabulary.authoritative:
+            env.update(self._gateway_vocabulary.alias_pins)
+        else:
+            for var, model_id in self._gateway_vocabulary.alias_pins.items():
+                env.setdefault(var, model_id)
         return self._gateway_vocabulary.model_overrides
 
     def _install_framework_context_hook(

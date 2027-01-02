@@ -2469,6 +2469,33 @@ class TestResolveGatewayEnv(unittest.TestCase):
 
 
 class TestGatewayModelVocabulary(unittest.TestCase):
+    def test_approved_model_replaces_ambient_aliases_without_discovery(self):
+        from omnigent.inference_config import inference_config_scope
+        from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+        selected = "catalog.team.Custom_Sonnet"
+        binding = {"provider": "db", "default_model": selected, "model_allowlist": [selected]}
+        config = {
+            "model_policy": True,
+            "providers": {"db": {"kind": "databricks", "profile": "DEFAULT"}},
+            "inference": {"harnesses": {"claude-sdk": binding}},
+        }
+        executor = ClaudeSDKExecutor.__new__(ClaudeSDKExecutor)
+        executor._gateway = True
+        executor._gateway_vocabulary = None
+        env = {
+            "ANTHROPIC_BASE_URL": "https://gw.example.com",
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": "stale",
+        }
+        with (
+            patch.dict(os.environ, {"OMNIGENT_INFERENCE_CONFIG": "saved"}),
+            inference_config_scope(config),
+            patch("omnigent.inner.claude_sdk_executor._gateway_model_vocabulary") as discovery,
+        ):
+            _run(executor._apply_gateway_model_vocabulary(env, None))
+        discovery.assert_not_called()
+        self.assertEqual(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], selected)
+
     def test_brokered_credential_failure_does_not_abort_or_cache_discovery(self):
         from omnigent.inner.claude_sdk_executor import (
             ClaudeSDKExecutor,

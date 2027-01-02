@@ -473,6 +473,16 @@ def served_alias_pins(model_ids: Iterable[str]) -> dict[str, str]:
     return pins
 
 
+def approved_model_pins(model_ids: tuple[str, ...], default: str) -> dict[str, str]:
+    """Keep Claude's implicit family choices and custom slot inside the approved catalog."""
+    pins = served_alias_pins(model_ids)
+    return {
+        **{var: pins.get(alias, default) for alias, var in ALIAS_MODEL_ENV_VARS.items()},
+        CUSTOM_MODEL_OPTION_ENV_VAR: default,
+        CUSTOM_MODEL_OPTION_NAME_ENV_VAR: default,
+    }
+
+
 def canonical_claude_id(model_id: str) -> str | None:
     """The canonical vendor spelling a gateway's id wraps.
 
