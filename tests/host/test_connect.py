@@ -879,6 +879,72 @@ async def test_handle_model_options_serves_the_pi_harness(
     )
 
 
+@pytest.mark.parametrize(
+    ("harness", "module", "attribute"),
+    [
+        (
+            "antigravity-native",
+            "omnigent.harnesses.antigravity_native.models",
+            "agy_model_options",
+        ),
+        ("agy-native", "omnigent.harnesses.antigravity_native.models", "agy_model_options"),
+        ("antigravity-acp", "omnigent.harnesses.antigravity_native.models", "agy_model_options"),
+        ("grok", "omnigent.acp_cli_models", "grok_model_options"),
+        ("grok-build", "omnigent.acp_cli_models", "grok_model_options"),
+    ],
+)
+async def test_handle_model_options_serves_agy_and_grok_catalogs(
+    monkeypatch: pytest.MonkeyPatch, harness: str, module: str, attribute: str
+) -> None:
+    """Both CLIs own their catalogs, so the host serves what the CLI reports."""
+    from omnigent.host import connect as host_connect
+
+    monkeypatch.setattr(host_connect, "_model_configuration_source_for_harness", lambda _h: None)
+    rows = [{"id": "m-1", "displayName": "Model 1", "isDefault": True}]
+    monkeypatch.setattr(f"{module}.{attribute}", lambda: rows)
+    host = _make_host_process()
+
+    result = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="req", harness=harness),
+    )
+
+    assert result == HostModelOptionsResultFrame(request_id="req", status="ok", models=rows)
+
+
+@pytest.mark.parametrize(
+    ("harness", "module", "attribute", "label"),
+    [
+        (
+            "antigravity-native",
+            "omnigent.harnesses.antigravity_native.models",
+            "agy_model_options",
+            "Antigravity",
+        ),
+        ("grok", "omnigent.acp_cli_models", "grok_model_options", "Grok Build"),
+    ],
+)
+async def test_handle_model_options_agy_and_grok_failures_are_failed(
+    monkeypatch: pytest.MonkeyPatch, harness: str, module: str, attribute: str, label: str
+) -> None:
+    """A CLI that can't list its models is a failed lookup, never a host crash."""
+
+    def broken() -> list[dict[str, object]]:
+        raise RuntimeError("cli exploded with a secret-ish detail")
+
+    monkeypatch.setattr(f"{module}.{attribute}", broken)
+    host = _make_host_process()
+
+    result = await host._handle_model_options(
+        HostModelOptionsFrame(request_id="req", harness=harness),
+    )
+
+    assert result == HostModelOptionsResultFrame(
+        request_id="req",
+        status="failed",
+        error=f"failed to resolve {label} model options",
+    )
+
+
 @pytest.mark.parametrize("harness", ["devin-native", "native-devin", "devin"])
 async def test_handle_model_options_missing_devin_is_quiet(
     monkeypatch: pytest.MonkeyPatch,
