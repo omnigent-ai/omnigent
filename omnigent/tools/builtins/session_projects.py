@@ -175,8 +175,7 @@ class SysProjectUpdateTool(Tool):
             "Rename one of the user's projects or change its emoji icon, the same as the "
             "sidebar's project menu. Name the project as sys_project_list shows it, and "
             "pass only the fields to change. Its sessions stay in it, and running "
-            "sessions keep working; status partial lists sessions_not_moved that "
-            "stayed under the old name."
+            "sessions keep working."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -225,8 +224,10 @@ class SysSessionLinkPrTool(Tool):
             "Defaults to the current session; another session must be one you own, "
             "since the link runs as its host's GitHub account. "
             "Its host or runner must be online and able to read the PR. "
-            "Requires scripted sessions enabled on the server and a private or "
-            "read-only-shared calling session. This updates the association only."
+            "Requires scripted sessions enabled on the server and a calling session "
+            "you own. This updates the association only. It "
+            "answers with how many PRs the session links, plus a linked PR's title and "
+            "state when its host reported them."
         )
 
     def get_schema(self) -> dict[str, Any]:

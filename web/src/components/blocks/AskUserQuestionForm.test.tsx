@@ -1,7 +1,6 @@
 // Keyboard driving for AskUserQuestion forms: Enter advances or submits, digits
-// pick options, Escape cancels. Keys pressed outside a form reach it only when it
-// is keyboardActive, and never while a text field, composer menu, dialog, or other
-// focused control owns them.
+// pick options. Keys act only from inside the form, and Escape never declines.
+// Enter submits only once the user has chosen every answer; defaults don't count.
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -91,7 +90,7 @@ afterEach(() => {
 /** Renders the form; `beside` is rendered after it, outside the form's root. */
 function renderForm(
   questions: ClaudeQuestion[],
-  options: { keyboardActive?: boolean; beside?: ReactNode; codeMirror?: boolean } = {},
+  options: { beside?: ReactNode; codeMirror?: boolean } = {},
 ) {
   const onSubmit = vi.fn();
   const onReject = vi.fn();
@@ -101,7 +100,6 @@ function renderForm(
       questions={questions}
       onSubmit={onSubmit}
       onReject={onReject}
-      keyboardActive={options.keyboardActive ?? true}
     />
   );
   render(
@@ -172,6 +170,9 @@ function nativeInput(field: HTMLTextAreaElement, value: string, inputType: strin
 
 const progress = () => screen.getByTestId("ask-user-question-progress").textContent;
 const pressOnPage = (init: KeyboardEventInit) => fireEvent.keyDown(document.body, init);
+/** A key pressed with focus on the form's question, which counts as inside the form. */
+const pressInForm = (init: KeyboardEventInit) =>
+  fireEvent.keyDown(screen.getByTestId("ask-user-question-section"), init);
 const keyHints = () => document.querySelectorAll('[data-slot="shortcut-keys"]');
 
 /** Stubs `window.matchMedia` so the named media queries match. */
@@ -195,7 +196,6 @@ describe("AskUserQuestionForm — two copies of one question", () => {
           questions={[framework]}
           onSubmit={onSubmit}
           onReject={vi.fn()}
-          keyboardActive={false}
         />
       </div>
     );
@@ -221,7 +221,7 @@ describe("AskUserQuestionForm — two copies of one question", () => {
 describe("AskUserQuestionForm — Enter", () => {
   it("advances to the next question while answers are missing", () => {
     renderForm([framework, snacks]);
-    pressOnPage({ key: "Enter" });
+    pressInForm({ key: "Enter" });
     expect(progress()).toBe("Question 2 of 2:");
   });
 
@@ -230,7 +230,7 @@ describe("AskUserQuestionForm — Enter", () => {
     fireEvent.click(screen.getByLabelText("React"));
     fireEvent.click(screen.getByTestId("ask-user-question-next"));
     fireEvent.click(screen.getByLabelText("Popcorn"));
-    pressOnPage({ key: "Enter" });
+    pressInForm({ key: "Enter" });
     expect(onSubmit).toHaveBeenCalledTimes(1);
     expect(onSubmit).toHaveBeenCalledWith({ framework: "React", snacks: ["Popcorn"] });
   });
@@ -242,7 +242,7 @@ describe("AskUserQuestionForm — Enter", () => {
     fireEvent.click(screen.getByLabelText("Popcorn"));
     fireEvent.click(screen.getByTestId("ask-user-question-prev"));
     expect(progress()).toBe("Question 1 of 2:");
-    pressOnPage({ key: "Enter" });
+    pressInForm({ key: "Enter" });
     expect(onSubmit).toHaveBeenCalledWith({ framework: "React", snacks: ["Popcorn"] });
   });
 
@@ -251,8 +251,81 @@ describe("AskUserQuestionForm — Enter", () => {
     renderForm([snacks, framework, color]);
     fireEvent.click(screen.getByTestId("ask-user-question-next"));
     fireEvent.click(screen.getByTestId("ask-user-question-next"));
-    pressOnPage({ key: "Enter" });
+    pressInForm({ key: "Enter" });
     expect(progress()).toBe("Question 1 of 3:");
+  });
+
+  it("does not submit the preselected defaults from the keyboard", () => {
+    const { onSubmit } = renderForm([framework]);
+    pressInForm({ key: "Enter" });
+    expect(onSubmit).not.toHaveBeenCalled();
+    // The preselection stays, so the Submit button still sends the first option.
+    expect(screen.getByRole("button", { name: "Submit" })).toBeEnabled();
+  });
+
+  it("submits once the user has chosen the answer from the keyboard", () => {
+    const { onSubmit } = renderForm([framework]);
+    pressInForm({ key: "2" });
+    pressInForm({ key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ framework: "Vue" });
+  });
+
+  it("moves through unseen questions and never sends their defaults", () => {
+    const { onSubmit } = renderForm([framework, color]);
+    // The first question is chosen, and the second keeps its default.
+    pressInForm({ key: "2" });
+    pressInForm({ key: "Enter" });
+    expect(progress()).toBe("Question 2 of 2:");
+    // The default on the last question is not a choice, so Enter stays put and sends nothing.
+    pressInForm({ key: "Enter" });
+    expect(progress()).toBe("Question 2 of 2:");
+    expect(onSubmit).not.toHaveBeenCalled();
+    pressInForm({ key: "1" });
+    pressInForm({ key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ framework: "Vue", color: "Red" });
+  });
+
+  it("submits a prefilled answer the user picks with the digit key, unchanged", () => {
+    const note: ClaudeQuestion = {
+      id: "note",
+      question: "Any note?",
+      multiSelect: false,
+      options: [],
+      textInput: { default: "Draft" },
+    };
+    const { onSubmit } = renderForm([note]);
+    pressInForm({ key: "1" });
+    pressInForm({ key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ note: "Draft" });
+  });
+
+  it("submits a prefilled answer the user clicks, unchanged", () => {
+    const note: ClaudeQuestion = {
+      id: "note",
+      question: "Any note?",
+      multiSelect: false,
+      options: [],
+      textInput: { default: "Draft" },
+    };
+    const { onSubmit } = renderForm([note]);
+    fireEvent.click(screen.getByTestId("ask-user-question-custom-toggle"));
+    pressInForm({ key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ note: "Draft" });
+  });
+
+  it("submits an answer the user cleared from a prefilled default", () => {
+    const note: ClaudeQuestion = {
+      id: "note",
+      question: "Any note?",
+      multiSelect: false,
+      options: [{ label: "None" }],
+      textInput: { default: "Draft" },
+    };
+    const { onSubmit } = renderForm([note]);
+    const custom = screen.getByTestId("ask-user-question-custom-input");
+    fireEvent.change(custom, { target: { value: "" } });
+    fireEvent.keyDown(custom, { key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ note: "" });
   });
 
   it("inserts a newline on Shift+Enter in the custom input and advances on Enter", async () => {
@@ -279,8 +352,8 @@ describe("AskUserQuestionForm — Enter", () => {
 
   it("ignores IME composition and auto-repeat", () => {
     renderForm([framework, snacks]);
-    pressOnPage({ key: "Enter", isComposing: true });
-    pressOnPage({ key: "Enter", repeat: true });
+    pressInForm({ key: "Enter", isComposing: true });
+    pressInForm({ key: "Enter", repeat: true });
     expect(progress()).toBe("Question 1 of 2:");
   });
 
@@ -291,22 +364,33 @@ describe("AskUserQuestionForm — Enter", () => {
     { name: "Shift", init: { shiftKey: true } },
   ])("ignores Enter with $name held", ({ init }) => {
     renderForm([framework, snacks]);
-    pressOnPage({ key: "Enter", ...init });
+    pressInForm({ key: "Enter", ...init });
     expect(progress()).toBe("Question 1 of 2:");
   });
 });
 
 describe("AskUserQuestionForm — Escape", () => {
-  it("cancels from the custom input", () => {
+  it("does not decline from the custom input, and keeps the typed text", async () => {
+    const user = userEvent.setup();
     const { onReject } = renderForm([framework]);
-    fireEvent.keyDown(screen.getByTestId("ask-user-question-custom-input"), { key: "Escape" });
-    expect(onReject).toHaveBeenCalledTimes(1);
+    const custom = screen.getByTestId("ask-user-question-custom-input") as HTMLTextAreaElement;
+    await user.click(custom);
+    await user.keyboard("Ramen");
+    await user.keyboard("{Escape}");
+    expect(onReject).not.toHaveBeenCalled();
+    expect(custom.value).toBe("Ramen");
   });
 
-  it("cancels with focus on the page", () => {
+  it("does not decline with focus on the page", () => {
     const { onReject } = renderForm([framework]);
-    pressOnPage({ key: "Escape" });
-    expect(onReject).toHaveBeenCalledTimes(1);
+    expect(pressOnPage({ key: "Escape" })).toBe(true);
+    expect(onReject).not.toHaveBeenCalled();
+  });
+
+  it("does not decline from the form's own question", () => {
+    const { onReject } = renderForm([framework]);
+    pressInForm({ key: "Escape" });
+    expect(onReject).not.toHaveBeenCalled();
   });
 
   it("leaves keys to an open /btw side answer, which Escape closes first", () => {
@@ -319,13 +403,13 @@ describe("AskUserQuestionForm — Escape", () => {
     expect(progress()).toBe("Question 1 of 2:");
   });
 
-  it("leaves Escape to an open side panel, but not to one in a collapsed rail", () => {
+  it("leaves Escape to an open side panel", () => {
     const panel = renderForm([framework], { beside: <div data-escape-owner="">Files</div> });
     expect(pressOnPage({ key: "Escape" })).toBe(true);
     expect(panel.onReject).not.toHaveBeenCalled();
-    cleanup();
+  });
 
-    // A collapsed workspace rail keeps its file viewer mounted, inert.
+  it("does not decline from a collapsed rail's inert panel either", () => {
     const collapsed = renderForm([framework], {
       beside: (
         // React 18 drops a boolean `inert` prop, so set it as the app does.
@@ -335,7 +419,7 @@ describe("AskUserQuestionForm — Escape", () => {
       ),
     });
     pressOnPage({ key: "Escape" });
-    expect(collapsed.onReject).toHaveBeenCalledTimes(1);
+    expect(collapsed.onReject).not.toHaveBeenCalled();
   });
 
   it("leaves Escape to a button outside the form", () => {
@@ -386,7 +470,6 @@ describe("AskUserQuestionForm — Escape", () => {
             questions={[framework]}
             onSubmit={vi.fn()}
             onReject={onReject}
-            keyboardActive
           />
         </EmbeddedProvider>,
         { container: root },
@@ -397,10 +480,10 @@ describe("AskUserQuestionForm — Escape", () => {
       expect(screen.getByLabelText("Vue")).not.toBeChecked();
       expect(onReject).not.toHaveBeenCalled();
 
-      fireEvent.keyDown(root, { key: "2" });
+      pressInForm({ key: "2" });
       expect(screen.getByLabelText("Vue")).toBeChecked();
-      fireEvent.keyDown(root, { key: "Escape" });
-      expect(onReject).toHaveBeenCalledTimes(1);
+      pressInForm({ key: "Escape" });
+      expect(onReject).not.toHaveBeenCalled();
     } finally {
       cleanup();
       setEmbedRoot(null);
@@ -419,7 +502,6 @@ describe("AskUserQuestionForm — Escape", () => {
           questions={[framework]}
           onSubmit={vi.fn()}
           onReject={onReject}
-          keyboardActive
         />
       </div>,
     );
@@ -437,7 +519,6 @@ describe("AskUserQuestionForm — Escape", () => {
           questions={[framework]}
           onSubmit={vi.fn()}
           onReject={onReject}
-          keyboardActive
         />
       </div>,
     );
@@ -502,30 +583,18 @@ describe("AskUserQuestionForm — Escape", () => {
     expect(onReject).not.toHaveBeenCalled();
   });
 
-  it("cancels from the composer when no suggestions are open", () => {
+  it("does not decline from the composer when no suggestions are open", () => {
     const { onReject } = renderForm([framework], { beside: composerCard() });
     const composer = screen.getByLabelText("Message the agent");
     composer.focus();
     fireEvent.keyDown(composer, { key: "Escape" });
-    expect(onReject).toHaveBeenCalledTimes(1);
+    expect(onReject).not.toHaveBeenCalled();
   });
 
   it("ignores Escape during IME composition", () => {
     const { onReject } = renderForm([framework]);
     pressOnPage({ key: "Escape", isComposing: true });
     expect(onReject).not.toHaveBeenCalled();
-  });
-});
-
-describe("AskUserQuestionForm — unseen questions", () => {
-  it("shows a later question before Enter submits its default answer", () => {
-    const { onSubmit } = renderForm([framework, color]);
-    expect(progress()).toBe("Question 1 of 2:");
-    pressOnPage({ key: "Enter" });
-    expect(progress()).toBe("Question 2 of 2:");
-    expect(onSubmit).not.toHaveBeenCalled();
-    pressOnPage({ key: "Enter" });
-    expect(onSubmit).toHaveBeenCalledOnce();
   });
 });
 
@@ -548,26 +617,33 @@ describe("AskUserQuestionForm — digits", () => {
 
   it("selects option N of a single-select question", () => {
     renderForm([framework]);
-    pressOnPage({ key: "2" });
+    pressInForm({ key: "2" });
     expect(screen.getByLabelText("Vue")).toBeChecked();
-    pressOnPage({ key: "1" });
+    pressInForm({ key: "1" });
     expect(screen.getByLabelText("React")).toBeChecked();
     expect(screen.getByLabelText("Vue")).not.toBeChecked();
   });
 
+  it("ignores digits pressed on the page", () => {
+    renderForm([framework]);
+    pressOnPage({ key: "2" });
+    expect(screen.getByLabelText("Vue")).not.toBeChecked();
+    expect(screen.getByLabelText("React")).toBeChecked();
+  });
+
   it("toggles an option of a multi-select question", () => {
     renderForm([snacks]);
-    pressOnPage({ key: "1" });
+    pressInForm({ key: "1" });
     expect(screen.getByLabelText("Popcorn")).toBeChecked();
-    pressOnPage({ key: "1" });
+    pressInForm({ key: "1" });
     expect(screen.getByLabelText("Popcorn")).not.toBeChecked();
-    pressOnPage({ key: "2" });
+    pressInForm({ key: "2" });
     expect(screen.getByLabelText("Pretzels")).toBeChecked();
   });
 
   it("focuses the custom input and checks its row on the digit after the options", () => {
     renderForm([framework]);
-    pressOnPage({ key: "3" });
+    pressInForm({ key: "3" });
     expect(document.activeElement).toBe(screen.getByTestId("ask-user-question-custom-input"));
     expect(screen.getByTestId("ask-user-question-custom-toggle")).toBeChecked();
   });
@@ -590,19 +666,29 @@ describe("AskUserQuestionForm — digits", () => {
 
   it("ignores digits beyond the last row", () => {
     renderForm([framework]);
-    expect(pressOnPage({ key: "9" })).toBe(true);
+    expect(pressInForm({ key: "9" })).toBe(true);
     expect(screen.getByLabelText("React")).toBeChecked();
     expect(screen.getByLabelText("Vue")).not.toBeChecked();
   });
 });
 
 describe("AskUserQuestionForm — keys outside the form", () => {
-  it("advances from an empty composer", () => {
+  it("does not advance from an empty composer", () => {
     renderForm([framework, snacks], { beside: composerCard() });
     const composer = screen.getByLabelText("Message the agent");
     composer.focus();
-    expect(fireEvent.keyDown(composer, { key: "Enter" })).toBe(false);
-    expect(progress()).toBe("Question 2 of 2:");
+    expect(fireEvent.keyDown(composer, { key: "Enter" })).toBe(true);
+    expect(progress()).toBe("Question 1 of 2:");
+  });
+
+  it("does not answer from the page while focus is elsewhere", () => {
+    renderForm([framework, snacks], { beside: <button type="button">Retry</button> });
+    const retry = screen.getByRole("button", { name: "Retry" });
+    retry.focus();
+    expect(fireEvent.keyDown(retry, { key: "Enter" })).toBe(true);
+    expect(fireEvent.keyDown(retry, { key: "2" })).toBe(true);
+    expect(progress()).toBe("Question 1 of 2:");
+    expect(screen.getByLabelText("Vue")).not.toBeChecked();
   });
 
   it.each([
@@ -703,59 +789,34 @@ describe("AskUserQuestionForm — keyboard activity", () => {
     expect(screen.getByTestId("ask-user-question-custom-input")).toHaveFocus();
   });
 
-  it("ignores keys pressed outside a form that is not keyboard-active", () => {
-    const { onReject } = renderForm([framework, snacks], { keyboardActive: false });
-    pressOnPage({ key: "Enter" });
-    pressOnPage({ key: "2" });
-    pressOnPage({ key: "Escape" });
-    expect(progress()).toBe("Question 1 of 2:");
-    expect(screen.getByLabelText("Vue")).not.toBeChecked();
-    expect(onReject).not.toHaveBeenCalled();
-  });
-
-  it("still answers keys pressed inside a form that is not keyboard-active", () => {
-    const { onReject } = renderForm([framework, snacks], { keyboardActive: false });
-    const custom = screen.getByTestId("ask-user-question-custom-input");
-    custom.focus();
-    fireEvent.keyDown(custom, { key: "Escape" });
-    expect(onReject).toHaveBeenCalledTimes(1);
-  });
-
   it("leaves keys pressed inside another question form to that form", () => {
-    const active = { onSubmit: vi.fn(), onReject: vi.fn() };
-    const other = { onSubmit: vi.fn(), onReject: vi.fn() };
-    // The keyboard-active form mounts first, so its window listener runs first.
+    const first = { onSubmit: vi.fn(), onReject: vi.fn() };
+    const second = { onSubmit: vi.fn(), onReject: vi.fn() };
     render(
       <>
         <AskUserQuestionForm
           elicitationId={nextElicitationId()}
           questions={[framework]}
-          keyboardActive
-          {...active}
+          {...first}
         />
-        <AskUserQuestionForm
-          elicitationId={nextElicitationId()}
-          questions={[color]}
-          keyboardActive={false}
-          {...other}
-        />
+        <AskUserQuestionForm elicitationId={nextElicitationId()} questions={[color]} {...second} />
       </>,
     );
-    const [activeForm, otherForm] = screen.getAllByTestId("ask-user-question-form");
-    const otherOption = within(otherForm!).getAllByRole("radio")[0]!;
-    otherOption.focus();
+    const [firstForm, secondForm] = screen.getAllByTestId("ask-user-question-form");
+    const secondOption = within(secondForm!).getAllByRole("radio")[0]!;
+    secondOption.focus();
 
-    fireEvent.keyDown(otherOption, { key: "2" });
-    expect(within(otherForm!).getAllByRole("radio")[1]).toBeChecked();
-    expect(within(activeForm!).getAllByRole("radio")[1]).not.toBeChecked();
+    fireEvent.keyDown(secondOption, { key: "2" });
+    expect(within(secondForm!).getAllByRole("radio")[1]).toBeChecked();
+    expect(within(firstForm!).getAllByRole("radio")[1]).not.toBeChecked();
 
-    fireEvent.keyDown(otherOption, { key: "Escape" });
-    expect(other.onReject).toHaveBeenCalledTimes(1);
-    expect(active.onReject).not.toHaveBeenCalled();
+    fireEvent.keyDown(secondOption, { key: "Escape" });
+    expect(first.onReject).not.toHaveBeenCalled();
+    expect(second.onReject).not.toHaveBeenCalled();
   });
 
-  it("answers only from the keyboard-active card when two cards share the page", () => {
-    const askCard = (elicitationId: string, question: ClaudeQuestion, active: boolean) => (
+  it("answers only from keys pressed inside the card that holds focus", () => {
+    const askCard = (elicitationId: string, question: ClaudeQuestion) => (
       <ApprovalCard
         key={elicitationId}
         elicitationId={elicitationId}
@@ -767,19 +828,22 @@ describe("AskUserQuestionForm — keyboard activity", () => {
         status="pending"
         response={null}
         askUserQuestion={{ questions: [question] }}
-        keyboardActive={active}
       />
     );
     const { container } = render(
       <>
-        {askCard("elic_inbox", { ...framework, id: "framework-inbox" }, false)}
-        {askCard("elic_chat", { ...framework, id: "framework-chat" }, true)}
+        {askCard("elic_inbox", { ...framework, id: "framework-inbox" })}
+        {askCard("elic_chat", { ...framework, id: "framework-chat" })}
       </>,
     );
-    pressOnPage({ key: "2" });
     const [inboxCard, chatCard] = Array.from(
       container.querySelectorAll<HTMLElement>('[data-testid="approval-card"]'),
     );
+    pressOnPage({ key: "2" });
+    expect(within(inboxCard!).getByLabelText("Vue")).not.toBeChecked();
+    expect(within(chatCard!).getByLabelText("Vue")).not.toBeChecked();
+
+    fireEvent.keyDown(within(chatCard!).getByLabelText("React"), { key: "2" });
     expect(within(inboxCard!).getByLabelText("Vue")).not.toBeChecked();
     expect(within(chatCard!).getByLabelText("Vue")).toBeChecked();
   });
@@ -803,7 +867,7 @@ describe("AskUserQuestionForm — disabled Submit", () => {
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
 
-  it("closes the reason on Escape before Escape cancels the questions", async () => {
+  it("closes the reason on Escape without declining the questions", async () => {
     const user = userEvent.setup();
     const { onReject } = renderForm([snacks, framework]);
     fireEvent.click(screen.getByTestId("ask-user-question-next"));
@@ -815,27 +879,33 @@ describe("AskUserQuestionForm — disabled Submit", () => {
     expect(onReject).not.toHaveBeenCalled();
 
     await user.keyboard("{Escape}");
-    expect(onReject).toHaveBeenCalledTimes(1);
+    expect(onReject).not.toHaveBeenCalled();
   });
 });
 
 describe("AskUserQuestionForm — key hints", () => {
-  it("shows digit, Enter, and Esc hints on desktop", () => {
+  it("shows digit and Enter hints on desktop, and no Esc hint on Cancel", () => {
     renderForm([framework, snacks]);
-    // Digit chips for the two options and the custom row, then Next and Cancel.
-    expect(keyHints()).toHaveLength(5);
+    // Digit chips for the two options and the custom row, then Next.
+    expect(keyHints()).toHaveLength(4);
     expect(screen.getByRole("button", { name: "Next" }).textContent).toContain("↵");
-    expect(screen.getByRole("button", { name: "Cancel" }).textContent).toContain("Esc");
+    expect(screen.getByRole("button", { name: "Cancel" }).textContent).not.toContain("Esc");
     expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();
   });
 
-  it("marks Submit with Enter only once every question is answered", () => {
+  it("marks Submit with Enter only once every question is chosen", () => {
     renderForm([framework, snacks]);
     fireEvent.click(screen.getByLabelText("React"));
     fireEvent.click(screen.getByTestId("ask-user-question-next"));
     expect(screen.getByRole("button", { name: "Submit" }).textContent).not.toContain("↵");
     fireEvent.click(screen.getByLabelText("Popcorn"));
     expect(screen.getByRole("button", { name: "Submit" }).textContent).toContain("↵");
+  });
+
+  it("does not mark Submit with Enter while the answer is only the preselected default", () => {
+    renderForm([framework]);
+    expect(screen.getByRole("button", { name: "Submit" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Submit" }).textContent).not.toContain("↵");
   });
 
   it("drops the Next hint when Enter would submit instead of advancing", () => {
@@ -851,13 +921,13 @@ describe("AskUserQuestionForm — key hints", () => {
     stubMedia((query: string) => query.includes("max-width"));
     const { onReject } = renderForm([framework, snacks]);
     expect(keyHints()).toHaveLength(0);
-    expect(pressOnPage({ key: "Enter" })).toBe(true);
+    expect(pressInForm({ key: "Enter" })).toBe(true);
     expect(progress()).toBe("Question 1 of 2:");
-    // Digits and Escape still work for a hardware keyboard.
-    pressOnPage({ key: "2" });
+    // Digits still work for a hardware keyboard, and Escape never declines.
+    pressInForm({ key: "2" });
     expect(screen.getByLabelText("Vue")).toBeChecked();
-    pressOnPage({ key: "Escape" });
-    expect(onReject).toHaveBeenCalledTimes(1);
+    pressInForm({ key: "Escape" });
+    expect(onReject).not.toHaveBeenCalled();
   });
 });
 
@@ -931,7 +1001,7 @@ describe("AskUserQuestionForm — prompt editor", () => {
     });
   });
 
-  it("closes the @ menu on Escape before Escape cancels the form", async () => {
+  it("closes the @ menu on Escape and never declines the form", async () => {
     sessionList.loaded = [sessionRow("s_ci", "Fix CI")];
     const { onReject } = renderForm([framework], { codeMirror: true });
     const editor = await promptEditor();
@@ -941,7 +1011,8 @@ describe("AskUserQuestionForm — prompt editor", () => {
     expect(screen.queryByTestId("file-mention-menu")).toBeNull();
     expect(onReject).not.toHaveBeenCalled();
     fireEvent.keyDown(editor, { key: "Escape" });
-    expect(onReject).toHaveBeenCalledExactlyOnceWith();
+    expect(onReject).not.toHaveBeenCalled();
+    expect(composerTargetOf(editor)!.value).toBe("@Fi");
   });
 
   const sentAnswer = (title: string, id: string) =>

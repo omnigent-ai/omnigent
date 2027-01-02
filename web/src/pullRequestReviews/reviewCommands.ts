@@ -32,8 +32,8 @@ export interface ReviewCommandRow {
 const KEYWORDS = ["review", "pull request", "github", "submit"];
 
 /**
- * The rows for `review`: on this Mac, Submit Review…, Approve… and Request Changes…, each
- * opening the menu on its verdict, plus Check Again while a submit is unconfirmed; elsewhere,
+ * The rows for `review`: on this Mac, Submit review…, Approve… and Request changes…, each
+ * opening the menu on its verdict, plus Check again while a submit is unconfirmed; elsewhere,
  * Review on GitHub. None for a PR that can't be reviewed.
  */
 export function reviewCommandRows(
@@ -81,7 +81,7 @@ export function reviewCommandRows(
   const rows: ReviewCommandRow[] = [
     {
       id: "submit",
-      paletteLabel: finish ? "Finish Review…" : "Submit Review…",
+      paletteLabel: finish ? "Finish review…" : "Submit review…",
       icon: MessageSquareTextIcon,
       keywords: [...KEYWORDS, "comment"],
       disabledReason: held,
@@ -89,16 +89,16 @@ export function reviewCommandRows(
     },
     // Verdicts the menu doesn't offer, as through an editor's host, aren't listed at all.
     ...(review.events.includes("APPROVE")
-      ? [verdictRow("approve", "APPROVE", "Approve Pull Request…", CheckCircle2Icon)]
+      ? [verdictRow("approve", "APPROVE", "Approve pull request…", CheckCircle2Icon)]
       : []),
     ...(review.events.includes("REQUEST_CHANGES")
-      ? [verdictRow("request-changes", "REQUEST_CHANGES", "Request Changes…", FileDiffIcon)]
+      ? [verdictRow("request-changes", "REQUEST_CHANGES", "Request changes…", FileDiffIcon)]
       : []),
   ];
   if (finish?.discardable) {
     rows.push({
       id: "discard",
-      paletteLabel: "Discard Pending Review…",
+      paletteLabel: "Discard pending review…",
       icon: Trash2Icon,
       keywords: [...KEYWORDS, "discard", "delete", "pending"],
       disabledReason: held ?? (finish.total === null ? "Discard it on GitHub." : null),
@@ -111,7 +111,7 @@ export function reviewCommandRows(
   if (finish?.unresolved?.kind === "discard") {
     rows.push({
       id: "check",
-      paletteLabel: "Check Whether Your Review Was Discarded",
+      paletteLabel: "Check whether your review was discarded",
       icon: RefreshCwIcon,
       keywords: [...KEYWORDS, "check", "again", "discard"],
       disabledReason: finish.unresolved.hold.checking ? "Checking GitHub…" : null,
@@ -121,7 +121,7 @@ export function reviewCommandRows(
   if (unconfirmed) {
     rows.push({
       id: "check",
-      paletteLabel: "Check Whether Your Review Was Submitted",
+      paletteLabel: "Check whether your review was submitted",
       icon: RefreshCwIcon,
       keywords: [...KEYWORDS, "check", "again", "unconfirmed"],
       disabledReason:
@@ -134,7 +134,7 @@ export function reviewCommandRows(
   if (review.keepAsDraft.available) {
     rows.push({
       id: "keep-draft",
-      paletteLabel: "Keep Your Unconfirmed Review as a Draft…",
+      paletteLabel: "Keep your unconfirmed review as a draft…",
       icon: FilePenLineIcon,
       keywords: [...KEYWORDS, "keep", "draft", "unconfirmed", "edit"],
       disabledReason: null,

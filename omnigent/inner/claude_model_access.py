@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import itertools
 import json
 import math
 import os
@@ -31,7 +32,7 @@ from omnigent.databricks_ai_gateway import (
 from omnigent.telemetry.surface import harness_client_surface
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
 
-from .credential_proxy import CredentialRewriteRule
+from .credential_proxy import CredentialRewriteRule, MtlsIdentityRule
 from .datamodel import CredentialSourceSpec
 from .egress.proxy import EgressProxy, RequestBodyTransform
 from .egress.rules import EgressRule, is_dns_safe_host, parse_rules
@@ -56,6 +57,7 @@ from .model_signing import (
     _validate_headers,
     _validate_json_body,
     _validate_secret_value,
+    reject_claude_provider_side_fetches,
 )
 from .sandbox import HarnessSandboxValidationError, SandboxPolicy, protect_credential_source
 
@@ -569,10 +571,10 @@ class ClaudeModelAccess:
             raise SigningRejected("model requests require JSON")
         if len(body) > _MAX_REQUEST_BODY_BYTES:
             raise SigningRejected("model request body is too large")
-        _validate_json_body(body)
-        payload = json.loads(body)
+        payload = _validate_json_body(body)
         if not isinstance(payload, dict) or not isinstance(payload.get("model"), str):
             raise SigningRejected("model requests require a model identifier")
+        reject_claude_provider_side_fetches(payload)
         rebuilt = [
             ("Host", self.host),
             (
@@ -614,6 +616,7 @@ class ClaudeModelAccess:
         block_private_destinations: bool = True,
         auth_token: str | None = None,
         credential_rewrites: list[CredentialRewriteRule] | None = None,
+        mtls_identities: list[MtlsIdentityRule] | None = None,
         request_body_transform: RequestBodyTransform | None = None,
     ) -> EgressProxy:
         if upstream_ca_bundle is None:
@@ -627,6 +630,7 @@ class ClaudeModelAccess:
             block_private_destinations=block_private_destinations,
             auth_token=auth_token,
             credential_rewrites=credential_rewrites,
+            mtls_identities=mtls_identities,
             request_body_transform=request_body_transform,
         )
 
@@ -695,6 +699,7 @@ class _ClaudeRelay(_SignerRelay):
         block_private_destinations: bool,
         auth_token: str | None,
         credential_rewrites: list[CredentialRewriteRule] | None,
+        mtls_identities: list[MtlsIdentityRule] | None = None,
         request_body_transform: RequestBodyTransform | None,
     ) -> None:
         super().__init__(
@@ -734,9 +739,12 @@ class _ClaudeRelay(_SignerRelay):
             self._cred_by_host[rule.host.lower()] = rule
             if rule.synthetic is not None:
                 self._cred_by_synthetic.setdefault(rule.synthetic, {})[rule.host.lower()] = rule
+        # Register mTLS rules directly since _SignerRelay.__init__ does not take them.
+        self._register_mtls_identities(mtls_identities, forbidden_host=access.host)
 
-    def _allows_http2_passthrough(self, host: str) -> bool:
-        return host.lower() != self._access.host and super()._allows_http2_passthrough(host)
+    def _allows_http2(self, host: str) -> bool:
+        # Skip _SignerRelay's False override so non-model hosts still get inspected H2.
+        return host.lower() != self._access.host and EgressProxy._allows_http2(self, host)
 
     async def _relay_response_observing_status(
         self,
@@ -892,6 +900,46 @@ class _ClaudeRelay(_SignerRelay):
         await super()._handle_http(writer, reader, method, url, request_line, headers_raw)
 
 
+def _profile_launch_env(profile: str) -> dict[str, str]:
+    """Re-derive the gateway launch values the profile's own configuration yields."""
+    from omnigent.runtime.workflow import (
+        _synthesize_databricks_provider,
+        configure_agent_harness_with_provider,
+    )
+
+    # A model is preset so the derivation never consults the model catalog.
+    env = {"HARNESS_CLAUDE_SDK_MODEL": ""}
+    configure_agent_harness_with_provider(
+        env, _synthesize_databricks_provider(profile), harness_type="claude-sdk"
+    )
+    return env
+
+
+def _is_profile_launch_gateway(profile: str, base_url: str, helper: str) -> bool:
+    """Whether the profile's workspace setup recorded exactly this gateway and command.
+
+    A configured workspace launches with its recorded auth command, not the
+    generated one. The setup is recorded per workspace, not per profile, so the
+    command is accepted only when it names this profile and no other. The
+    recorded gateway must also sit on the profile's own workspace host, so an
+    edited record cannot send the profile's token anywhere else.
+    """
+    from omnigent.onboarding.databricks_config import get_workspace_url_for_profile
+
+    workspace_host = urlsplit(get_workspace_url_for_profile(profile) or "").hostname
+    if not workspace_host or urlsplit(base_url).hostname != workspace_host:
+        return False
+    launch_env = _profile_launch_env(profile)
+    if helper != launch_env.get(
+        "HARNESS_CLAUDE_SDK_GATEWAY_AUTH_COMMAND"
+    ) or base_url != launch_env.get("HARNESS_CLAUDE_SDK_GATEWAY_BASE_URL"):
+        return False
+    words = shlex.split(helper)
+    named = [word.removeprefix("--profile=") for word in words if word.startswith("--profile=")]
+    named += [value for flag, value in itertools.pairwise(words) if flag == "--profile"]
+    return named == [profile]
+
+
 def resolve_claude_model_access(
     env: Mapping[str, str],
     *,
@@ -950,8 +998,20 @@ def resolve_claude_model_access(
                 source_env_names=source_env_names,
                 static_credential_value=token,
             )
-        if databricks_profile:
-            authority = f"https://{urlsplit(base_url).hostname}"
+        from .databricks_executor import databricks_bearer_token_command
+
+        authority = f"https://{urlsplit(base_url).hostname}"
+        # Mint the profile's token only for the profile's own command: any host or
+        # auth-command override names a different identity, so fail closed below.
+        # The helper embeds the profile host as written (case, explicit :443), so
+        # rebuild it from the base URL's origin as written, not the parsed hostname.
+        if databricks_profile and (
+            helper
+            == databricks_bearer_token_command(
+                base_url[: len(base_url) - len(endpoint.path)], databricks_profile
+            )
+            or _is_profile_launch_gateway(databricks_profile, base_url, helper)
+        ):
             executable = _pin_auth_python_runtime(_resolve_auth_executable())
             config_source = (
                 Path(env.get("DATABRICKS_CONFIG_FILE") or (Path.home() / ".databrickscfg"))

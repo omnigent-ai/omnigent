@@ -61,6 +61,7 @@ from omnigent.inner.executor import (
     describe_exception,
 )
 from omnigent.inner.os_env import OSEnvironment, create_os_environment
+from omnigent.native.native_policy_hook import decode_json_object_arguments
 
 from .sandbox import (
     HarnessSandboxPreparationError,
@@ -89,6 +90,31 @@ _ToolExecutor: TypeAlias = Callable[[str, _AcpJsonObject], Awaitable[_AcpJsonObj
 # cases exactly this code to raise an ENOENT the model understands. Any other
 # code surfaces raw.
 _ACP_RESOURCE_NOT_FOUND_CODE = -32002
+
+# The goose config entries a private GOOSE_PATH_ROOT is seeded with: provider config,
+# file-stored secrets, the custom providers ACP loads, tool permissions and hints.
+_GOOSE_PRIVATE_STATE = (
+    "config.yaml",
+    "secrets.yaml",
+    "custom_providers",
+    "permission.yaml",
+    ".goosehints",
+)
+# The entries above that are directories, so a symlinked one may be followed.
+_GOOSE_PRIVATE_STATE_DIRS = ("custom_providers",)
+# The entries above that carry credentials: a copy that fails stops the start.
+_GOOSE_REQUIRED_STATE = ("secrets.yaml", "custom_providers")
+
+
+def _goose_source_config_dir() -> Path:
+    """The config dir goose reads: ``<GOOSE_PATH_ROOT>/config`` when that is absolute, else
+    XDG/HOME."""
+    from omnigent.onboarding.goose_auth import goose_config_path  # noqa: FlagLocalImports
+
+    root = os.environ.get("GOOSE_PATH_ROOT", "").strip()
+    if os.path.isabs(root):
+        return Path(root) / "config"
+    return goose_config_path().parent
 
 
 class _AcpRequestError(Exception):
@@ -241,6 +267,9 @@ class GooseExecutor(Executor):
         # Live OSEnvironment backing fs delegation, created lazily on the first
         # delegated op and torn down in :meth:`close`. ``None`` until then.
         self._os_environment: OSEnvironment | None = None
+        # Private XDG dirs used instead of the owner's goose dirs when enabled.
+        self._private_home: Path | None = None
+        self._private_home_env: dict[str, str] = {}
         self._model = model
         self._provider = provider
         self._goose_path = goose_path or "goose"
@@ -305,6 +334,9 @@ class GooseExecutor(Executor):
         for builtin in self._builtins:
             argv.extend(["--with-builtin", builtin])
         launch_path = self._sandbox_launch_path(tuple(env.keys()))
+        # Goose alone reads GOOSE_PATH_ROOT for its dirs. XDG_* overrides would also move the
+        # dirs of the XDG-aware MCP servers and tools goose launches.
+        env.update(self._private_home_env)
         _STREAM_LIMIT = 16 * 1024 * 1024
         self._proc = await asyncio.create_subprocess_exec(
             launch_path,
@@ -374,8 +406,13 @@ class GooseExecutor(Executor):
             if sandbox_spec.type == "none":
                 return self._goose_path
             from .sandbox import (
+                PrivateHarnessSeedError,
+                cleanup_private_tmpdir,
                 create_exec_launcher,
+                create_private_harness_home,
+                private_harness_home_enabled,
                 resolve_sandbox,
+                seed_private_harness_state,
                 with_additional_read_roots,
                 with_additional_write_roots,
                 with_spawn_env_allowlist,
@@ -390,14 +427,37 @@ class GooseExecutor(Executor):
             goose_bin = Path(self._goose_path)
             if goose_bin.parent != Path("."):
                 sandbox = with_additional_read_roots(sandbox, [goose_bin.resolve().parent])
-            sandbox = with_additional_write_roots(
-                sandbox,
-                [
-                    Path.home() / ".config" / "goose",
-                    Path.home() / ".local" / "share" / "goose",
-                ],
-            )
-            sandbox = with_additional_read_roots(sandbox, [Path.home() / ".config" / "goose"])
+            if private_harness_home_enabled():
+                # A private GOOSE_PATH_ROOT: goose keeps its config, data and state
+                # there, the config seeded with copies of the provider and auth files,
+                # so the jail cannot rewrite the owner's goose config.
+                if self._private_home is None:
+                    self._private_home = create_private_harness_home(self)
+                    try:
+                        seed_private_harness_state(
+                            _goose_source_config_dir(),
+                            self._private_home / "config",
+                            _GOOSE_PRIVATE_STATE,
+                            _GOOSE_PRIVATE_STATE_DIRS,
+                            required=_GOOSE_REQUIRED_STATE,
+                        )
+                    except PrivateHarnessSeedError:
+                        # Seed again on the next start rather than run on a partial copy.
+                        cleanup_private_tmpdir(self._private_home)
+                        self._private_home = None
+                        raise
+                self._private_home_env = {"GOOSE_PATH_ROOT": str(self._private_home)}
+                sandbox = with_additional_write_roots(sandbox, [self._private_home])
+                spawn_env_names = (*spawn_env_names, *self._private_home_env)
+            else:
+                sandbox = with_additional_write_roots(
+                    sandbox,
+                    [
+                        Path.home() / ".config" / "goose",
+                        Path.home() / ".local" / "share" / "goose",
+                    ],
+                )
+                sandbox = with_additional_read_roots(sandbox, [Path.home() / ".config" / "goose"])
             sandbox = with_spawn_env_allowlist(sandbox, spawn_env_names)
             return create_exec_launcher(self._goose_path, sandbox, cwd=str(cwd))
 
@@ -637,7 +697,11 @@ class GooseExecutor(Executor):
         if policy_eval is None:
             return False
         try:
-            verdict = await policy_eval("PHASE_TOOL_CALL", {"name": tool_name, "arguments": args})
+            # A write carries the session cwd, so worktree_guard can place absolute paths.
+            data: dict[str, object] = {"name": tool_name, "arguments": args}
+            if tool_name == "write_text_file":
+                data["cwd"] = self._cwd
+            verdict = await policy_eval("PHASE_TOOL_CALL", data)
         except Exception as exc:  # noqa: BLE001 — call phase fails closed for side effects
             logger.warning("goose TOOL_CALL policy eval failed for %s: %s", tool_name, exc)
             return True
@@ -831,7 +895,8 @@ class GooseExecutor(Executor):
             action: str | None
             try:
                 verdict = await policy_eval(
-                    "PHASE_TOOL_CALL", {"name": tool_name, "arguments": tool_input}
+                    "PHASE_TOOL_CALL",
+                    {"name": tool_name, "arguments": decode_json_object_arguments(tool_input)},
                 )
                 action = getattr(verdict, "action", None)
             except Exception as exc:  # noqa: BLE001 — fail open to elicitation

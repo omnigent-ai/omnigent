@@ -18,8 +18,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from tests._helpers.live_server import find_free_port
-from tests._helpers.mock_llm import mock_llm_answers
+from tests._helpers.mock_llm import mock_llm_answers, mock_llm_url
 
 # Root of the Omnigent checkout that ships the ``omnigent``
 # package, the example YAMLs, and (in the main checkout) the
@@ -151,8 +150,10 @@ def mock_credentials_env(
     env["OMNIGENT_SKIP_ONBOARD"] = "1"
     env["OMNIGENT_NO_UPDATE_CHECK"] = "1"
     config_home = tmp_path_factory.mktemp("omnigent-mock-e2e-config")
+    # Without the opt-out, interactive ``omnigent run`` opens each test
+    # conversation in the developer's browser.
     (config_home / "config.yaml").write_text(
-        "auth:\n  type: api_key\n",
+        "auth:\n  type: api_key\nauto_open_conversation: false\n",
         encoding="utf-8",
     )
     env["OMNIGENT_CONFIG_HOME"] = str(config_home)
@@ -181,7 +182,6 @@ def mock_llm_server_url(
     :param tmp_path_factory: Pytest temp path factory for logs.
     :yields: The mock server base URL.
     """
-    mock_port = find_free_port()
     mock_log = tmp_path_factory.mktemp("mock_llm_logs") / "mock_llm.log"
     log_handle = open(mock_log, "w")  # noqa: SIM115
 
@@ -189,17 +189,16 @@ def mock_llm_server_url(
         [
             sys.executable,
             str(_OMNIGENT_REPO / "tests" / "server" / "integration" / "mock_llm_server.py"),
-            str(mock_port),
+            "0",
         ],
         env={**os.environ, "PYTHONPATH": str(_OMNIGENT_REPO)},
         stdout=log_handle,
         stderr=subprocess.STDOUT,
     )
-    base_url = f"http://127.0.0.1:{mock_port}"
 
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        if mock_llm_answers(base_url):
+        if (base_url := mock_llm_url(mock_log)) and mock_llm_answers(base_url):
             break
         time.sleep(0.1)
     else:

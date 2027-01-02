@@ -1,6 +1,7 @@
-// Header split/close controls for the main terminal view (flag-gated, desktop owners).
+// Header split/close controls for the classic main terminal view (flag-gated, desktop owners).
+// The panes view splits from its panes and their keys instead.
 
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import { Columns2Icon, Rows2Icon, XIcon } from "lucide-react";
 import { SPLIT_TERMINAL_KEYS } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
@@ -36,12 +37,13 @@ import {
   type TerminalSplitAxis,
 } from "@/lib/terminalSplitLayout";
 import { CloseShellDialog } from "./CloseShellDialog";
+import { usePanesViewShown } from "./panesViewGate";
 import { useShellCloseRequest } from "./shellCloseCheck";
 import { resolveDefaultShell, writePreferredShell } from "./preferredShell";
 import { useTerminalFirst } from "./TerminalFirstContext";
 import { updateTerminalSplit, useTerminalSplitPanes } from "./terminalSplitPanesStore";
 
-export function TerminalSplitControls({
+export const TerminalSplitControls = memo(function TerminalSplitControls({
   conversationId,
   permissionLevel = null,
 }: {
@@ -49,6 +51,7 @@ export function TerminalSplitControls({
   permissionLevel?: number | null;
 }) {
   const enabled = isFeatureEnabled(useServerInfo(), "splittable_terminal_view_ui");
+  const panesView = usePanesViewShown(conversationId);
   const terminalFirst = useTerminalFirst();
   const isMobile = useIsMobileViewport();
   const { data: agent } = useSessionAgent(conversationId);
@@ -70,6 +73,7 @@ export function TerminalSplitControls({
   const declaredShells = agent?.terminals ?? [];
   if (
     !enabled ||
+    panesView ||
     isMobile ||
     !terminalFirst?.isTerminalFirst ||
     terminalFirst.isShellView ||
@@ -175,7 +179,7 @@ export function TerminalSplitControls({
       />
     </div>
   );
-}
+});
 
 /** A shell closed twice before its check answered is still one shell to ask about and kill. */
 function eachTerminalOnce(terminals: readonly TerminalInfo[]): TerminalInfo[] {

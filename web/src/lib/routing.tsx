@@ -34,10 +34,13 @@ import {
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
 } from "react";
 import {
   Link as RRLink,
   type NavigateOptions,
+  type Location,
+  type NavigationType,
   Outlet as RROutlet,
   type To,
   useLocation as useRRLocation,
@@ -228,13 +231,80 @@ export const useSearchParams: typeof useRRSearchParams = (defaultInit) =>
 export const useLocation: typeof useRRLocation = () => useRouting().useLocation();
 export const useNavigationType: typeof useRRNavigationType = () => useRouting().useNavigationType();
 
-/** Replace this page's query without host navigation, which may reload the app. */
+/** A host may reuse keys, so committed URL changes also identify a new entry. */
+export function isNewNavigation(
+  previous: Location,
+  current: Location,
+  navigationType: NavigationType,
+): boolean {
+  return (
+    navigationType !== "REPLACE" &&
+    (previous.key !== current.key ||
+      previous.pathname !== current.pathname ||
+      previous.search !== current.search ||
+      previous.hash !== current.hash)
+  );
+}
+
+const InitialNavigationContext = createContext(false);
+
+export interface InitialNavigationScope {
+  hasMounted: boolean;
+}
+
+function isDocumentHistoryTraversal(): boolean {
+  if (typeof performance === "undefined" || typeof performance.getEntriesByType !== "function") {
+    return false;
+  }
+  const navigation = performance.getEntriesByType("navigation")[0] as
+    PerformanceNavigationTiming | undefined;
+  return navigation?.type === "back_forward";
+}
+
+/** Keep initial page arrival distinct from Back to the router's first history entry. */
+export function InitialNavigationProvider({
+  children,
+  scope,
+}: {
+  children: ReactNode;
+  scope?: InitialNavigationScope;
+}) {
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const [arrival] = useState(() => ({
+    location,
+    left: scope?.hasMounted || isDocumentHistoryTraversal(),
+  }));
+  const initial = !arrival.left && !isNewNavigation(arrival.location, location, navigationType);
+  useLayoutEffect(() => {
+    if (scope) scope.hasMounted = true;
+    arrival.left = !initial;
+    arrival.location = location;
+  }, [arrival, initial, location, scope]);
+  return (
+    <InitialNavigationContext.Provider value={initial}>
+      {children}
+    </InitialNavigationContext.Provider>
+  );
+}
+
+export function useIsInitialNavigation(): boolean {
+  return useContext(InitialNavigationContext);
+}
+
+/**
+ * Replace this page's query, and its history state if given, without host navigation, which
+ * may reload the app.
+ */
 export function useReplaceSearchParams() {
   const navigate = useRRNavigate();
   const { hash, state } = useRRLocation();
   return useCallback(
-    (params: URLSearchParams) =>
-      navigate({ search: params.toString(), hash }, { replace: true, state }),
+    (params: URLSearchParams | string, nextState: unknown = state) =>
+      navigate(
+        { search: typeof params === "string" ? params : params.toString(), hash },
+        { replace: true, state: nextState },
+      ),
     [navigate, hash, state],
   );
 }

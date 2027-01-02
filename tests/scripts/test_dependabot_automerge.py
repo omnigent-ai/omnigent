@@ -207,7 +207,7 @@ def run_cli(
     (tmp_path / "api.json").write_text(json.dumps(api))
     gh = tmp_path / "gh"
     gh.write_text(
-        f"#!{sys.executable}\n"
+        f"#!{sys.executable} -IS\n"
         + """
 import base64, io, json, os, sys, zipfile
 from pathlib import Path
@@ -487,8 +487,8 @@ def test_security_audit_does_not_gate_dependabot_ci_on_baseline(tmp_path, depend
         assert "Trivy findings are checked by the merge worker or a maintainer" in process.stdout
     else:
         assert audit_calls.read_text().splitlines() == [
-            f"pip-audit --requirement {tmp_path}/uv-req.txt --no-deps",
-            f"pip-audit --requirement {tmp_path}/uv-req-ag.txt --no-deps",
+            f"pip-audit --requirement {tmp_path}/uv-req.txt --no-deps --disable-pip",
+            f"pip-audit --requirement {tmp_path}/uv-req-ag.txt --no-deps --disable-pip",
         ]
 
 

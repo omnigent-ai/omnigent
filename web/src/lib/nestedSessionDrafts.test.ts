@@ -1,5 +1,5 @@
 import { QueryClient } from "@tanstack/react-query";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import type { Session } from "./types";
 import {
@@ -55,10 +55,10 @@ describe("nested draft sidebar rows", () => {
       pinned_at: "50",
     });
     expect(withNestedSessionDrafts([row], drafts(client))[1].family?.pinned).toBe(false);
-    const projectSource = { ...row, labels: { omni_project: "Old project" } };
+    const projectSource = { ...row, project_id: "project", labels: {} };
     const optimistic = { ...row, id: "temp:nested", labels: {}, project_id: undefined };
     expect(withNestedSessionDrafts([projectSource, optimistic], drafts(client))[1]).toMatchObject({
-      labels: { omni_project: "Old project" },
+      labels: {},
       project_id: "project",
     });
     updateNestedSessionDraft(client, "temp:nested");
@@ -74,7 +74,7 @@ describe("nested draft sidebar rows", () => {
     updateNestedSessionDraft(client, "temp:nested", "created");
     expect(
       withNestedSessionDrafts([projectSource, { ...optimistic, id: "created" }], drafts(client))[1],
-    ).toMatchObject({ labels: { omni_project: "Old project" }, project_id: "project" });
+    ).toMatchObject({ labels: {}, project_id: "project" });
     const pushed = {
       ...row,
       id: "created",
@@ -86,7 +86,7 @@ describe("nested draft sidebar rows", () => {
       project_id: null,
     };
     const rows = withNestedSessionDrafts(
-      [{ ...row, labels: { omni_project: "Old project" } }, { ...row, id: "temp:nested" }, pushed],
+      [{ ...row, project_id: "project", labels: {} }, { ...row, id: "temp:nested" }, pushed],
       drafts(client),
     );
     expect(rows.map((item) => item.id)).toEqual(["parent", "created"]);
@@ -102,6 +102,25 @@ describe("nested draft sidebar rows", () => {
     expect(nestedSessionSidebarKey("created")).toBe("temp:nested");
     removeNestedSessionDraft(client, "temp:nested");
     expect(withNestedSessionDrafts([row, pushed], drafts(client))).toEqual([row, pushed]);
+    client.clear();
+  });
+
+  it("sorts a submitted session at its submit time until its row arrives", () => {
+    const client = new QueryClient();
+    const now = vi.spyOn(Date, "now").mockReturnValue(30_000);
+    addNestedSessionDraft(client, "temp:nested", source);
+    const open = withNestedSessionDrafts([row], drafts(client))[1];
+    now.mockReturnValue(90_000);
+    updateNestedSessionDraft(client, "temp:nested");
+    now.mockReturnValue(120_000);
+    updateNestedSessionDraft(client, "temp:nested", "created");
+    now.mockRestore();
+    expect(open).toMatchObject({ created_at: 30, updated_at: row.updated_at });
+    expect(withNestedSessionDrafts([row], drafts(client))[1]).toMatchObject({
+      id: "created",
+      created_at: 90,
+      updated_at: 90,
+    });
     client.clear();
   });
 

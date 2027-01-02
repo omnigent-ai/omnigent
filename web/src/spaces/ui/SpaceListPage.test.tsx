@@ -1,29 +1,50 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { toast } from "sonner";
+import { Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   deleteSpace,
+  discardUnbuiltSpace,
+  getSpace,
+  getSpaceSession,
   getSpaceShelf,
+  linkSpaceToSession,
   listSharedSpaces,
   listSpaces,
   pinSpace,
 } from "@/spaces/api/spaceApi";
 import { SpaceListPage } from "./SpaceListPage";
+import { SpaceOpenPage } from "./SpaceOpenPage";
 import { SPACES_INFO, renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 
+// New space chooses where its session runs; those controls have their own tests.
+vi.mock("@/components/sessionStart/SessionStartFields", () => ({
+  useSessionStart: () => ({ ready: true, create: vi.fn() }),
+}));
+vi.mock("@/components/sessionStart/SessionStartControls", () => ({
+  SessionStartWorkspaceBar: () => null,
+  SessionStartPickers: () => <div data-testid="session-start-pickers" />,
+  SessionStartNotices: () => null,
+}));
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
   listSpaces: vi.fn(),
   listSharedSpaces: vi.fn(),
   deleteSpace: vi.fn(),
+  discardUnbuiltSpace: vi.fn(),
+  getSpace: vi.fn(),
+  getSpaceSession: vi.fn(),
   getSpaceShelf: vi.fn(),
+  linkSpaceToSession: vi.fn(),
   pinSpace: vi.fn(),
 }));
 // The template thumbnails run real spaces; their frame has its own tests.
 vi.mock("@/spaces/host/SpaceFrame", () => ({ SpaceFrame: () => null }));
-vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
+vi.mock("sonner", () => ({
+  toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }),
+}));
 
 const BOARD = spaceFixture({ id: "board", name: "Launch board" });
 const DRAFT = spaceFixture({
@@ -50,7 +71,14 @@ afterEach(() => vi.clearAllMocks());
 
 describe("Space page", () => {
   it("lists the viewer's spaces and those shared with them, and opens one", async () => {
-    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    renderWithSpaces(
+      <Routes>
+        <Route path="/space" element={<SpaceListPage />} />
+        <Route path="/space/:spaceId" element={<SpaceOpenPage />} />
+      </Routes>,
+      { path: "/space" },
+    );
 
     expect(screen.getByRole("heading", { level: 1, name: "Spaces" })).toBeInTheDocument();
     const yours = await screen.findByTestId("spaces-list");
@@ -78,13 +106,40 @@ describe("Space page", () => {
     expect(screen.queryByRole("menuitem", { name: "Delete space" })).toBeNull();
     fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
 
-    fireEvent.click(within(yours).getByRole("button", { name: "Open Launch board" }));
-    expect(screen.getByLabelText("location")).toHaveTextContent("/space/board");
-    // Opened from inside Omnigent, whatever key the host's router gives the entry.
-    expect(screen.getByLabelText("location")).toHaveAttribute(
-      "data-state",
-      JSON.stringify({ keepSidebar: true }),
+    let answer: (sessionId: string) => void = () => {};
+    vi.mocked(getSpaceSession).mockReturnValue(
+      new Promise<string>((resolve) => {
+        answer = resolve;
+      }),
     );
+    vi.mocked(linkSpaceToSession).mockResolvedValue([]);
+    fireEvent.click(within(yours).getByRole("button", { name: "Open Launch board" }));
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space\/board$/);
+    expect(screen.getByText("Opening space…")).toBeVisible();
+    expect(screen.queryByTestId("spaces-list")).toBeNull();
+    await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
+    act(() => answer("session-board"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/session-board?space=board"),
+    );
+  });
+
+  it("badges a template among the viewer's spaces, and only a template", async () => {
+    vi.mocked(listSpaces).mockResolvedValue([
+      BOARD,
+      { ...spaceFixture({ id: "course", name: "Onboarding course" }), share_mode: "template" },
+    ]);
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    const yours = await screen.findByTestId("spaces-list");
+    const template = within(yours).getByRole("button", { name: "Open Onboarding course" });
+    expect(
+      within(template.closest("[data-testid='space-row']") as HTMLElement).getByText("Template"),
+    ).toBeInTheDocument();
+    const board = within(yours).getByRole("button", { name: "Open Launch board" });
+    expect(
+      within(board.closest("[data-testid='space-row']") as HTMLElement).queryByText("Template"),
+    ).toBeNull();
   });
 
   it("deletes a space after confirming", async () => {
@@ -131,6 +186,8 @@ describe("Space page", () => {
     renderWithSpaces(<SpaceListPage />, { path: "/space" });
 
     expect(await screen.findByText("No spaces yet")).toBeInTheDocument();
+    // The empty state uses the same definition of a space as the New space dialog.
+    expect(screen.getByText(/A space is a small app you build with an agent/)).toBeInTheDocument();
     expect(
       screen.getByText("Nothing yet. Spaces people share with you or your groups show up here."),
     ).toBeInTheDocument();
@@ -202,5 +259,228 @@ describe("Space page", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(newButton).toHaveFocus();
+  });
+
+  it("lists an unbuilt draft as one, and resumes its build with the description it was made for", async () => {
+    const draft = spaceFixture({
+      id: "watch",
+      name: "Checkout watch",
+      published_revision: null,
+      draft: { description: "Watch our checkout error rate" },
+    });
+    vi.mocked(listSpaces).mockResolvedValue([draft]);
+    vi.mocked(getSpace).mockResolvedValue(draft);
+    const { unmount } = renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    const row = within(await screen.findByTestId("spaces-list")).getByTestId("space-row");
+    expect(within(row).getByText("Draft · not built yet")).toBeInTheDocument();
+    // A reload lists it the same way: the draft is the server's, not this tab's.
+    unmount();
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+    fireEvent.click(await screen.findByRole("button", { name: "Resume building Checkout watch" }));
+
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("space_start=watch"),
+    );
+    const opened = new URL(screen.getByLabelText("location").textContent ?? "", "https://e.test");
+    expect(opened.searchParams.get("prompt")).toMatch(/Watch our checkout error rate$/);
+  });
+
+  it("cancels a pending draft resume when a space is selected", async () => {
+    const draft = spaceFixture({
+      id: "watch",
+      name: "Checkout watch",
+      published_revision: null,
+      draft: { description: "Watch our checkout error rate" },
+    });
+    let answerDraft: (space: typeof draft) => void = () => {};
+    let answerSession: (sessionId: string) => void = () => {};
+    vi.mocked(listSpaces).mockResolvedValue([BOARD, draft]);
+    vi.mocked(getSpace).mockImplementation((id) =>
+      id === "watch"
+        ? new Promise((resolve) => {
+            answerDraft = resolve;
+          })
+        : Promise.resolve(BOARD),
+    );
+    vi.mocked(getSpaceSession).mockReturnValue(
+      new Promise((resolve) => {
+        answerSession = resolve;
+      }),
+    );
+    vi.mocked(linkSpaceToSession).mockResolvedValue([]);
+    renderWithSpaces(
+      <Routes>
+        <Route path="/space" element={<SpaceListPage />} />
+        <Route path="/space/:spaceId" element={<SpaceOpenPage />} />
+      </Routes>,
+      { path: "/space" },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Resume building Checkout watch" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Launch board" }));
+    await waitFor(() => expect(getSpaceSession).toHaveBeenCalledWith("board"));
+    await act(async () => answerDraft(draft));
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space\/board$/);
+    await act(async () => answerSession("session-board"));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/session-board?space=board"),
+    );
+  });
+
+  it("doesn't reopen a draft the server says a session has already started", async () => {
+    const listed = spaceFixture({
+      id: "watch",
+      name: "Checkout watch",
+      published_revision: null,
+      draft: { description: "Watch our checkout error rate" },
+    });
+    vi.mocked(listSpaces).mockResolvedValue([listed]);
+    // Another tab started it since this list was loaded.
+    vi.mocked(getSpace).mockResolvedValue({ ...listed, draft: null });
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Resume building Checkout watch" }));
+    await waitFor(() =>
+      expect(vi.mocked(toast).mock.calls.at(-1)?.[0]).toMatch(/was started in a session/),
+    );
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space$/);
+  });
+
+  it("discards a draft after confirming, and the list drops it", async () => {
+    const draft = spaceFixture({
+      id: "watch",
+      name: "Checkout watch",
+      published_revision: null,
+      draft: { description: "Watch our checkout error rate" },
+    });
+    vi.mocked(listSpaces).mockResolvedValue([draft]);
+    vi.mocked(discardUnbuiltSpace).mockResolvedValue(true);
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Actions for Checkout watch" }),
+      { button: 0, ctrlKey: false },
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Discard draft" }));
+    const dialog = await screen.findByRole("dialog", { name: "Discard draft?" });
+    expect(dialog).toHaveTextContent("removes it for everyone it is shared with");
+    expect(dialog).toHaveTextContent("Sessions that worked on it are kept.");
+    expect(dialog).toHaveTextContent("This can’t be undone.");
+    // The server no longer lists the draft once it is discarded.
+    vi.mocked(listSpaces).mockResolvedValue([]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Discard draft" }));
+
+    await waitFor(() => expect(discardUnbuiltSpace).toHaveBeenCalledWith("watch"));
+    expect(deleteSpace).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Resume building Checkout watch" })).toBeNull(),
+    );
+  });
+
+  it("says the delete can't be undone and deletes the space", async () => {
+    vi.mocked(deleteSpace).mockResolvedValue(undefined);
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+    fireEvent.pointerDown(await screen.findByRole("button", { name: "Actions for Launch board" }), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete space" }));
+    const dialog = await screen.findByRole("dialog", { name: "Delete space?" });
+    expect(dialog).toHaveTextContent("This can’t be undone.");
+    vi.mocked(listSpaces).mockResolvedValue([DRAFT]);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete space" }));
+    await waitFor(() => expect(deleteSpace).toHaveBeenCalledWith("board"));
+    expect(screen.queryByRole("button", { name: "Open Launch board" })).toBeNull();
+  });
+  it("doesn't reopen an older draft when a newer Resume has been asked for", async () => {
+    const older = spaceFixture({
+      id: "older",
+      name: "Older draft",
+      published_revision: null,
+      draft: { description: "Older description" },
+    });
+    const newer = spaceFixture({
+      id: "newer",
+      name: "Newer draft",
+      published_revision: null,
+      draft: { description: "Newer description" },
+    });
+    vi.mocked(listSpaces).mockResolvedValue([older, newer]);
+    let answerOlder: (space: SpaceApiModule.Space) => void = () => {};
+    vi.mocked(getSpace).mockImplementation((id: string) =>
+      id === "older"
+        ? new Promise<SpaceApiModule.Space>((resolve) => {
+            answerOlder = resolve;
+          })
+        : Promise.resolve(newer),
+    );
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Resume building Older draft" }));
+    fireEvent.click(screen.getByRole("button", { name: "Resume building Newer draft" }));
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("space_start=newer"),
+    );
+    // The older request answers last; the list must stay on the newer draft's build.
+    answerOlder(older);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    expect(screen.getByLabelText("location")).toHaveTextContent("space_start=newer");
+    expect(screen.getByLabelText("location")).not.toHaveTextContent("space_start=older");
+  });
+
+  it("doesn't open the build when the server can't say what the draft is now", async () => {
+    vi.mocked(listSpaces).mockResolvedValue([
+      spaceFixture({
+        id: "watch",
+        name: "Checkout watch",
+        published_revision: null,
+        draft: { description: "Watch" },
+      }),
+    ]);
+    vi.mocked(getSpace).mockRejectedValue(new Error("Offline"));
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Resume building Checkout watch" }));
+    await waitFor(() =>
+      expect(vi.mocked(toast.error)).toHaveBeenCalledWith("Couldn’t open “Checkout watch”."),
+    );
+    expect(screen.getByLabelText("location")).toHaveTextContent(/^\/space$/);
+  });
+
+  it("reports a discard the server kept, and keeps the row", async () => {
+    vi.mocked(listSpaces).mockResolvedValue([
+      spaceFixture({
+        id: "watch",
+        name: "Checkout watch",
+        published_revision: null,
+        draft: { description: "Watch" },
+      }),
+    ]);
+    vi.mocked(discardUnbuiltSpace).mockResolvedValue(false);
+    renderWithSpaces(<SpaceListPage />, { path: "/space" });
+
+    fireEvent.pointerDown(
+      await screen.findByRole("button", { name: "Actions for Checkout watch" }),
+      {
+        button: 0,
+        ctrlKey: false,
+      },
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Discard draft" }));
+    fireEvent.click(
+      within(await screen.findByRole("dialog", { name: "Discard draft?" })).getByRole("button", {
+        name: "Discard draft",
+      }),
+    );
+    await waitFor(() =>
+      expect(vi.mocked(toast)).toHaveBeenCalledWith(
+        "“Checkout watch” was started in a session, so it was kept.",
+      ),
+    );
+    expect(
+      screen.getByRole("button", { name: "Resume building Checkout watch" }),
+    ).toBeInTheDocument();
   });
 });

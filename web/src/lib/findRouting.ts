@@ -84,6 +84,14 @@ export function routeFind(request: FindRequest = {}): FindRoute {
   return { target: fallback, handled: fallback !== null || component !== null };
 }
 
+/**
+ * Whether a registered component's find is where the user is working. A find that keeps its own
+ * ⌘F listener (the file viewer's) leaves the key to it, whichever listener runs first.
+ */
+export function isComponentFindActive(): boolean {
+  return surfaces.some((surface) => !surface.fallback && surface.isActive());
+}
+
 /** The surface a find request goes to: the newest active one, else the fallback. */
 export function findTarget(request: FindRequest = {}): FindSurface | null {
   return routeFind(request).target;

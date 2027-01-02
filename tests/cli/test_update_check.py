@@ -1656,6 +1656,31 @@ def test_read_uv_tool_extras_from_receipt(tmp_path: Path, monkeypatch: pytest.Mo
     assert _read_uv_tool_extras() == ["all", "server"]
 
 
+def test_read_uv_tool_extras_collects_every_omnigent_requirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``uv tool install --with "omnigent[x]" omnigent`` records several ``omnigent``
+    entries, the first without ``extras``; the extras of all of them count, without
+    duplicates."""
+    tool_dir = tmp_path / "omnigent"
+    bin_dir = tool_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    (tool_dir / "uv-receipt.toml").write_text(
+        textwrap.dedent(
+            """
+            [tool]
+            requirements = [
+                { name = "omnigent" },
+                { name = "omnigent", extras = ["databricks"] },
+                { name = "omnigent", extras = ["copilot", "databricks"] },
+            ]
+            """
+        )
+    )
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+    assert _read_uv_tool_extras() == ["databricks", "copilot"]
+
+
 def test_read_uv_tool_extras_missing_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1808,6 +1833,15 @@ def test_resolve_index_url_ignores_non_default_uv_index(
     """A supplementary ``[[index]]`` (no ``default``) does not override pypi.org."""
     from omnigent.update_check import _resolve_index_url
 
+    # Isolate the host's system mirror while exercising the real user config parser.
+    read_text = Path.read_text
+
+    def isolated_read_text(path: Path, *args, **kwargs):
+        if path == Path("/etc/uv/uv.toml"):
+            raise FileNotFoundError(path)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", isolated_read_text)
     _delenv_index(monkeypatch)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
     monkeypatch.setattr("omnigent.update_check._index_from_pip_config", lambda: "")
@@ -2234,7 +2268,7 @@ def test_run_upgrade_command_returns_minus_one_when_binary_missing(
 
 
 # ------------------------------------------------------------------
-# Version line formatting (cli._format_version)
+# Version line formatting (update_check.format_version)
 # ------------------------------------------------------------------
 
 
@@ -2247,9 +2281,9 @@ def test_format_version_falls_back_to_bare_version_when_build_info_missing() -> 
     """
     # The autouse fixture has already blocked sys.modules['omnigent._build_info']
     # via the None sentinel, so _read_build_info returns None.
-    from omnigent.cli import _format_version
+    from omnigent.update_check import format_version
 
-    out = _format_version()
+    out = format_version()
     # Exact prefix match — if the format ever gains extra content
     # in the no-build-info case, scripts that look for "omnigent
     # X.Y.Z" at the start of the line still work.
@@ -2272,7 +2306,7 @@ def test_format_version_includes_sha_and_build_time_when_present(
     """
     import types
 
-    from omnigent.cli import _format_version
+    from omnigent.update_check import format_version
 
     fake_module = types.ModuleType("omnigent._build_info")
     # 2026-05-20T14:34:45Z exactly.
@@ -2280,7 +2314,7 @@ def test_format_version_includes_sha_and_build_time_when_present(
     fake_module.COMMIT_SHA = "0123456789abcdef" + "0" * 24  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "omnigent._build_info", fake_module)
 
-    out = _format_version()
+    out = format_version()
     # Short SHA = first 8 chars of the full SHA.
     assert "(01234567, " in out
     # UTC ISO-8601 with the "Z" suffix.
@@ -2299,14 +2333,14 @@ def test_format_version_omits_sha_when_build_info_has_empty_sha(
     """
     import types
 
-    from omnigent.cli import _format_version
+    from omnigent.update_check import format_version
 
     fake_module = types.ModuleType("omnigent._build_info")
     fake_module.BUILD_TIME_EPOCH = 1779287685  # type: ignore[attr-defined]
     fake_module.COMMIT_SHA = ""  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "omnigent._build_info", fake_module)
 
-    out = _format_version()
+    out = format_version()
     assert "built 2026-05-20T14:34:45Z" in out
     # Critical: no orphan comma or empty parens from the missing SHA.
     assert "(, " not in out
@@ -2417,22 +2451,77 @@ def _make_wheel_info(**kwargs: object) -> _InstalledWheelInfo:
     return _InstalledWheelInfo(**defaults)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("is_windows", "executable", "pip"),
+    [
+        (False, "/opt/omnigent/bin/python", "/opt/omnigent/bin/python -m pip"),
+        (True, r"C:\Users\me\venv\Scripts\python.exe", "pip"),
+    ],
+    ids=["posix-venv-interpreter", "windows-bare-pip"],
+)
 def test_cli_upgrade_refuses_pip_and_prints_manual_command(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, is_windows: bool, executable: str, pip: str
 ) -> None:
-    """pip installs are refused because extras cannot be recovered."""
+    """pip installs are refused because extras cannot be recovered.
+
+    On POSIX the manual command targets the interpreter running ``omni``; Windows
+    shells can't paste a POSIX-quoted path, so they keep a bare ``pip``."""
     monkeypatch.setattr(
         "omnigent.update_check._read_installed_wheel_info",
         lambda: _make_wheel_info(installer="pip", detected_installer="pip"),
     )
     monkeypatch.setattr("omnigent.update_check._find_repo_root", lambda: None)
     monkeypatch.setattr("omnigent.update_check._uv_tool_receipt_path", lambda: None)
+    monkeypatch.setattr("omnigent._platform.IS_WINDOWS", is_windows)
+    monkeypatch.setattr(sys, "executable", executable)
 
     runner = CliRunner()
     result = runner.invoke(cli, ["upgrade"])
     assert result.exit_code == 0
     assert "pip does not record which extras" in result.output
-    assert "pip install -U omnigent" in result.output
+    assert f"\n    {pip} install -U omnigent\n" in result.output
+    assert f"\n    {pip} install -U 'omnigent[" in result.output
+
+
+@pytest.mark.parametrize(
+    ("args", "exit_code", "expected_output"),
+    [
+        (["--nightly"], 0, "    brew upgrade --fetch-HEAD omnigent-ai/tap/omnigent\n"),
+        (["--dry-run"], 0, "    brew upgrade omnigent-ai/tap/omnigent\n"),
+        (["--check"], 1, "A new release is available: v0.1.0 → v0.2.0."),
+        (["--check", "--nightly"], 1, "Newest nightly: v0.2.0.dev20260804 (currently v0.1.0)."),
+    ],
+    ids=[
+        "nightly-defers-to-brew",
+        "dry-run-defers-to-brew",
+        "check-only-reports",
+        "nightly-check-only-reports",
+    ],
+)
+def test_cli_upgrade_never_runs_an_installer_in_a_homebrew_keg(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], exit_code: int, expected_output: str
+) -> None:
+    """``--nightly`` defers to brew like a release upgrade, and ``--check`` only reports."""
+    monkeypatch.setattr(
+        "omnigent.update_check._read_installed_wheel_info",
+        lambda: _make_wheel_info(installer="brew", detected_installer="brew"),
+    )
+    monkeypatch.setattr("omnigent.update_check._find_repo_root", lambda: None)
+    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "0.1.0")
+    monkeypatch.setattr("omnigent.update_check.fetch_latest_version", lambda **_: "0.2.0")
+    monkeypatch.setattr(
+        "omnigent.update_check._latest_nightly_version", lambda: "0.2.0.dev20260804"
+    )
+
+    def _unexpected_run(command: str, _console: object) -> int:
+        raise AssertionError(f"ran an installer inside a Homebrew keg: {command}")
+
+    monkeypatch.setattr("omnigent.update_check._run_upgrade_command", _unexpected_run)
+
+    result = CliRunner().invoke(cli, ["upgrade", *args])
+
+    assert result.exit_code == exit_code, result.output
+    assert expected_output in result.output
 
 
 def test_cli_upgrade_refuses_uv_pip_and_prints_manual_command(

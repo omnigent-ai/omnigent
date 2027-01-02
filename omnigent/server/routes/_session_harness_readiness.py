@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.harness_aliases import native_terminal_name
+from omnigent.harness_aliases import canonicalize_harness, native_terminal_name
 from omnigent.harness_availability import HARNESS_TMUX_UNAVAILABLE, harness_launch_availability
 from omnigent.host.frames import CAP_CODEX_PLAN_AT_LAUNCH
+from omnigent.onboarding.provider_config import _EXECUTOR_TYPE_HARNESS_ALIASES
 from omnigent.stores import ConversationStore
 from omnigent.stores.conversation_store import CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY
-from omnigent.stores.host_store import HostStore
+from omnigent.stores.host_store import Host, HostStore
 from omnigent.util.tmux_compat import MIN_TMUX_VERSION_HINT
 
 if TYPE_CHECKING:
@@ -30,16 +31,17 @@ async def validate_create_harness_readiness(
     conversation_store: ConversationStore,
     host_store: HostStore | None,
     parent: Conversation | None = None,
-) -> None:
+) -> Host | None:
     """Check resolved placement after parent authorization and before persistence.
 
     Children on an existing runner use their ancestor's host. Legacy hosts
     without readiness reports remain unknown; host launch checks still apply.
+    Returns the caller's host it checked, so the create can reuse it, or ``None``.
     """
     from omnigent.server.routes._host_launch import resolve_host_owner
 
     if host_store is None or not harness or harness == "auto":
-        return
+        return None
     if inherited_runner_id is not None:
         from omnigent.runner.routing import routing_host_id
 
@@ -62,13 +64,13 @@ async def validate_create_harness_readiness(
     else:
         host = None
     if host is None:
-        return
+        return None
     # Sharing a parent session does not grant access to its host telemetry.
     if user_id is not None and host.user_id != user_id:
-        return
+        return None
     available, reason = harness_launch_availability(harness, host.configured_harnesses)
     if available is not False:
-        return
+        return host
     if reason == HARNESS_TMUX_UNAVAILABLE:
         raise OmnigentError(
             f"Harness {harness!r} needs tmux {MIN_TMUX_VERSION_HINT} or newer on the target "
@@ -80,6 +82,35 @@ async def validate_create_harness_readiness(
     raise OmnigentError(
         f"Harness {harness!r} is not configured on the target host ({reason}). "
         "Install or configure the harness on that host, or choose an available harness.",
+        code=ErrorCode.HARNESS_NOT_CONFIGURED,
+    )
+
+
+def _profile_harness_id(harness: str) -> str:
+    """Fold aliases and executor-type spellings (``claude_sdk``) to one harness id."""
+    canonical = canonicalize_harness(harness) or harness
+    return _EXECUTOR_TYPE_HARNESS_ALIASES.get(canonical, canonical)
+
+
+def validate_sandbox_profile_harness(
+    *, harness: str | None, sandbox_profile: Mapping[str, Any] | None
+) -> None:
+    """Refuse a harness the selected sandbox profile says its image doesn't ship.
+
+    A new sandbox has no host readiness report yet, so the profile's declaration is
+    the only signal before launch. Profiles that declare nothing are not gated.
+    """
+    if not harness or harness == "auto" or sandbox_profile is None:
+        return
+    shipped = sandbox_profile.get("harnesses")
+    if shipped is None:
+        return
+    if _profile_harness_id(harness) in {_profile_harness_id(item) for item in shipped}:
+        return
+    raise OmnigentError(
+        f"Harness {harness!r} isn't installed on the "
+        f"{sandbox_profile.get('name') or sandbox_profile.get('id')!r} sandbox profile. "
+        "Choose another harness or sandbox profile.",
         code=ErrorCode.HARNESS_NOT_CONFIGURED,
     )
 

@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, memo, Suspense } from "react";
 import { KeyboardShortcutsDialog } from "@/components/KeyboardShortcutsDialog";
 import { ImportReviewGate } from "@/components/onboarding/HostImportReview";
 import { Toaster } from "@/components/ui/sonner";
@@ -7,6 +7,7 @@ import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { isElectronShell } from "@/lib/nativeBridge";
 import { updateOverlayToastOffset } from "@/lib/updateOverlayInset";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { AppShellExtensionOverlays } from "@/shell/extensionSlots";
 import { CommandPalette } from "./CommandPalette";
 import { OpenSessionPublisher } from "./openSession";
 import { RecentSessionsSwitcher } from "./RecentSessionsSwitcher";
@@ -59,13 +60,14 @@ const ImportContextPreview = import.meta.env.DEV
   : null;
 
 export interface AppShellOverlaysProps {
-  isEmbedded: boolean;
   serverInfo: ServerInfo | "loading";
   sessionSearch: boolean;
   commandPaletteOpen: boolean;
   setCommandPaletteOpen: (open: boolean) => void;
   toggleLeftSidebar: () => void;
   toggleRightPanel: () => void;
+  /** Hides a transient left sidebar after the palette jumps to Inbox or Automations. */
+  dismissTransientSidebar: () => void;
   /** Switches the open palette to searching sessions only. */
   goToSession: () => void;
   gridRoute: boolean;
@@ -78,14 +80,14 @@ export interface AppShellOverlaysProps {
  * reference, host import prompts, the command palette, the recent-sessions
  * switcher and the toast stack.
  */
-export function AppShellOverlays({
-  isEmbedded,
+export const AppShellOverlays = memo(function AppShellOverlays({
   serverInfo,
   sessionSearch,
   commandPaletteOpen,
   setCommandPaletteOpen,
   toggleLeftSidebar,
   toggleRightPanel,
+  dismissTransientSidebar,
   goToSession,
   gridRoute,
   serverConversationId,
@@ -101,7 +103,9 @@ export function AppShellOverlays({
           ⌘/Ctrl+/ opener); ungated so it works on every route. */}
       <KeyboardShortcutsDialog />
       {/* Opens the import modal once per newly connected host. */}
-      {!isEmbedded && <ImportReviewGate />}
+      <ImportReviewGate />
+      {/* A downstream build's app-wide overlays (see extensionSlots.tsx). The default adds none. */}
+      <AppShellExtensionOverlays />
       {/* Dev-only `?import-preview` for the post-setup import modal. */}
       {ImportContextPreview && (
         <Suspense fallback={null}>
@@ -122,6 +126,7 @@ export function AppShellOverlays({
           onToggleRightSidebar={toggleRightPanel}
           rightSidebarShortcutEnabled={!gridRoute}
           onGoToSession={goToSession}
+          onDismissTransientSidebar={dismissTransientSidebar}
         />
       </Suspense>
       {pullRequestsV2 && (
@@ -179,7 +184,7 @@ export function AppShellOverlays({
       />
     </>
   );
-}
+});
 
 /** Reads the rows itself, so a row update re-renders the Link a PR picker but not the overlays. */
 function LoadedPullRequestLinkOverlays({ sessionId }: { sessionId: string | undefined }) {

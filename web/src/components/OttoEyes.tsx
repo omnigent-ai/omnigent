@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { OttoIcon } from "@/components/icons/OttoIcon";
 import { createTextFieldMirror } from "@/lib/textFieldMirror";
 
@@ -8,20 +8,20 @@ import { createTextFieldMirror } from "@/lib/textFieldMirror";
 // the white, i.e. up to (whiteRadius - pupilRadius) away from the eye center.
 const VIEWBOX_W = 1024;
 const VIEWBOX_H = 1024;
-// Radii measured off the main-eye paths in OttoIcon.tsx.
-const WHITE_RADIUS = 71.3;
-const PUPIL_RADIUS = 55.9;
+// Main-eye radii in OttoIcon.tsx.
+const WHITE_RADIUS = 71.174;
+const PUPIL_RADIUS = 55.8;
 // How far a pupil may travel before its edge touches the white rim. Capped
-// well below that geometric max (~15.4) to keep the same travel-to-eye-size
+// below that geometric max (~15.4) to keep the same travel-to-eye-size
 // ratio (~13% of the white radius) as the previous mascots.
 const MAX_OFFSET = Math.min(9.3, WHITE_RADIUS - PUPIL_RADIUS);
 
 // Centers of Otto's two eyes in `g.otto-pupil` document order — right eye
-// first, then left, matching OttoIcon.tsx. The buddy starfish has no pupil
-// groups, so its eyes stay still.
+// first, then left, including the artwork's (72, 92) translation in OttoIcon.
+// The buddy starfish has no pupil groups, so its eyes stay still.
 const EYE_CENTERS = [
-  { cx: 619.1, cy: 520.6 },
-  { cx: 413.8, cy: 520.6 },
+  { cx: 626.701, cy: 524.547 },
+  { cx: 416.353, cy: 524.547 },
 ];
 
 interface ScreenPoint {
@@ -175,7 +175,7 @@ function caretPointFor(field: HTMLElement): ScreenPoint | null {
  * nodes, so tracking never re-renders React. Respects
  * `prefers-reduced-motion` by leaving the pupils centered.
  */
-export function OttoEyes({ className }: { className?: string }) {
+export const OttoEyes = memo(function OttoEyes({ className }: { className?: string }) {
   const svgRef = useRef<SVGSVGElement>(null);
 
   useEffect(() => {
@@ -361,4 +361,4 @@ export function OttoEyes({ className }: { className?: string }) {
       aria-hidden={false}
     />
   );
-}
+});

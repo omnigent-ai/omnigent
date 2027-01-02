@@ -506,6 +506,7 @@ describe("startArcaConnect / connectArcaHost", () => {
         spawn: (_file, args, opts) => {
           assert.equal(args[5], "login");
           assert.equal(opts.stdio[0], "ignore");
+          assert.equal(opts.detached, true);
           return child;
         },
         onOutput: (text) => chunks.push(text),
@@ -624,21 +625,61 @@ describe("startArcaConnect / connectArcaHost", () => {
     assert.match(result.error, /Arca instance/);
   });
 
-  it("cancel kills the child and resolves as canceled", async () => {
+  function connectionRun(options = {}) {
     let child;
     const run = startArcaConnect("https://srv.example.com", {
       resolveArcaPath: () => "/usr/local/bin/arca",
       spawn: () => {
         child = fakeConnectChild();
+        child.pid = options.pid;
         return child;
       },
+      ...options,
     });
+    return { run, child };
+  }
+
+  it("cancel kills the child and resolves as canceled", async () => {
+    const { run, child } = connectionRun();
     run.cancel();
     assert.equal(child.killed, true);
     child.emit("exit", null); // the kill lands
     const result = await run.promise;
     assert.equal(result.ok, false);
     assert.equal(result.canceled, true);
+  });
+
+  it("cancels the process group and escalates after the launcher exits", async () => {
+    const signals = [];
+    const chunks = [];
+    const { run, child } = connectionRun({
+      pid: 12345,
+      kill: (pid, signal) => signals.push([pid, signal]),
+      killGraceMs: 5,
+      onOutput: (text) => chunks.push(text),
+    });
+    run.cancel();
+    run.cancel();
+    assert.equal((await run.promise).canceled, true);
+    assert.deepEqual(signals, [[-12345, "SIGTERM"]]);
+    child.emit("exit", 0);
+    child.stdout.emit("data", "late output");
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    assert.deepEqual(signals, [
+      [-12345, "SIGTERM"],
+      [-12345, "SIGKILL"],
+    ]);
+    assert.deepEqual(chunks, []);
+  });
+
+  it("does not signal a completed connection when canceled later", async () => {
+    const { run, child } = connectionRun();
+    child.emit("exit", 0);
+    assert.equal((await run.promise).ok, true);
+    run.cancel();
+    assert.deepEqual(child.signals, []);
   });
 
   it("fails cleanly when arca is not installed", async () => {

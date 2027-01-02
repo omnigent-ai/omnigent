@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 
 if TYPE_CHECKING:
     # EvaluationContext is a runtime evaluation artifact (see
@@ -571,6 +572,12 @@ class ExecutorSpec:  # type: ignore[explicit-any]  # config: dict[str, Any] fiel
         key. Used by harness spawn-env builders, context-window
         auto-detection, telemetry, and tool-provider inference.
         ``None`` only when no model is declared anywhere in the spec.
+    :param variant: Optional model-variant pin, e.g. ``"max"`` or
+        ``"xhigh"``. Populated from the ``executor.variant`` key of a
+        bundle ``config.yaml`` or single-file YAML. opencode-native pins it on the
+        session model as ``provider/model#variant``; it wins over a
+        ``#variant`` suffix on the model id when both are declared.
+        ``None`` = no variant pin.
     :param reasoning_effort: Default reasoning level for this agent,
         e.g. ``"high"``. Populated by the parser from either the
         ``executor.reasoning_effort`` YAML key or (for backward
@@ -624,6 +631,9 @@ class ExecutorSpec:  # type: ignore[explicit-any]  # config: dict[str, Any] fiel
     # Primary model identifier for all executor types. Populated by
     # the parser from executor.model or (backward compat) llm.model.
     model: str | None = None
+    # Model-variant pin (opencode-native). Populated from executor.variant;
+    # wins over a ``model#variant`` suffix when both are declared.
+    variant: str | None = None
     # Spec-level default reasoning effort, applied when no per-dispatch
     # value asks for one. Populated from executor.reasoning_effort or
     # (backward compat) llm.reasoning_effort.
@@ -818,6 +828,9 @@ class SandboxConfig:
         ``"docker"`` (default) or ``"podman"``.  Can also be set
         via the ``OMNIGENT_CONTAINER_RUNTIME`` environment variable;
         the constructor argument takes precedence.
+    :param uv_project: Operator-declared uv project directory for
+        tools with PEP 723 dependencies when their launcher is isolated
+        from the workspace, e.g. ``"/opt/agent-tools"``.
     """
 
     _ENV_VAR = "OMNIGENT_CONTAINER_RUNTIME"
@@ -827,6 +840,9 @@ class SandboxConfig:
     container_image: str | None = None
     docker_image: str | None = None
     container_runtime: Literal["docker", "podman"] | None = None
+    # Absolute uv project directory for PEP 723 tools under isolate_host_tool_processes,
+    # outside the agent workspace; ``None`` runs them with no project.
+    uv_project: str | None = None
 
     def __post_init__(self) -> None:
         if self.container_runtime is None:
@@ -880,9 +896,7 @@ class ToolsConfig:
 
 # The tools behind ``ToolGroupsConfig.memory``. The runner routes calls with
 # these names to the memory server only for an agent whose memory group is on.
-MEMORY_TOOL_NAMES: frozenset[str] = frozenset(
-    {"memory_search", "memory_get", "memory_list", "memory_write", "memory_delete"}
-)
+MEMORY_TOOL_NAMES = MEMORY_READ_TOOL_NAMES | {"memory_write", "memory_delete"}
 
 
 @dataclass
@@ -906,9 +920,9 @@ class ToolGroupsConfig:
         statuses and notes.
     :param projects: ``sys_project_list``, ``sys_project_update`` and
         ``sys_session_update``.
-    :param user_inbox: ``sys_user_inbox_post`` and ``sys_user_inbox_list``,
-        which write to and read the owner's Inbox. The runner also drops them
-        unless the server offers the Inbox to the session's owner.
+    :param user_inbox: ``sys_user_inbox_post``, ``sys_user_inbox_list`` and
+        ``sys_user_inbox_withdraw``. The runner drops these tools unless the server
+        offers the Inbox to the session's owner.
     :param memory: The ``memory_*`` long-term memory tools (5).
     :param files: ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``,
         which share workspace files through the session's file store. Off by
@@ -1064,6 +1078,13 @@ class MCPServerConfig:
     # tools.timeout / tools.retry.
     timeout: int | None = None
     retry: RetryPolicy | None = None
+    # Stdio-only: an operator-declared working directory for the server process. For an isolated
+    # agent it must be absolute and outside the workspace; otherwise a relative path is taken from
+    # the workspace and ``~`` is expanded. ``None`` uses the runner's default.
+    cwd: str | None = None
+    # Set when a ``${VAR}`` in the URL's origin was expanded from the server
+    # environment, so summaries that hide endpoints omit the origin.
+    url_host_from_env: bool = field(default=False, repr=False, compare=False)
 
     def __repr__(self) -> str:
         """
@@ -1082,7 +1103,7 @@ class MCPServerConfig:
             f"url={self.url!r}, headers={redacted_headers!r}, "
             f"databricks_profile={self.databricks_profile!r}, "
             f"command={self.command!r}, args={self.args!r}, "
-            f"env={redacted_env!r}, "
+            f"env={redacted_env!r}, cwd={self.cwd!r}, "
             f"timeout={self.timeout!r}, retry={self.retry!r})"
         )
 
@@ -1684,8 +1705,35 @@ class AgentSpec:  # type: ignore[explicit-any]  # params: dict[str, Any] field (
     # Not read from YAML: the runner clears it when the server's memory backend
     # has no search, which drops ``memory_search`` from the memory tools.
     memory_search_available: bool = True
+    # Server-derived runtime choice; never read from agent YAML.
+    memory_opted_out: bool = False
+    memory_preference_available: bool = False
+    # The authored group before a temporary preference suppression.
+    memory_authored: bool | None = None
     agent_session_sharing: SharePolicy = SharePolicy.NONE
     source_rel_dir: str | None = field(default=None, compare=False)
+    # Not read from YAML: set on every nested sub-agent, which runs under its root agent's
+    # sandbox, to the root's ``os_env``, so host tool isolation follows the root.
+    host_tools_sub_agent: bool = field(default=False, compare=False, repr=False)
+    host_tools_root_os_env: OSEnvSpec | None = field(default=None, compare=False, repr=False)
+
+    def __post_init__(self) -> None:
+        """Stamp nested sub-agents with this agent's root ``os_env``.
+
+        Sub-agents are built before their parent, so each parent re-stamps its whole subtree; the
+        outermost agent's pass is the one that stays. A sub-agent added to ``sub_agents`` later is
+        not stamped and decides from its own ``os_env``.
+        """
+        root_os_env = self.host_tools_root_os_env if self.host_tools_sub_agent else self.os_env
+        stack, seen = list(self.sub_agents), {id(self)}
+        while stack:
+            sub_agent = stack.pop()
+            if id(sub_agent) in seen or not isinstance(sub_agent, AgentSpec):
+                continue
+            seen.add(id(sub_agent))
+            sub_agent.host_tools_sub_agent = True
+            sub_agent.host_tools_root_os_env = root_os_env
+            stack.extend(sub_agent.sub_agents)
 
     @property
     def loads_user_settings(self) -> bool:

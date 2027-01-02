@@ -158,6 +158,41 @@ def clamp_spawn_effort(effort: str | None, model: str | None) -> str | None:
     return EXTENDED_MODEL_DEFAULT_EFFORT.get(bare, effort)
 
 
+def qualified_codex_namesake(model: str, options: Iterable[Mapping[str, object]]) -> str | None:
+    """Return the launch slug of the unique listed namesake in the other namespace.
+
+    Only ``system.ai`` maps to another catalog's namespace and back. Two custom
+    namespaces never map: a workspace can register its own service under a
+    reused name, and that service may behave differently.
+    """
+    pick_parts = model.split(".")
+    if len(pick_parts) != 3 or not all(part.strip() for part in pick_parts):
+        return None
+    pick_is_system = model.startswith(_MODEL_ROUTE_PREFIX)
+    match: Mapping[str, object] | None = None
+    for option in options:
+        if not isinstance(option, Mapping):
+            continue
+        values = (option.get("id"), option.get("model"))
+        if model in values:
+            return None
+        for value in values:
+            if isinstance(value, str):
+                parts = value.split(".")
+                if (
+                    len(parts) == 3
+                    and all(part.strip() for part in parts)
+                    and parts[2] == pick_parts[2]
+                    and value.startswith(_MODEL_ROUTE_PREFIX) != pick_is_system
+                ):
+                    if match is not None:
+                        return None
+                    match = option
+                    break
+    slug = match.get("id") if match is not None else None
+    return slug.strip() if isinstance(slug, str) and slug.strip() else None
+
+
 def codex_reachable_model_slug(
     model: str,
     options: Iterable[Mapping[str, Any]],  # type: ignore[explicit-any]  # raw model/list rows

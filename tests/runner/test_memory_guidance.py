@@ -11,6 +11,8 @@ import pytest
 
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.memory_guidance import (
+    _INDEX_PAGE_SIZE,
+    _MAX_INDEX_CHARS,
     claude_memory_import_note,
     codex_memory_import_note,
     count_claude_memory_notes,
@@ -92,11 +94,16 @@ def _spec(memory: bool = True, *, search: bool = True) -> AgentSpec:
     )
 
 
-def _listed(text: str) -> list[dict[str, str]]:
-    """The index: the JSON list on the line after the not-instructions note."""
+def _index_json(text: str) -> str:
+    """The serialized index on the line after the not-instructions note."""
     lines = text.splitlines()
     note = next(i for i, line in enumerate(lines) if _NOT_INSTRUCTIONS in line)
-    return json.loads(lines[note + 1])
+    return lines[note + 1]
+
+
+def _listed(text: str) -> list[dict[str, str]]:
+    """The parsed index on the line after the not-instructions note."""
+    return json.loads(_index_json(text))
 
 
 def _paths(text: str) -> list[str]:
@@ -138,6 +145,25 @@ def test_guidance_lists_each_memory_and_names_every_tool() -> None:
     ]
     for tool in ("memory_search", "memory_get", "memory_list", "memory_write", "memory_delete"):
         assert tool in text
+
+
+def test_index_uses_compact_json_and_preserves_untrusted_string_content() -> None:
+    description = 'Keep the text ": " and ", " plus the quoted value "note" intact.'
+    expected = [
+        {
+            "path": "/projects/api/context",
+            "description": description,
+            "updated": "1970-01-01",
+        }
+    ]
+
+    text = format_memory_guidance(
+        [_entry("/projects/api/context", description)], truncated=False, search=True
+    )
+    serialized = _index_json(text)
+
+    assert json.loads(serialized) == expected
+    assert serialized == json.dumps(expected, ensure_ascii=False, separators=(",", ":"))
 
 
 def test_guidance_says_what_to_save_where_and_what_to_skip() -> None:
@@ -217,8 +243,8 @@ def test_index_is_bounded_and_says_when_it_is_cut() -> None:
     text = format_memory_guidance(entries, truncated=False, search=True)
 
     listed = _listed(text)
-    assert len(json.dumps(listed, ensure_ascii=False)) <= 8000
-    assert 0 < len(listed) < 100
+    assert len(_index_json(text)) <= _MAX_INDEX_CHARS
+    assert 0 < len(listed) < _INDEX_PAGE_SIZE
     assert [item["path"] for item in listed] == [e["path"] for e in entries[: len(listed)]]
     assert "More memories exist than are listed" in text
 
@@ -228,7 +254,8 @@ def test_index_lists_at_most_a_hundred_memories() -> None:
         [_entry(f"/{i}", None, None) for i in range(150)], truncated=False, search=True
     )
 
-    assert len(_listed(text)) == 100
+    assert len(_listed(text)) == _INDEX_PAGE_SIZE
+    assert len(_index_json(text)) <= _MAX_INDEX_CHARS
     assert "More memories exist than are listed" in text
 
 
@@ -553,11 +580,11 @@ async def test_a_failing_probe_yields_no_offer(
 # ─── Codex's own notes ──────────────────────────────
 
 
-def _codex_note(codex_home: Path, name: str, text: str = "v1\nNotes.\n") -> None:
-    """Write one file into *codex_home*'s memory directory."""
-    memories = codex_home / "memories"
-    memories.mkdir(parents=True, exist_ok=True)
-    (memories / name).write_text(text)
+def _codex_note(codex_home: Path, path: str, text: str = "v1\nNotes.\n") -> None:
+    """Write a memory fixture at a path relative to the Codex home."""
+    note = codex_home / path
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text(text)
 
 
 @pytest.fixture
@@ -567,23 +594,34 @@ def codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path / "codex-home"
 
 
-async def test_codex_offer_names_the_notes_directory_and_is_made_once_per_home(
-    codex_home: Path, tmp_path: Path
+@pytest.mark.parametrize(
+    "notes",
+    [
+        ["memories/MEMORY.md"],
+        ["memories_v2/memory_summary.md"],
+        ["memories_v2/extensions/ad_hoc/notes/preference.md"],
+        ["memories/memory_summary.md", "memories_v2/memory_summary.md"],
+    ],
+)
+async def test_codex_offer_names_the_note_directories_and_is_made_once_per_home(
+    codex_home: Path, tmp_path: Path, notes: list[str]
 ) -> None:
-    _codex_note(codex_home, "MEMORY.md")
-    _codex_note(codex_home, "memory_summary.md")
+    for path in notes:
+        _codex_note(codex_home, path)
+    assert count_codex_memory_notes(codex_home) == len(notes)
 
     text = await codex_memory_import_note(codex_home)
 
     assert text is not None
     assert "Codex's own memory is off in this session" in text
     assert json.dumps(str(codex_home / "memories")) in text
+    assert json.dumps(str(codex_home / "memories_v2")) in text
     assert "import-memory skill" in text
     assert "do not ask again" in text
     assert await codex_memory_import_note(codex_home) is None
     # The offer is keyed by the Codex home, so another home with notes is offered too.
     other = tmp_path / "other-codex-home"
-    _codex_note(other, "memory_summary.md")
+    _codex_note(other, "memories/memory_summary.md")
     assert await codex_memory_import_note(other) is not None
 
 
@@ -594,10 +632,13 @@ async def test_no_offer_without_codex_notes_and_no_marker_is_written(
     codex_home: Path, tmp_path: Path, layout: str
 ) -> None:
     if layout == "empty-notes":
-        _codex_note(codex_home, "MEMORY.md", "")
-        _codex_note(codex_home, "memory_summary.md", "")
+        _codex_note(codex_home, "memories/MEMORY.md", "")
+        _codex_note(codex_home, "memories_v2/memory_summary.md", "")
+        _codex_note(codex_home, "memories_v2/extensions/ad_hoc/notes/empty.md", "")
     elif layout == "working-material-only":
-        _codex_note(codex_home, "raw_memories.md")
+        _codex_note(codex_home, "memories/raw_memories.md")
+        _codex_note(codex_home, "memories_v2/rollout_summaries/session.md")
+        _codex_note(codex_home, "memories_v2/extensions/ad_hoc/instructions.md")
         (codex_home / "memories" / "rollout_summaries").mkdir()
         (codex_home / "memories" / "MEMORY.md").mkdir()
     elif layout == "memories-is-a-file":
@@ -616,7 +657,7 @@ async def test_a_failing_codex_probe_yields_no_offer(
         raise PermissionError("unreadable")
 
     monkeypatch.setattr("omnigent.runner.memory_guidance.count_codex_memory_notes", _probe_fails)
-    _codex_note(codex_home, "MEMORY.md")
+    _codex_note(codex_home, "memories/MEMORY.md")
 
     assert await codex_memory_import_note(codex_home) is None
     assert not (tmp_path / "omnigent-data").exists()
@@ -628,7 +669,7 @@ async def test_both_harnesses_record_their_offers_in_one_data_directory(
     """A host keeps one directory to stop both offers repeating; nothing sits beside the notes."""
     codex_home = tmp_path / "codex-home"
     _claude_note(claude_config, "-home-me-repo", "role.md")
-    _codex_note(codex_home, "MEMORY.md")
+    _codex_note(codex_home, "memories/MEMORY.md")
 
     assert await claude_memory_import_note(tmp_path, _launch_env(claude_config)) is not None
     assert await codex_memory_import_note(codex_home) is not None

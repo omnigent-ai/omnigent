@@ -14,6 +14,7 @@ const {
   isPlainHttpRemote,
   normalizeSavedServerUrl,
   isDatabricksManagedServerUrl,
+  isDatabricksOAuthServerUrl,
   databricksWorkspaceUiUrl,
   expandDatabricksWorkspaceUrl,
   WORKSPACE_UI_PATH,
@@ -198,6 +199,26 @@ describe("isDatabricksManagedServerUrl", () => {
     // Junk input fails closed:
     assert.equal(isDatabricksManagedServerUrl(null), false);
     assert.equal(isDatabricksManagedServerUrl("not a url"), false);
+  });
+});
+
+describe("isDatabricksOAuthServerUrl", () => {
+  it("accepts only an https Databricks workspace or account host, on its default port", () => {
+    for (const url of ["https://accounts.cloud.databricks.com", "https://login.databricks.com/x"]) {
+      assert.equal(isDatabricksOAuthServerUrl(url), true, url);
+    }
+    for (const url of [
+      "http://accounts.cloud.databricks.com",
+      "https://accounts.cloud.databricks.com:8443",
+      "https://user@accounts.cloud.databricks.com",
+      "https://accounts.cloud.databricks.com.attacker.test",
+      "https://evil-databricks.com",
+      "https://databricks.com.attacker.test",
+      "http://127.0.0.1:8080",
+      "not a url",
+    ]) {
+      assert.equal(isDatabricksOAuthServerUrl(url), false, url);
+    }
   });
 });
 

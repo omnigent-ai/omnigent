@@ -245,13 +245,12 @@ def test_permissions_modal_controls_drive_server_state(
     _open_share_modal(page)
     dialog = page.get_by_role("dialog")
 
-    # General access: No access -> Read creates a __public__ grant.
-    public_level = dialog.get_by_role("combobox", name="General access")
-    expect(public_level).to_have_text("No access")
+    # General access: turning the switch on creates a Viewer __public__ grant.
+    public_access = dialog.get_by_role("switch", name="General access")
+    expect(public_access).not_to_be_checked()
     assert _PUBLIC_USER not in _permissions(base_url, session_id)
-    public_level.click()
-    page.get_by_role("option", name="Read", exact=True).click()
-    expect(public_level).to_have_text("Read")
+    public_access.click()
+    expect(public_access).to_be_checked()
     # Wait for the mutation before cross-checking the grant through the API.
     _wait_for(lambda: _permissions(base_url, session_id).get(_PUBLIC_USER) == _LEVEL_READ)
 
@@ -266,17 +265,16 @@ def test_permissions_modal_controls_drive_server_state(
         f"clipboard URL {clipboard!r} is not a /c/<id> session link"
     )
 
-    # ── Grant a user at Read via the add-user form ───────────────────
+    # ── Invite a user as a Viewer via the add-user form ──────────────
     dialog.get_by_placeholder("alice@example.com").fill(grantee)
-    dialog.get_by_role("button", name="Grant").click()
+    dialog.get_by_role("button", name="Invite").click()
     # The new row renders the grantee and the REST state agrees at Read.
     expect(dialog.get_by_title(grantee)).to_be_visible()
     _wait_for(lambda: _permissions(base_url, session_id).get(grantee) == _LEVEL_READ)
 
-    # ── Change that user's level Read → Edit via the row select ──────
+    # ── Change that user's role Viewer → Editor via the row select ───
     level_select = dialog.get_by_role("combobox", name=f"Permission level for {grantee}")
-    level_select.click()
-    page.get_by_role("option", name="Edit").click()
+    level_select.select_option(label="Editor")
     _wait_for(lambda: _permissions(base_url, session_id).get(grantee) == _LEVEL_EDIT)
 
     # ── Revoke the user: row disappears, grant is gone server-side ───
@@ -378,11 +376,17 @@ def test_public_edit_ceiling_grant_downgrade_revoke(
         page.goto(f"{multi_user_server.public_url}/c/{session_id}")
         _open_share_modal(page)
         dialog = page.get_by_role("dialog")
-        general = dialog.get_by_role("combobox", name="General access")
-        expect(general).to_have_text("No access")
+        general = dialog.get_by_role("switch", name="General access")
+        expect(general).not_to_be_checked()
         general.click()
-        page.get_by_role("option", name="Edit", exact=True).click()
-        expect(general).to_have_text("Edit")
+        expect(general).to_be_checked()
+        # Editor is allowed here, so a role menu appears beside the switch.
+        role = dialog.get_by_role("combobox", name="General access role")
+        expect(role).to_have_text("Viewer")
+        role.click()
+        # Scoped to the open menu: the dialog's native role selects hold options too.
+        page.get_by_role("listbox").get_by_role("option", name="Editor", exact=True).click()
+        expect(role).to_have_text("Editor")
         _wait_for(
             lambda: (
                 _permissions(base_url, session_id, headers=admin_headers).get(_PUBLIC_USER) == 2
@@ -436,12 +440,13 @@ def test_public_edit_ceiling_grant_downgrade_revoke(
         _open_share_modal(page)
         page.set_viewport_size({"width": 390, "height": 844})
         dialog = page.get_by_role("dialog")
-        general = dialog.get_by_role("combobox", name="General access")
-        expect(general).to_have_text("Read")
+        general = dialog.get_by_role("switch", name="General access")
+        expect(general).to_be_checked()
+        # The ceiling is back at Read, so there is no role to pick.
+        expect(dialog.get_by_role("combobox", name="General access role")).to_have_count(0)
         page.screenshot(path=str(tmp_path / "public-sharing-mobile.png"))
         assert dialog.evaluate("(el) => el.scrollWidth <= el.clientWidth")
         general.click()
-        page.get_by_role("option", name="No access", exact=True).click()
         _wait_for(
             lambda: _PUBLIC_USER not in _permissions(base_url, session_id, headers=admin_headers)
         )
@@ -476,22 +481,23 @@ def test_multi_user_shows_enabled_share_button(
     expect(share).to_be_enabled()
 
 
-def test_multi_user_admin_sees_members_and_sharing_settings(
+def test_multi_user_admin_sees_sharing_settings(
     browser: Browser,
     multi_user_server: MultiUserServer,
 ) -> None:
-    """On a NON-single-user server an admin's Settings nav shows the full Admin
-    group — Members, Policies, and Sharing.
+    """On a NON-single-user server an admin's Settings nav shows Sharing and
+    Policies in the Admin group.
 
     Counterpart to ``test_single_user_hides_members_and_sharing_settings``: the
     same auth shape (accounts off / no login) keeps these when the server isn't
     single-user. The admin browser identity is what surfaces the Admin group.
+    Members stays out: header mode mounts no ``GET /auth/users`` for it to list.
     """
     page = _admin_page(browser)
     page.goto(f"{multi_user_server.public_url}/c/{multi_user_server.session_id}")
     page.get_by_test_id("sidebar-profile-settings").click()
     page.wait_for_url("**/settings**", timeout=30_000)
 
-    expect(page.get_by_test_id("settings-nav-members")).to_be_visible(timeout=30_000)
-    expect(page.get_by_test_id("settings-nav-sharing")).to_be_visible()
+    expect(page.get_by_test_id("settings-nav-sharing")).to_be_visible(timeout=30_000)
     expect(page.get_by_test_id("settings-nav-policies")).to_be_visible()
+    expect(page.get_by_test_id("settings-nav-members")).to_have_count(0)

@@ -131,6 +131,18 @@ const TOOL_USE_ERROR_RE = /^<tool_use_error>([\s\S]*?)(?:<\/tool_use_error>)?\s*
 const BRACKETED_ERROR_RE = /^\[error\](?:\s+([\s\S]*))?$/;
 const UNNAMED_ERROR = "The tool reported an error.";
 
+/** Native Claude permission results do not carry an `Error:` prefix. */
+export function isToolPermissionDenial(message: string): boolean {
+  return (
+    message.startsWith(
+      "Permission for this action was denied by the Claude Code auto mode classifier. Reason:",
+    ) ||
+    message.startsWith("Permission for this action has been denied. Reason:") ||
+    message.startsWith("Permission for this tool use was denied.") ||
+    /^Claude requested permissions to use \S+, but you haven't granted it yet\./.test(message)
+  );
+}
+
 /** The failure message a tool reported in its output, or `null` when it succeeded. */
 export function toolErrorMessage(parsed: ParsedToolOutput): string | null {
   if (parsed.kind === "json") {
@@ -146,7 +158,7 @@ export function toolErrorMessage(parsed: ParsedToolOutput): string | null {
   const text = stripAnsi(parsed.text).trim();
   const wrapped = TOOL_USE_ERROR_RE.exec(text);
   if (wrapped !== null) return nonEmpty(wrapped[1]!.trim()) ?? UNNAMED_ERROR;
-  return ERROR_TEXT_RE.test(text) ? text : null;
+  return ERROR_TEXT_RE.test(text) || isToolPermissionDenial(text) ? text : null;
 }
 
 /**

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { APP_PANE_HOST_ATTRIBUTE, setAppPaneHost } from "./appPanes";
+import { APP_PANE_HOST_ATTRIBUTE, setAppPaneHidden, setAppPaneHost } from "./appPanes";
 import type { TabId } from "./workspaceTabs/workspacePlace";
 
 // What can take the keyboard in a tab, in document order; a field the tab asks to focus goes first.
@@ -30,6 +30,7 @@ export function AppPaneHost({
   conversationId,
   tabId,
   onFocusIn,
+  shown,
   active,
   focusOnActivate,
   focusRequest,
@@ -39,6 +40,8 @@ export function AppPaneHost({
   tabId: TabId;
   /** Focus moved into the tab: it renders from the sidebar, so only the DOM sees it here. */
   onFocusIn: () => void;
+  /** Whether the pane is on screen: not behind a maximized pane, nor in a hidden view. */
+  shown: boolean;
   /** Whether this is the split's focused pane in a shown view. */
   active: boolean;
   /** Whether becoming the focused pane, by a keyboard move, takes the keyboard too. */
@@ -61,6 +64,12 @@ export function AppPaneHost({
     },
     [conversationId, tabId],
   );
+  // The tab's content, such as a web page the desktop app paints over the window, leaves the
+  // screen with its pane.
+  useEffect(() => {
+    setAppPaneHidden(conversationId, tabId, !shown);
+    return () => setAppPaneHidden(conversationId, tabId, false);
+  }, [conversationId, tabId, shown]);
   useEffect(() => {
     if (!element) return;
     const focusIn = () => onFocusInRef.current();

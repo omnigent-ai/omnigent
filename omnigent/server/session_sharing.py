@@ -7,13 +7,24 @@ plain values, not a request, so background paths can call them too.
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any
+import logging
+import threading
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+from itertools import batched
+from types import SimpleNamespace
+from typing import Any, Protocol, runtime_checkable
 
+from omnigent.db.db_models import current_workspace_id
+from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import (
+    LEVEL_COMMENT,
     LEVEL_EDIT,
     LEVEL_MANAGE,
+    LEVEL_OWNER,
     LEVEL_READ,
     RESERVED_USER_LOCAL,
     RESERVED_USER_PUBLIC,
@@ -21,9 +32,14 @@ from omnigent.server.auth import (
     workspace_sharing_blocked,
 )
 from omnigent.server.sharing_settings import PublicSharingMaxLevel
+from omnigent.stores.project_store import ProjectStore, factory_config_enabled
+from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
+
+_logger = logging.getLogger(__name__)
 
 # Levels a read-only sharing mode allows. Downstream deployments may patch this to add levels.
-READ_ONLY_MODE_LEVELS: frozenset[int] = frozenset({LEVEL_READ})
+# Comment is a reader that can comment, so read-only modes allow it too.
+READ_ONLY_MODE_LEVELS: frozenset[int] = frozenset({LEVEL_READ, LEVEL_COMMENT})
 
 # Levels an automation may grant; Edit would turn off its runs' orchestration. The
 # permission store enforces it; widening it needs no migration.
@@ -49,6 +65,150 @@ SPACE_GRANT_LEVELS_BY_MODE: dict[str, frozenset[int]] = {
     "space": frozenset({LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE}),
     "template": frozenset({LEVEL_SPACE_TEMPLATE}),
 }
+
+
+@runtime_checkable
+class FactorySessionPolicy(Protocol):
+    """The live, owner-specific Factory gate; policy reads never open sealed settings."""
+
+    def may_be_enabled(self) -> bool: ...
+
+    def enabled_for(self, owner_id: str | None) -> bool: ...
+
+
+@dataclass
+class ProjectPolicyReads:
+    projects: dict[tuple[str, int, str], Project | None] = field(default_factory=dict)
+    # Whether each project has its Lead, which can't usefully change within one check.
+    leads: dict[tuple[str, int, str], bool] = field(default_factory=dict)
+    lock: Any = field(default_factory=threading.RLock)
+
+
+_factory_policy: ContextVar[FactorySessionPolicy | None] = ContextVar(
+    "factory_session_policy", default=None
+)
+_project_policy_reads: ContextVar[ProjectPolicyReads | None] = ContextVar(
+    "project_policy_reads", default=None
+)
+
+
+@contextmanager
+def factory_session_policy_scope(factory: FactorySessionPolicy | None) -> Iterator[None]:
+    """Supply the live gate without caching its answer across operations."""
+    token = _factory_policy.set(factory)
+    try:
+        yield
+    finally:
+        _factory_policy.reset(token)
+
+
+@contextmanager
+def project_policy_read_scope(
+    *, fresh: bool = False, reads: ProjectPolicyReads | None = None
+) -> Iterator[None]:
+    """Share the policy's project reads in one authorization, or all given *reads*; none if off."""
+    if (not fresh and reads is None and _project_policy_reads.get() is not None) or not (
+        factory_session_policy_enabled()
+    ):
+        yield
+        return
+    token = _project_policy_reads.set(ProjectPolicyReads() if reads is None else reads)
+    try:
+        yield
+    finally:
+        _project_policy_reads.reset(token)
+
+
+def factory_session_policy_enabled() -> bool:
+    """Whether any project can use Factory now, without a store read."""
+    factory = _factory_policy.get()
+    return factory is not None and factory.may_be_enabled()
+
+
+def factory_session_policy_enabled_for(user_id: str | None) -> bool:
+    """Whether *user_id*'s own live Factory flag is on, without a store read."""
+    factory = _factory_policy.get()
+    return factory is not None and factory.may_be_enabled() and factory.enabled_for(user_id)
+
+
+def project_uses_factory(project: Project) -> bool:
+    """Honor the owner's live flag and the project's plain Factory setting."""
+    return factory_session_policy_enabled_for(project.user_id) and factory_config_enabled(
+        project.config
+    )
+
+
+def session_policy_projects(
+    projects: ProjectStore, project_ids: Sequence[str]
+) -> dict[str, Project]:
+    """Read bounded project candidates once in the current scope, remembering misses."""
+    reads = _project_policy_reads.get()
+    with reads.lock if reads is not None else nullcontext():
+        wanted = dict.fromkeys(project_ids)
+        known: dict[str, Project] = {}
+        if reads is not None:
+            for project_id in list(wanted):
+                key = (projects.storage_location, current_workspace_id(), project_id)
+                if key in reads.projects:
+                    project = reads.projects[key]
+                    if project is not None:
+                        known[project_id] = project
+                    wanted.pop(project_id)
+        for chunk in batched(wanted, MAX_LEVELS_BATCH):
+            found = projects.get_for_access(chunk)
+            known.update(found)
+            if reads is not None:
+                for project_id in chunk:
+                    key = (projects.storage_location, current_workspace_id(), project_id)
+                    reads.projects[key] = found.get(project_id)
+        return known
+
+
+def session_policy_leads(
+    storage_location: str, project_ids: Sequence[str], read: Callable[[list[str]], set[str]]
+) -> set[str]:
+    """The projects among *project_ids* with a Lead; *read* asks once per project in a scope."""
+    reads = _project_policy_reads.get()
+    if reads is None:
+        return read(list(project_ids))
+    with reads.lock:
+        keys = {
+            project_id: (storage_location, current_workspace_id(), project_id)
+            for project_id in project_ids
+        }
+        if unknown := [project_id for project_id, key in keys.items() if key not in reads.leads]:
+            found = read(unknown)
+            reads.leads.update((keys[project_id], project_id in found) for project_id in unknown)
+        return {project_id for project_id, key in keys.items() if reads.leads[key]}
+
+
+def read_session_policy_project(storage_location: str, project_id: str) -> Project | None:
+    """The project row this access check already read, without a store read."""
+    reads = _project_policy_reads.get()
+    if reads is None:
+        return None
+    with reads.lock:
+        return reads.projects.get((storage_location, current_workspace_id(), project_id))
+
+
+def factory_projects(storage_location: str, project_ids: list[str]) -> dict[str, Project]:
+    """The projects among *project_ids* the live Factory policy governs; no read while off."""
+    if not project_ids or not factory_session_policy_enabled():
+        return {}
+    from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+
+    return {
+        project.id: project
+        for project in session_policy_projects(
+            SqlAlchemyProjectStore(storage_location), project_ids
+        ).values()
+        if project_uses_factory(project)
+    }
+
+
+def factory_project_ids(storage_location: str, project_ids: list[str]) -> set[str]:
+    """Ids of the projects among *project_ids* the live Factory policy governs."""
+    return set(factory_projects(storage_location, project_ids))
 
 
 def is_reserved_grantee(user_id: str) -> bool:
@@ -141,8 +301,124 @@ def require_public_grant_allowed(state: Any, *, level: int) -> None:
             code=ErrorCode.FORBIDDEN,
         )
     ceiling = getattr(state, "public_sharing_max_level", lambda: PublicSharingMaxLevel.READ)()
+    # A raw compare on purpose: Comment (5) exceeds both ceilings, so public Comment stays
+    # rejected; a rank compare would let it through the Edit ceiling.
     if level > ceiling.level:
         raise OmnigentError(
             f"Public access is limited to {ceiling.value} (level {ceiling.level})",
             code=ErrorCode.INVALID_INPUT,
         )
+
+
+def _is_public_grantee(user_id: str) -> bool:
+    """Whether *user_id* names the public grantee, ignoring case and outer space."""
+    return user_id.strip().casefold() == RESERVED_USER_PUBLIC
+
+
+def require_comment_sharing_allows_grant(state: Any, *, level: int) -> None:
+    """Raise if *level* is the comment level and comment sharing is off.
+
+    Reads ``state.comment_sharing`` on each call; a state without it refuses.
+
+    :param state: ``app.state``, which carries the live ``comment_sharing`` callable.
+    :param level: The level to grant, e.g. ``LEVEL_COMMENT``.
+    :raises OmnigentError: ``FORBIDDEN`` when a comment grant is not enabled.
+    """
+    if level == LEVEL_COMMENT and not getattr(state, "comment_sharing", lambda: False)():
+        raise OmnigentError(
+            "Comment access is not enabled on this Omnigent server.",
+            code=ErrorCode.FORBIDDEN,
+        )
+
+
+# Most grants a continuation fork copies; more is refused rather than copied in part.
+CONTINUATION_MAX_GRANTS = 100
+
+
+def drop_disallowed_continuation_grants(
+    state: Any,
+    grants: dict[str, int],
+    *,
+    load_workspace: Callable[[], str | None],
+    allow_unknown_workspace: bool = True,
+) -> dict[str, int]:
+    """Return the *grants* a continuation may keep under the current sharing policy.
+
+    Each non-owner grant passes the checks a new share does: the sharing mode, the
+    comment-sharing switch for a comment grant and, for ``__public__`` (including
+    case/whitespace variants), the public switch and ceiling. A grant a check
+    refuses is dropped rather than failing the continuation. The owner's grant is
+    kept so the continuation stays owned. Policy callables and *load_workspace* are
+    read at most once per continuation.
+
+    :param state: ``app.state``, which carries the live policy callables.
+    :param grants: The source session's grants, as grantee to level.
+    :param load_workspace: Returns the session's working directory, or ``None`` when unknown.
+    :param allow_unknown_workspace: Whether ``RESTRICTED_READ_ONLY`` keeps a grant when the
+        working directory is unknown. ``False`` drops it, failing closed.
+    :returns: The grants to copy, in their original order.
+    """
+    if not any(level != LEVEL_OWNER for level in grants.values()):
+        return dict(grants)
+
+    mode = _sharing_mode(state)
+    workspace = load_workspace() if mode == SharingMode.RESTRICTED_READ_ONLY else None
+    has_public = any(
+        _is_public_grantee(grantee) and level != LEVEL_OWNER for grantee, level in grants.items()
+    )
+    need_public = has_public and mode != SharingMode.OFF
+    public_enabled = getattr(state, "public_sharing", lambda: True)() if need_public else True
+    public_ceiling = (
+        getattr(state, "public_sharing_max_level", lambda: PublicSharingMaxLevel.READ)()
+        if need_public and public_enabled
+        else PublicSharingMaxLevel.READ
+    )
+    has_comment = any(level == LEVEL_COMMENT for level in grants.values())
+    comment_enabled = getattr(state, "comment_sharing", lambda: False)() if has_comment else False
+    snapshot = SimpleNamespace(
+        sharing_mode=lambda: mode,
+        public_sharing=lambda: public_enabled,
+        public_sharing_max_level=lambda: public_ceiling,
+        comment_sharing=lambda: comment_enabled,
+    )
+
+    kept: dict[str, int] = {}
+    for grantee, level in grants.items():
+        if level != LEVEL_OWNER:
+            try:
+                _require_continuation_grant_allowed(
+                    snapshot,
+                    grantee=grantee,
+                    level=level,
+                    load_workspace=lambda: workspace,
+                    allow_unknown_workspace=allow_unknown_workspace,
+                )
+            except OmnigentError as exc:
+                _logger.info(
+                    "Dropped a level-%s grant copying onto a continuation: %s",
+                    level,
+                    exc.message,
+                )
+                continue
+        kept[grantee] = level
+    return kept
+
+
+def _require_continuation_grant_allowed(
+    state: Any,
+    *,
+    grantee: str,
+    level: int,
+    load_workspace: Callable[[], str | None],
+    allow_unknown_workspace: bool = True,
+) -> None:
+    """Raise unless a new grant of *level* to *grantee* passes the session share route's checks."""
+    require_sharing_mode_allows_grant(
+        state,
+        level=level,
+        load_workspace=load_workspace,
+        allow_unknown_workspace=allow_unknown_workspace,
+    )
+    require_comment_sharing_allows_grant(state, level=level)
+    if _is_public_grantee(grantee):
+        require_public_grant_allowed(state, level=level)
