@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -1170,3 +1171,122 @@ def test_a_token_that_does_not_validate_says_so(
     assert resp.status_code == 400, resp.text
     assert message in resp.text
     assert "email" not in resp.text.lower()
+
+
+def test_rejected_id_token_logs_timing_against_the_server_clock(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An operator needs the skew, not just PyJWT's message, to tell a stale
+    token from a skewed clock."""
+    # Given: a correctly signed token that expired well before it arrived.
+    keys = _IdpKeys()
+    monkeypatch.setattr(
+        jwt.PyJWKClient,
+        "get_signing_key_from_jwt",
+        lambda self, token: keys.signing_key,
+    )
+    now = int(time.time())
+    token = keys.sign_id_token(
+        {
+            "iat": now - 900,
+            "exp": now - 600,
+            "nbf": now - 900,
+            "auth_time": now - 900,
+            "email": "alice@example.com",
+            "email_verified": True,
+        }
+    )
+
+    # When
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.routes.auth"):
+        assert _validate_id_token({"id_token": token}, _oidc_config()) is None
+
+    # Then: every timing claim is reported with its distance from the server clock.
+    message = caplog.text
+    assert f"server clock {now}" in message
+    assert f"exp={now - 600} (-600s)" in message
+    assert f"iat={now - 900} (-900s)" in message
+    assert f"nbf={now - 900} (-900s)" in message
+    assert f"auth_time={now - 900} (-900s)" in message
+
+
+def test_rejected_id_token_log_withholds_identity_and_the_token(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Timing diagnostics must not turn the log into a store of identities."""
+    # Given
+    keys = _IdpKeys()
+    monkeypatch.setattr(
+        jwt.PyJWKClient,
+        "get_signing_key_from_jwt",
+        lambda self, token: keys.signing_key,
+    )
+    now = int(time.time())
+    token = keys.sign_id_token(
+        {
+            "exp": now - 60,
+            "sub": "idp-subject-123",
+            "email": "alice@example.com",
+            "email_verified": True,
+        }
+    )
+
+    # When
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.routes.auth"):
+        assert _validate_id_token({"id_token": token}, _oidc_config()) is None
+
+    # Then
+    message = caplog.text
+    assert "alice@example.com" not in message
+    assert "idp-subject-123" not in message
+    assert token not in message
+
+
+def test_rejected_id_token_without_readable_claims_still_logs(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A token whose payload will not parse must not break the rejection path."""
+    # Given: the JWKS lookup succeeds, so decoding is what fails.
+    keys = _IdpKeys()
+    monkeypatch.setattr(
+        jwt.PyJWKClient,
+        "get_signing_key_from_jwt",
+        lambda self, token: keys.signing_key,
+    )
+
+    # When
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.routes.auth"):
+        assert _validate_id_token({"id_token": "not.a.jwt"}, _oidc_config()) is None
+
+    # Then
+    assert "no readable timing claims" in caplog.text
+
+
+def test_rejected_id_token_skips_non_numeric_timing_claims(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Claims are attacker-controlled when unverified, so only numbers are reported."""
+    # Given: a token whose nbf is a string rather than an epoch second.
+    keys = _IdpKeys()
+    monkeypatch.setattr(
+        jwt.PyJWKClient,
+        "get_signing_key_from_jwt",
+        lambda self, token: keys.signing_key,
+    )
+    now = int(time.time())
+    token = keys.sign_id_token({"exp": now - 60, "nbf": "whenever", "auth_time": True})
+
+    # When
+    with caplog.at_level(logging.WARNING, logger="omnigent.server.routes.auth"):
+        assert _validate_id_token({"id_token": token}, _oidc_config()) is None
+
+    # Then
+    message = caplog.text
+    assert f"exp={now - 60} (-60s)" in message
+    assert "nbf=" not in message
+    assert "whenever" not in message
+    assert "auth_time=" not in message
