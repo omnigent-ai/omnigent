@@ -50,6 +50,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
 from omnigent.server.feature_flags import (
     bounded_store_reads_enabled,
+    bounded_store_reads_p2_enabled,
     managed_resume_single_flight_enabled,
     rotation_moves_scheduled_tasks_enabled,
 )
@@ -776,6 +777,63 @@ class HostStore:
         :param new_host_id: The host_id the host reconnected with.
         """
         workspace_id = current_workspace_id()
+        if bounded_store_reads_p2_enabled():
+            dialect_name = session.bind.dialect.name if session.bind is not None else ""
+            target_limit = HOST_PINNED_TASK_LIMIT + 1
+            page_cap = 500
+            pinned_rows: list[tuple[str, str | None]] = []
+            after_id: str | None = None
+            while len(pinned_rows) < target_limit:
+                page_limit = min(page_cap, target_limit - len(pinned_rows))
+                stmt = (
+                    select(SqlScheduledTask.id, SqlScheduledTask.user_id)
+                    .with_hint(
+                        SqlScheduledTask,
+                        "FORCE INDEX (ix_scheduled_tasks_host_id)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlScheduledTask.workspace_id == workspace_id,
+                        SqlScheduledTask.host_id == old_host_id,
+                    )
+                    .order_by(SqlScheduledTask.id.asc())
+                    .limit(page_limit)
+                )
+                if after_id is not None:
+                    stmt = stmt.where(
+                        keyset_after(dialect_name, (SqlScheduledTask.id,), (after_id,))
+                    )
+                page = list(session.execute(stmt).all())
+                pinned_rows.extend((row.id, row.user_id) for row in page)
+                if len(page) < page_limit:
+                    break
+                after_id = page[-1].id
+            if len(pinned_rows) > HOST_PINNED_TASK_LIMIT:
+                _logger.warning(
+                    "host %s rotated to %s with more than %d pinned scheduled tasks; "
+                    "the rest stay on the old host id",
+                    old_host_id,
+                    new_host_id,
+                    HOST_PINNED_TASK_LIMIT,
+                )
+            movable = sorted(task_id for task_id, owner in pinned_rows if owner in (user_id, None))
+            # D1 caps binds at 100 (new_host_id + workspace_id + old_host_id + <=97 IDs).
+            update_chunk = 97 if dialect_name == "cloudflare_d1" else 200
+            for chunk in batched(movable[:HOST_PINNED_TASK_LIMIT], update_chunk):
+                session.execute(
+                    update(SqlScheduledTask)
+                    .where(
+                        SqlScheduledTask.workspace_id == workspace_id,
+                        SqlScheduledTask.id.in_(chunk),
+                        SqlScheduledTask.host_id == old_host_id,
+                    )
+                    .values(host_id=new_host_id)
+                    .with_hint("FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                )
+            if movable:
+                session.flush()
+            return
+
         pinned = session.execute(
             select(SqlScheduledTask.id, SqlScheduledTask.user_id)
             .where(
