@@ -1569,3 +1569,228 @@ def test_apply_order_deduplicates_and_appends_unranked_projects() -> None:
     assert apply_project_order(
         ["b", "c", "a"], ["a", "deleted", "a"], project_id=str, project_name=str
     ) == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize("user_id", ["alice@example.com", None])
+@pytest.mark.parametrize("count", [0, 1, 499, 500, 501, 550])
+def test_insert_project_name_parity_at_page_boundaries(
+    store: SqlAlchemyProjectStore, user_id: str | None, count: int
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    workspace = 41
+    other_owner = "bob@example.com" if user_id is None else None
+    with workspace_scope(workspace):
+        store.create(_uid("other-owner"), "Other owner", other_owner)
+        with workspace_scope(workspace + 1):
+            store.create(_uid("other-workspace"), "Other workspace", user_id)
+        if count:
+            with store._engine.begin() as connection:
+                connection.execute(
+                    sa.insert(SqlProject),
+                    [
+                        {
+                            "id": f"{rank:032x}",
+                            "name": f"Taken {rank}",
+                            "user_id": user_id,
+                            "created_at": 1,
+                        }
+                        for rank in range(count, 0, -1)
+                    ],
+                )
+
+        for enabled in (False, True):
+            with serving_features({Feature.BOUNDED_STORE_READS_P2} if enabled else set()):
+                for rank in sorted({1, 500, 501, count}):
+                    if not 1 <= rank <= count:
+                        continue
+                    rejected_id = _uid(f"rejected-{rank}")
+                    with _project_reads(store) as reads, pytest.raises(OmnigentError) as exc:
+                        store.create(rejected_id, f"Taken {rank}", user_id)
+                    assert exc.value.code == ErrorCode.ALREADY_EXISTS
+                    assert len(reads) == (2 if enabled and rank > 500 else 1), reads
+                    assert store.get(rejected_id, user_id=user_id) is None
+
+                for name in ("Unique", "Other owner", "Other workspace"):
+                    project_id = _uid(name)
+                    with _project_reads(store) as reads:
+                        created = store.create(project_id, name, user_id)
+                    assert len(reads) == (count // 500 + 1 if enabled else 1), reads
+                    assert created.id == project_id
+                    assert (created.name, created.user_id) == (name, user_id)
+                    assert store.get(project_id, user_id=user_id) == created
+                    with store._engine.begin() as connection:
+                        connection.execute(
+                            sa.delete(SqlProject).where(
+                                SqlProject.workspace_id == workspace, SqlProject.id == project_id
+                            )
+                        )
+
+
+@pytest.mark.parametrize("user_id", ["alice@example.com", None])
+def test_insert_project_flag_off_statement_budget(
+    store: SqlAlchemyProjectStore, user_id: str | None
+) -> None:
+    from tests._helpers.import_host_harness import serving_features
+
+    if store._engine.dialect.name != "sqlite":
+        pytest.skip("SQLite transaction setup and positional binds")
+
+    with serving_features(set()):
+        for duplicate in (False, True):
+            with (
+                recorded_statements(engines=[store._engine]) as statements,
+                _project_reads(store) as reads,
+            ):
+                if duplicate:
+                    with pytest.raises(OmnigentError) as exc:
+                        store.create(_uid("second"), "Budget", user_id)
+                    assert exc.value.code == ErrorCode.ALREADY_EXISTS
+                else:
+                    store.create(_uid("first"), "Budget", user_id)
+
+            expected = ["PRAGMA foreign_keys", "PRAGMA busy_timeout", "BEGIN IMMEDIATE"]
+            if user_id is not None:
+                expected.append("SELECT users.")
+            expected.append("SELECT projects.id")
+            if not duplicate:
+                expected.append("INSERT INTO projects")
+            assert len(statements) == len(expected), statements
+            for sql, prefix in zip(statements, expected, strict=True):
+                assert sql.startswith(prefix) and "FORCE INDEX" not in sql, sql
+            [(probe, params)] = reads
+            assert "projects.name = ?" in probe.partition("WHERE")[2]
+            assert "LIMIT ? OFFSET ?" in probe and params[-3:] == ("Budget", 1, 0)
+
+
+@pytest.mark.parametrize("user_id", ["alice@example.com", None])
+def test_insert_project_owner_index_plans(
+    store: SqlAlchemyProjectStore, user_id: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    engine = store._engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("EXPLAIN the SQLite queries and recompile the store's selects for MySQL")
+    with engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlProject),
+            [
+                {"id": _uid(str(index)), "name": str(index), "user_id": user_id, "created_at": 1}
+                for index in range(501)
+            ],
+        )
+    with serving_features({Feature.BOUNDED_STORE_READS_P2}), _project_reads(store) as reads:
+        store.create(_uid("sqlite"), "SQLite", user_id)
+    assert len(reads) == 2
+    with engine.connect() as connection:
+        for sql, params in reads:
+            assert "LIMIT ? OFFSET ?" in sql and params[-2:] == (500, 0)
+            assert "projects.name = ?" in sql.partition("FROM projects")[0]
+            assert "projects.name" not in sql.partition("WHERE")[2]
+            plan = str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+            assert "ix_projects_user_id" in plan and "TEMP B-TREE" not in plan, plan
+    assert "(projects.created_at, projects.id) > (?, ?)" in reads[1][0]
+
+    compiled: list[str] = []
+
+    def compile_mysql(_conn, clauseelement, _multiparams, _params, _execution_options):
+        if isinstance(clauseelement, sa.Select):
+            sql = str(clauseelement.compile(dialect=mysql.dialect()))
+            if "FROM projects" in sql:
+                compiled.append(sql)
+
+    monkeypatch.setattr(engine.dialect, "name", "mysql")
+    sa.event.listen(engine, "before_execute", compile_mysql)
+    try:
+        with serving_features(set()) as features:
+            store.create(_uid("legacy"), "Legacy", user_id)
+            features.add(Feature.BOUNDED_STORE_READS_P2)
+            store.create(_uid("bounded"), "Bounded", user_id)
+    finally:
+        sa.event.remove(engine, "before_execute", compile_mysql)
+    legacy, first, second = compiled
+    assert "FORCE INDEX" not in legacy
+    for sql in (first, second):
+        assert "FROM projects FORCE INDEX (ix_projects_user_id)" in sql
+    assert "projects.created_at > %s OR projects.created_at = %s AND projects.id > %s" in second
+
+
+@pytest.mark.parametrize("user_id", ["alice@example.com", None])
+def test_insert_project_d1_parity_and_bind_limit(
+    monkeypatch: pytest.MonkeyPatch, user_id: str | None
+) -> None:
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlUser
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, sql
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle)
+        uri = "cloudflare_d1://acct:token@db"
+        engine = sa.create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            monkeypatch.setattr(project_store_module, "get_or_create_engine", lambda _uri: engine)
+            store = SqlAlchemyProjectStore(uri)
+            SqlUser.__table__.create(engine)
+            SqlProject.__table__.create(engine)
+            with engine.begin() as connection:
+                rows = [
+                    {
+                        "id": _uid(str(index)),
+                        "name": str(index),
+                        "user_id": user_id,
+                        "created_at": 1,
+                    }
+                    for index in range(501)
+                ]
+                for start in range(0, len(rows), 20):
+                    connection.execute(sa.insert(SqlProject).values(rows[start : start + 20]))
+                names = sa.select(SqlProject.name).limit(1)
+                first = connection.execute(names.order_by(SqlProject.id)).scalar_one()
+                last = connection.execute(names.order_by(SqlProject.id.desc())).scalar_one()
+
+            for enabled in (False, True):
+                with serving_features({Feature.BOUNDED_STORE_READS_P2} if enabled else set()):
+                    for page, name in enumerate((first, last), start=1):
+                        with _project_reads(store) as reads, pytest.raises(OmnigentError) as exc:
+                            store.create(_uid("duplicate"), name, user_id)
+                        assert exc.value.code == ErrorCode.ALREADY_EXISTS
+                        assert len(reads) == (page if enabled else 1)
+                    with _project_reads(store) as reads:
+                        created = store.create(_uid("unique"), "Unique", user_id)
+                    assert len(reads) == (2 if enabled else 1)
+                    assert store.get(created.id, user_id=user_id) == created
+                    with engine.begin() as connection:
+                        connection.execute(
+                            sa.delete(SqlProject).where(SqlProject.id == created.id)
+                        )
+        finally:
+            engine.dispose()
