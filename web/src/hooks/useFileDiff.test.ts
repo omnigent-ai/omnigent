@@ -201,9 +201,28 @@ describe("useFileDiff — requested diff before discovery", () => {
   it("fetches a requested diff while the changed-files list is unresolved", async () => {
     setHooks({ serveable: undefined });
     fetchMock.mockResolvedValueOnce(mockResponse({ path: "a.ts", before: null, after: "new" }));
-    const { result } = renderDiff("conv_1", "a.ts", { requested: true });
+    const { result, rerender } = renderDiff("conv_1", "a.ts", { requested: true });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
     expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    setHooks({ serveable: true, changedPaths: ["a.ts"] });
+    rerender();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("reloads a requested diff that failed before the changed-files list first loaded", async () => {
+    setHooks({ serveable: true });
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ detail: "git status timed out after 30.0s" }, { ok: false, status: 502 }),
+    );
+    const { result, rerender } = renderDiff("conv_1", "a.ts", { requested: true }, 3);
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    fetchMock.mockResolvedValueOnce(mockResponse({ path: "a.ts", before: "old", after: "new" }));
+    setHooks({ serveable: true, changedPaths: ["a.ts"] });
+    rerender();
+    await waitFor(() => expect(result.current.data?.after).toBe("new"));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it.each([
@@ -310,6 +329,62 @@ describe("useFileDiff — error handling", () => {
     expect(result.current.error).toMatchObject({
       message: "git status timed out after 5.0s",
     });
+  });
+
+  it("surfaces a failed git read from its first response under the app's retry default", async () => {
+    setHooks({ serveable: true, changedPaths: ["a.ts"] });
+    fetchMock.mockResolvedValue(
+      mockResponse({ detail: "git status timed out after 30.0s" }, { ok: false, status: 502 }),
+    );
+    // The app's QueryClient keeps TanStack's default of three retries.
+    const { result } = renderDiff("conv_1", "a.ts", {}, 3);
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).toMatchObject({ message: "git status timed out after 30.0s" });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["a 503", mockResponse({}, { ok: false, status: 503 })],
+    [
+      "a gateway's 502 page",
+      {
+        ok: false,
+        status: 502,
+        statusText: "Bad Gateway",
+        json: async () => JSON.parse("<html>"),
+      } as unknown as Response,
+    ],
+    [
+      "a 502 for a runner the server couldn't reach",
+      mockResponse({ detail: "runner resource endpoint unavailable" }, { ok: false, status: 502 }),
+    ],
+    [
+      "a 502 for a runner error without a reason",
+      mockResponse({ detail: "runner resource endpoint failed" }, { ok: false, status: 502 }),
+    ],
+  ])("keeps the client's retries for %s", async (_failure, failedResponse) => {
+    setHooks({ serveable: true, changedPaths: ["a.ts"] });
+    fetchMock
+      .mockResolvedValueOnce(failedResponse)
+      .mockResolvedValueOnce(mockResponse({ path: "a.ts", before: "old", after: "new" }));
+    const { result } = renderDiff("conv_1", "a.ts", {}, 3);
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("reloads a failed git read once the changed-files list next succeeds", async () => {
+    setHooks({ serveable: true, changedPaths: ["a.ts"] });
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ detail: "git status timed out after 30.0s" }, { ok: false, status: 502 }),
+    );
+    const { result, rerender } = renderDiff("conv_1", "a.ts", {}, 3);
+    await waitFor(() => expect(result.current.isError).toBe(true));
+
+    fetchMock.mockResolvedValueOnce(mockResponse({ path: "a.ts", before: "old", after: "new" }));
+    setHooks({ serveable: true, changedPaths: ["a.ts"], dataUpdatedAt: 2 });
+    rerender();
+    await waitFor(() => expect(result.current.data?.after).toBe("new"));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });
 

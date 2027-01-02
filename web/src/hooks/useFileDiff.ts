@@ -12,6 +12,7 @@
 import { useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
+import { clientRetryAllows } from "@/lib/queryRetry";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import { isTempConvId } from "@/lib/tempConversationId";
 import {
@@ -22,6 +23,23 @@ import {
 
 // The primary workspace environment is always "default".
 const DEFAULT_ENVIRONMENT_ID = "default";
+
+// The 502 details the server's runner proxy (`_proxy_get_to_runner`) sends for no runner, no
+// answer, or an answer without a reason; another attempt may clear them.
+const RUNNER_TRANSPORT_FAILURES = new Set([
+  "no runner available for resource access",
+  "runner resource endpoint unavailable",
+  "runner resource endpoint failed",
+  "runner resource endpoint returned invalid JSON",
+  "runner resource endpoint returned non-object JSON",
+]);
+
+/** Whether a 502 relays the workspace's own failure, such as a git timeout, not a proxy's. */
+function isRelayedWorkspaceFailure(error: ApiError): boolean {
+  // A gateway's 502 carries no server detail, so its message is still the status line.
+  const gatewayFailure = error.message === "502" || error.message.startsWith("502 ");
+  return error.status === 502 && !gatewayFailure && !RUNNER_TRANSPORT_FAILURES.has(error.message);
+}
 
 export interface FileDiffResponse {
   object: "session.environment.filesystem.file_diff";
@@ -78,19 +96,21 @@ export function useFileDiff(
   const queryClient = useQueryClient();
   const previousUpdate = useRef(changedFiles.dataUpdatedAt);
   useEffect(() => {
-    const refreshed =
-      previousUpdate.current > 0 && previousUpdate.current !== changedFiles.dataUpdatedAt;
+    const previous = previousUpdate.current;
     previousUpdate.current = changedFiles.dataUpdatedAt;
-    if (refreshed && changedFiles.isSuccess && path) {
+    if (previous !== changedFiles.dataUpdatedAt && changedFiles.isSuccess && path) {
       void queryClient.invalidateQueries({
         queryKey: fileDiffQueryKey(conversationId, path),
         exact: true,
+        // The list's first load reloads only a diff that failed while it was loading.
+        predicate: (query) => previous > 0 || query.state.status === "error",
       });
     }
   }, [changedFiles.dataUpdatedAt, changedFiles.isSuccess, conversationId, path, queryClient]);
   const environment = useWorkspaceEnvironment(conversationId);
   const isInChangedFiles = changedFiles.data?.data.some((f) => f.path === path) ?? false;
 
+  const clientRetry = queryClient.getDefaultOptions().queries?.retry;
   const requestedBeforeDiscovery =
     options.requested && changedFiles.data === undefined && !changedFiles.isError;
 
@@ -104,11 +124,15 @@ export function useFileDiff(
       serveable !== false &&
       environment.data?.available !== false &&
       (isInChangedFiles || !!requestedBeforeDiscovery),
-    // An old diff link may point to a now-unchanged file; don't retry its expected 404.
-    ...(requestedBeforeDiscovery && {
-      retry: (failureCount: number, error: Error) =>
-        !(error instanceof ApiError && error.status === 404) && failureCount < 3,
-    }),
+    retry: (failureCount: number, error: Error) => {
+      if (error instanceof ApiError) {
+        // Changes shows this failure at once; the diff reloads when Changes next succeeds.
+        if (isRelayedWorkspaceFailure(error)) return false;
+        // An old diff link may point to a now-unchanged file; don't retry its expected 404.
+        if (requestedBeforeDiscovery && error.status === 404) return false;
+      }
+      return clientRetryAllows(clientRetry, failureCount, error);
+    },
     staleTime: 5_000,
   });
 }
