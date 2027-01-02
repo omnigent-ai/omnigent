@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -16,6 +18,7 @@ from omnigent.spaces.progress import (
     SessionState,
     SessionStateReader,
     derive_ledger_progress,
+    derive_progress,
 )
 from omnigent.spaces.service import SpaceService
 from omnigent.stores.space_store import InvalidInput, NotFound
@@ -588,6 +591,98 @@ def test_progress_rules_without_the_store():
         "interrupted", "no_activity", ("s_space", "s_late")
     )
 
+    # Variants of one space session and its native sub-agent, delivered at NOW.
+    space = SessionState(
+        id="s_space",
+        created_at=NOW - 600,
+        updated_at=NOW + 1,
+        parent_id=None,
+        root_id="s_space",
+        status="running",
+        runner_online=False,
+        background_work=False,
+        pending_inputs=0,
+        error_code=None,
+    )
+    native = SessionState(
+        id="s_native",
+        created_at=NOW + 1,
+        updated_at=NOW + 2,
+        parent_id="s_space",
+        root_id="s_space",
+        status="running",
+        runner_online=False,
+        background_work=False,
+        pending_inputs=0,
+        error_code=None,
+        runner_owner_id="s_space",
+    )
+
+    def progress_for(
+        owner: SessionState,
+        worker: SessionState,
+        *,
+        assigned: bool = False,
+        at: int = NOW + 3,
+        complete: bool = True,
+    ) -> progress_module.ActionProgress:
+        states = progress_module.SessionStates({"s_space": owner, "s_native": worker})
+        states.complete = complete
+        value = {"state": "queued", "session_id": "s_native"} if assigned else {"state": "queued"}
+        return derive_progress(
+            value,
+            Delivery("s_space", NOW),
+            sessions=states,
+            earlier_open=False,
+            next_delivered_at=None,
+            now=at,
+        )
+
+    both = ("s_space", "s_native")
+    # A stale running mirror cannot hide its owner's failure, assigned or not; the owner explains
+    # the failure without changing worker session IDs.
+    failed_parent = replace(space, status="failed", error_code="runner_failed_to_start")
+    assert progress_for(failed_parent, native) == progress_module.ActionProgress(
+        "interrupted", "runner_failed_to_start", both
+    )
+    assert progress_for(failed_parent, native, assigned=True) == progress_module.ActionProgress(
+        "interrupted", "runner_failed_to_start", ("s_native",)
+    )
+
+    # A failure from before the delivery leaves the start grace in place until it runs out.
+    old_failure = replace(
+        space, updated_at=NOW - 1, status="failed", error_code="previous_failure"
+    )
+    after_grace = NOW + progress_module.RUNNER_START_GRACE_S + 1
+    assert progress_for(old_failure, native).status == "queued"
+    assert progress_for(old_failure, native, assigned=True) == progress_module.ActionProgress(
+        "queued", None, ("s_native",)
+    )
+    assert progress_for(old_failure, native, at=after_grace) == progress_module.ActionProgress(
+        "interrupted", "runner_offline", both
+    )
+    assert progress_for(
+        old_failure, native, assigned=True, at=after_grace
+    ) == progress_module.ActionProgress("interrupted", "runner_offline", ("s_native",))
+
+    # A failed child does not end the action while its root still works: the root wakes up.
+    failed_child = replace(native, status="failed", error_code="child_failed")
+    assert progress_for(space, failed_child) == progress_module.ActionProgress(
+        "queued", None, both
+    )
+    reconnected = replace(space, runner_online=True)
+    assert progress_for(reconnected, failed_child, at=NOW + 10).status == "running"
+    # The owner is loaded only to explain a failure; it does not keep a failed assigned worker's
+    # action open.
+    assert progress_for(space, failed_child, assigned=True) == progress_module.ActionProgress(
+        "interrupted", "child_failed", ("s_native",)
+    )
+    # Under an idle root the child's failure ends the action, even with sessions left unread.
+    idle_space = replace(space, status="idle")
+    assert progress_for(
+        idle_space, failed_child, complete=False
+    ) == progress_module.ActionProgress("interrupted", "child_failed", both)
+
 
 def test_a_deleted_or_archived_space_session_is_no_longer_the_space_session(
     spaces: Fixture, clock: dict
@@ -685,11 +780,19 @@ def test_the_space_session_status_ignores_the_owners_other_sessions(
 
 
 def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) -> None:
+    from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
     store = SqlAlchemyConversationStore(db_uri)
     parent = store.create_conversation(title="Space session", runner_id="runner_1")
     child = store.create_conversation(title="Worker", parent_conversation_id=parent.id)
+    native_child = store.create_conversation(
+        title="Native worker",
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        runner_id="runner_old",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
     # A session it started on its own: in its family, labelled with its creator.
     independent = store.create_conversation(
         title="Independent worker",
@@ -709,8 +812,10 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
     store.list_conversations = list_conversations  # type: ignore[method-assign]
     reader = SessionStateReader(store, lambda _session_id: True, user_id="viewer@example.com")
 
-    # The session rows already carry the heartbeat and bindings on each poll.
+    # The session rows already carry the heartbeat and bindings on each poll. The native child's
+    # old runner stamp is stale; its parent session's current runner owns its liveness.
     store.touch_runner_liveness(["runner_1"], clock["now"])
+    store.touch_runner_liveness(["runner_old"], clock["now"] - 3600)
     with patch.object(
         store, "get_session_connectivity", wraps=store.get_session_connectivity
     ) as connectivity:
@@ -718,13 +823,16 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
         store.clear_runner_liveness("runner_1")
         disconnected = reader.read([parent.id])
     connectivity.assert_not_called()
-    assert set(states) == {parent.id, child.id, independent.id}
+    assert set(states) == {parent.id, child.id, native_child.id, independent.id}
     assert states[child.id].parent_id == parent.id
     assert states[parent.id].runner_online
     assert states[child.id].runner_online
+    assert states[native_child.id].runner_online
+    assert states[native_child.id].runner_owner_id == parent.id
     assert not states[independent.id].runner_online
     assert not disconnected[parent.id].runner_online
     assert not disconnected[child.id].runner_online
+    assert not disconnected[native_child.id].runner_online
     # Bounded reads only: trees through the root index (list_spawn_tree reads it in id order),
     # never a workspace-wide or per-owner listing, which scan the session history.
     assert listings
@@ -738,6 +846,237 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) 
     assert not reader.available(parent.id)
     assert not SessionStateReader(store, lambda _session_id: False).available(child.id)
     assert not reader.available("0" * 32)
+
+    # The bounded tree page is ordered by ID, so an explicitly requested nested worker can be
+    # present even when its intermediate parent is outside the page.
+    nested_now = int(time.time())
+    clock["now"] = nested_now
+    nested_root = store.create_conversation(
+        title="Nested space", conversation_id="e" * 32, runner_id="runner_nested_current"
+    )
+    intermediate = store.create_conversation(
+        title="Intermediate worker",
+        kind="sub_agent",
+        parent_conversation_id=nested_root.id,
+        runner_id="runner_nested_old",
+        conversation_id="f" * 32,
+    )
+    nested_worker = store.create_conversation(
+        title="Nested native worker",
+        kind="sub_agent",
+        parent_conversation_id=intermediate.id,
+        runner_id="runner_nested_old",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+        conversation_id="d" * 32,
+    )
+    for number in range(progress_module.MAX_CHILD_SESSIONS + 20):
+        store.create_conversation(
+            title=f"Bounded filler {number}",
+            parent_conversation_id=nested_root.id,
+            conversation_id=f"{number:032x}",
+        )
+    store.touch_runner_liveness(["runner_nested_current"], nested_now)
+    store.touch_runner_liveness(["runner_nested_old"], nested_now - 3600)
+    store.set_session_live_status(nested_worker.id, "running")
+
+    page = store.list_spawn_tree(nested_root.id, limit=progress_module.MAX_CHILD_SESSIONS)
+    page_ids = {conversation.id for conversation in page.data}
+    assert page.has_more
+    assert intermediate.id not in page_ids and nested_worker.id not in page_ids
+
+    nested_states = reader.read([nested_root.id, nested_worker.id])
+    assert not nested_states.complete
+    assert intermediate.id not in nested_states
+    assert nested_worker.id in nested_states
+
+    worker_value = {"state": "running", "session_id": nested_worker.id}
+    worker_delivery = Delivery(nested_root.id, nested_now - 1000)
+    before_incomplete_deadline = derive_progress(
+        worker_value,
+        worker_delivery,
+        sessions=nested_states,
+        earlier_open=False,
+        next_delivered_at=None,
+        now=worker_delivery.delivered_at + progress_module.SILENT_RUNNING_LIMIT_S - 1,
+    )
+    assert before_incomplete_deadline.status == "running"
+    after_incomplete_deadline = derive_progress(
+        worker_value,
+        worker_delivery,
+        sessions=nested_states,
+        earlier_open=False,
+        next_delivered_at=None,
+        now=worker_delivery.delivered_at + progress_module.SILENT_RUNNING_LIMIT_S + 1,
+    )
+    assert after_incomplete_deadline == progress_module.ActionProgress(
+        "interrupted", "runner_offline", (nested_worker.id,)
+    )
+    assert before_incomplete_deadline.reason == "sessions_not_all_read"
+    assert nested_states[nested_worker.id].runner_owner_id is None
+    assert not nested_states[nested_worker.id].runner_online
+
+    # A restart whose new runner failed to start the harness: the runner stays connected, but
+    # the native child that ran on the old runner was never started again there.
+    restart_now = int(time.time())
+    clock["now"] = restart_now
+    failed_restart = store.create_conversation(title="Failed restart", runner_id="runner_new")
+    stale_mirror = store.create_conversation(
+        title="Old native worker",
+        kind="sub_agent",
+        parent_conversation_id=failed_restart.id,
+        runner_id="runner_dead",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    # Control: the owner's turn failed, but its native child still runs on the same runner. The
+    # child is bound after the heartbeat, so only the shared runner's owner evidence is fresh.
+    failed_turn = store.create_conversation(title="Failed turn", runner_id="runner_shared")
+    store.touch_runner_liveness(["runner_new", "runner_shared"], restart_now)
+    store.touch_runner_liveness(["runner_dead"], restart_now - 3600)
+    shared_mirror = store.create_conversation(
+        title="Background native worker",
+        kind="sub_agent",
+        parent_conversation_id=failed_turn.id,
+        runner_id="runner_shared",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    assert store.get_conversation(shared_mirror.id).runner_last_seen is None
+    for session_id, status in (
+        (failed_restart.id, "failed"),
+        (stale_mirror.id, "running"),
+        (failed_turn.id, "failed"),
+        (shared_mirror.id, "running"),
+    ):
+        store.set_session_live_status(session_id, status)
+
+    restart_states = reader.read([failed_restart.id, failed_turn.id])
+    assert restart_states[stale_mirror.id].runner_owner_id == failed_restart.id
+    assert not restart_states[stale_mirror.id].runner_online
+    assert restart_states[shared_mirror.id].runner_online
+
+    def progress_of(root_id: str) -> progress_module.ActionProgress:
+        return derive_progress(
+            {"state": "queued"},
+            Delivery(root_id, restart_states[root_id].created_at),
+            sessions=restart_states,
+            earlier_open=False,
+            next_delivered_at=None,
+            now=restart_now,
+        )
+
+    assert progress_of(failed_restart.id) == progress_module.ActionProgress(
+        "interrupted", "session_failed", (failed_restart.id, stale_mirror.id)
+    )
+    assert progress_of(failed_turn.id).status == "running"
+
+    # The child's own runner is what counts there: fresh evidence from it still reads running.
+    store.touch_runner_liveness(["runner_dead"], restart_now)
+    restart_states = reader.read([failed_restart.id, failed_turn.id])
+    assert restart_states[stale_mirror.id].runner_online
+    assert progress_of(failed_restart.id).status == "running"
+
+    # A worker that settled before its owner failed finished its part: the later failure is not
+    # this action's.
+    settled_root = store.create_conversation(title="Settled space", runner_id="runner_settled")
+    settled_worker = store.create_conversation(
+        title="Settled native worker",
+        kind="sub_agent",
+        parent_conversation_id=settled_root.id,
+        runner_id="runner_settled",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    settled_now = int(time.time())
+    clock["now"] = settled_now
+    store.touch_runner_liveness(["runner_settled"], settled_now)
+    store.set_session_live_status(settled_worker.id, "idle")
+    store.set_session_live_status(settled_root.id, "failed")
+    settled_states = reader.read([settled_root.id, settled_worker.id])
+    assert settled_states[settled_worker.id].runner_owner_id == settled_root.id
+    settled_delivered_at = settled_states[settled_worker.id].updated_at - 5
+    assert settled_states[settled_root.id].updated_at >= settled_delivered_at
+    settled = derive_progress(
+        {"state": "running", "session_id": settled_worker.id},
+        Delivery(settled_root.id, settled_delivered_at),
+        sessions=settled_states,
+        earlier_open=False,
+        next_delivered_at=None,
+        now=settled_now,
+    )
+    assert settled == progress_module.ActionProgress(
+        "finished_unreported", None, (settled_worker.id,)
+    )
+
+    # Ownership follows every native hop up to the live root, not just the immediate parent.
+    hops_now = int(time.time())
+    clock["now"] = hops_now
+    hops_root = store.create_conversation(title="Multi-hop space", runner_id="runner_hops_live")
+    native_hop = store.create_conversation(
+        title="Native hop",
+        kind="sub_agent",
+        parent_conversation_id=hops_root.id,
+        runner_id="runner_hops_old",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    native_grandchild = store.create_conversation(
+        title="Native grandchild",
+        kind="sub_agent",
+        parent_conversation_id=native_hop.id,
+        runner_id="runner_hops_old",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    store.touch_runner_liveness(["runner_hops_live"], hops_now)
+    store.touch_runner_liveness(["runner_hops_old"], hops_now - 3600)
+    store.set_session_live_status(native_grandchild.id, "running")
+    hops_states = reader.read([hops_root.id])
+    assert hops_states[native_hop.id].runner_owner_id == hops_root.id
+    assert hops_states[native_grandchild.id].runner_owner_id == hops_root.id
+    assert hops_states[native_grandchild.id].runner_online
+    hops_progress = derive_progress(
+        {"state": "queued"},
+        Delivery(hops_root.id, hops_states[hops_root.id].created_at),
+        sessions=hops_states,
+        earlier_open=False,
+        next_delivered_at=None,
+        now=hops_now,
+    )
+    assert hops_progress.status == "running"
+
+    # The owner is a parent-linked child on its own runner, which stopped reporting after a
+    # rebind: the mirror under it is offline, whatever the root's heartbeat says.
+    bound_now = int(time.time())
+    clock["now"] = bound_now
+    bound_root = store.create_conversation(title="Idle space", runner_id="runner_bound_root")
+    bound_owner = store.create_conversation(
+        title="Child on its own runner",
+        parent_conversation_id=bound_root.id,
+        runner_id="runner_bound_owner",
+    )
+    bound_mirror = store.create_conversation(
+        title="Mirror under that child",
+        kind="sub_agent",
+        parent_conversation_id=bound_owner.id,
+        runner_id="runner_bound_old",
+        labels={WRAPPER_LABEL_KEY: "claude-code-native-ui-subagent"},
+    )
+    store.touch_runner_liveness(["runner_bound_root"], bound_now)
+    store.touch_runner_liveness(["runner_bound_old"], bound_now - 3600)
+    store.set_session_live_status(bound_mirror.id, "running")
+    bound_states = reader.read([bound_root.id, bound_mirror.id])
+    assert bound_states[bound_mirror.id].runner_owner_id == bound_owner.id
+    assert bound_states[bound_root.id].runner_online
+    assert not bound_states[bound_mirror.id].runner_online
+    bound_delivered_at = bound_states[bound_mirror.id].created_at
+    clock["now"] = bound_delivered_at + progress_module.RUNNER_START_GRACE_S + 1
+    bound_progress = derive_progress(
+        {"state": "running", "session_id": bound_mirror.id},
+        Delivery(bound_root.id, bound_delivered_at),
+        sessions=bound_states,
+        earlier_open=False,
+        next_delivered_at=None,
+        now=clock["now"],
+    )
+    assert bound_progress == progress_module.ActionProgress(
+        "interrupted", "runner_offline", (bound_mirror.id,)
+    )
 
 
 @pytest.mark.parametrize("many_sessions", [False, True], ids=["few", "many_sessions"])

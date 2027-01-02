@@ -37,6 +37,7 @@ from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse, Response
 from starlette.websockets import WebSocketState
 
+from omnigent._wrapper_labels import ACP_SUBAGENT_ID_LABEL_KEY, WRAPPER_LABEL_KEY
 from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import add_audit_attrs, mark_request_audit_suppressed
 from omnigent.entities import Conversation
@@ -2069,6 +2070,8 @@ def create_spaces_router(
                             *HOME_ROUTER_LABEL_KEYS,
                             CLOSED_LABEL_KEY,
                             CREATED_BY_SESSION_LABEL_KEY,
+                            WRAPPER_LABEL_KEY,
+                            ACP_SUBAGENT_ID_LABEL_KEY,
                             _LAST_TASK_ERROR_CODE_LABEL_KEY,
                             _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
                         )

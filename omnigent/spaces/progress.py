@@ -84,6 +84,7 @@ class SessionState:
     background_work: bool
     pending_inputs: int
     error_code: str | None
+    runner_owner_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -227,14 +228,28 @@ def derive_progress(
     # second: posting the message marks a session working, so an older failure would not
     # still show. That is known, so it counts before any sessions that weren't read; other
     # activity counts only after that second, which the post itself fills.
+    failure_states = {state.id: state for state in states}
+    for state in states:
+        # Only a native mirror that still says it is working can be stale; a settled one
+        # finished before its owner's later failure.
+        if state.runner_owner_id is not None and _working(state):
+            owner = sessions.get(state.runner_owner_id)
+            if owner is not None:
+                failure_states.setdefault(owner.id, owner)
     failed = [
         state
-        for state in states
+        for state in failure_states.values()
         if state.status == "failed"
         and state.updated_at >= delivery.delivered_at
         and not _working(state)
     ]
-    if failed and not any(_working(state) for state in states):
+    failed_ids = {state.id for state in failed}
+    active_states = (
+        state for state in states if _working(state) and state.runner_owner_id not in failed_ids
+    )
+    if failed and not any(active_states):
+        # A running native mirror is stale when the owning runner has failed. Owners are loaded
+        # only to explain a failure; they aren't the action's workers, so they keep nothing open.
         return ActionProgress("interrupted", failed[0].error_code or "session_failed", tuple(ids))
     # Not every session that could do the work was read: one of them may still run it.
     if not getattr(sessions, "complete", True) and now - delivery.delivered_at < (
@@ -246,7 +261,7 @@ def derive_progress(
         offline = any(not state.runner_online for state in stopped)
         waking = (
             offline
-            and all(state.id == space.id for state in stopped)
+            and all(state.id == space.id or state.runner_owner_id == space.id for state in stopped)
             and now - delivery.delivered_at < RUNNER_START_GRACE_S
         )
         if waking:
@@ -432,6 +447,7 @@ class SessionStateReader:
         return self._can_take_actions is None or self._can_take_actions(session_id)
 
     def read(self, session_ids: Iterable[str]) -> SessionStates:
+        from omnigent.harness_plugins import is_parent_owned_subagent_labels
         from omnigent.server.routes._sessions.helpers import (
             _last_task_error_from_labels,
             _session_status_from_cache,
@@ -497,12 +513,53 @@ class SessionStateReader:
         now = int(time.time())
         own_liveness: dict[str, bool] = {}
         hosted: set[str] = set()
+        native_subagents: set[str] = set()
         for session_id, row in conversations.items():
             if row.runner_last_seen is not None:
                 own_liveness[session_id] = runner_seen_is_fresh(row.runner_last_seen, now)
             elif row.runner_id is not None or row.host_id is not None:
                 # Bound to a runner or host that hasn't reported in: starting, or gone.
                 hosted.add(session_id)
+            if (
+                getattr(row, "kind", None) == "sub_agent"
+                and row.parent_conversation_id is not None
+                and is_parent_owned_subagent_labels(row.labels)
+            ):
+                # Native sub-agents run inside the parent's harness process. Their child row can
+                # retain the parent's old runner ID across a rebind, so only the parent's heartbeat
+                # tells whether their work is still running.
+                native_subagents.add(session_id)
+
+        def native_runner_owner(session_id: str) -> str | None:
+            current = session_id
+            seen: set[str] = set()
+            while current in native_subagents and current not in seen:
+                seen.add(current)
+                child = conversations.get(current)
+                if child is None or child.parent_conversation_id is None:
+                    return None
+                current = child.parent_conversation_id
+                # A truncated tree cannot prove ownership across a missing ancestor.
+                if current not in conversations:
+                    return None
+            return current if current in conversations and current not in seen else None
+
+        native_runner_owners = {
+            session_id: owner
+            for session_id in native_subagents
+            if (owner := native_runner_owner(session_id)) is not None
+        }
+        # An owner that failed on another runner never started the child again there, so the
+        # child keeps its own (old runner's) evidence; one that shares the runner still runs it.
+        inherits_owner_liveness = {
+            session_id
+            for session_id, owner_id in native_runner_owners.items()
+            if not (
+                _session_status_from_cache(owner_id, conversations[owner_id].live_status)
+                == "failed"
+                and conversations[session_id].runner_id != conversations[owner_id].runner_id
+            )
+        }
 
         def runner_online(session_id: str) -> bool:
             # Children run in their parent's runner and may carry no stamp of their own. A
@@ -510,6 +567,20 @@ class SessionStateReader:
             # host, which means it runs in-process; the silent-running limit still applies.
             # Only the parent link is followed: a session another one started (the creation
             # label) runs on its own runner, so its creator's heartbeat says nothing about it.
+            if session_id in inherits_owner_liveness:
+                # A native mirror runs on its owner's runner, so only the owner's evidence counts:
+                # an owner bound to a runner that hasn't reported in is offline.
+                owner_id = native_runner_owners[session_id]
+                if owner_id in own_liveness:
+                    return own_liveness[owner_id]
+                if owner_id in hosted:
+                    return False
+                return runner_online(owner_id)
+            if session_id in native_runner_owners:
+                if session_id in own_liveness:
+                    return own_liveness[session_id]
+                if session_id in hosted:
+                    return False
             seen: set[str] = set()
             chain: list[str] = []
             current: str | None = session_id
@@ -542,5 +613,6 @@ class SessionStateReader:
                 background_work=conversation.background_work_running is True,
                 pending_inputs=int(conversation.pending_elicitation_count or 0),
                 error_code=error.get("code") if error else None,
+                runner_owner_id=native_runner_owners.get(conversation.id),
             )
         return states

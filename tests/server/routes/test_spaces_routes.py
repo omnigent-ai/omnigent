@@ -2363,6 +2363,75 @@ async def test_a_new_action_is_counted_once_and_its_states_are_recorded(
     assert [event.caller for event in requested_events] == ["viewer"]
 
 
+@pytest.mark.parametrize(
+    "worker_labels",
+    [
+        pytest.param({"omnigent.wrapper": "claude-code-native-ui-subagent"}, id="native-wrapper"),
+        pytest.param({"omnigent.acp.subagent_id": "synthetic-child"}, id="acp-child"),
+    ],
+)
+async def test_action_progress_uses_projected_parent_owned_subagent_labels(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    worker_labels: dict[str, str],
+) -> None:
+    space = await _published(client, actions=[_ACTION])
+    parent_runner = token_bound_runner_id(_TOKEN)
+    parent = stores.conversations.create_conversation(runner_id=parent_runner)
+    worker = stores.conversations.create_conversation(
+        title="Native worker",
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        runner_id="runner_old",
+        labels=worker_labels,
+    )
+    stores.permissions.grant(ALICE, parent.id, LEVEL_OWNER)
+    stores.permissions.grant(ALICE, worker.id, LEVEL_OWNER)
+    now = int(time.time())
+    stores.conversations.touch_runner_liveness([parent_runner], now)
+    stores.conversations.touch_runner_liveness(["runner_old"], now - 3600)
+    stores.conversations.set_session_live_status(worker.id, "running")
+
+    linked = await client.put(
+        f"/v1/spaces/{space['id']}/sessions/{parent.id}",
+        json={"linked": True},
+        headers=_as(ALICE),
+    )
+    assert linked.status_code == 200, linked.text
+    requested = await client.post(
+        f"/v1/spaces/{space['id']}/actions",
+        json={"action": "run_card", "params": {"cardId": "native"}, "operation_id": "native-1"},
+        headers=_as(ALICE),
+    )
+    assert requested.status_code == 201, requested.text
+    action = requested.json()
+    delivered = await client.post(
+        f"/v1/spaces/{space['id']}/actions/{action['id']}/delivery",
+        json={"session_id": parent.id},
+        headers=_as(ALICE),
+    )
+    assert delivered.status_code == 200, delivered.text
+    updated = await client.patch(
+        f"/v1/spaces/{space['id']}/actions/{action['id']}",
+        json={
+            "if_version": action["version"],
+            "operation_id": "native-running",
+            "state": "running",
+            "session_id": worker.id,
+        },
+        headers=_as(ALICE),
+    )
+    assert updated.status_code == 200, updated.text
+
+    progress = await client.get(
+        f"/v1/spaces/{space['id']}/actions/progress",
+        params={"ids": action["id"]},
+        headers=_as(ALICE),
+    )
+    assert progress.status_code == 200, progress.text
+    assert progress.json()["items"][0]["status"] == "running"
+
+
 async def test_an_agent_requested_action_is_attributed_to_the_agent(
     client: httpx.AsyncClient,
     stores: SimpleNamespace,
