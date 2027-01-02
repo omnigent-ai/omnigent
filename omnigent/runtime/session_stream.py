@@ -605,7 +605,8 @@ async def subscribe(
             for snapshot_event in snapshot_events:
                 yield snapshot_event
         while True:
-            if heartbeat_interval_s is None:
+            if heartbeat_interval_s is None or (heartbeat_interval_s > 0 and entry.ready.is_set()):
+                # Ready mailboxes cannot block, so they need no heartbeat timer.
                 item = await entry.receive()
             else:
                 try:

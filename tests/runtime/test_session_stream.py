@@ -496,6 +496,70 @@ def test_publishing_non_elicitation_event_leaves_pending_index_untouched() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("event_count", [1, 64, 512])
+async def test_heartbeat_does_not_schedule_timers_for_ready_events(
+    monkeypatch: pytest.MonkeyPatch, event_count: int
+) -> None:
+    """Draining a ready mailbox must not allocate a timer for each event."""
+    conversation_id = "conv_ready_burst"
+    gen = session_stream.subscribe(
+        conversation_id, heartbeat_interval_s=15.0, ready_event={"type": "test.ready"}
+    )
+    loop = asyncio.get_running_loop()
+    scheduled_timers = 0
+    call_at = loop.call_at
+
+    def record_timer(*args: Any, **kwargs: Any) -> asyncio.TimerHandle:
+        nonlocal scheduled_timers
+        scheduled_timers += 1
+        return call_at(*args, **kwargs)
+
+    try:
+        assert await anext(gen) == {"type": "test.ready"}
+        events = [{"type": "test.event", "i": index} for index in range(event_count)]
+        for event in events:
+            session_stream.publish(conversation_id, event)
+        session_stream.close(conversation_id)
+        await asyncio.sleep(0)
+
+        async with asyncio.timeout(1.0):
+            with monkeypatch.context() as patch:
+                patch.setattr(loop, "call_at", record_timer)
+                for event in events:
+                    assert await anext(gen) is event
+                with pytest.raises(StopAsyncIteration):
+                    await anext(gen)
+        assert scheduled_timers == 0
+        assert not session_stream.has_subscribers(conversation_id)
+    finally:
+        await gen.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("heartbeat_interval_s", [0, -1.0])
+async def test_nonpositive_heartbeat_interval_preserves_queued_events(
+    heartbeat_interval_s: float,
+) -> None:
+    """An immediately expired heartbeat retains the queued event for later."""
+    conversation_id = "conv_expired_heartbeat"
+    gen = session_stream.subscribe(
+        conversation_id,
+        heartbeat_interval_s=heartbeat_interval_s,
+        ready_event={"type": "test.ready"},
+    )
+    try:
+        await anext(gen)
+        event = {"type": "test.event"}
+        session_stream.publish(conversation_id, event)
+        await asyncio.sleep(0)
+        assert await anext(gen) == {"type": "session.heartbeat"}
+        (subscriber,) = session_stream._subscribers[conversation_id]
+        assert list(subscriber.pending) == [event]
+    finally:
+        await gen.aclose()
+
+
+@pytest.mark.asyncio
 async def test_heartbeat_fires_on_idle_when_interval_set() -> None:
     """
     Idle subscribers emit ``session.heartbeat`` on the configured cadence.
