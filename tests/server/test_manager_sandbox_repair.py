@@ -559,7 +559,7 @@ async def test_after_a_crash_a_later_repair_restores_one_watcher_from_the_saved_
             app, client, db_uri, watcher.session_id, f"Slack {CHANNEL} {_ts(4)}"
         )
         assert stale.status_code == 403, stale.text
-        assert "Slack forwarding is not available" in stale.text
+        assert "Connection forwarding is not available" in stale.text
         assert len(_lead_inputs(app, project)) == 2
     finally:
         await runner.aclose()

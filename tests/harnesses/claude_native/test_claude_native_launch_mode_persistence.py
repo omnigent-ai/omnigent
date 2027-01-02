@@ -589,7 +589,7 @@ def test_unknown_creator_passes_default_not_its_saved_owner_controlled_args() ->
     """A worker of an unreadable creator inherits the approval-asking default."""
     creator = _conversation(["--permission-mode", "auto"], **{PERMISSION_MODE_LABEL: "unknown"})
     assert harness_settings.creator_session_launch_options(
-        creator, harness="claude-native", creator_harness="claude-native", on_creator_host=True
+        creator, harness="claude-native", creator_harness="claude-native", on_users_host=True
     ) == (["--permission-mode", "default"], {})
 
 

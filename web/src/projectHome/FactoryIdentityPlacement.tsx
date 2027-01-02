@@ -200,8 +200,8 @@ function PlacementForm({
     <section aria-label="Role placement" className="space-y-3 border-t pt-3">
       {loadError && <PlacementLoadError retry={reloadDraft} />}
       <p>
-        Choose settings the owner already set up. Saving starts nothing and leaves running sessions
-        alone.
+        Choose settings already set up for this project. Saving starts nothing and leaves running
+        sessions alone.
       </p>
       <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
         <dt>Host</dt>

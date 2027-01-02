@@ -37,7 +37,7 @@ from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from omnigent.runtime import init as init_runtime
 from omnigent.runtime import pending_elicitations
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import _elicitation_registry, presence
+from omnigent.server import _elicitation_registry, disconnect_evidence, presence
 from omnigent.server.activity_logging import install_server_activity_observer
 from omnigent.server.app import create_app
 from omnigent.server.routes import sessions as sessions_routes
@@ -472,6 +472,13 @@ def _reset_server_activity_observer() -> Iterator[None]:
     """
     yield
     install_server_activity_observer(None)
+
+
+@pytest.fixture(autouse=True)
+def _reset_runner_drop_memory() -> Iterator[None]:
+    """Forget remembered runner drops so one test's drop cannot label another's failure."""
+    yield
+    disconnect_evidence.reset_for_tests()
 
 
 # Originals of the sessions-module globals that many tests monkeypatch.

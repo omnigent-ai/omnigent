@@ -1,4 +1,5 @@
-import { act, cleanup, fireEvent, render } from "@testing-library/react";
+// Selective clock rendering must preserve the board’s existing requests.
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { Profiler } from "react";
@@ -11,6 +12,7 @@ import {
   TicketCardStall,
   TicketCardStatusLine,
   TicketCardActivity,
+  TicketCardAgents,
   useCardLinkMetadata,
 } from "./FactoryTicketCardStatus";
 
@@ -90,10 +92,12 @@ it.each(["status consumer", "memoized card"])(
     await act(async () => {
       await vi.advanceTimersByTimeAsync(999);
     });
+    expect(screen.queryByTestId("factory-card-stall")).not.toBeInTheDocument();
     expect(requests).toEqual([]);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1);
     });
+    expect(screen.getByTestId("factory-card-stall")).toHaveTextContent("Stalled");
     expect(requests).toEqual([
       { at: 1000, url: "/v1/projects/project/identities?limit=100&include_sessions=true" },
     ]);
@@ -131,6 +135,25 @@ it("renders clock consumers only when their text or mount state changes", async 
       until: started / 1000 + 2,
     },
   };
+  const running = {
+    ...status,
+    agents: [
+      {
+        session_id: "worker",
+        name: "Worker",
+        state: "running" as const,
+        last_update: null,
+        raised_ask: false,
+        can_respond: false,
+      },
+    ],
+    agents_total: 1,
+  };
+  client.setQueryData(["session", "worker"], {
+    id: "worker",
+    agent_name: "claude",
+    harness: "claude-sdk",
+  });
   const commits: Record<string, number> = {};
   const record = (id: string) => {
     commits[id] = (commits[id] ?? 0) + 1;
@@ -156,6 +179,14 @@ it("renders clock consumers only when their text or mount state changes", async 
             ticketId="one"
             status={{ ...status, stall: { idle_since: started / 1000 - 119, after_s: 60 } }}
           />
+        </Profiler>
+        <Profiler id="agents" onRender={record}>
+          <a href="#worker" aria-describedby="agents-description">
+            Worker ticket
+          </a>
+          <div id="agents-description" data-testid="agents-description">
+            <TicketCardAgents status={running} />
+          </div>
         </Profiler>
         <Profiler id="activity" onRender={record}>
           <TicketCardActivity
@@ -197,11 +228,35 @@ it("renders clock consumers only when their text or mount state changes", async 
     timed: initial.timed + 1,
     link: initial.link + 1,
   });
+  const agents = screen.getByTestId("agents-description");
+  expect(withinWorking()).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Worker ticket" })).not.toHaveAccessibleDescription(
+    /Session activity unknown/,
+  );
   const before = commits.activity;
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(58_000);
+    await vi.advanceTimersByTimeAsync(57_000);
   });
+  expect(withinWorking()).toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Worker ticket" })).not.toHaveAccessibleDescription(
+    /Session activity unknown/,
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1000);
+  });
+  expect(withinWorking()).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "Worker ticket" })).toHaveAccessibleDescription(
+    /Worker: Session activity unknown/,
+  );
+  expect(commits.agents).toBe(initial.agents + 1);
   expect(commits.activity).toBe(before + 1);
+  expect(fetch).not.toHaveBeenCalled();
+  function withinWorking() {
+    return (
+      [...agents.querySelectorAll("span")].find((element) => element.textContent === "working") ??
+      null
+    );
+  }
   client.clear();
 });
 
@@ -275,5 +330,10 @@ it("bounds hover and focus renders to related cards across lanes", () => {
   expect(cards[31]).toHaveClass("bg-muted/30");
   view.rerender(board(false));
   expect(cards[31]).not.toHaveClass("bg-muted/30");
+  view.rerender(board());
+  // Existing behavior: remount under a resting pointer leaves related highlight off until re-entry.
+  expect(cards[31]).not.toHaveClass("bg-muted/30");
+  fireEvent.mouseEnter(view.container.querySelector('[data-slot="ticket-card"]')!);
+  expect(cards[31]).toHaveClass("bg-muted/30");
   client.clear();
 });
