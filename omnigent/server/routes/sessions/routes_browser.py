@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import secrets
+from collections.abc import Callable
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -27,6 +28,7 @@ from omnigent.runtime import (
     session_stream,
 )
 from omnigent.runtime.policies.approval import _ELICITATION_MODE
+from omnigent.server import browser_bridge_authority as _bridge_authority
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
     _harness_elicitation_registry,
@@ -131,8 +133,67 @@ def register_browser_routes(
     conversation_store: ConversationStore,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
+    browser_bridge_authority_enforced: bool | Callable[[], bool] | None = None,
 ) -> None:
-    """Register the browser routes on router."""
+    """Register the browser routes on router.
+
+    :param browser_bridge_authority_enforced: Whether to refuse an
+        ``action_request`` from a caller that is not the session's bound runner,
+        and an ``action_claim`` / ``action_result`` from a caller that is not
+        the session owner. Off (the default) only counts such callers.
+    """
+
+    async def _require_bound_runner(
+        request: Request, session_id: str, conversation: Any | None
+    ) -> None:
+        """Only the session's bound runner requests actions: its policy runs first.
+
+        :param conversation: The session as the access check read it; read here only when the access
+            check skipped the read (an admin caller, or no permission store).
+        """
+        if conversation is None:
+            conversation = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if conversation is not None and _bridge_authority.is_bound_runner(request, conversation):
+            return
+        enforced = _bridge_authority.is_enforced(browser_bridge_authority_enforced)
+        _bridge_authority.record_unauthorized_caller(
+            _bridge_authority.ROUTE_ACTION_REQUEST, enforced=enforced
+        )
+        _logger.info(
+            "browser action_request from a caller that is not the bound runner: session=%s enforced=%s",
+            session_id,
+            enforced,
+        )
+        if enforced:
+            raise OmnigentError(
+                "browser actions are requested by the session's runner",
+                code=ErrorCode.FORBIDDEN,
+            )
+
+    async def _require_session_owner(
+        user_id: str | None, session_id: str, route: str, *, enforced: bool
+    ) -> None:
+        """Only the owner's app claims and resolves actions: they run in the owner's browser.
+
+        Enforced, it runs before the claim or result is taken and refuses a non-owner. Off, it runs
+        after, so the claim window is as on master, and only counts.
+        """
+        if await asyncio.to_thread(
+            _bridge_authority.is_session_owner, user_id, session_id, permission_store
+        ):
+            return
+        _bridge_authority.record_unauthorized_caller(route, enforced=enforced)
+        _logger.info(
+            "browser %s from a caller that is not the session owner: session=%s enforced=%s",
+            route,
+            session_id,
+            enforced,
+        )
+        if enforced:
+            raise OmnigentError(
+                "browser actions are claimed and resolved by the session owner",
+                code=ErrorCode.FORBIDDEN,
+            )
 
     @router.post(
         "/sessions/{session_id}/browser/action_request",
@@ -182,6 +243,7 @@ def register_browser_routes(
             label_keys=_MAC_CHROME_SESSION_LABEL_KEYS if stamped else None,
             ancestry=ancestry,
         )
+        await _require_bound_runner(request, session_id, access.conversation)
         action = body.get("action")
         args = body.get("args")
         if not isinstance(action, str) or not action:
@@ -367,60 +429,77 @@ def register_browser_routes(
             label_keys=_OWNERSHIP_LABEL_KEYS if mac_claim else None,
             ancestry=ancestry,
         )
-        if mac_claim:
-            refusal = await mac_chrome_refusal(
-                request, user_id, session_id, action_id, claim, access.conversation, ancestry or {}
+        enforced = _bridge_authority.is_enforced(browser_bridge_authority_enforced)
+        if enforced:
+            await _require_session_owner(
+                user_id, session_id, _bridge_authority.ROUTE_ACTION_CLAIM, enforced=True
             )
-            if refusal is not None or claim.decline:
+        try:
+            if mac_claim:
+                refusal = await mac_chrome_refusal(
+                    request,
+                    user_id,
+                    session_id,
+                    action_id,
+                    claim,
+                    access.conversation,
+                    ancestry or {},
+                )
+                if refusal is not None or claim.decline:
+                    mac_action = _mac_chrome_action(session_id, action_id)
+                    # The bound device won't take it, so embedded claims needn't wait for it.
+                    # A non-owner naming that device can't end its head start.
+                    if (
+                        mac_action is not None
+                        and claim.device_id == mac_action.bound_device
+                        and refusal is not MacChromeRefusal.NOT_OWNER
+                    ):
+                        mac_action.head_start_over.set()
+                    if refusal is not None:
+                        return {"claimed": False, "refused": refusal.value}
+                    return {"claimed": False, "declined": True}
+            else:
                 mac_action = _mac_chrome_action(session_id, action_id)
-                # The bound device won't take it, so embedded claims needn't wait for it.
-                # A non-owner naming that device can't end its head start.
-                if (
-                    mac_action is not None
-                    and claim.device_id == mac_action.bound_device
-                    and refusal is not MacChromeRefusal.NOT_OWNER
-                ):
-                    mac_action.head_start_over.set()
-                if refusal is not None:
-                    return {"claimed": False, "refused": refusal.value}
-                return {"claimed": False, "declined": True}
-        else:
-            mac_action = _mac_chrome_action(session_id, action_id)
-            remaining = (
-                mac_action.head_start_ends_at - asyncio.get_running_loop().time()
-                if mac_action is not None
-                else 0.0
-            )
-            if mac_action is not None and remaining > 0:
-                try:
-                    await asyncio.wait_for(mac_action.head_start_over.wait(), remaining)
-                except TimeoutError:
-                    # A bound desktop that never answers (closed, or a stale binding)
-                    # costs every embedded claim the whole head start.
-                    _logger.info(
-                        "Browser action %s on session %s: the bound desktop didn't claim "
-                        "within its head start; embedded claims may take it",
-                        action_id,
-                        session_id,
-                    )
-        # Unknown / already-resolved action: nothing to claim. Checked after any
-        # await, so a lease is never taken on an action already cleaned up.
-        if _browser_action_owners.get(action_id) != session_id:
-            return {"claimed": False}
-        # Single-winner lease via atomic setdefault: a losing racer sees the
-        # winner's token, not its own, and bails.
-        claim_token = secrets.token_hex(16)
-        existing = _browser_action_claims.setdefault(action_id, claim_token)
-        if existing != claim_token:
-            return {"claimed": False}
-        claimed = _browser_action_claim_events.get(action_id)
-        if claimed is not None:
-            claimed.set()
-        mac_action = _browser_action_mac_chrome.get(action_id)
-        if mac_action is not None:
-            # Waiting embedded claims now lose at once instead of at the head start's end.
-            mac_action.head_start_over.set()
-        return {"claimed": True, "claim_token": claim_token}
+                remaining = (
+                    mac_action.head_start_ends_at - asyncio.get_running_loop().time()
+                    if mac_action is not None
+                    else 0.0
+                )
+                if mac_action is not None and remaining > 0:
+                    try:
+                        await asyncio.wait_for(mac_action.head_start_over.wait(), remaining)
+                    except TimeoutError:
+                        # A bound desktop that never answers (closed, or a stale binding)
+                        # costs every embedded claim the whole head start.
+                        _logger.info(
+                            "Browser action %s on session %s: the bound desktop didn't claim "
+                            "within its head start; embedded claims may take it",
+                            action_id,
+                            session_id,
+                        )
+            # Unknown / already-resolved action: nothing to claim. Checked after any
+            # await, so a lease is never taken on an action already cleaned up.
+            if _browser_action_owners.get(action_id) != session_id:
+                return {"claimed": False}
+            # Single-winner lease via atomic setdefault: a losing racer sees the
+            # winner's token, not its own, and bails.
+            claim_token = secrets.token_hex(16)
+            existing = _browser_action_claims.setdefault(action_id, claim_token)
+            if existing != claim_token:
+                return {"claimed": False}
+            claimed = _browser_action_claim_events.get(action_id)
+            if claimed is not None:
+                claimed.set()
+            mac_action = _browser_action_mac_chrome.get(action_id)
+            if mac_action is not None:
+                # Waiting embedded claims now lose at once instead of at the head start's end.
+                mac_action.head_start_over.set()
+            return {"claimed": True, "claim_token": claim_token}
+        finally:
+            if not enforced:
+                await _require_session_owner(
+                    user_id, session_id, _bridge_authority.ROUTE_ACTION_CLAIM, enforced=False
+                )
 
     def _mac_chrome_action(session_id: str, action_id: str) -> _BrowserMacChromeAction | None:
         if _browser_action_owners.get(action_id) != session_id:
@@ -533,6 +612,20 @@ def register_browser_routes(
         await _require_access_and_level(
             user_id, session_id, LEVEL_EDIT, permission_store, conversation_store
         )
+        enforced = _bridge_authority.is_enforced(browser_bridge_authority_enforced)
+        if enforced:
+            await _require_session_owner(
+                user_id, session_id, _bridge_authority.ROUTE_ACTION_RESULT, enforced=True
+            )
+        try:
+            return _resolve_action(session_id, action_id, body)
+        finally:
+            if not enforced:
+                await _require_session_owner(
+                    user_id, session_id, _bridge_authority.ROUTE_ACTION_RESULT, enforced=False
+                )
+
+    def _resolve_action(session_id: str, action_id: str, body: dict[str, Any]) -> dict[str, bool]:
         claim_token = body.get("claim_token")
         expected = _browser_action_claims.get(action_id)
         if not isinstance(claim_token, str) or expected is None or claim_token != expected:

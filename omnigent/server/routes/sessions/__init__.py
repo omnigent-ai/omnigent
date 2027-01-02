@@ -838,6 +838,7 @@ def create_sessions_router(
     register_session_archive: Callable[..., None] | None = None,
     register_role_session_replace: Callable[..., None] | None = None,
     register_role_session_stop: Callable[..., None] | None = None,
+    browser_bridge_authority_enforced: bool | Callable[[], bool] | None = None,
     register_session_interrupt: Callable[..., None] | None = None,
 ) -> APIRouter:
     """
@@ -1002,6 +1003,7 @@ def create_sessions_router(
         conversation_store=conversation_store,
         auth_provider=auth_provider,
         permission_store=permission_store,
+        browser_bridge_authority_enforced=browser_bridge_authority_enforced,
     )
 
     register_elicitations_routes(
