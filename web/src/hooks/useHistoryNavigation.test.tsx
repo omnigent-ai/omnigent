@@ -58,6 +58,19 @@ function setHistoryIndex(idx: number): void {
   window.history.replaceState({ idx }, "");
 }
 
+/** The browser's Navigation API lists `count` entries, the current one at `index`. */
+function listEntries(count: number, index: number): void {
+  Object.assign(window, {
+    navigation: { entries: () => Array.from({ length: count }), currentEntry: { index } },
+  });
+}
+
+/** A requested step lands on entry `idx`, before React renders it. */
+function landStep(idx: number): void {
+  setHistoryIndex(idx);
+  window.dispatchEvent(new PopStateEvent("popstate", { state: window.history.state }));
+}
+
 beforeEach(() => {
   navigate.mockClear();
   setHistoryIndex(1);
@@ -70,6 +83,7 @@ afterEach(() => {
   resetHistoryNavigationForTests();
   resetDesktopCommandsForTests();
   Reflect.deleteProperty(window, "omnigentDesktop");
+  Reflect.deleteProperty(window, "navigation");
   document.body.innerHTML = "";
 });
 
@@ -98,6 +112,119 @@ describe("useHistoryNavigation", () => {
     pressBracket("BracketLeft");
     requestHistoryNavigation(-1);
     expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("does not go back past the first in-app entry when Back repeats before a step lands", () => {
+    // The mocked navigate never commits, as when presses arrive before the traversal does.
+    setHistoryIndex(2);
+    renderHook(() => useHistoryNavigation(true));
+    for (let press = 0; press < 5; press++)
+      sendCommand({ command: "go-back", browserViewId: null });
+    expect(navigate.mock.calls).toEqual([[-1], [-1]]);
+  });
+
+  it("does not count a Forward from the current entry toward where Back stops", () => {
+    renderHook(() => useHistoryNavigation(true));
+    sendCommand({ command: "go-forward", browserViewId: null });
+    for (let press = 0; press < 3; press++)
+      sendCommand({ command: "go-back", browserViewId: null });
+    expect(navigate.mock.calls).toEqual([[1], [-1]]);
+  });
+
+  it("counts Back from where the requested steps go until every one lands", () => {
+    setHistoryIndex(3);
+    renderHook(() => useHistoryNavigation(true));
+    sendCommand({ command: "go-back", browserViewId: null });
+    sendCommand({ command: "go-back", browserViewId: null });
+    landStep(2);
+    for (let press = 0; press < 2; press++)
+      sendCommand({ command: "go-back", browserViewId: null });
+    expect(navigate.mock.calls).toEqual([[-1], [-1], [-1]]);
+  });
+
+  it("counts Back from the current entry once the requested steps land", () => {
+    renderHook(() => useHistoryNavigation(true));
+    sendCommand({ command: "go-forward", browserViewId: null });
+    sendCommand({ command: "go-forward", browserViewId: null });
+    landStep(2);
+    landStep(3);
+    for (let press = 0; press < 5; press++)
+      sendCommand({ command: "go-back", browserViewId: null });
+    expect(navigate.mock.calls).toEqual([[1], [1], [-1], [-1], [-1]]);
+  });
+
+  it("counts Back from the current entry again when a step never lands", () => {
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    try {
+      renderHook(() => useHistoryNavigation(true));
+      sendCommand({ command: "go-back", browserViewId: null });
+      sendCommand({ command: "go-back", browserViewId: null });
+      now.mockReturnValue(1_000);
+      sendCommand({ command: "go-back", browserViewId: null });
+      expect(navigate.mock.calls).toEqual([[-1], [-1]]);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  it("counts a Forward to an entry an earlier step landed on", () => {
+    renderHook(() => useHistoryNavigation(true));
+    sendCommand({ command: "go-forward", browserViewId: null });
+    sendCommand({ command: "go-back", browserViewId: null });
+    sendCommand({ command: "go-forward", browserViewId: null });
+    landStep(2);
+    landStep(1);
+    for (let press = 0; press < 3; press++)
+      sendCommand({ command: "go-back", browserViewId: null });
+    expect(navigate.mock.calls).toEqual([[1], [-1], [1], [-1], [-1]]);
+  });
+
+  it("stops waiting for a Forward that found no entry once a later step lands", () => {
+    setHistoryIndex(3);
+    renderHook(() => useHistoryNavigation(true));
+    sendCommand({ command: "go-forward", browserViewId: null });
+    sendCommand({ command: "go-back", browserViewId: null });
+    sendCommand({ command: "go-back", browserViewId: null });
+    landStep(2);
+    landStep(1);
+    sendCommand({ command: "go-back", browserViewId: null });
+    expect(navigate.mock.calls).toEqual([[1], [-1], [-1], [-1]]);
+  });
+
+  it("counts Back from a pushed entry while a Forward that found no entry is pending", () => {
+    renderHook(() => useHistoryNavigation(true));
+    sendCommand({ command: "go-forward", browserViewId: null });
+    // A link pushes entry 2.
+    setHistoryIndex(2);
+    for (let press = 0; press < 3; press++)
+      sendCommand({ command: "go-back", browserViewId: null });
+    expect(navigate.mock.calls).toEqual([[1], [-1], [-1]]);
+  });
+
+  it("counts Forward to the entries the browser lists, not ones a skipped render recorded", () => {
+    setHistoryIndex(3);
+    const view = renderHook(() => useHistoryNavigation(true));
+    setHistoryIndex(0);
+    view.rerender();
+    // A push from entry 0 that Back undid before React rendered it dropped entries 2 and 3.
+    // The browser also lists a sign-in page before the app's entries 0 and 1.
+    listEntries(3, 1);
+    sendCommand({ command: "go-forward", browserViewId: null });
+    sendCommand({ command: "go-forward", browserViewId: null });
+    for (let press = 0; press < 3; press++)
+      sendCommand({ command: "go-back", browserViewId: null });
+    expect(navigate.mock.calls).toEqual([[1], [1], [-1]]);
+  });
+
+  it("does not take a popstate that lands on no requested step for one", () => {
+    setHistoryIndex(3);
+    renderHook(() => useHistoryNavigation(true));
+    for (let press = 0; press < 3; press++)
+      sendCommand({ command: "go-back", browserViewId: null });
+    // Another router notifies its listeners without moving.
+    for (let event = 0; event < 3; event++) landStep(3);
+    sendCommand({ command: "go-back", browserViewId: null });
+    expect(navigate.mock.calls).toEqual([[-1], [-1], [-1]]);
   });
 
   it("embedded, does not go back past the page the app opened on", () => {
