@@ -187,6 +187,10 @@ const SNAPSHOT_JS = `(() => {
           .join(' ').trim().replace(/\\s+/g, ' ');
         if (named) return named.slice(0, 80);
       }
+      if (depth === 0 && el.labels && el.labels.length) {
+        const named = Array.from(el.labels, (label) => getName(label, 0, budget)).join(' ').trim().replace(/\\s+/g, ' ');
+        if (named) return named.slice(0, 80);
+      }
       const alt = el.getAttribute('alt');
       if (alt) return alt;
       const ph = el.getAttribute('placeholder');
@@ -195,7 +199,9 @@ const SNAPSHOT_JS = `(() => {
       if (ttl) return ttl;
     }
     const tag = el.tagName && el.tagName.toLowerCase();
-    // A button-like input is named by its value; a field's value is its state (below).
+    // A button-like input is named by its value; a field's value is its state (below), as
+    // is a dropdown's chosen option.
+    if (tag === 'select' || (depth === 0 && el.getAttribute && el.getAttribute('role') === 'combobox')) return '';
     if (tag === 'input' && el.value && /^(submit|button|reset)$/i.test(el.type)) return String(el.value).slice(0, 80);
     let text = '';
     for (const node of el.childNodes) {
@@ -218,13 +224,21 @@ const SNAPSHOT_JS = `(() => {
   // the start of what renders: then that is the name.
   function nameOf(el, role) {
     const name = getName(el);
-    if (!NAMED_BY_CONTENT.has(role) || typeof el.innerText !== 'string') return name;
+    if (typeof el.innerText !== 'string') return name;
+    // A clickable box the page doesn't name is named by its text, or not at all when that's over
+    // 80 characters, so the text keeps lines of its own.
+    if (role === 'generic' && !['aria-label', 'aria-labelledby', 'title'].some((attr) => el.getAttribute(attr))) {
+      const text = el.innerText.trim().replace(/\\s+/g, ' ');
+      return text.length > 80 ? '' : text;
+    }
+    if (!NAMED_BY_CONTENT.has(role)) return name;
     const shown = el.innerText.trim().replace(/\\s+/g, ' ').slice(0, 80);
     return !name || (shown.length > name.length && shown.startsWith(name)) ? shown : name;
   }
 
   // What a control is set to, so the agent can check what it changed: checked state for
-  // checkboxes, radios and switches, and a filled field's value (never a password's).
+  // checkboxes, radios and switches, a filled field's value (never a password's) and a
+  // dropdown's choice.
   function getState(el, role) {
     const tag = el.tagName && el.tagName.toLowerCase();
     if (role === 'checkbox' || role === 'radio' || role === 'switch' || role === 'menuitemcheckbox' || role === 'menuitemradio') {
@@ -239,10 +253,15 @@ const SNAPSHOT_JS = `(() => {
     const field = tag === 'textarea' || (tag === 'input' && !/^(submit|button|reset|checkbox|radio|range|file|image|hidden|password)$/i.test(el.type || 'text'));
     // Whole, unlike a name: the agent compares it with what it typed. A very long one (a
     // pasted document) is cut, and says so. Never a secret's: one masked on screen.
-    if (field && el.value && !masked(el)) {
-      const value = String(el.value);
-      return ' [value=' + JSON.stringify(value.length > 2000 ? value.slice(0, 2000) + '…' : value) + ']';
+    let value = '';
+    if (field) value = el.value && !masked(el) ? String(el.value) : '';
+    else if (tag === 'select') value = Array.from(el.selectedOptions, (option) => option.label || option.value).join(', ');
+    // A custom dropdown's choice is the text it shows: not while open, nor a field or list it holds.
+    else if (role === 'combobox' && typeof el.innerText === 'string' && el.getAttribute('aria-expanded') !== 'true' &&
+      !el.querySelector('input, [role="listbox"], [role="menu"], [role="option"], [role="tree"], [role="grid"], [role="dialog"]')) {
+      value = el.innerText.trim().replace(/\\s+/g, ' ');
     }
+    if (value) return ' [value=' + JSON.stringify(value.length > 2000 ? value.slice(0, 2000) + '…' : value) + ']';
     return '';
   }
 
@@ -314,43 +333,90 @@ const SNAPSHOT_JS = `(() => {
     });
   }
 
+  // The options a select offers (not ones the page hides), as ref-less lines: what
+  // browser_select_option can set it to. At most this many a select, and this much in all.
+  const MAX_OPTIONS = 20;
+  const MAX_OPTION_CHARS = 2000;
+  function addOptions(select, depth, parent, side) {
+    const shows = (node) => window.getComputedStyle(node).display !== 'none';
+    let listed = 0;
+    let more = 0;
+    for (const option of select.options) {
+      const group = option.parentElement === select ? null : option.parentElement;
+      if (option.hidden || (group && group.hidden)) continue;
+      // Past the cap, counted by the hidden attribute alone, without reading styles.
+      if (listed === MAX_OPTIONS) {
+        more++;
+        continue;
+      }
+      if (!shows(option) || (group && !shows(group))) continue;
+      listed++;
+      const label = (option.label || option.value).slice(0, MAX_TEXT_RUN);
+      entries.push({ el: null, parent, side, text: true, option: true, chars: label.length, line: '  '.repeat(depth) + '- option ' + JSON.stringify(label) });
+    }
+    if (more) {
+      const line = '… ' + more + ' more options';
+      entries.push({ el: null, parent, side, text: true, option: true, chars: line.length, line: '  '.repeat(depth) + '- text ' + JSON.stringify(line) });
+    }
+  }
+
+  // Roles a click by ref acts on: a clickable box inside a named one is part of it.
+  const CONTROLS = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'treeitem', 'combobox', 'textbox', 'searchbox', 'slider', 'spinbutton', 'label']);
+
   // Every element with a line, in page order, with the index of the nearest one above it
   // (-1 for none). Lines and refs are given once it's known which fit (see below).
   const entries = [];
-  function walk(el, depth, parent, namedAbove, shown) {
+  // pointer: 'claimed' when a listed element above has the pointer cursor the box inherits,
+  // 'unnamed' when only a clickable box too long to name does, '' otherwise.
+  function walk(el, depth, parent, namedAbove, shown, pointer) {
     if (!(el instanceof Element)) return;
     const style = window.getComputedStyle(el);
     // A display: contents box has no box of its own (a 0x0 rect); its children still show,
     // and it keeps its role (a link styled so is still a link).
     const contents = style.display === 'contents';
     if (!contents && !isVisible(el, style)) return;
-    const role = getRole(el);
-    const listed = role !== null && !UNLISTED.has(role);
-    const name = listed ? nameOf(el, role) : '';
+    const found = getRole(el);
+    // A box with a pointer cursor but no role (a custom menu's item) is listed where its cursor
+    // starts, unless it's part of a named control. Inside one too long to name, only if it has a name.
+    const pointed = (found === null || found === 'generic') && style.cursor === 'pointer' && pointer !== 'claimed' &&
+      !(shown && shown.name && CONTROLS.has(shown.role));
+    const pointedName = pointed ? nameOf(el, 'generic') : '';
+    const clickable = pointed && (pointedName !== '' || pointer !== 'unnamed');
+    const role = clickable ? 'generic' : found;
+    const listed = clickable || (role !== null && !UNLISTED.has(role));
+    const name = clickable ? pointedName : listed ? nameOf(el, role) : '';
     // Left out though they have a role: a live region with nothing in it now (pages keep
     // visually hidden ones for screen readers), and an image with no name inside a named
     // control or region, which says what it shows ("Night meal, 12,50 €").
     const picked = listed && !(!name && (role === 'status' || (IMAGE.has(role) && namedAbove)));
     let index = parent;
+    const state = picked ? getState(el, role) : '';
     if (picked) {
       index = entries.length;
       let line = '  '.repeat(depth) + '- ' + role;
       if (name) line += ' ' + JSON.stringify(name);
-      line += getState(el, role);
+      line += state;
+      if (clickable) line += ' [cursor=pointer]';
       const side = sideOf(el, contents);
       if (side) line += ' [' + side + ']';
       entries.push({ el, line, parent, side });
+      if (el.tagName.toLowerCase() === 'select') addOptions(el, depth + 1, index, side);
     }
     const childDepth = picked ? depth + 1 : depth;
     const childNamed = picked ? !!name : namedAbove;
-    const childShown = picked ? { role, name } : shown;
+    // A dropdown's value says the text it shows, as a name would.
+    const childShown = picked ? { role, name: name || (role === 'combobox' ? state : '') } : shown;
+    const unnamedBox = clickable && !name;
+    const claims = pointer === 'claimed' || (picked && !CONTAINERS.has(role) && !unnamedBox);
+    const childPointer = style.cursor !== 'pointer' ? '' : claims ? 'claimed' : unnamedBox ? 'unnamed' : pointer;
     for (const child of el.childNodes) {
       if (child.nodeType === 3) addText(child, el, childDepth, index, childShown, contents, style);
-      else walk(child, childDepth, index, childNamed, childShown);
+      else walk(child, childDepth, index, childNamed, childShown, childPointer);
     }
   }
 
-  if (document.body) walk(document.body, 0, -1, false, null);
+  // A cursor the page sets on its body (for taps) makes nothing clickable.
+  if (document.body) walk(document.body, 0, -1, false, null, 'claimed');
 
   // At most this much tree. On a bigger page, what's on screen goes first, then the rest
   // in page order while it fits, each with the lines above it, so the tree keeps its
@@ -358,15 +424,18 @@ const SNAPSHOT_JS = `(() => {
   const MAX_TREE_CHARS = 24000;
   const kept = new Array(entries.length).fill(false);
   // The text budget, given to what's on screen first, then the rest in page order; text left
-  // out is never kept.
+  // out is never kept. Options have a budget of their own, so they don't crowd out the page's text.
   let textChars = 0;
+  let optionChars = 0;
   let textCut = false;
   for (const offScreen of [false, true]) {
     for (const entry of entries) {
       if (!entry.text || !!entry.side !== offScreen) continue;
-      if (textChars + entry.chars > MAX_TEXT_CHARS) {
+      if ((entry.option ? optionChars : textChars) + entry.chars > (entry.option ? MAX_OPTION_CHARS : MAX_TEXT_CHARS)) {
         entry.dropped = true;
         textCut = true;
+      } else if (entry.option) {
+        optionChars += entry.chars;
       } else {
         textChars += entry.chars;
       }

@@ -68,7 +68,12 @@ describe("the page snapshot", () => {
       '<div role="switch" aria-label="Dark" aria-checked="true"></div>' +
       '<input aria-label="Name" value="Ada">' +
       '<textarea aria-label="Note">Hi</textarea>' +
-      '<input type="password" aria-label="Secret" value="hunter2">';
+      '<input type="password" aria-label="Secret" value="hunter2">' +
+      '<span id="env">Env</span><div role="combobox" aria-labelledby="env" tabindex="0">staging</div>' +
+      '<div role="combobox" aria-label="Search"><input aria-label="Query" value="x"></div>' +
+      '<div role="combobox" tabindex="0">staging</div>' +
+      '<div role="combobox" aria-label="Stage" aria-expanded="true">dev<div>dev</div><div>prod</div></div>' +
+      '<div role="combobox" aria-label="Pick"><div role="option">a</div></div>';
     const tree = snapshot();
     expect(tree).toContain('- checkbox "Agree" [checked] [ref=1]');
     expect(tree).toContain('- radio "Small" [unchecked] [ref=2]');
@@ -76,7 +81,113 @@ describe("the page snapshot", () => {
     expect(tree).toContain('- textbox "Name" [value="Ada"] [ref=4]');
     expect(tree).toContain('- textbox "Note" [value="Hi"] [ref=5]');
     expect(tree).toContain('- textbox "Secret" [ref=6]');
+    expect(tree).toContain('- combobox "Env" [value="staging"] [ref=7]');
+    expect(tree).toContain('- combobox "Search" [ref=8]');
+    expect(tree).toContain('- combobox [value="staging"] [ref=10]\n- combobox "Stage" [ref=11]');
+    expect(tree).toMatch(/- combobox "Pick" \[ref=\d+\]\n/);
     expect(tree).not.toContain("hunter2");
+  });
+
+  it("gives an open menu's items refs, though the page gives them no role", () => {
+    document.body.innerHTML =
+      "<style>.item { cursor: pointer; }</style>" +
+      '<span id="account-label">Account</span>' +
+      '<div role="combobox" aria-labelledby="account-label" aria-expanded="true" tabindex="0">Select an account</div>' +
+      '<div class="menu"><div class="item">dev</div><div class="item">staging</div><div class="item">prod</div></div>';
+    const tree = snapshot();
+    const items = ["dev", "staging", "prod"];
+    expect(items.filter((item) => new RegExp(`"${item}"[^\\n]*\\[ref=\\d+\\]`).test(tree))).toEqual(
+      items,
+    );
+  });
+
+  it("names a select by its label and says which option is chosen", () => {
+    document.body.innerHTML =
+      '<label for="region">Region</label>' +
+      '<select id="region"><option value="">Select a region</option><option>north</option>' +
+      "<option selected>south</option><option>east</option></select>";
+    expect(snapshot()).toMatch(/- combobox "Region" \[value="south"\] \[ref=\d+\]/);
+  });
+
+  it("lists a clickable box with no role once, where its pointer cursor starts", () => {
+    const accounts = [
+      "us-east-1 production account",
+      "us-west-2 staging account",
+      "eu-central-1 development account",
+    ];
+    // What a box holds inherits its cursor, as in a browser.
+    document.body.innerHTML =
+      "<style>.item, .item * { cursor: pointer; }</style>" +
+      '<div class="item"><span>Deploy</span> <b>now</b></div>' +
+      '<button><span class="item">Save</span></button>' +
+      `<div class="item"><h3>Canary</h3><span>${"failed at stage canary ".repeat(5)}</span></div>` +
+      `<div class="item">${"x".repeat(80)}</div>` +
+      '<div role="menu" class="item"><div>dev</div><div>prod</div></div>' +
+      '<div class="item" id="account">Account<div style="display: none">Profile</div></div>' +
+      '<ul><li><div class="item">Deploy</div></li></ul>' +
+      `<div class="item"><div>${accounts.map((account) => `<div>${account}</div>`).join("")}</div></div>`;
+    // jsdom renders nothing: innerText leaves out what a browser hides.
+    Object.defineProperty(document.getElementById("account")!, "innerText", { value: "Account" });
+    expect(snapshot()).toBe(
+      [
+        '- generic "Deploy now" [cursor=pointer] [ref=1]',
+        '- button "Save" [ref=2]',
+        // A name cut short would hide the rest of what it holds.
+        "- generic [cursor=pointer] [ref=3]",
+        '  - heading "Canary" [ref=4]',
+        `  - text "${"failed at stage canary ".repeat(5).trim()}"`,
+        `- generic "${"x".repeat(80)}" [cursor=pointer] [ref=5]`,
+        '- menu "devprod" [ref=6]',
+        '  - generic "dev" [cursor=pointer] [ref=7]',
+        '  - generic "prod" [cursor=pointer] [ref=8]',
+        '- generic "Account" [cursor=pointer] [ref=9]',
+        // Clicking the item by ref would not reach the box inside it.
+        '- list "Deploy" [ref=10]',
+        '  - listitem "Deploy" [ref=11]',
+        '    - generic "Deploy" [cursor=pointer] [ref=12]',
+        // A box too long to name leaves the boxes it holds listed, if they have names.
+        "- generic [cursor=pointer] [ref=13]",
+        ...accounts.map(
+          (account, i) => `  - generic "${account}" [cursor=pointer] [ref=${14 + i}]`,
+        ),
+      ].join("\n"),
+    );
+  });
+
+  it("makes nothing clickable for a cursor the page sets on its body", () => {
+    document.body.style.cursor = "pointer";
+    try {
+      document.body.innerHTML =
+        "<style>body * { cursor: pointer; }</style><div>Home</div><button>Go</button>";
+      expect(snapshot()).toBe(['- text "Home"', '- button "Go" [ref=1]'].join("\n"));
+    } finally {
+      document.body.style.cursor = "";
+    }
+  });
+
+  it("names a field by its label, and lists a select's options without refs", () => {
+    const countries = Array.from({ length: 25 }, (_, i) => `<option>Country ${i}</option>`);
+    document.body.innerHTML =
+      '<label for="q">Query</label><input id="q" placeholder="Search">' +
+      "<label>Size <select><option>small</option><option hidden>medium</option><option>large</option>" +
+      '<option style="display: none">huge</option><optgroup hidden><option>tiny</option></optgroup></select></label>' +
+      `<select><option value="">Pick one</option></select><select aria-label="Country">${countries.join("")}</select>`;
+    const lines = snapshot().split("\n");
+    expect(lines.slice(0, 9)).toEqual([
+      '- label "Query" [ref=1]',
+      '- textbox "Query" [ref=2]',
+      '- label "Size" [ref=3]',
+      '  - combobox "Size" [value="small"] [ref=4]',
+      '    - option "small"',
+      '    - option "large"',
+      '- combobox [value="Pick one"] [ref=5]',
+      '  - option "Pick one"',
+      '- combobox "Country" [value="Country 0"] [ref=6]',
+    ]);
+    expect(lines.slice(9)).toEqual([
+      ...Array.from({ length: 20 }, (_, i) => `  - option "Country ${i}"`),
+      '  - text "… 5 more options"',
+    ]);
   });
 
   it("never gives the value of a field the page masks as a secret", () => {
@@ -267,21 +378,29 @@ describe("the page snapshot", () => {
   });
 
   it("cuts a long run, and stops listing text past the budget with a last line", () => {
+    const options = (select: number) =>
+      Array.from({ length: 20 }, (_, i) => `<option>${select}-${i}`.padEnd(108, "o") + "</option>");
+    // Selects ahead of the text, with more options than their own budget holds.
     document.body.innerHTML =
+      [0, 1].map((i) => `<select aria-label="S${i}">${options(i).join("")}</select>`).join("") +
       `<p>${"a".repeat(300)}</p>` +
       Array.from(
         { length: 30 },
         (_, i) => `<p>${String(i).padStart(3, "0")}${"b".repeat(197)}</p>`,
       ).join("");
-    const texts = snapshot()
-      .split("\n")
-      .filter((line) => line.startsWith("- text "));
+    const tree = snapshot();
+    expect(tree).toContain(`- combobox "S1" [value="${"1-0".padEnd(100, "o")}"] [ref=2]`);
+    const optionLines = tree.split("\n").filter((line) => line.startsWith("  - option "));
+    expect(optionLines).toHaveLength(20);
+    expect(optionLines.every((line) => line.includes('"0-'))).toBe(true);
+    const texts = tree.split("\n").filter((line) => line.startsWith("- text "));
     expect(texts[0]).toBe(`- text "${"a".repeat(200)}…"`);
     expect(texts.at(-1)).toBe('- text "…truncated"');
     const listed = texts
       .slice(0, -1)
       .map((line) => JSON.parse(line.slice("- text ".length)).length);
-    expect(listed.reduce((sum, length) => sum + length, 0)).toBeLessThanOrEqual(4000);
+    // The options took none of the page's text budget.
+    expect(listed.reduce((sum, length) => sum + length, 0)).toBe(201 + 18 * 200);
     expect(texts.filter((line) => line.includes("truncated"))).toHaveLength(1);
   });
 
