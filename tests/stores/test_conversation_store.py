@@ -15648,3 +15648,261 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_get_runner_ids_empty_issues_no_sql(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    store = split_db_conversation_store
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+        with (
+            serving_features(features),
+            recorded_statements(engines=[store._engine, store._conv_engine]) as statements,
+        ):
+            assert store.get_runner_ids([]) == {}
+        assert statements == []
+
+
+@pytest.mark.parametrize(
+    ("count", "chunks"),
+    [(1, [1]), (199, [199]), (200, [200]), (201, [200, 1]), (450, [200, 200, 50])],
+)
+def test_get_runner_ids_chunk_parity(
+    split_db_conversation_store: SqlAlchemyConversationStore, count: int, chunks: list[int]
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlConversationMetadata, workspace_scope
+
+    store = split_db_conversation_store
+    ids = [f"abcdef{index:026x}" for index in range(count)]
+    # Leave index 2 absent everywhere and index 3 visible only in the other workspace.
+    expected = {
+        cid: None if index % 5 == 1 else f"runner-{index}"
+        for index, cid in enumerate(ids)
+        if index not in (2, 3)
+    }
+    rows = [
+        {"workspace_id": 7, "id": cid, "runner_id": runner} for cid, runner in expected.items()
+    ]
+    rows.extend(
+        {"workspace_id": 0, "id": cid, "runner_id": "foreign"}
+        for index, cid in enumerate(ids)
+        if index != 2
+    )
+    with store._engine.begin() as conn:
+        conn.execute(insert(SqlConversationMetadata), rows)
+
+    requested = [str(uuid.UUID(cid)).upper() for cid in reversed(ids)]
+    if count > 1:
+        # Aliases straddle the chunk boundary and must cost only one bind per stored id.
+        requested.extend([ids[-1], ids[0].upper(), f"conv_{ids[0]}", requested[0]])
+    with workspace_scope(7), serving_features(set()) as active:
+        with recorded_statements(engines=[store._engine, store._conv_engine]) as off_sql:
+            off = store.get_runner_ids(requested)
+        queries = [sql for sql in off_sql if not sql.lstrip().startswith("PRAGMA")]
+        assert len(queries) == 1
+        assert queries[0].lstrip().startswith("SELECT")
+        assert "FROM omnigent_conversation_metadata" in queries[0]
+        assert "FORCE INDEX" not in queries[0]
+
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        with _capture_sql_with_params(store._engine) as captured:
+            on = store.get_runner_ids(requested)
+    assert on == off == expected
+    reads = [params for sql, params in captured if sql.lstrip().startswith("SELECT")]
+    assert [len(params) - 1 for params in reads] == chunks
+    assert all(params[0] == 7 for params in reads)
+    assert [bytes(value).hex() for params in reads for value in params[1:]] == ids
+
+
+def test_get_runner_ids_non_uuid_passthrough_parity(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from sqlalchemy import insert
+    from sqlalchemy.exc import StatementError
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.util.uuid import InvalidUuidError
+
+    store = split_db_conversation_store
+    ids = [f"{index:032x}" for index in range(200)]
+    # Whitespace counts toward the UUID length check but bytes.fromhex ignores it.
+    short = " " * 30 + "ab"
+    with store._engine.begin() as conn:
+        conn.execute(insert(SqlConversationMetadata), {"id": short, "runner_id": "short"})
+    requested = [short, *ids, short, short.upper()]
+    with serving_features(set()) as active:
+        off = store.get_runner_ids(requested)
+        active.add(Feature.BOUNDED_STORE_READS_P2)
+        with _capture_sql_with_params(store._engine) as captured:
+            assert store.get_runner_ids(requested) == off == {"ab": "short"}
+        reads = [params for sql, params in captured if sql.lstrip().startswith("SELECT")]
+        assert [len(params) - 1 for params in reads] == [200, 1]
+        assert bytes(reads[-1][1]) == b"\xab"
+
+    # Genuinely invalid input must still reach the column binder, even after a full chunk.
+    for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+        with serving_features(features), pytest.raises(StatementError) as error:
+            store.get_runner_ids([*ids, "not-a-uuid"])
+        assert isinstance(error.value.orig, InvalidUuidError)
+        assert "not-a-uuid" in str(error.value.orig)
+
+
+def test_get_runner_ids_releases_warmed_single_connection_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import insert
+    from sqlalchemy.pool import QueuePool
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from omnigent.db.utils import _engine_cache, create_small_pool_engine, shared_read_scope
+
+    uri = f"sqlite:///{tmp_path / 'runner_ids.db'}"
+    engine = create_small_pool_engine(uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setitem(_engine_cache, uri, engine)
+            store = SqlAlchemyConversationStore(uri)
+        pool = engine.pool
+        assert isinstance(pool, QueuePool)
+        ids = [f"{index:032x}" for index in range(450)]
+        expected = {ids[0]: "first", ids[200]: None, ids[-1]: "last"}
+        with engine.begin() as conn:
+            conn.execute(
+                insert(SqlConversationMetadata),
+                [{"id": cid, "runner_id": runner} for cid, runner in expected.items()],
+            )
+
+        with serving_features(set()) as active, shared_read_scope():
+            off = store.get_runner_ids(ids)
+            assert off == expected
+            assert pool.checkedout() == 1
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            transactions = []
+
+            def record_begin(conn) -> None:
+                transactions.append(conn)
+
+            event.listen(engine, "begin", record_begin)
+            try:
+                assert store.get_runner_ids(ids) == off
+            finally:
+                event.remove(engine, "begin", record_begin)
+            assert len(transactions) == 3
+            assert pool.checkedout() == 0
+            assert store.get_runner_ids([ids[-1]]) == {ids[-1]: "last"}
+            assert pool.checkedout() == 1
+        assert pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+def test_get_runner_ids_mysql_hint_and_sqlite_index_plan(
+    split_db_conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.query_context import current_query_name
+
+    store = split_db_conversation_store
+    ids = [f"{index:032x}" for index in range(201)]
+    mysql_sql: list[str] = []
+
+    def compile_select(_conn, clause, _multiparams, _params, _options) -> None:
+        if clause.is_select:
+            assert current_query_name() == "omnigent.conversation_store.select_runner_ids"
+            mysql_sql.append(str(clause.compile(dialect=mysql.dialect())))
+
+    event.listen(store._engine, "before_execute", compile_select)
+    try:
+        with serving_features(set()) as active:
+            assert store.get_runner_ids(ids) == {}
+            assert len(mysql_sql) == 1 and "FORCE INDEX" not in mysql_sql[0]
+            mysql_sql.clear()
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            with _capture_sql_with_params(store._engine) as captured:
+                assert store.get_runner_ids(ids) == {}
+            assert len(mysql_sql) == 2
+            assert all("FORCE INDEX (PRIMARY)" in sql for sql in mysql_sql)
+    finally:
+        event.remove(store._engine, "before_execute", compile_select)
+
+    reads = [(sql, params) for sql, params in captured if sql.lstrip().startswith("SELECT")]
+    assert len(reads) == 2
+    with store._engine.connect() as conn:
+        for sql, params in reads:
+            assert "FORCE INDEX" not in sql
+            plan = " | ".join(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).scalars(3))
+            assert "SEARCH omnigent_conversation_metadata" in plan, plan
+            assert "workspace_id=?" in plan, plan
+            # SQLite can prefer the covering runner index for a full IN list.
+            assert "workspace_id=? AND id=?" in plan or (
+                len(params) == 201 and "COVERING INDEX ix_conversation_metadata_runner_id" in plan
+            ), plan
+            assert "SCAN " not in plan and "TEMP B-TREE" not in plan, plan
+
+
+def test_get_runner_ids_d1_raw_bind_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import workspace_scope
+    from omnigent.db.utils import _engine_cache
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    ids = [f"abcdef{index:026x}" for index in range(105)]
+    expected = {ids[0]: "first", ids[98]: None, ids[99]: "second", ids[-1]: "last"}
+    encoded = {cid: base64.b64encode(bytes.fromhex(cid)).decode("ascii") for cid in ids}
+    reads: list[list[Any]] = []
+
+    def handle_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, sql
+        verb = sql.lstrip().split()[0].upper()
+        if verb in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        if verb == "SELECT":
+            reads.append(params)
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        backing.execute(
+            "CREATE TABLE omnigent_conversation_metadata "
+            "(workspace_id INTEGER, id TEXT, runner_id TEXT, runner_last_seen INTEGER, "
+            "PRIMARY KEY (workspace_id, id))"
+        )
+        backing.executemany(
+            "INSERT INTO omnigent_conversation_metadata VALUES (7, ?, ?, NULL)",
+            [(encoded[cid], runner) for cid, runner in expected.items()],
+        )
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            with monkeypatch.context() as scoped:
+                scoped.setitem(_engine_cache, uri, engine)
+                store = SqlAlchemyConversationStore(uri)
+            with workspace_scope(7), serving_features(set()) as active:
+                # The unbounded path needs two caller-side reads to respect D1's bind cap.
+                off = store.get_runner_ids(ids[:50]) | store.get_runner_ids(ids[50:])
+                reads.clear()
+                active.add(Feature.BOUNDED_STORE_READS_P2)
+                assert store.get_runner_ids(ids[::-1]) == off == expected
+            assert [len(params) for params in reads] == [100, 7]
+            assert [len(params[1:]) for params in reads] == [99, 6]
+            assert all(params[0] == 7 for params in reads)
+            assert [value for params in reads for value in params[1:]] == list(encoded.values())
+        finally:
+            engine.dispose()

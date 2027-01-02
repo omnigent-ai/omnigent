@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p2_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -3021,6 +3024,56 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if not conversation_ids:
             return {}
+        if bounded_store_reads_p2_enabled():
+            workspace_id = current_workspace_id()
+            seen_bytes: set[bytes] = set()
+            canonical_ids: list[str] = []
+            passthrough_ids: list[str] = []
+            for cid in dict.fromkeys(conversation_ids):
+                try:
+                    decoded = uuid_to_bytes(cid)
+                except ValueError:
+                    passthrough_ids.append(cid)
+                    continue
+                if decoded in seen_bytes:
+                    continue
+                seen_bytes.add(decoded)
+                if len(decoded) == 16:
+                    canonical_ids.append(decoded.hex())
+                else:
+                    passthrough_ids.append(cid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            chunk_size = 99 if self._engine.dialect.name == "cloudflare_d1" else 200
+            multi_chunk = len(query_ids) > chunk_size
+            if multi_chunk:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_chunk else self._session
+            result: dict[str, str | None] = {}
+            for start in range(0, len(query_ids), chunk_size):
+                chunk = query_ids[start : start + chunk_size]
+                with session_maker("select_runner_ids") as session:
+                    # Selecting ``runner_last_seen`` prevents SQLite without ANALYZE from
+                    # preferring covering index ``ix_conversation_metadata_runner_id
+                    # (workspace_id=?)`` over primary-key IN seeks.
+                    for row in session.execute(
+                        select(
+                            SqlConversationMetadata.id,
+                            SqlConversationMetadata.runner_id,
+                            SqlConversationMetadata.runner_last_seen,
+                        )
+                        .with_hint(
+                            SqlConversationMetadata,
+                            "FORCE INDEX (PRIMARY)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            SqlConversationMetadata.workspace_id == workspace_id,
+                            SqlConversationMetadata.id.in_(chunk),
+                        )
+                    ).all():
+                        result[row.id] = row.runner_id
+            return result
+
         unique_ids = list(set(conversation_ids))
         with self._session("select_runner_ids") as session:
             rows = session.execute(
