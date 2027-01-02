@@ -501,11 +501,11 @@ export function MemoryManager({
     }
     if (!active.current) return;
     const { succeeded, failed } = result;
-    setSelected(new Map(failed.map((path) => [path, selected.get(path)!])));
-    setViewed(null);
-    if (selectedPath && selected.has(selectedPath) && !failed.includes(selectedPath)) {
-      onSelectPath?.(null);
-    }
+    // Clear only what the delete removed. Selected rows that turned read-only were never sent.
+    const removed = new Set([...writableSelected.keys()].filter((path) => !failed.includes(path)));
+    setSelected((current) => new Map([...current].filter(([path]) => !removed.has(path))));
+    if (viewed !== null && removed.has(viewed)) setViewed(null);
+    if (selectedPath && removed.has(selectedPath)) onSelectPath?.(null);
     setTokens([null]);
     setPageIndex(0);
     await Promise.all([

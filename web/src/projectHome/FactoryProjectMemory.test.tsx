@@ -307,6 +307,8 @@ function serveTree(
       deleted.push(url.searchParams.get("path")!);
       return Response.json({ deleted: true });
     }
+    const entryPath = url.searchParams.get("path");
+    if (entryPath !== null) return Response.json({ path: entryPath, text: "Note" });
     const prefix = url.searchParams.get("path_prefix")!;
     return Response.json({
       entries: listings[prefix].map((path) => ({ path })),
@@ -492,18 +494,34 @@ it.each([
 it("limits new entries and bulk deletion to writable paths", async () => {
   const deleted: string[] = [];
   serveTree({ ...treeListings, "/identities/reviewer": [rolePath] }, deleted);
-  mount(true, null, false);
+  const { client, rerender } = mount(true, rolePath);
+  const manage = (canManage: boolean) =>
+    rerender(
+      <QueryClientProvider client={client}>
+        <Panel canEdit canManage={canManage} selectedPath={rolePath} />
+      </QueryClientProvider>,
+    );
   fireEvent.click(await screen.findByRole("button", { name: "project" }));
   fireEvent.click(await screen.findByRole("button", { name: "identities" }));
   fireEvent.click(await screen.findByRole("button", { name: "reviewer" }));
   expect(await screen.findByRole("button", { name: "checkpoint" })).toBeVisible();
-  expect(screen.queryByRole("checkbox", { name: `Select ${rolePath}` })).toBeNull();
   fireEvent.click(screen.getByRole("checkbox", { name: "Select all shown" }));
+  expect(screen.getByText("2 selected across pages")).toBeVisible();
+  // Manager access ends while the dialog is open, so only the shared entry is deleted.
+  manage(false);
+  expect(screen.queryByRole("checkbox", { name: `Select ${rolePath}` })).toBeNull();
   expect(screen.getByText("1 selected across pages")).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Delete selected memories" }));
   fireEvent.click(screen.getByRole("button", { name: "Delete memories" }));
   expect(await screen.findByText("1 removed or already absent.")).toBeVisible();
   expect(deleted).toEqual([sharedPath]);
+  // The role entry was never sent, so it stays selected and open.
+  expect(screen.getByLabelText("Selected memory")).toHaveTextContent(rolePath);
+  expect(screen.getByRole("heading", { name: rolePath })).toBeVisible();
+  manage(true);
+  expect(screen.getByRole("checkbox", { name: `Select ${rolePath}` })).toBeChecked();
+  expect(screen.getByText("1 selected across pages")).toBeVisible();
+  manage(false);
   const memories = new Map([[rolePath, "Role note"]]);
   vi.mocked(authenticatedFetch).mockImplementation(async (input, init) => {
     const url = new URL(String(input), "https://example.test");
