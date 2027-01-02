@@ -10610,8 +10610,14 @@ class SqlAlchemyConversationStore(ConversationStore):
         conv_ids = [m.id for m in meta_rows_paged]
         meta_by_id = {m.id: m for m in meta_rows_paged}
         result: list[Conversation] = []
-        for start in range(0, len(conv_ids), _RUNNER_SESSIONS_ID_CHUNK_SIZE):
-            id_chunk = conv_ids[start : start + _RUNNER_SESSIONS_ID_CHUNK_SIZE]
+        # Cloudflare D1 caps binds at 100 (workspace_id + <=99 conversation IDs).
+        ap_chunk_size = (
+            99
+            if self._conv_engine.dialect.name == "cloudflare_d1"
+            else _RUNNER_SESSIONS_ID_CHUNK_SIZE
+        )
+        for start in range(0, len(conv_ids), ap_chunk_size):
+            id_chunk = conv_ids[start : start + ap_chunk_size]
             with self._conv_session("list_conversations_by_runner_id") as ap_sess:
                 ap_rows = (
                     ap_sess.execute(
