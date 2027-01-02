@@ -13,7 +13,14 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { type Query, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, PinIcon, PinOffIcon, UserPlusIcon, XIcon } from "lucide-react";
+import {
+  ChevronRightIcon,
+  LaptopIcon,
+  PinIcon,
+  PinOffIcon,
+  UserPlusIcon,
+  XIcon,
+} from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { SessionStateBadge } from "@/components/SessionStateBadge";
 import { Button } from "@/components/ui/button";
@@ -536,7 +543,7 @@ function TeamMemberRow({
                   >
                     <SessionMetaLine
                       project={null}
-                      environment={environment}
+                      environment={{ icon: LaptopIcon, label: environment }}
                       repo={null}
                       branch={null}
                     />
