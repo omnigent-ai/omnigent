@@ -81,12 +81,14 @@ from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
+    release_shared_read_session,
     run_write_transaction,
 )
 from omnigent.entities import Project
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.stages import STAGES_MAX
 from omnigent.factory.ticket_kinds import is_kind_id, project_kinds
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.uuid import parse_uuid as parse_id
 
@@ -924,6 +926,11 @@ class SqlAlchemyProjectTicketStore:
         self._engine = get_or_create_engine(storage_location)
         self._session = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.factory.ticket_store"
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.factory.ticket_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine, query_name_prefix="omnigent.factory.ticket_store", immediate=True
@@ -1995,6 +2002,46 @@ class SqlAlchemyProjectTicketStore:
             )
         lanes = {value: _field_filter(field, value) for value in values}
         counts: dict[tuple[str, str], int] = {}
+        if bounded_store_reads_p2_enabled():
+            target = max(0, cap + 1)
+            page_cap = 500
+            multi_read = (len(lanes) * len(stage_ids) > 1) or target > page_cap
+            if multi_read:
+                release_shared_read_session(self._engine)
+            session_maker = self._unshared_session if multi_read else self._session
+            for value, lane in lanes.items():
+                for stage_id in stage_ids:
+                    if target == 0:
+                        counts[value, stage_id] = 0
+                        continue
+                    counted = 0
+                    cursor: tuple[int, str] | None = None
+                    while counted < target:
+                        page_limit = min(page_cap, target - counted)
+                        stmt = _cell(
+                            select(SqlProjectTicket.created_at, SqlProjectTicket.id),
+                            project_id,
+                            lane,
+                            stage_id,
+                        ).order_by(*_newest_in_cell(lane, self._dialect))
+                        if cursor is not None:
+                            stmt = stmt.where(
+                                keyset_after(
+                                    self._dialect,
+                                    (SqlProjectTicket.created_at, SqlProjectTicket.id),
+                                    cursor,
+                                    descending=True,
+                                )
+                            )
+                        with session_maker("count_tickets_by_filter") as session:
+                            page = list(session.execute(stmt.limit(page_limit)).all())
+                        counted += len(page)
+                        if len(page) < page_limit:
+                            break
+                        cursor = (page[-1][0], page[-1][1])
+                    counts[value, stage_id] = counted
+            return counts
+
         with self._session("count_tickets_by_filter") as session:
             for value, lane in lanes.items():
                 for stage_id in stage_ids:
