@@ -205,7 +205,12 @@ def pi_startup_rig(tmp_path: Path) -> Iterator[PiRig]:
     with (
         (evidence / "server.log").open("w") as server_log,
         (evidence / "runner.log").open("w") as runner_log,
-        httpx.Client(base_url=base_url, trust_env=False, timeout=15) as client,
+        httpx.Client(
+            base_url=base_url,
+            trust_env=False,
+            timeout=15,
+            headers={"x-omnigent-background-session-titles": "off"},
+        ) as client,
     ):
         try:
             processes.append(
