@@ -6021,7 +6021,8 @@ def register_events_routes(
         :raises OmnigentError: 404 if no session or no access,
             403 if insufficient permissions, 409 if
             ``delete_branch=true`` and the host is offline so
-            worktree cleanup cannot run.
+            worktree cleanup cannot run, 400 ``wrong_replica`` if
+            ``delete_branch=true`` and the host is live on another replica.
         """
         user_id = _require_user(request, auth_provider)
         if permission_store is not None and user_id is not None:
@@ -6108,6 +6109,7 @@ def register_events_routes(
                 conversation_store=conversation_store,
                 exclude_conversation_id=conv.id,
                 fail_if_unavailable=True,
+                runner_router=runner_router,
             )
         # The subtree delete below also removes every sub-agent, so clean their
         # files too; a blob a fork in another session still shares survives.
