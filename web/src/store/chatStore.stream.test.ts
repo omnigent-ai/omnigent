@@ -600,6 +600,59 @@ describe("chatStore — pumpStreamEvents frame batching", () => {
     controller.abort();
   });
 
+  it("shows a finished answer once when the next user message arrives before the frame flush", async () => {
+    useChatStore.setState({ conversationId: "conv_next", blocks: [] });
+    const sink = pushableStream();
+    const controller = new AbortController();
+    const manual = manualScheduler();
+    void pumpStreamEvents(
+      "conv_next",
+      sink.stream,
+      controller,
+      setState,
+      getState,
+      manual.scheduler,
+    );
+
+    const answer = "Build fixed first.";
+    sink.push(sse("response.created", { id: "resp_first", status: "in_progress", output: [] }));
+    sink.push(sse("response.output_text.delta", { delta: answer }));
+    sink.push(
+      sse("response.output_item.done", {
+        item: {
+          id: "msg_answer",
+          response_id: "resp_first",
+          type: "message",
+          status: "completed",
+          role: "assistant",
+          content: [{ type: "output_text", text: answer }],
+        },
+      }),
+    );
+    sink.push(
+      sse("session.input.consumed", {
+        data: {
+          item_id: "msg_next",
+          type: "message",
+          data: {
+            role: "user",
+            content: [{ type: "input_text", text: "Then write the tests." }],
+          },
+        },
+      }),
+    );
+    await tick();
+    manual.fire();
+
+    // The first piece paints at once and the final copy is batched: the user
+    // message must not land between them, or the answer renders on both sides.
+    const { blocks, activeResponse } = useChatStore.getState();
+    const bubbles = buildBubbles(blocks, activeResponse);
+    expect(bubbles.map((bubble) => bubble.kind)).toEqual(["assistant", "user"]);
+
+    controller.abort();
+  });
+
   it("appends a persisted message whose text never streamed (non-streamed harness)", async () => {
     // The stamp path must not swallow real content: a message item
     // whose text has no streamed counterpart (no matching id-less
