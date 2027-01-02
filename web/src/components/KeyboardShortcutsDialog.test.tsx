@@ -11,6 +11,7 @@ import { writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { authenticatedFetch } from "@/lib/identity";
 import type * as IdentityModule from "@/lib/identity";
+import { mountKeystrokeSurface } from "@/test/keystrokeSurfaces";
 import { renderWithQueryClient } from "@/test/renderWithQueryClient";
 import { useMarkPanesViewFallback } from "@/shell/panesViewGate";
 import { useChatStore } from "@/store/chatStore";
@@ -288,6 +289,27 @@ describe("KeyboardShortcutsDialog", () => {
     supportsDesktopCommands.mockReturnValue(true);
     rerender(<KeyboardShortcutsList />);
     expect(keysFor("Open a new browser tab")).toEqual(["Ctrl", "T"]);
+  });
+
+  it("leaves Ctrl+/ to a focused terminal", () => {
+    renderWithQueryClient(<KeyboardShortcutsDialog />);
+    const { surface, input } = mountKeystrokeSurface("xterm");
+
+    fireEvent.keyDown(input, { key: "/", ctrlKey: true });
+
+    expect(screen.queryByText("Keyboard shortcuts")).toBeNull();
+    surface.remove();
+  });
+
+  it("still opens on ⌘/ from a focused terminal on macOS, where xterm drops ⌘ chords", () => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    renderWithQueryClient(<KeyboardShortcutsDialog />);
+    const { surface, input } = mountKeystrokeSurface("xterm");
+
+    fireEvent.keyDown(input, { key: "/", metaKey: true });
+
+    expect(screen.getByText("Keyboard shortcuts")).toBeTruthy();
+    surface.remove();
   });
 
   it("toggles closed on a second hotkey press", async () => {

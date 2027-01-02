@@ -313,6 +313,7 @@ const CTRL_SYMBOL_CHORDS: Readonly<Record<string, string>> = {
   "]": "\x1d",
   "^": "\x1e",
   _: "\x1f",
+  "/": "\x1f",
   "?": "\x7f",
 };
 
@@ -342,6 +343,8 @@ export function ctrlChord(char: string): string | null {
  *   modified cursor keys (ESC [1;3D / ESC [1;3C), which a default zsh or bash
  *   prompt doesn't bind; Ghostty and iTerm send ESC b / ESC f on macOS, which
  *   readline reads as back and forward a word. Other platforms keep xterm's.
+ * - **Ctrl+/** — xterm's Ctrl table has no entry for `/`, so the chord sends
+ *   nothing. Native terminals send `0x1F`, which Codex binds to its side thread.
  *
  * :param event: Browser keyboard event from xterm's custom key handler.
  * :param mac: Whether this is macOS, where Option+Left/Right move a word.
@@ -376,6 +379,10 @@ export function terminalKeyEventPayload(
   if (mac && event.altKey && !event.metaKey && !event.ctrlKey && !event.shiftKey) {
     if (event.key === "ArrowLeft") return OPTION_LEFT_WORD_BACK;
     if (event.key === "ArrowRight") return OPTION_RIGHT_WORD_FORWARD;
+  }
+  // Shift is allowed for layouts that type "/" with it; US Ctrl+Shift+/ reports "?".
+  if (event.key === "/" && event.ctrlKey && !event.altKey && !event.metaKey) {
+    return ctrlChord("/");
   }
   return null;
 }
@@ -1028,9 +1035,9 @@ export class TerminalSession implements DraftTerminal {
     this.term.attachCustomKeyEventHandler((e) => {
       const payload = terminalKeyEventPayload(e);
       if (payload === null) return true;
-      // xterm invokes this handler for keydown, keypress, and keyup.
-      // Suppress all three so xterm cannot also send a bare Enter; emit
-      // the CSI-u sequence once, on keydown.
+      // xterm invokes this handler for keydown, keypress, and keyup. Suppress
+      // all three so xterm cannot also send its own bytes; emit the payload
+      // once, on keydown.
       if (e.type === "keydown") {
         e.preventDefault();
         onInput?.();
