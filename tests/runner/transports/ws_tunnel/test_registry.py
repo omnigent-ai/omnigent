@@ -565,7 +565,7 @@ async def test_send_text_cross_loop_uses_threadsafe_handoff_and_forwards_errors(
     handoffs: list[object] = []
 
     def spy(callback: Callable[..., object], *args: object) -> object:
-        if getattr(callback, "__name__", "") == "_enqueue":
+        if getattr(callback, "__name__", "") == "_start_enqueue":
             handoffs.append(callback)
         return original(callback, *args)
 

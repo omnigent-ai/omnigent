@@ -120,6 +120,16 @@ def caller_workspace_id() -> int | None:
     return tenant_scope_workspace_id(current_workspace_id())
 
 
+# Tunnel frames cannot be dropped or coalesced without stranding an RPC, so a
+# full sender queue waits briefly for drain and then fails the send loudly.
+_OUTBOUND_QUEUE_MAX_FRAMES = 1024
+_OUTBOUND_SEND_STALL_S = 10.0
+_OUTBOUND_SEND_POLL_S = 0.05
+# Extra wait past the stall deadline before a caller gives up on an owner loop
+# that stopped without settling the send.
+_OUTBOUND_SEND_BACKSTOP_MARGIN_S = 2.0
+
+
 class WebSocketLike(Protocol):
     """Minimal WebSocket protocol used by the registry + transport.
 
@@ -411,7 +421,7 @@ class TunnelRegistry:
             ws=ws,
             hello=hello,
             loop=loop,
-            outbound_queue=asyncio.Queue(),
+            outbound_queue=asyncio.Queue(maxsize=_OUTBOUND_QUEUE_MAX_FRAMES),
             connected_at=now,
             last_frame_at=now,
             owner=owner,
@@ -818,7 +828,11 @@ class TunnelRegistry:
                 if self._sessions.get(session.runner_id) is not session:
                     return
                 frame = OutboundFrame(data, queued_at=session.diagnostics.timestamp())
-                session.outbound_queue.put_nowait(frame)
+                try:
+                    session.outbound_queue.put_nowait(frame)
+                except asyncio.QueueFull:
+                    # A full bounded queue is stalled: skip the best-effort cancel.
+                    return
                 with contextlib.suppress(Exception):
                     session.diagnostics.enqueued(
                         frame, session.outbound_queue.qsize(), frame.queued_at
@@ -1002,21 +1016,8 @@ class TunnelRegistry:
         """Enqueue *data* and any *body_chunks* on the session's owner loop."""
         requested_at = session.diagnostics.timestamp()
         if asyncio.get_running_loop() is session.loop:
-            # Same-loop callers enqueue inline: no Future, no loop wakeup.
-            self._enqueue_outbound_frame(
-                session,
-                data,
-                requested_at=requested_at,
-                app_ping_ts=app_ping_ts,
-                request_id=request_id,
-                body_chunks=body_chunks,
-            )
-            return
-
-        ack: concurrent.futures.Future[None] = concurrent.futures.Future()
-
-        def _enqueue() -> None:
-            """Run on ``session.loop`` and enqueue the outbound frame."""
+            # Same-loop callers enqueue inline: no Future, no loop wakeup. A full
+            # bounded queue falls through to the back-pressure wait below.
             try:
                 self._enqueue_outbound_frame(
                     session,
@@ -1026,15 +1027,155 @@ class TunnelRegistry:
                     request_id=request_id,
                     body_chunks=body_chunks,
                 )
-            except Exception as error:  # noqa: BLE001 — forward failures across loops.
-                if not ack.done():
-                    ack.set_exception(error)
+            except asyncio.QueueFull:
+                pass
             else:
-                if not ack.done():
-                    ack.set_result(None)
+                return
 
-        _call_session_soon_threadsafe(session, _enqueue)
-        await asyncio.wrap_future(ack)
+        ack: concurrent.futures.Future[None] = concurrent.futures.Future()
+        cancelled = False
+        enqueued = False
+
+        def _resolve(error: BaseException | None) -> None:
+            """Settle the cross-loop acknowledgement once."""
+            if ack.done():
+                return
+            try:
+                if error is None:
+                    ack.set_result(None)
+                else:
+                    ack.set_exception(error)
+            except concurrent.futures.InvalidStateError:
+                return
+
+        def _stale() -> bool:
+            with self._lock:
+                return self._sessions.get(session.runner_id) is not session
+
+        def _replaced_error() -> ConnectionError:
+            return ConnectionError(f"runner {session.runner_id!r} tunnel was replaced")
+
+        async def _enqueue() -> None:
+            """Wait for bounded queue room on the session owner loop."""
+            nonlocal enqueued
+            try:
+                deadline = time.monotonic() + _OUTBOUND_SEND_STALL_S
+                while True:
+                    # Keep generation validation and enqueue atomic with register().
+                    with self._lock:
+                        if self._sessions.get(session.runner_id) is not session:
+                            _resolve(_replaced_error())
+                            return
+                        if cancelled:
+                            return
+                        try:
+                            self._enqueue_outbound_frame(
+                                session,
+                                data,
+                                requested_at=requested_at,
+                                app_ping_ts=app_ping_ts,
+                                request_id=request_id,
+                                body_chunks=body_chunks,
+                            )
+                        except asyncio.QueueFull:
+                            pass
+                        except Exception as error:  # noqa: BLE001 — forward owner-loop failures
+                            _resolve(error)
+                            return
+                        else:
+                            enqueued = True
+                            _resolve(None)
+                            return
+                    if time.monotonic() >= deadline:
+                        if _stale():
+                            _resolve(_replaced_error())
+                            return
+                        _logger.warning(
+                            "runner %s outbound queue freed no room in %.0fs (%d frames); "
+                            "failing send",
+                            session.runner_id,
+                            _OUTBOUND_SEND_STALL_S,
+                            session.outbound_queue.qsize(),
+                        )
+                        _resolve(
+                            ConnectionError(
+                                f"runner {session.runner_id!r} outbound tunnel stalled"
+                            )
+                        )
+                        return
+                    await asyncio.sleep(_OUTBOUND_SEND_POLL_S)
+            finally:
+                # Clean up if no normal path resolved ack (e.g., task was cancelled
+                # or an unexpected exception escaped the loop). Use the accurate
+                # error message based on session state.
+                if not ack.done():
+                    error = (
+                        _replaced_error()
+                        if _stale()
+                        else ConnectionError(
+                            f"runner {session.runner_id!r} outbound send interrupted"
+                        )
+                    )
+                    _resolve(error)
+
+        def _finalize_enqueue(task: asyncio.Task[None]) -> None:
+            """Settle sends whose enqueue task was cancelled before starting."""
+            if task.cancelled():
+                # Check whether the session was actually replaced or the task was
+                # just cancelled during shutdown, so we report the accurate error.
+                error = (
+                    _replaced_error()
+                    if _stale()
+                    else ConnectionError(
+                        f"runner {session.runner_id!r} outbound enqueue was cancelled"
+                    )
+                )
+                _resolve(error)
+            else:
+                _ = task.exception()
+
+        def _start_enqueue() -> None:
+            task = asyncio.get_running_loop().create_task(_enqueue())
+            task.add_done_callback(_finalize_enqueue)
+
+        if not session.loop.is_running():
+            raise ConnectionError(f"runner {session.runner_id!r} tunnel loop is not running")
+        try:
+            _call_session_soon_threadsafe(session, _start_enqueue)
+        except RuntimeError as exc:
+            raise ConnectionError(f"runner {session.runner_id!r} tunnel loop is closed") from exc
+        wrapped_ack = asyncio.wrap_future(ack)
+
+        def _abandon() -> bool:
+            """Stop a pending send from landing; return True if it already landed."""
+            nonlocal cancelled
+            with self._lock:
+                if enqueued:
+                    return True
+                cancelled = True
+            ack.cancel()
+            # An error settled just before the abandon is never awaited.
+            wrapped_ack.add_done_callback(lambda f: None if f.cancelled() else f.exception())
+            return False
+
+        try:
+            # call_soon_threadsafe only raises for a closed loop, so a loop that
+            # stops without closing would leave ack unsettled forever.
+            await asyncio.wait_for(
+                asyncio.shield(wrapped_ack),
+                timeout=_OUTBOUND_SEND_STALL_S + _OUTBOUND_SEND_BACKSTOP_MARGIN_S,
+            )
+        except asyncio.CancelledError:
+            # The registry lock decides whether the frame landed; either way the
+            # caller's cancellation propagates so cancel-then-await teardown ends.
+            _abandon()
+            raise
+        except TimeoutError:
+            if _abandon():
+                return
+            raise ConnectionError(
+                f"runner {session.runner_id!r} tunnel loop never answered the send"
+            ) from None
 
     def _enqueue_outbound_frame(
         self,
@@ -1055,8 +1196,10 @@ class TunnelRegistry:
         :param request_id: In-flight request this frame opens, if any.
         :param body_chunks: Body chunks queued right after the frame.
         :returns: None once the frame is on the outbound queue.
-        :raises ConnectionError: If ``session`` was replaced or ``request_id``
-            was already closed.
+        :raises ConnectionError: If ``session`` was replaced, ``request_id``
+            was already closed, or *body_chunks* can never fit the bounded queue.
+        :raises asyncio.QueueFull: While the bounded queue lacks room for the frame
+            and all of its body chunks.
         """
         with self._lock:
             if self._sessions.get(session.runner_id) is not session:
@@ -1074,6 +1217,18 @@ class TunnelRegistry:
                     raise ConnectionError(f"request {request_id!r} already closed")
                 request.request_frame = frame
                 request.body_frames = body_frames
+            queue = session.outbound_queue
+            if body_frames and queue.maxsize > 0:
+                # A request and its body chunks are queued whole or not at all, each
+                # chunk counting against the bound, so the runner never gets part of
+                # a body; a full queue waits for room for all of them.
+                if 1 + len(body_frames) > queue.maxsize:
+                    raise ConnectionError(
+                        f"request body of {len(body_frames)} chunks cannot fit runner "
+                        f"{session.runner_id!r} outbound queue of {queue.maxsize} frames"
+                    )
+                if queue.maxsize - queue.qsize() < 1 + len(body_frames):
+                    raise asyncio.QueueFull
             session.outbound_queue.put_nowait(frame)
             for body_frame in body_frames:
                 session.outbound_queue.put_nowait(body_frame)
@@ -1169,7 +1324,11 @@ def _retire_session_writer(session: RunnerSession, *, code: int, reason: str) ->
 
     def _retire() -> None:
         """Run on the WebSocket owner loop."""
-        session.outbound_queue.put_nowait(None)
+        try:
+            session.outbound_queue.put_nowait(None)
+        except asyncio.QueueFull:
+            session.outbound_queue.get_nowait()
+            session.outbound_queue.put_nowait(None)
         close = getattr(session.ws, "close", None)
         if close is not None:
             with contextlib.suppress(Exception):
