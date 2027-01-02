@@ -29,6 +29,7 @@ const {
   lookupHostAddresses,
 } = require("./browserUrlPolicy");
 const { isDesktopOpenRequest } = require("./desktopOpenServer");
+const { isOktaVerifyLink } = require("./oktaVerify");
 const { createAgentNavigation } = require("./agentNavigation");
 const { hasHostLocalAccess } = require("./hostIdentity");
 const { agentInputInFlight } = require("./browserInput");
@@ -58,6 +59,17 @@ function isLoopbackRequestUrl(url) {
 // Map WebSocket handshakes onto the HTTP URL rules.
 function httpUrlForWebSocket(url) {
   return url.replace(/^ws(s?):/, "http$1:");
+}
+
+/** Whether the page itself, not a cross-origin frame such as an ad, started this navigation. */
+function isRequestedByPage(event, webContents, redirected) {
+  const pageOrigin = webContents.mainFrame?.origin;
+  const onPageOrigin = (frame) =>
+    Boolean(pageOrigin) && pageOrigin !== "null" && frame?.origin === pageOrigin;
+  if (event?.initiator && !onPageOrigin(event.initiator)) return false;
+  if (event?.isMainFrame === true) return true;
+  // A frame's redirect target comes from the server it loads, not from the frame's current origin.
+  return !redirected && onPageOrigin(event?.frame);
 }
 
 /**
@@ -120,6 +132,8 @@ function createBrowserViewRegistry({
   copyTextToClipboard = () => {}, // (text) => clipboard.writeText(text)
   showContextMenu = () => {}, // (items) => Menu.buildFromTemplate(items).popup(...)
   onSuppressionChange = () => {}, // dismiss shell-owned UI when an overlay hides the pane
+  // (url, webContents) => hand a page's Okta Verify link to the OS, the only app link pages open.
+  openOktaVerify = () => {},
   allowsLocalhost: contextAllowsLocalhost = () => false,
   // () => Map of the desktop's own Omnigent server ports to where each was found. Those ports
   // are refused under each loopback name.
@@ -387,7 +401,16 @@ function createBrowserViewRegistry({
   function attachAgentNavGuard(conversationId, entry) {
     const wc = entry.view && entry.view.webContents;
     if (!wc || typeof wc.on !== "function") return;
-    const guard = (event, targetUrl) => {
+    const guard = (event, targetUrl, redirected = false) => {
+      if (isOktaVerifyLink(targetUrl) && isRequestedByPage(event, wc, redirected)) {
+        try {
+          event.preventDefault();
+        } catch {
+          /* event shape without preventDefault — nothing to cancel */
+        }
+        openOktaVerify(targetUrl, wc);
+        return;
+      }
       if (!entry.navigationPolicyEnforced) return;
       const verdict = isAgentNavigationAllowed(targetUrl, localhostPolicy(entry.agentContext));
       if (!verdict.ok) {
@@ -409,7 +432,7 @@ function createBrowserViewRegistry({
       beginAgentNavigation(conversationId);
       guard(event, targetUrl);
     });
-    wc.on("will-redirect", guard);
+    wc.on("will-redirect", (event, targetUrl) => guard(event, targetUrl, true));
     // Subframe navigations (iframes) can also reach an internal host; guard them
     // too. Older Electron may not emit this event — harmless if it never fires.
     wc.on("will-frame-navigate", (event) => {

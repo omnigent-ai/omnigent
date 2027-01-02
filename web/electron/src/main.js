@@ -101,6 +101,7 @@ const { createMacChromeHost } = require("./macChromeHost");
 const { macChromeConsentDialog } = require("./macChromeConsent");
 const { registerMacChromeAgentIpc } = require("./macChromeAgentIpc");
 const { registerMacChromeViewerIpc } = require("./macChromeViewerIpc");
+const { createOktaVerifyOpener } = require("./oktaVerify");
 
 // The desktop's own Chrome on the Mac, for agents of the user's sessions (macChromeHost.js).
 let macChromeHost = null;
@@ -2342,6 +2343,11 @@ const browserPermissionPrompt = createBrowserPermissionPrompt({
   ipcMain,
   promptPage: path.join(__dirname, "..", "browser-permission", "index.html"),
   preloadPath: path.join(__dirname, "browser_permission_preload.js"),
+});
+
+// Browser tabs in every window share one opener, so Okta Verify opens at most once per interval.
+const openOktaVerifyForBrowserTab = createOktaVerifyOpener({
+  openExternal: (url) => shell.openExternal(url),
 });
 
 /** Per-window away-watch handles (win → {reset, dispose}); see away_banner.js. */
@@ -5027,6 +5033,13 @@ function createBrowserRegistryForWindow(win) {
     },
     copyTextToClipboard: (text) => clipboard.writeText(text),
     openUrlExternal: (url) => void shell.openExternal(url),
+    // A background or covered tab must not launch an app the user didn't see it ask for.
+    openOktaVerify: (url, wc) => {
+      if (!canPrompt(wc)) return;
+      openOktaVerifyForBrowserTab(url).catch((error) =>
+        console.log(`[omnigent] could not open Okta Verify: ${error?.message ?? error}`),
+      );
+    },
     showContextMenu: (items) => {
       Menu.buildFromTemplate(items).popup({ window: win });
     },
