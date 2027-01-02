@@ -75,7 +75,9 @@ implements them separately, so a fix for one harness does not reach the others.
   named `claude`, directly or through parsed `env` wrappers. Sandboxed automatic
   launches also require a command that resolves to `claude`; opaque wrappers are
   refused because they can hide Claude's working directory or config home. Use a
-  supported command or the default launch. CLI composition
+  supported command or the default launch. Sandboxed sessions also can't move into
+  or out of a worktree (`EnterWorktree`/`ExitWorktree` are refused), because that
+  would move the transcript out of its pinned folder. CLI composition
   requires an upgraded runner. Invalid merged settings refuse startup with a
   configuration error. Unreadable or malformed inputs keep their original argument
   and emit a warning without settings contents.
@@ -197,8 +199,10 @@ implements them separately, so a fix for one harness does not reach the others.
   A router holding the claim prevents an SDK parent from sending a second verdict.
   Human answers wait asynchronously for up to five seconds, then recheck; a still-held
   claim returns retryable 409, and the REPL restores the prompt.
-  The router's `session_prompt_answer` tool does not check consent; projects state
-  any owner-approval rule in their router's instructions.
+  The router's `session_prompt_answer` tool can decline or cancel prompts and answer
+  plain questions. The server refuses every other accept, and a person answers it;
+  Claude SDK prompts (permission and MCP prompts) refuse all router answers.
+  Pi select dialogs, including project-folder trust, require a person for acceptance.
 - `devin-questions`: Devin's native question picker appears in Chat and Inbox;
   selected options and custom answers return to the running tool.
 - `resume`: resume a previous conversation from the CLI (`--resume`, or a bare

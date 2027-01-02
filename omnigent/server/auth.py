@@ -37,7 +37,7 @@ from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypeGuard
 
 from starlette.requests import HTTPConnection
 
@@ -497,15 +497,48 @@ class AuthProvider(ABC):
         return None
 
 
-_CONNECTION_IDENTITY_KEY = "omnigent.account_identity"
+CONNECTION_IDENTITY_KEY = "omnigent.account_identity"
+"""ASGI scope key for the connection's validated identity."""
+
+HTTP_REQUEST_IDENTITY_KEY = "omnigent.http_request_identity"
+"""Metrics-owned identity, shared only until the HTTP response starts."""
 
 
 @dataclass(frozen=True)
-class _ConnectionIdentity:
+class ConnectionIdentity:
+    """Validated identity and account authority for one connection scope."""
+
     provider: AuthProvider
     workspace_id: int
     user_id: str | None
     generation: str | None
+
+
+@dataclass
+class HttpRequestIdentity:
+    """A shared lifetime even when a handler makes a shallow scope copy."""
+
+    identity: ConnectionIdentity | None
+    path: str
+
+
+def end_http_identity_share(scope: Scope) -> None:
+    shared = scope.pop(HTTP_REQUEST_IDENTITY_KEY, None)
+    if isinstance(shared, HttpRequestIdentity):
+        shared.identity = None
+
+
+def connection_identity_matches(
+    identity: object, provider: AuthProvider
+) -> TypeGuard[ConnectionIdentity]:
+    """Check that a connection identity belongs to this provider and workspace."""
+    from omnigent.db.db_models import current_workspace_id
+
+    return (
+        isinstance(identity, ConnectionIdentity)
+        and identity.provider is provider
+        and identity.workspace_id == current_workspace_id()
+    )
 
 
 class UnifiedAuthProvider(AuthProvider):
@@ -658,15 +691,14 @@ class UnifiedAuthProvider(AuthProvider):
         :returns: Authenticated user ID, or ``None`` (→ 401).
         """
         from omnigent.db.account_authority import bind_account_authority, clear_account_authority
-        from omnigent.db.db_models import current_workspace_id
 
         clear_account_authority()
-        identity = request.scope.get(_CONNECTION_IDENTITY_KEY)
-        if (
-            isinstance(identity, _ConnectionIdentity)
-            and identity.provider is self
-            and identity.workspace_id == current_workspace_id()
-        ):
+        identity = request.scope.get(CONNECTION_IDENTITY_KEY)
+        if identity is None and request.scope.get("type") == "http":
+            shared = request.scope.get(HTTP_REQUEST_IDENTITY_KEY)
+            if isinstance(shared, HttpRequestIdentity) and shared.path == request.url.path:
+                identity = shared.identity
+        if connection_identity_matches(identity, self):
             if identity.user_id is not None and identity.generation is not None:
                 bind_account_authority(identity.user_id, identity.generation)
             return identity.user_id
@@ -708,6 +740,39 @@ class UnifiedAuthProvider(AuthProvider):
             account_generation=account_generation(user_id),
         )
 
+    def _cookie_token(self, request: HTTPConnection) -> str | None:
+        cookie_name = self.session_cookie_name
+        if cookie_name is None:
+            return None
+        token = request.cookies.get(cookie_name)
+        if not token:
+            auth_header = request.headers.get("Authorization", "")
+            if auth_header.startswith("Bearer "):
+                token = auth_header[7:]
+        return token or None
+
+    def cookie_lookup_needs_thread(self, request: HTTPConnection) -> bool:
+        """Choose where to validate a credential; never establish its identity."""
+        import jwt
+
+        from omnigent.server.oidc import hmac_digest
+
+        cookie_config = self._oidc_config if self._source == "oidc" else self._accounts_config
+        token = self._cookie_token(request)
+        if cookie_config is None or token is None:
+            return False
+        if self._account_check is not None:
+            return True
+        cached = self._cookie_cache.get(hmac_digest(token, cookie_config.cookie_secret))
+        if cached is not None and cached[1] > time.monotonic():
+            return False
+        try:
+            # This peek only routes work. _check_cookie still verifies every claim.
+            payload = jwt.decode(token, options={"verify_signature": False})
+        except jwt.InvalidTokenError:
+            return False
+        return payload.get("grant_id") is not None
+
     def _check_cookie(self, request: HTTPConnection) -> str | None:
         """Validate the session cookie or Bearer token and return the
         user ID.
@@ -736,13 +801,7 @@ class UnifiedAuthProvider(AuthProvider):
         cookie_config = self._oidc_config if self._source == "oidc" else self._accounts_config
         if cookie_config is None:
             return None
-        cookie_name = cookie_config.session_cookie_name
-        token = request.cookies.get(cookie_name)
-        if not token:
-            # Fall back to Bearer token for CLI clients.
-            auth_header = request.headers.get("Authorization", "")
-            if auth_header.startswith("Bearer "):
-                token = auth_header[7:]
+        token = self._cookie_token(request)
         if not token:
             return None
 
@@ -925,6 +984,22 @@ class AccountAuthorityMiddleware:
             await self._app(scope, receive, send)
 
 
+def authenticate_connection(
+    auth_provider: UnifiedAuthProvider, connection: HTTPConnection
+) -> ConnectionIdentity:
+    """Capture a validated identity and its account generation in the current context."""
+    from omnigent.db.account_authority import account_generation
+    from omnigent.db.db_models import current_workspace_id
+
+    user_id = auth_provider.get_user_id(connection)
+    return ConnectionIdentity(
+        auth_provider,
+        current_workspace_id(),
+        user_id,
+        account_generation(user_id) if user_id is not None else None,
+    )
+
+
 class AccountAuthenticationMiddleware:
     """Validate each accounts HTTP request or WebSocket handshake in a worker.
 
@@ -936,18 +1011,6 @@ class AccountAuthenticationMiddleware:
         self._app = app
         self._auth_provider = auth_provider
 
-    def _authenticate(self, connection: HTTPConnection) -> _ConnectionIdentity:
-        from omnigent.db.account_authority import account_generation
-        from omnigent.db.db_models import current_workspace_id
-
-        user_id = self._auth_provider.get_user_id(connection)
-        return _ConnectionIdentity(
-            self._auth_provider,
-            current_workspace_id(),
-            user_id,
-            account_generation(user_id) if user_id is not None else None,
-        )
-
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] not in ("http", "websocket"):
             await self._app(scope, receive, send)
@@ -956,13 +1019,15 @@ class AccountAuthenticationMiddleware:
 
         with account_authority_scope(None, None):
             connection = HTTPConnection(scope)
-            identity = await asyncio.to_thread(self._authenticate, connection)
-            scope[_CONNECTION_IDENTITY_KEY] = identity
+            identity = await asyncio.to_thread(
+                authenticate_connection, self._auth_provider, connection
+            )
+            scope[CONNECTION_IDENTITY_KEY] = identity
             try:
                 self._auth_provider.get_user_id(connection)
                 await self._app(scope, receive, send)
             finally:
-                scope.pop(_CONNECTION_IDENTITY_KEY, None)
+                scope.pop(CONNECTION_IDENTITY_KEY, None)
 
 
 def create_auth_provider() -> AuthProvider:
