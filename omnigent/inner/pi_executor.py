@@ -57,7 +57,12 @@ from typing import Any, NotRequired, Protocol, TypeAlias, TypedDict, cast
 from urllib.parse import urlparse as _urlparse
 
 from omnigent._platform import IS_WINDOWS
-from omnigent.databricks_ai_gateway import PI_AGENT, gateway_attribution_headers, is_ug_route
+from omnigent.databricks_ai_gateway import (
+    PI_AGENT,
+    gateway_attribution_headers,
+    is_databricks_anthropic_url,
+    is_ug_route,
+)
 from omnigent.debug_logging import debug_event
 from omnigent.harnesses.pi_native.credentials import (
     _databricks_workspace_url_for_gateway,
@@ -109,6 +114,7 @@ from .async_utils import run_sync_on_thread
 from .databricks_executor import _read_databrickscfg
 from .datamodel import OSEnvSandboxSpec, OSEnvSpec
 from .executor import (
+    CONVERSATION_ID_EXTRA_KEY,
     CompactedMessages,
     CompactionComplete,
     Executor,
@@ -853,6 +859,9 @@ _PI_ENV_ALLOW_EXACT: frozenset[str] = frozenset(
         EXECUTION_SOURCE_ENV_VAR,  # server-derived provenance, set per launch
     }
 )
+# Pi extensions read the Omnigent conversation id from this variable. It is
+# set per spawn (never inherited), so it is not part of the allowlists above.
+_PI_CONVERSATION_ID_ENV_VAR = "OMNIGENT_SESSION_ID"
 _STREAM_READ_CHUNK_SIZE = 65536
 # How long _PiRpcSession.close() waits for the Pi subprocess to exit on its own
 # after SIGTERM before falling back to SIGKILL. The interrupt-slice budget in
@@ -973,7 +982,17 @@ def _build_models_json(
     elif is_generic_provider:
         codex_gateway_url = openai_base_url
         mlflow_gateway_url = openai_base_url
-    claude_base_url = (base_urls or {}).get("claude") or f"{h}/serving-endpoints/anthropic"
+    raw_claude_base_url = (base_urls or {}).get("claude")
+    claude_base_url = raw_claude_base_url or f"{h}/serving-endpoints/anthropic"
+    # Only live Databricks Claude surfaces need the gateway compat below: a gateway
+    # URL or a Databricks workspace's endpoint, set or defaulted. Generic vendors
+    # keep Pi's defaults, as does the unused default entry of an openai-only provider.
+    if raw_claude_base_url:
+        is_databricks_claude = _is_databricks_gateway_base_url(
+            raw_claude_base_url
+        ) or is_databricks_anthropic_url(raw_claude_base_url)
+    else:
+        is_databricks_claude = not is_generic_provider
     _openai_responses_compat: _JsonObject = {
         "supportsDeveloperRole": False,
         "supportsStore": False,
@@ -1035,6 +1054,20 @@ def _build_models_json(
                 "apiKey": token,
                 "api": "anthropic-messages",
                 "authHeader": True,
+                # The Databricks gateway rejects Pi's per-tool eager_input_streaming
+                # field, so Pi sends the fine-grained tool streaming beta header instead.
+                # As in native Pi, unlisted Claude models default to adaptive thinking;
+                # model-level flags win.
+                **(
+                    {
+                        "compat": {
+                            "forceAdaptiveThinking": True,
+                            "supportsEagerToolInputStreaming": False,
+                        }
+                    }
+                    if is_databricks_claude
+                    else {}
+                ),
                 "models": provider_models["databricks-anthropic"],
             },
             # system.ai.* models not needing Responses API (Gemini, Llama) → mlflow gateway.
@@ -1266,6 +1299,14 @@ async def _create_subprocess_exec(*args: Any, **kwargs: Any) -> asyncio.subproce
     return await asyncio.create_subprocess_exec(*args, **kwargs)
 
 
+def _conversation_id_from_config(config: ExecutorConfig | None) -> str | None:
+    """Return the server conversation id the adapter put in ``config.extra``."""
+    if config is None:
+        return None
+    raw = config.extra.get(CONVERSATION_ID_EXTRA_KEY)
+    return raw if isinstance(raw, str) and raw else None
+
+
 def _clean_pi_env(extra_allowed: Sequence[str] | None = None) -> dict[str, str]:
     """
     Build a filtered copy of ``os.environ`` for the Pi subprocess.
@@ -1286,6 +1327,9 @@ def _clean_pi_env(extra_allowed: Sequence[str] | None = None) -> dict[str, str]:
     return clean_agent_env(
         allow_prefixes=_PI_ENV_ALLOW_PREFIXES,
         allow_exact=_PI_ENV_ALLOW_EXACT,
+        # Reserved: only the executor's per-spawn trusted value may reach Pi, even when
+        # a spec or operator passthrough list names this variable.
+        deny_exact=(_PI_CONVERSATION_ID_ENV_VAR,),
         extra_allowed=extra_allowed or (),
     )
 
@@ -2389,7 +2433,12 @@ class PiExecutor(Executor):
             self._pi_path,
             os_env,
             cwd,
-            spawn_env_names=[*self._env, "TMPDIR", "PI_CODING_AGENT_DIR"],
+            spawn_env_names=[
+                *self._env,
+                "TMPDIR",
+                "PI_CODING_AGENT_DIR",
+                _PI_CONVERSATION_ID_ENV_VAR,
+            ],
             extra_read_roots=_pi_bundle_resource_roots(bundle_dir, bundle_args),
         )
         self._pi_launch_path = sandboxed.launch_path
@@ -2775,6 +2824,7 @@ class PiExecutor(Executor):
         tool_server_port: int | None,
         tool_server_token: str | None,
         models_json: _PiModelsConfig | None,
+        conversation_id: str | None = None,
     ) -> PiSubprocessConfig:
         """Build env dict, temp dir, and extra CLI args for a Pi subprocess.
 
@@ -2787,10 +2837,15 @@ class PiExecutor(Executor):
             *tool_server_port* is.
         :param models_json: Provider configuration resolved off-loop before
             allocating session files; ``None`` for Pi-owned configuration.
+        :param conversation_id: Server conversation id exported to Pi as
+            ``OMNIGENT_SESSION_ID`` so extensions can correlate with the
+            conversation from launch. Unset when the turn carries none.
         """
         if self._gateway and models_json is None:
             raise ValueError("Gateway provider configuration must be resolved before startup")
         env = dict(self._env)
+        if conversation_id:
+            env[_PI_CONVERSATION_ID_ENV_VAR] = conversation_id
         tmp_parent = None
         if self._sandboxed:
             tmp_parent = pathlib.Path.home() / ".pi"
@@ -3052,6 +3107,7 @@ class PiExecutor(Executor):
         model: str | None,
         tools: list[ToolSpec],
         thinking: str | None = None,
+        conversation_id: str | None = None,
     ) -> _PiRpcSession:
         """Get or create a Pi RPC subprocess for the given session.
 
@@ -3059,6 +3115,8 @@ class PiExecutor(Executor):
             A change on a live process is applied over RPC instead — see
             :meth:`_apply_thinking_level` — so it is not part of the reuse
             signature. A model change respawns, which re-asserts the level.
+        :param conversation_id: Server conversation id exported to the Pi
+            subprocess as ``OMNIGENT_SESSION_ID`` on every spawn.
         """
         state = self._session_states.setdefault(session_key, _PiSessionState())
 
@@ -3093,7 +3151,7 @@ class PiExecutor(Executor):
         tool_server_port = await self._ensure_tool_server(tools)
         tool_server_token = self._tool_server.token if self._tool_server is not None else None
         subprocess_config = self._build_env_and_dir(
-            tools, tool_server_port, tool_server_token, models_json
+            tools, tool_server_port, tool_server_token, models_json, conversation_id
         )
         env = subprocess_config.env
         tmp_dir = subprocess_config.tmp_dir
@@ -3156,7 +3214,14 @@ class PiExecutor(Executor):
 
         prior_rpc = (self._session_states.get(session_key) or _PiSessionState()).rpc
         try:
-            rpc = await self._ensure_rpc(session_key, system_prompt, model, tools, thinking)
+            rpc = await self._ensure_rpc(
+                session_key,
+                system_prompt,
+                model,
+                tools,
+                thinking,
+                _conversation_id_from_config(config),
+            )
         except Exception as exc:  # noqa: BLE001 — executor boundary surfaces startup errors as ExecutorError
             yield ExecutorError(message=f"Failed to start Pi: {exc}")
             return

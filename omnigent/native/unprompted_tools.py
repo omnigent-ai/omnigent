@@ -6,6 +6,13 @@ own work, the user's own listings or the user's own Inbox. Explicit ask and deny
 for them still apply, and so do Omnigent's policies.
 """
 
+# The mandatory server policy owns the review for these mutations.
+POLICY_REVIEWED_AUTOMATION_TOOLS = (
+    "sys_scheduled_task_create",
+    "sys_scheduled_task_update",
+    "sys_scheduled_task_delete",
+)
+
 #: Names as the Omnigent MCP relay serves them; Claude Code prefixes ``mcp__omnigent__``.
 UNPROMPTED_OMNIGENT_TOOLS: tuple[str, ...] = (
     # A workflow's journal, its timers and the session's reminders.
@@ -49,12 +56,14 @@ UNPROMPTED_OMNIGENT_TOOLS: tuple[str, ...] = (
     "sys_space_revision_get",
     # Changes to the session's own work and the user's own listings and Inbox.
     "sys_session_rename",
+    "sys_scheduled_run_report",
     "sys_session_link_pr",
     "sys_project_update",
     "sys_trigger_subscription_update",
     "sys_cancel_task",
     "sys_cancel_async",
     "sys_user_inbox_post",
+    "sys_user_inbox_withdraw",
     "update_comment",
     "ui_open_file",
 )

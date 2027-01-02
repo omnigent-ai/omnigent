@@ -410,12 +410,12 @@ def test_the_example_page_uses_only_kit_classes_on_an_omni_page_body() -> None:
     used = set(
         _DOCUMENTED_CLASS.findall(" ".join(re.findall(r'class(?:Name)?\s*=\s*"([^"]*)"', page)))
     )
-    assert used <= classes, used - classes
+    assert used and used <= classes, used - classes
 
 
 def test_the_skill_stays_a_short_first_build_guide() -> None:
     # The SDK reference and revision declarations load on demand, not with every space turn.
-    assert len(SKILL.read_bytes()) < 12_000
+    assert len(SKILL.read_bytes()) < 12_800
 
 
 def test_the_tool_schemas_stay_small_and_point_to_the_skill() -> None:

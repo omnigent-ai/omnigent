@@ -165,17 +165,13 @@ def open_right_rail(page: Page) -> None:
     on the desktop viewport these tests run at, so the generous timeout covers
     the changed-files / terminals detection that gates the button.
 
-    With the tabs sidebar in a wide window the header hides Collapse right panel while the rail
-    is open, so the rail's own Collapse right panel says it's open there.
-
     :param page: Playwright page already navigated to a ``/c/{id}`` route.
     :returns: None. Leaves the Workspace rail open.
     """
     toggle = (
         page.locator(
             'header.chat-header button[aria-label="Expand right panel"], '
-            'header.chat-header button[aria-label="Collapse right panel"], '
-            'aside[aria-label="Workspace"] button[aria-label="Collapse right panel"]'
+            'header.chat-header button[aria-label="Collapse right panel"]'
         )
         .filter(visible=True)
         .first
@@ -607,9 +603,13 @@ def _register_extra_agent(base_url: str, name: str, prompt: str) -> str | None:
     return _register_agent_yaml(base_url, yaml_text)
 
 
+# The system can offer a port again before the server it was meant for binds it.
+_returned_ports: set[int] = set()
+
+
 def _find_free_port() -> int:
     """
-    Find a free TCP port by binding to port 0.
+    Find a free TCP port by binding to port 0, never the same one twice.
 
     :returns: An available port number.
     """
@@ -618,7 +618,8 @@ def _find_free_port() -> int:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        if port not in DEV_PORTS:
+        if port not in DEV_PORTS | _returned_ports:
+            _returned_ports.add(port)
             return port
     raise RuntimeError(
         f"Could not find a free e2e UI port outside dev ports "

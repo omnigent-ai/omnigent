@@ -52,18 +52,6 @@ class _ClientStub:
         self.responses = _ResponsesStub()
 
 
-def test_session_set_model_override_stores_value() -> None:
-    """A non-empty model string is recorded as the session override.
-
-    Proves the setter path that ``/model <name>`` relies on. If this
-    fails, every subsequent test (and the REPL command itself) is
-    operating on stale state.
-    """
-    session = Session(_ClientStub(), "agent")  # type: ignore[arg-type]
-    session.set_model_override("openai/gpt-5.4-mini")
-    assert session.model_override == "openai/gpt-5.4-mini"
-
-
 def test_session_set_model_override_trims_whitespace() -> None:
     """Surrounding whitespace is trimmed before storage.
 

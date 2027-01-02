@@ -1260,6 +1260,33 @@ describe("change events", () => {
     expect(triggerEventDescription("jira", "assigned")).toContain("assigned again later");
   });
 
+  it("offers a Commenter row only on pull request comments, which start with link-back off", () => {
+    const commenter = { field: "commenter", operator: "is_not" as const, value: "me" };
+    const comment = withTriggerEvent("github", github(), "comment");
+    expect(comment).toMatchObject({ event: "comment", linkBack: false });
+    expect(comment).not.toHaveProperty("target");
+    const ids = (event: string) => triggerConditionFields("github", event).map((f) => f.id);
+    expect(ids("comment")).toEqual([
+      "label",
+      "author",
+      "assignee",
+      "reviewer",
+      "commenter",
+      "qualifiers",
+    ]);
+    for (const event of ["issue", "pr", "any", "review"]) {
+      expect(ids(event)).not.toContain("commenter");
+    }
+    // A Commenter row means nothing on an opened event, so switching drops only it.
+    const author = { field: "author", operator: "is" as const, value: "me" };
+    const withRow = { ...comment, conditions: [author, commenter] };
+    expect(withTriggerEvent("github", withRow, "pr").conditions).toEqual([author]);
+    expect(triggerFieldsComplete(withRow, "github")).toBe(true);
+    expect(triggerEventDescription("github", "comment")).toContain(
+      "The new comments on one pull request that a check finds go to one session.",
+    );
+  });
+
   it("leaves new triggers on their creation event", () => {
     expect(emptyTriggerFields("github")).not.toHaveProperty("target");
     expect(emptyTriggerFields("jira").event).toBe("created");
@@ -1298,6 +1325,19 @@ describe("compileGithubQuery", () => {
     );
     expect(review("acme/maintainers")).toBe(
       "repo:acme/app is:pr is:open -is:draft team-review-requested:acme/maintainers",
+    );
+  });
+
+  it("searches pull requests for comments, leaving Commenter rows to the prompt", () => {
+    expect(
+      query(
+        "comment",
+        { field: "author", operator: "is", value: "me" },
+        { field: "commenter", operator: "is_not", value: "dependabot[bot]" },
+      ),
+    ).toBe("repo:acme/app is:pr author:@me");
+    expect(query("pr", { field: "author", operator: "is", value: "@Octocat" })).toBe(
+      "repo:acme/app is:pr author:Octocat",
     );
   });
 
@@ -1571,6 +1611,23 @@ describe("trigger header", () => {
     expect(isTaskSessionTriggerPrompt(prompt)).toBe(true);
     expect(prompt).toContain('permission_mode "acceptEdits"');
     expect(prompt).toContain('"Team" = "Backend"');
+  });
+
+  it("round-trips a pull request comment trigger with Commenter rows and a task session", () => {
+    const saved = config("github", {
+      event: "comment",
+      conditions: [
+        { field: "author", operator: "is", value: "me" },
+        { field: "commenter", operator: "is_not", value: "dependabot[bot]" },
+      ],
+      linkBack: false,
+      taskSessionMode: "continue",
+    });
+    const prompt = encodeTriggerPrompt(saved, { ...CTX, taskSessionTitle: "Review feedback" });
+    expect(decodeTriggerPrompt(prompt)).toEqual(saved);
+    expect(isTaskSessionTriggerPrompt(prompt)).toBe(true);
+    expect(prompt).toContain('Only comments and reviews not by "dependabot[bot]" count');
+    expect(prompt).toContain('for titles that start with "GitHub <owner/repo>#<number> comments "');
   });
 
   it("round-trips a workflow trigger, and one saved before its workers started as runs", () => {
@@ -2381,10 +2438,132 @@ describe("change-event prompts", () => {
     expect(prompt).toContain(
       "if the queue reaches that, start no sessions in this run, keep the previous check time",
     );
-    expect(prompt).not.toContain("created:>=");
+    expect(prompt).not.toContain("created:>=<that time>");
     expect(prompt).toContain(
       "the time the last review request you handled (started or skipped) before you stopped was requested",
     );
+  });
+
+  it("groups new pull request comments per pull request, keyed by the newest comment's time", () => {
+    const comments = (overrides: Partial<TriggerFields> = {}, ctx = CTX) =>
+      renderTriggerPrompt(
+        "github",
+        fields({
+          event: "comment",
+          scope: "acme/app",
+          conditions: [],
+          linkBack: false,
+          ...overrides,
+        }),
+        ctx,
+      );
+    const prompt = comments({
+      conditions: [{ field: "author", operator: "is", value: "me" }],
+    });
+    expect(prompt).toContain(
+      "starts one Omnigent session for each pull request with new comments that matches.",
+    );
+    expect(prompt).toContain(
+      "Watch: new comments on GitHub pull requests matching: repo:acme/app is:pr author:@me",
+    );
+    expect(prompt).toContain(
+      "gh api -X GET search/issues -f q='repo:acme/app is:pr author:@me updated:>=<that time>' -f sort=updated -f order=asc -f per_page=100).",
+    );
+    // Offset pages over a mutable update order can skip a pull request, so the search steps by update second.
+    expect(prompt).toContain(
+      "Instead, whenever a search returns 100, read every pull request updated in the same second as its last result, then search again for repo:acme/app is:pr author:@me updated:><that second>, and keep going until a search returns fewer.",
+    );
+    expect(prompt).toContain(
+      "gh api -X GET search/issues -f q='repo:acme/app is:pr author:@me updated:<that second>..<that second>' -f sort=created -f order=asc -f per_page=100), and whenever that returns 100, search it again adding created:>=<the last result's creation time>, until it returns fewer.",
+    );
+    // Reviews have no since filter, so the prompt filters them by submission time.
+    expect(prompt).toContain(
+      "gh api -X GET repos/<owner>/<repo>/issues/<number>/comments -f since=<that time> -f per_page=100 --paginate",
+    );
+    expect(prompt).toContain(
+      "gh api -X GET repos/<owner>/<repo>/pulls/<number>/comments -f since=<that time> -f per_page=100 --paginate",
+    );
+    expect(prompt).toContain(
+      "gh api -X GET repos/<owner>/<repo>/pulls/<number>/reviews -f per_page=100 --paginate",
+    );
+    expect(prompt).toContain(
+      "A comment's time is when it was created (created_at) and a review's is when it was submitted (submitted_at).",
+    );
+    expect(prompt).toContain("a comment counts only if its time is at or after that time");
+    expect(prompt).toContain(
+      "A review counts only if its time is at or after that time and it has a body",
+    );
+    expect(prompt).toContain(
+      "the <newest comment time> in its title is the latest of their times, in ISO 8601 UTC.",
+    );
+    expect(prompt).toContain(
+      "Leave out comments and reviews whose time falls in the same second as the time you noted or later: more can still arrive in that second, and the next run picks them all up together.",
+    );
+    // Only a full page sharing both seconds can't be stepped past, so that run fails closed.
+    expect(prompt).toContain(
+      "If a search of one second returns 100 pull requests you have all seen already, more than 100 were created and updated in the same second and can't all be read: count the read as incomplete and say in your reply that conditions can narrow the search.",
+    );
+    expect(prompt).toContain(
+      "If you can't read them all, start no sessions in this run and keep the previous check time.",
+    );
+    // Without this exclusion each run would retrigger on its own link-backs and its sessions' replies.
+    expect(prompt).toContain(
+      'Comments and reviews whose text ends with a "Sent with Omnigent" line don\'t count',
+    );
+    expect(prompt).toContain('title "GitHub <owner/repo>#<number> comments <newest comment time>"');
+    expect(prompt).toContain(
+      'whose title starts with "GitHub <owner/repo>#<number> comments ". If the listed rows have no archived field',
+    );
+    expect(prompt).toContain(
+      "drop the pull request's comments and reviews whose time is at or before it, and skip the pull request if none are left.",
+    );
+    expect(prompt).toContain(
+      'On the first run, use the current time as both the check time and the "Watching since:" time',
+    );
+    expect(prompt).toContain('Above it, repeat the "Watching since: <time>" line unchanged.');
+    expect(prompt).toContain("otherwise the previous check time, and say why you stopped.");
+    expect(prompt).not.toContain("created:>=<that time>");
+    expect(prompt).not.toContain("Omnigent session:");
+
+    const filtered = comments({
+      conditions: [
+        { field: "commenter", operator: "is_not", value: "me" },
+        { field: "commenter", operator: "is_not", value: "@dependabot[bot]" },
+      ],
+    });
+    expect(filtered).toContain(
+      'Watch: new comments not by you and not by "dependabot[bot]" on GitHub pull requests matching: repo:acme/app is:pr',
+    );
+    expect(filtered).toContain(
+      'Only comments and reviews not by you and not by "dependabot[bot]" count, comparing logins ignoring case; you are your own GitHub login (for example gh api user --jq .login).',
+    );
+    // A comment has one author, so "is" rows are alternatives while "doesn't equal" rows all apply.
+    const either = comments({
+      conditions: [
+        { field: "commenter", operator: "is", value: "alice" },
+        { field: "commenter", operator: "is", value: "me" },
+        { field: "commenter", operator: "is_not", value: "renovate[bot]" },
+      ],
+    });
+    expect(either).toContain(
+      'Watch: new comments by "alice" or you and not by "renovate[bot]" on GitHub pull requests',
+    );
+    expect(either).toContain(
+      'Only comments and reviews by "alice" or you and not by "renovate[bot]" count',
+    );
+    expect(comments({ linkBack: true })).toContain(
+      'Comment "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" on each pull request you started a session for.',
+    );
+
+    const shared = comments({}, { ...CTX, taskSessionMode: "continue" });
+    expect(shared).toContain("and sends it each pull request with new comments that matches.");
+    expect(shared).toContain(
+      'in your task session\'s latest items (sys_session_get_history, tail_items 50), for titles that start with "GitHub <owner/repo>#<number> comments "',
+    );
+    expect(shared).toContain(
+      "drop the pull request's comments and reviews whose time is at or before it, and skip the pull request if none are left. A pending entry is never resent.",
+    );
+    expect(shared).not.toContain("start no sessions");
   });
 
   it("matches team requests by slug and other users by login", () => {

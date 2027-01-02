@@ -13,12 +13,12 @@ Every tool call an agent makes renders in the chat transcript as a muted row: an
 - `tool-raw`: the Fields | Raw switch (a Raw toggle on shell panels) shows the Input and Result panels, named like the Fields sections (arguments re-serialized, JSON output pretty-printed). Both options stay visible, and the switch keeps its place, so keyboard focus survives switching.
 - `tool-long-output`: a result too long to show in full keeps the truncated preview with Expand.
 - `tool-states`: running (spinner and waiting indicator), cancelled, failed turn, and no output recorded.
-- `tool-file-link`: a single-file row shows its path workspace-relative and opens it in the file viewer. This includes Codex `view_image`: clicking its image path opens the image preview.
-- `tool-run-fold`: runs fold into one summary line; the live run keeps its last three rows visible, and durable routing or dispatch cards never fold.
+- `tool-file-link`: a single-file row shows its path workspace-relative and opens it in the file viewer. This includes Codex `view_image`: clicking its image path opens the image preview. Right-clicking a file-tool heading or a path in the tool's output offers Copy path, which copies the host-absolute path without its line suffix (see `markdown-editor.md`).
+- `tool-run-fold` shows one shimmering heading per live tool run. Open it to see every call in order. Each active row shows a gray spinner until the call finishes. An expanded row stays open as calls arrive or finish. Opening a trace pauses following in main and side chat. Routing and dispatch cards stay visible.
 
 ## How to get to it (user POV)
 
-- Live turn: send a task that makes the agent call tools; rows appear as each call starts and finishes.
+- In a live turn in main or side chat, send a task that uses tools. Open the shimmering heading to see the calls, then expand a row to inspect its input and output.
 - Settled turn: open a finished turn's Worked row, then its summary line ("Called 3 tools").
 - Reloaded history: reload or reopen the session; rows rebuild from stored items.
 - Sub-agent transcript: open a child session from the Agents tab.
@@ -45,7 +45,7 @@ Preconditions: build this checkout's web UI and install its Playwright Chromium.
 
 ## Gotchas
 
-- Harnesses name the same kind of tool differently: Claude `Read`/`Bash`/`mcp__server__tool`, Codex `shell`/`apply_patch`, Pi and OpenCode lowercase `read`/`bash`, and SDK harnesses `server__tool` for spec-declared MCP servers. Codex does not mirror MCP calls into the transcript.
+- Harnesses name the same kind of tool differently: Claude `Read`/`Bash`/`mcp__server__tool`, Codex `shell`/`apply_patch`, Pi and OpenCode lowercase `read`/`bash`, and SDK harnesses `server__tool` for spec-declared MCP servers. Codex native mirrors an MCP call under its bare tool name, so its row shows no server tag.
 - No tool-level error flag reaches the web. The expanded card's error box comes from the output text, so a tool that reports failure in another shape shows its output as a result.
 - A settled turn hides rows behind Worked and the summary line; open both before looking for a row.
 - Results too long to show in full skip the field view on purpose; check Expand there instead.

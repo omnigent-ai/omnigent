@@ -147,8 +147,10 @@ therefore shipped outside the main wheel, as one archive split into numbered
 `src/web-ui.tar.gz.part-NNN` files of at most 9 MiB each; `src/app.py` joins
 and extracts them at startup and points the server at the extracted directory
 via `OMNIGENT_WEB_UI_DIST`. Every source file is checked against the 10 MB
-limit before upload. If a Python wheel still exceeds it, reduce
-the Python payload or use `--skip-web-ui`; uv lockfiles cannot point at UC
+limit before upload. If a Python wheel still exceeds it, reduce the Python
+payload; `--skip-web-ui` does not help, since the SPA is already outside the
+wheel. The UI preview ships its package as a compressed archive instead
+(`.github/ui-preview/preview_bundle.py`). uv lockfiles cannot point at UC
 Volume wheel paths because `uv lock` validates path sources locally.
 
 Re-running is safe — every step is idempotent.
@@ -407,6 +409,7 @@ sandbox:
     proxy_bearer: true                 # only behind the Databricks Apps OAuth proxy
     inactivity_timeout_s: 3600         # optional idle stop; resumed on the next turn
     sandbox_id_prefix: omnigent        # optional
+    image_uri: containers.example_catalog.example_schema.host_image:7  # optional
 ```
 
 `workspace_host` is the workspace Sandboxes run in; a user connected to any other
@@ -414,6 +417,37 @@ workspace is refused, so their existing Sandboxes are never lost track of. With 
 the Sandbox's `omnigent` must include proxy-bearer support, so pin it with a
 `bootstrap_command` (e.g. `uv tool install omnigent==<server version>`) if the
 image's built-in copy is older than the server.
+
+**Custom images.** `image_uri` selects a versioned Unity Catalog container image.
+Bake the required Omnigent version and host dependencies into that image to avoid
+installing them at every start. Omit `bootstrap_command` to run its baked
+`omnigent`; an explicitly configured bootstrap command still runs on initial
+launch and resume. Omitting `image_uri` keeps the default sandbox image.
+
+**CLI bootstrap and files.** With `omnigent[databricks]` installed, run
+`omnigent sandbox create --provider databricks --server https://server.example.com`
+from an Omnigent checkout to build and upload its wheels through the native
+sandbox Files API, then install them with the image's `uv` into a user-owned
+tool environment. This requires `databricks-sdk[sandbox]>=0.159`. The CLI uses
+your local Databricks SDK authentication (including `DATABRICKS_CONFIG_PROFILE`);
+when the server identifies a Databricks workspace, it must match the workspace
+in your local SDK configuration. The CLI refuses a mismatch rather than
+redirecting your credentials to a different workspace.
+`--sandbox-id <id>` attaches to an existing sandbox and resumes it if stopped.
+Then run `omnigent sandbox connect --provider databricks --sandbox-id <id>
+--server https://server.example.com` to start its host.
+
+The CLI test builds real wheels and uploads them to a local simulation of the
+Sandbox API. The build may access a package index. A separate shell test uses
+a stand-in for `uv`. These tests do not verify live provisioning, package
+installation in a sandbox, or a host connection to a running server.
+
+Local SDK authentication is restricted to the CLI launcher: server-managed
+sessions still require their owner's connected credential and never fall back
+to the server identity. Port forwarding and the CLI's in-sandbox App OAuth login
+remain unavailable, so the CLI automatically skips that login. Use a server
+that does not require it. Native sandbox OAuth credentials and Databricks Apps
+OBO integration are not enabled by this provider.
 
 **Databricks account connection.** The server needs an account-level [custom OAuth
 app integration](https://docs.databricks.com/aws/en/integrations/enable-disable-oauth)
@@ -450,7 +484,7 @@ reconnects. Otherwise, or to remove it sooner, a workspace admin deletes it by i
 | `schema "dbos" already exists` | Same for the DBOS schema | `DROP SCHEMA dbos CASCADE` and redeploy |
 | `permission denied for schema public` | App SP missing schema grants | Run `grant_sp_perms.py` (one-time) |
 | `Field 'spec.role' cannot be empty` | Lakebase requires explicit role for extra databases | Use the project's default database; don't create extras |
-| Deploy refuses because a wheel is over 10 MB | Workspace files cap at 10 MB and uv needs local wheel path sources | Rebuild with `--skip-web-ui` or reduce wheel size |
+| Deploy refuses because a wheel is over 10 MB | Workspace files cap at 10 MB and uv needs local wheel path sources | Reduce the wheel's Python payload; `--skip-web-ui` doesn't shrink it |
 | App serves the API-only landing page | The `src/web-ui.tar.gz.part-*` files were not included, or deploy used `--skip-web-ui` | Redeploy without `--skip-web-ui` and without `--skip-build` |
 | App starts cleanly but the first agent request 403s on the artifact volume | App SP has `WRITE_VOLUME` on the leaf but no `USE_CATALOG` / `USE_SCHEMA` on the parents | `deploy.py` grants both automatically — for a fresh catalog, redeploy or grant manually via `databricks grants update` |
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -56,6 +57,48 @@ def workspace(tmp_path: Path) -> Path:
     # exercise the base64 binary-read path.
     (ws / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x01\x02\xff")
     return ws
+
+
+class _RepositoryScanClock:
+    """Stands in for the registry's ``time``: stands still during a scan for repositories.
+
+    ``monotonic`` otherwise runs ``offset`` seconds ahead.
+    """
+
+    def __init__(self) -> None:
+        self.offset = 0.0
+        self.scan = threading.local()
+
+    def monotonic(self) -> float:
+        held = getattr(self.scan, "started", None)
+        return time.monotonic() + self.offset if held is None else held
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
+@pytest.fixture(autouse=True)
+def repository_scan_clock(monkeypatch: pytest.MonkeyPatch) -> _RepositoryScanClock:
+    """Keep a pause of the test process from using up the scan's 0.25 s limit.
+
+    ``tests/runtime/test_filesystem_registry.py`` tests that limit.
+    """
+    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
+
+    clock = _RepositoryScanClock()
+    registry_class = filesystem_registry_mod.MultiRepositoryFilesystemRegistry
+    find_repositories = registry_class._repository_roots
+
+    def scan_with_held_clock(*args: Any, **kwargs: Any) -> Any:
+        clock.scan.started = clock.monotonic()
+        try:
+            return find_repositories(*args, **kwargs)
+        finally:
+            clock.scan.started = None
+
+    monkeypatch.setattr(filesystem_registry_mod, "time", clock)
+    monkeypatch.setattr(registry_class, "_repository_roots", scan_with_held_clock)
+    return clock
 
 
 @pytest.fixture
@@ -450,6 +493,94 @@ async def test_write_file_refuses_a_body_that_is_not_a_json_object(
     assert error["code"] == "invalid_input"
     assert error["message"].startswith(message)
     assert not (workspace / "bad.txt").exists()
+
+
+_HELLO_URL = (
+    f"/v1/sessions/conv_test/resources/environments/{DEFAULT_ENVIRONMENT_ID}/filesystem/hello.txt"
+)
+
+
+def _content_etag(text: str) -> str:
+    """The strong ETag a complete read of *text* carries."""
+    return f'"{hashlib.sha256(text.encode("utf-8")).hexdigest()}"'
+
+
+async def _put_hello(
+    client: httpx.AsyncClient, content: str, if_match: str | None = None
+) -> httpx.Response:
+    headers = {"If-Match": if_match} if if_match is not None else {}
+    return await client.put(
+        _HELLO_URL, json={"content": content, "encoding": "utf-8"}, headers=headers
+    )
+
+
+@pytest.mark.asyncio
+async def test_read_etag_round_trips_into_a_matching_write(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    """A save that pins the ETag of its read writes while the file is unchanged."""
+    read = await client.get(_HELLO_URL)
+    assert read.status_code == 200
+    etag = read.headers["etag"]
+    assert etag == _content_etag("hello world")
+
+    resp = await _put_hello(client, "v2\n", if_match=etag)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["object"] == "session.environment.filesystem.write_result"
+    assert (workspace / "hello.txt").read_text() == "v2\n"
+
+
+@pytest.mark.asyncio
+async def test_truncated_read_has_no_etag(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A read that doesn't cover the whole file issues no validator."""
+    monkeypatch.setattr("omnigent.runner.environment_filesystem._MAX_READ_BYTES", 5)
+    read = await client.get(_HELLO_URL)
+    assert read.status_code == 200
+    assert read.json()["truncated"] is True
+    assert "etag" not in read.headers
+
+
+@pytest.mark.asyncio
+async def test_stale_etag_refuses_without_overwriting(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    """A save pinned to content another writer has since replaced gets a 412."""
+    resp = await _put_hello(client, "v2\n", if_match=_content_etag("written elsewhere\n"))
+    assert resp.status_code == 412
+    assert resp.json()["error"]["code"] == "precondition_failed"
+    assert (workspace / "hello.txt").read_text() == "hello world"
+
+
+@pytest.mark.asyncio
+async def test_etag_for_a_missing_file_refuses(client: httpx.AsyncClient, workspace: Path) -> None:
+    """A save pinned to a file that was deleted since it was read doesn't recreate it."""
+    (workspace / "hello.txt").unlink()
+    resp = await _put_hello(client, "v2\n", if_match=_content_etag("hello world"))
+    assert resp.status_code == 412
+    assert not (workspace / "hello.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_file_too_large_to_hash_refuses(
+    client: httpx.AsyncClient, workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file past the read cap never had an ETag issued, so no pin can match it."""
+    monkeypatch.setattr("omnigent.runner.environment_filesystem._MAX_READ_BYTES", 5)
+    resp = await _put_hello(client, "v2\n", if_match=_content_etag("hello world"))
+    assert resp.status_code == 412
+    assert (workspace / "hello.txt").read_text() == "hello world"
+
+
+@pytest.mark.asyncio
+async def test_write_without_if_match_still_overwrites(
+    client: httpx.AsyncClient, workspace: Path
+) -> None:
+    """A save with no precondition replaces the file, as before."""
+    resp = await _put_hello(client, "v2\n")
+    assert resp.status_code == 200, resp.text
+    assert (workspace / "hello.txt").read_text() == "v2\n"
 
 
 @pytest.mark.asyncio
@@ -1999,35 +2130,19 @@ async def test_listings_sharing_a_failed_scan_each_report_it_and_the_next_listin
     assert [entry["path"] for entry in response.json()["data"]] == ["alpha/same.txt"]
 
 
-class _SteppedClock:
-    """Stands in for a module's ``time``; ``monotonic`` runs ``offset`` seconds ahead."""
-
-    def __init__(self) -> None:
-        self.offset = 0.0
-
-    def monotonic(self) -> float:
-        return time.monotonic() + self.offset
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(time, name)
-
-
 async def test_a_listing_queued_behind_a_long_scan_gets_a_full_repository_budget(
     client: httpx.AsyncClient,
     registry: SessionResourceRegistry,
     workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
+    repository_scan_clock: _RepositoryScanClock,
 ) -> None:
     """The eight-second multi-repository budget starts when a scan starts, not on arrival.
 
     A listing that waits out a slow scan must not fail with the budget already spent.
     """
-    import omnigent.runtime.filesystem_registry as filesystem_registry_mod
-
     _changed_repository(workspace / "alpha")
-    clock = _SteppedClock()
-    monkeypatch.setattr(filesystem_registry_mod, "time", clock)
     environment = registry._primary_envs["conv_test"]
     request.addfinalizer(environment.close)
     run_git = environment.run_git
@@ -2042,7 +2157,7 @@ async def test_a_listing_queued_behind_a_long_scan_gets_a_full_repository_budget
             diff_started.set()
             release.wait(budget(10))
             # The first scan's last Git call outlasts any budget set while it ran.
-            clock.offset += 9
+            repository_scan_clock.offset += 9
         return result
 
     monkeypatch.setattr(environment, "run_git", long_first_diff)

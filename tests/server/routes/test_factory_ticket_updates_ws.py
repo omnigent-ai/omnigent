@@ -17,8 +17,9 @@ import omnigent.factory.ticket_updates as ticket_updates
 from omnigent.db.db_models import current_workspace_id
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore, TicketChange
+from omnigent.factory.work_rules import work_rules_fingerprint
 from omnigent.planes.routes import iter_effective_routes
-from omnigent.server.auth import LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from tests._helpers.statements import recorded_statements
 from tests._helpers.websocket import receive_json_before
 from tests.server.routes.test_session_updates_ws import _recv_until
@@ -118,7 +119,7 @@ def test_ticket_writes_reach_shared_viewers_and_reconnect(
         socket.send_json(watch)
         assert _next_ticket(socket) == changed
     assert app.state.factory._ticket_listeners == []
-    assert app.state.factory._activity_listeners == []
+    assert app.state.factory._activity_by_project == {}
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -173,6 +174,7 @@ def test_off_and_no_ticket_watch_do_not_read_factory(
         info = client.get("/v1/info").json()
         assert info["ticket_activity_push"] is enabled
         assert info["factory_project_updates"] is enabled
+        assert info["factory_project_settings_changes"] is enabled
         with recorded_statements(db_uri) as statements:
             with client.websocket_connect("/v1/sessions/updates", headers=AS_ALICE) as socket:
                 message: dict[str, Any] = {"type": "watch", "session_ids": []}
@@ -279,6 +281,48 @@ def test_deployment_rescan_interval_paces_remote_reads_but_not_heartbeats(
                     deadline=time.monotonic() + 5,
                 )
                 assert frame["type"] == "heartbeat"
+
+
+@pytest.mark.parametrize(
+    "interval, factor, until_heartbeat, wait",
+    [(4, 1, 30, 4), (4, 4, 30, 16), (4, 8, 30, 30), (4, 8, 2, 4), (60, 8, 30, 60)],
+    ids=["first", "doubled", "heartbeat-cap", "never-below-interval", "slow-deployment"],
+)
+def test_an_idle_rescan_waits_longer_up_to_the_heartbeat(
+    interval: float, factor: int, until_heartbeat: float, wait: float
+) -> None:
+    assert ticket_updates._rescan_wait_s(interval, factor, until_heartbeat) == wait
+
+
+def test_an_idle_socket_backs_off_its_rescan_and_still_sees_remote_writes(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The production 4 s : 30 s ratio, scaled down.
+    monkeypatch.setattr(ticket_updates, "RESCAN_INTERVAL_S", 0.05)
+    monkeypatch.setattr(ticket_updates, "HEARTBEAT_INTERVAL_S", 0.4)
+    app, client, project, ticket = board
+    _shares(db_uri, project, LEVEL_READ)
+    store = type(app.state.factory.tickets)
+    reads: list[float] = []
+    newest_positions = store.newest_positions
+
+    def read(self: Any, project_id: str, ticket_ids: Any) -> Any:
+        reads.append(time.monotonic())
+        return newest_positions(self, project_id, ticket_ids)
+
+    monkeypatch.setattr(store, "newest_positions", read)
+    socket, initial = _watching(client, project, ticket)
+    try:
+        reads.clear()
+        for _ in range(6):
+            _recv_until(socket, {"heartbeat"}, max_frames=30, deadline=time.monotonic() + 5)
+        # About one read per heartbeat once backed off; a fixed 0.05 s rescan reads ~48 times.
+        assert len(reads) <= 14, len(reads)
+        _remote_comment(db_uri, project, ticket)
+        changed = _next_ticket(socket, deadline=time.monotonic() + 2)
+        assert changed == {**initial, "position": initial["position"] + 1}
+    finally:
+        socket.__exit__(None, None, None)
 
 
 @pytest.mark.usefixtures("factory_fast_rescan")
@@ -627,6 +671,20 @@ async def test_the_sweep_reads_each_project_once_for_every_open_socket(
     # access once per user and reads positions once.
     app, _client, project, ticket = board
     _shares(db_uri, project, LEVEL_READ)
+    app.state.factory.settings.update(
+        project,
+        actor_user_id=ALICE,
+        changes={
+            "work_rules": {
+                "format": 3,
+                "kinds": [],
+                "approvals": [
+                    {"name": "Review", "when": [{}], "approvers": {"roles": ["editor"]}}
+                ],
+            }
+        },
+        expected_config=f'"{work_rules_fingerprint({})}"',
+    )
     checks: list[str | None] = []
     may_read = ticket_updates.may_read_project
 
@@ -644,12 +702,21 @@ async def test_the_sweep_reads_each_project_once_for_every_open_socket(
         with recorded_statements(db_uri) as statements:
             await sweep.sweep()
         sent = [await _sent(watcher) for watcher in watchers]
+        assert sorted(checks, key=str) == sorted([ALICE, BOB], key=str)
+        _shares(db_uri, project, LEVEL_EDIT)
+        await sweep.sweep()
+        changed = [await _sent(watcher) for watcher in watchers]
+        for initial, updated in zip(sent, changed, strict=True):
+            assert updated[0]["position"] == initial[0]["position"]
+            assert updated[0]["approval_membership"] != initial[0]["approval_membership"]
+        _shares(db_uri, project, LEVEL_READ)
+        direct = [frame async for frame in watchers[0].frames()]
+        assert direct[0]["approval_membership"] != changed[0][0]["approval_membership"]
     finally:
         for watcher in watchers:
             sweep.leave(watcher)
             watcher.close()
     assert [[frame["type"] for frame in frames] for frames in sent] == [["ticket_activity"]] * 2
-    assert sorted(checks, key=str) == sorted([ALICE, BOB], key=str)
     assert sum("FROM projects" in sql for sql in statements) == 1, statements
     assert sum("FROM project_identities" in sql for sql in statements) == 1, statements
 

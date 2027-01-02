@@ -278,6 +278,8 @@ export interface OmnigentClient {
   ui: {
     readonly colorScheme: "light" | "dark";
     blockedReason: (requirement: OmnigentRequirement) => string | null;
+    readonly visible: boolean;
+    onVisibilityChange: (listener: (visible: boolean) => void) => () => void;
   };
   dispose: () => void;
 }
@@ -457,7 +459,10 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   when the viewer owns the space and for this version only when they don't, so the question usually comes once. Don't allow lasts for the page load: every
   later ticket call fails with `PERMISSION_DENIED` and nothing is read. Closing the prompt with Not now fails only that
   call, and the next call asks again. While the project's Home tab is not on screen, a ticket call fails with `UNAVAILABLE` and reads nothing, with
-  no prompt: it is retryable, so call again once the Home tab is shown. Treat `PERMISSION_DENIED` as the viewer's
+  no prompt. `UNAVAILABLE` also covers server errors (502, 503, 504 and other 5xx) and network failures, so
+  it does not tell the page why. Do not tell the viewer the tab is hidden; say the board could not be reached
+  and offer Retry. Call again when `client.ui.onVisibilityChange` reports the page is shown (see Visibility); on a
+  host without it, retry on a short backoff. Treat `PERMISSION_DENIED` as the viewer's
   choice, not a fault, and show a message that the space needs their allowance.
 - **Other projects' tickets.** `client.tickets.forProject(projectId)` returns `summary(options)` and `list(params,
   options)` for that project, with the same results as above, from any space with `tickets.read`, not only a project's
@@ -471,6 +476,13 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   same message as a declined prompt, without a prompt. If the project can't be looked up in time, the call fails with
   `UNAVAILABLE`; call again. While the space is off screen (its panel closed, or kept running in the background), a ticket call
   for a project fails with `UNAVAILABLE` and reads nothing, as it does for the Home project.
+- **Visibility.** `client.ui.visible` is false while Omnigent keeps the page off screen or its browser tab is
+  hidden. `client.ui.onVisibilityChange(listener)` calls `listener(visible)` each time that changes, never for
+  a repeat of the same state, and returns a function that stops it. A listener that throws affects nothing else.
+  The SDK already holds its own watches and polls while hidden and resumes them on show; use the event for
+  your own reads, for example to read tickets again at once when shown. Hosts older than this API lack both
+  members, so check before use: `if (typeof client.ui.onVisibilityChange === "function") { ... }` and
+  otherwise keep a retry timer.
 - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`
   (this tab, with Back returning to the app), or `panel` (beside this app, for `newSession` and `openSession` only).
   `newSession`'s prompt is a draft the viewer reads before sending. `newAutomation` always opens the create dialog.
