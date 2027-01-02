@@ -1079,7 +1079,7 @@ class SqlAlchemyProjectIdentityStore:
                 identity,
                 [_identity(item, self._session_ids) for item in rows],
             )
-            if set(changes) - (placement_keys | {"agent_id", "harness"}):
+            if set(changes) - (placement_keys | {"agent_id", "harness", "permission_mode"}):
                 raise _invalid("Only placement and agent choices can change on this route")
             agent_changed = (
                 "agent_id" in changes
