@@ -9,7 +9,7 @@ from collections.abc import Callable, Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from omnigent.harnesses.claude_native.main import ClaudeNativeUcodeConfig
+    from omnigent.harnesses.claude_native.main import ClaudeNativeLaunchConfig
 
 import click
 import httpx
@@ -56,7 +56,7 @@ def register_model_option_routes(
     _opencode_native_model_options: Callable[[str], Coroutine[Any, Any, list[_JsonObject]]],
     _resolve_session_agent_spec: Callable[[str], Coroutine[Any, Any, AgentSpec | None]],
     _resolve_session_claude_launch_config: Callable[
-        [str], Coroutine[Any, Any, ClaudeNativeUcodeConfig | None]
+        [str], Coroutine[Any, Any, ClaudeNativeLaunchConfig | None]
     ],
     _resolve_session_skills: Callable[[str], Coroutine[Any, Any, list[SkillSpec]]],
     _session_cursor_model_names: dict[str, dict[str, str]],

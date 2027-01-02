@@ -690,7 +690,7 @@ async def test_handle_model_options_serves_the_claude_catalog(
     """
     from omnigent.harnesses.claude_native import main as claude_native
 
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={"ANTHROPIC_BASE_URL": "https://gw.example"},
         routable_models=(
             "system.ai.claude-sonnet-5",

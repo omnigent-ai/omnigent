@@ -39,7 +39,7 @@ def test_model_probe_uses_configured_auth_helper(
         "omnigent.claude_launcher.resolve_claude_launch", lambda command, args: (command, args)
     )
     config = (
-        claude_native.ClaudeNativeUcodeConfig(
+        claude_native.ClaudeNativeLaunchConfig(
             env={}, api_key_helper=helper, subscription_auth=subscription_auth
         )
         if helper is not None or subscription_auth
@@ -295,7 +295,7 @@ def test_stored_catalog_does_not_validate_launch_credentials(
     """Reading a catalog must not run the terminal's auth-environment validation."""
     isolate_provider_resolution(monkeypatch, tmp_path / "config")
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
-    config = claude_native.ClaudeNativeUcodeConfig(
+    config = claude_native.ClaudeNativeLaunchConfig(
         env={credential: "test-credential"}, api_key_helper="printf test-token"
     )
     rows = [{"id": "opus", "model": "gateway-opus", "isDefault": True}]
@@ -457,7 +457,9 @@ async def test_catalog_uses_cli_managed_picker_for_every_launch_config(
         lambda: (("fable", "Fable"), ("gateway-opus", "Opus")),
     )
     config = (
-        claude_native.ClaudeNativeUcodeConfig(env={}, model="gateway-opus") if configured else None
+        claude_native.ClaudeNativeLaunchConfig(env={}, model="gateway-opus")
+        if configured
+        else None
     )
     assert await claude_native.claude_model_catalog(config) == [
         {"id": "gateway-opus", "model": "gateway-opus", "displayName": "Opus", "isDefault": True}
@@ -504,7 +506,7 @@ async def test_empty_structured_catalog_never_falls_back(
 ) -> None:
     launches = _stub_picker(monkeypatch, models)
     config = (
-        claude_native.ClaudeNativeUcodeConfig(env={}, model="gateway-default")
+        claude_native.ClaudeNativeLaunchConfig(env={}, model="gateway-default")
         if configured
         else None
     )
