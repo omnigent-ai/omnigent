@@ -38,7 +38,9 @@ from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, HostHelloFrame
 from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime import session_stream
+from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes import sessions as sessions_module
 from omnigent.server.routes.sessions import routes_events as routes_events_module
 from omnigent.stores.conversation_store import ROLE_APPROVAL_REQUIRED_LABEL_KEY
@@ -60,6 +62,11 @@ from tests.server.integration.test_session_worktree_create import (
 from tests.server.integration.test_session_worktree_create import (
     register_worktree_host as register_worktree_host,
 )
+from tests.server.integration.test_sessions_attribution import _bind_runner
+from tests.server.routes.test_agent_session_scope import _project_id, _session
+from tests.server.routes.test_projects_crud import ALICE, _as_user
+from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
+from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
 
 pytestmark = pytest.mark.asyncio
 
@@ -238,6 +245,108 @@ async def test_agent_costs_paginate_and_bound_the_tree_read(
     assert (capped["data"], capped["has_more"]) == ([], False)
     grown = await client.get(url, params={"after": pages[0]["last_id"]})
     assert (grown.status_code, grown.json()["error"]["code"]) == (400, "stale_cursor")
+
+
+async def test_agent_costs_pages_a_2001_session_tree_within_d1_bind_limit(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D1 is simulated on SQLite with the D1 dialect name across three tree pages."""
+    from sqlalchemy import event, insert
+
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from omnigent.db.enum_codecs import encode_conversation_kind
+
+    store = SqlAlchemyConversationStore(db_uri)
+    if store._conv_engine.dialect.name != "sqlite":
+        pytest.skip("D1 dialect simulation requires SQLite")
+    client = multi_user_client
+    agent_id = (await create_test_agent(client, user=ALICE))["id"]
+    project_id = await _project_id(client, "Costs")
+    parent_id = _session(db_uri, agent_id, project_id=project_id)
+    headers = {
+        **_as_user(ALICE),
+        **_bind_runner(db_uri, parent_id),
+        ORCHESTRATION_SOURCE_HEADER: parent_id,
+    }
+    store.set_session_usage(parent_id, {"total_cost_usd": 1.0})
+    child_ids = [f"{index + 1:032x}" for index in range(2000)]
+    with store._conv_engine.begin() as connection:
+        connection.execute(
+            insert(SqlConversation),
+            [
+                {
+                    "workspace_id": 0,
+                    "id": child_id,
+                    "root_conversation_id": parent_id,
+                    "parent_conversation_id": parent_id,
+                    "created_at": 1000 + index,
+                    "updated_at": 1000 + index,
+                    "title": f"worker:{index}",
+                    "next_position": 0,
+                    "archived": False,
+                }
+                for index, child_id in enumerate(child_ids)
+            ],
+        )
+    with store._engine.begin() as connection:
+        connection.execute(
+            insert(SqlConversationMetadata),
+            [
+                {
+                    "workspace_id": 0,
+                    "id": child_id,
+                    "kind": encode_conversation_kind("sub_agent"),
+                    "session_usage": json.dumps({"total_cost_usd": 1.0}),
+                }
+                for child_id in child_ids
+            ],
+        )
+    multi_user_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,bounded_store_reads"}
+    )
+    engines = list(dict.fromkeys([store._conv_engine, store._engine]))
+    pages: list[dict[str, Any]] = []
+    statements: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, parameters: Any, *_args: Any) -> None:
+        statements.append((statement, parameters))
+
+    for engine in engines:
+        event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with monkeypatch.context() as d1:
+            for engine in engines:
+                d1.setattr(engine.dialect, "name", "cloudflare_d1")
+            while not pages or pages[-1]["has_more"]:
+                response = await client.get(
+                    f"/v1/sessions/{parent_id}/agent_costs",
+                    headers=headers,
+                    params={
+                        "limit": 1000,
+                        **({"after": pages[-1]["last_id"]} if pages else {}),
+                    },
+                )
+                assert response.status_code == 200, response.text
+                pages.append(response.json())
+                assert len(pages) <= 3
+    finally:
+        for engine in engines:
+            event.remove(engine, "before_cursor_execute", capture)
+    rows = [row for page in pages for row in page["data"]]
+    assert [len(page["data"]) for page in pages] == [1000, 1000, 1]
+    assert len(rows) == 2001
+    assert {row["id"]: row["cost_usd"] for row in rows} == {
+        parent_id: 2001.0,
+        **dict.fromkeys(child_ids, 1.0),
+    }
+    assert statements and all(len(parameters) <= 100 for _, parameters in statements), [
+        (statement, len(parameters))
+        for statement, parameters in statements
+        if len(parameters) > 100
+    ]
 
 
 # ── Empty ────────────────────────────────────────────────
