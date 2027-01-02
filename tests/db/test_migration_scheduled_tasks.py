@@ -175,6 +175,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "max_retries",
         "overlap_mode",
         "owner_team",
+        "webhook_id",
     }
 
 
@@ -206,6 +207,7 @@ def test_scheduled_task_runs_columns(db_engine: Engine) -> None:
         "lease_expires_at",
         "trigger_kind",
         "prompt_dispatch",
+        "event_payload",
     }
 
 
@@ -2195,3 +2197,47 @@ def test_policies_downgrade_leaves_the_table_alone_on_d1_across_interruption(
         assert _scheduled_tasks_schema_and_rows(engine) == upgraded
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", ["9c27d4e8b6a1"], indirect=True)
+def test_webhook_migration_preserves_tasks_and_runs(dispatch_migration_engine: Engine) -> None:
+    engine = dispatch_migration_engine
+    values = {
+        "name": "check",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    task_id = b"a" * 16
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    history = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=task_id, **values))
+        conn.execute(
+            history.insert().values(
+                id=b"r" * 16, scheduled_task_id=task_id, status=1, scheduled_at=1
+            )
+        )
+    _migrate_on_one_connection(engine, "d09bd16e7f2c")
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    runs = sa.Table("scheduled_task_runs", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.webhook_id)).scalar_one() is None
+        assert conn.execute(sa.select(runs.c.event_payload)).scalar_one() is None
+        conn.execute(tasks.update().values(webhook_id=b"w" * 16))
+        conn.execute(
+            tasks.insert().values(id=b"b" * 16, workspace_id=1, webhook_id=b"w" * 16, **values)
+        )
+        conn.execute(runs.update().values(event_payload=b"x" * 8191))
+    with pytest.raises(sa.exc.IntegrityError), engine.begin() as conn:
+        conn.execute(tasks.insert().values(id=b"c" * 16, webhook_id=b"w" * 16, **values))
+    if engine.dialect.name in {"sqlite", "mysql"}:
+        with pytest.raises(sa.exc.DBAPIError), engine.begin() as conn:
+            conn.execute(runs.update().values(event_payload=b"x" * 8192))
+    _migrate_on_one_connection(engine, "9c27d4e8b6a1", downgrade=True)
+    assert not sa.inspect(engine).has_index("scheduled_tasks", "uq_scheduled_tasks_webhook")
+    with engine.connect() as conn:
+        assert conn.execute(sa.select(history.c.scheduled_task_id)).scalar_one() == task_id
+        assert conn.scalar(sa.select(sa.func.count()).select_from(before)) == 2
