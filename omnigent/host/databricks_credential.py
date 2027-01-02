@@ -7,21 +7,23 @@ host-only ``[omnigent]`` ``~/.databrickscfg`` profile (workspace ``host`` only,
 **no token**), exports ``DATABRICKS_CONFIG_PROFILE``, and drops a private
 sidecar recording the broker coordinates (server URL, host id, launch token).
 
-The Databricks **bearer is never persisted in the sandbox**. Instead, the
-command-based harnesses (codex / claude / pi) mint it on demand: their gateway
+The Databricks **bearer is never persisted in the profile or sidecar**. Instead,
+the command-based harnesses (codex / claude / pi) mint it on demand: their gateway
 auth command falls back to :func:`main` here, which fetches the owner's
 server-refreshed token from the generic credential broker
 (:mod:`omnigent.server.routes.host_credentials`, ``provider=databricks``) each
 time it runs — the same per-op broker fetch the GitHub credential helper uses.
 The harness re-runs that command as tokens near expiry, so a long session
-refreshes without relaunch.
+refreshes without relaunch. Native Pi runs the command on every model request,
+so its runner keeps the result in a private session cache bounded by the token's
+expiry and refreshes it in the background.
 
 The launch token in the sidecar is a lesser, expiring credential already present
 in this disposable sandbox (git's credential helper bakes the same token into
-``~/.gitconfig``); the owner's Databricks token is not. Best-effort throughout:
-a no-op when the host token is absent, the broker is unreachable, the feature is
-off, or the owner hasn't connected Databricks (the sandbox then keeps whatever
-ambient ``~/.databrickscfg`` it already had).
+``~/.gitconfig``); the sidecar never holds the owner's Databricks token.
+Best-effort throughout: a no-op when the host token is absent, the broker is
+unreachable, the feature is off, or the owner hasn't connected Databricks (the
+sandbox then keeps whatever ambient ``~/.databrickscfg`` it already had).
 
 Scope: this wires the *command-based* gateway harnesses. The opencode-native
 gateway and the Databricks MCP resolver read a static profile token via the SDK
