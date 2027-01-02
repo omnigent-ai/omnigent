@@ -85,6 +85,7 @@ from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.entities.scheduled_task import AGENT_REPORTED_ERROR_CODES, ScheduledTaskPolicy
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.server.scheduled.rrule import RRuleSearchError
 from omnigent.server.scheduled.run_reconciler import (
     STALE_RUN_ERROR_CODE,
@@ -1223,6 +1224,29 @@ def _purge_finished_deleted_task(
     }:
         return
     session.delete(run)
+    if bounded_store_reads_p1_enabled():
+        candidate_ids = list(
+            session.scalars(
+                select(SqlScheduledTaskRun.id)
+                .with_hint(
+                    SqlScheduledTaskRun,
+                    "FORCE INDEX (ix_scheduled_task_runs_scheduled_task_id)",
+                    dialect_name="mysql",
+                )
+                .where(
+                    SqlScheduledTaskRun.workspace_id == task.workspace_id,
+                    SqlScheduledTaskRun.scheduled_task_id == task.id,
+                )
+                .order_by(SqlScheduledTaskRun.scheduled_at.asc(), SqlScheduledTaskRun.id.asc())
+                .limit(2)
+                .with_for_update()
+            ).all()
+        )
+        has_other = any(rid != run.id for rid in candidate_ids)
+        if not has_other:
+            session.delete(task)
+        return
+
     remaining = session.scalar(
         select(SqlScheduledTaskRun.id)
         .where(
