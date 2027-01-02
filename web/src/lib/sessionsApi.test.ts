@@ -1545,6 +1545,27 @@ describe("getSession", () => {
     expect(session.sideChatAllowed).toBe(false);
   });
 
+  // An older server omits the field, which must not read as a cleared wait.
+  it.each([
+    [{ blocked_on: "permission prompt" }, "permission prompt"],
+    [{ blocked_on: null }, null],
+    [{ blocked_on: "" }, null],
+    [{}, undefined],
+  ])("maps %j to blockedOn %j", async (wireFields, expected) => {
+    fetchMock.mockResolvedValueOnce(
+      mockJsonResponse({
+        id: "conv_abc",
+        agent_id: "agent_xyz",
+        status: "running",
+        created_at: 1704067200,
+        items: [],
+        ...wireFields,
+      }),
+    );
+
+    expect((await getSession("conv_abc")).blockedOn).toBe(expected);
+  });
+
   // The server keeps a waiting turn at "running" for released headless clients and marks
   // it beside the status (claude-native also names its agents); the web reads it as waiting.
   // An older server sends no `waiting` field, which leaves today's reading.

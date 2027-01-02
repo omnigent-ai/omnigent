@@ -7306,7 +7306,11 @@ async function bindStream(
         backgroundTaskCount: session.backgroundTaskCount ?? 0,
         backgroundTasks: session.backgroundTasks ?? [],
         backgroundAgents: snapshotBackgroundAgents(session),
-        blockedOn: null,
+        // A live status edge during the fetch carries a newer reason than this snapshot.
+        blockedOn:
+          (streamTurnEdgeRevisions.get(id) ?? 0) !== turnEdgesBeforeFetch
+            ? state.blockedOn
+            : (session.blockedOn ?? null),
         // This conversation's own effective effort, which is what a warm switch
         // back re-projects (it does not re-bind, so it cannot recompute it).
         sessionReasoningEffort: effectiveEffort,
@@ -7603,6 +7607,11 @@ function reconnectStatusPatch(
   }
   if (!settleTurn) return patch;
   patch.sessionStatus = session.status;
+  // The edge that parked the turn on a terminal prompt is not replayed either. An
+  // older server omits the reason, so a still-running turn keeps the live one.
+  if (session.blockedOn !== undefined || session.status !== "running") {
+    patch.blockedOn = session.blockedOn ?? null;
+  }
   // A turn settled while the stream was away, or replaced by a later one, ends the stop.
   // A stop this snapshot can't tie to its turn ends too, but it may never have landed.
   const superseded =

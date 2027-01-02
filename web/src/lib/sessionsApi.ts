@@ -172,6 +172,12 @@ interface SessionResponseWire {
    */
   background_agents?: BackgroundTaskInfo[] | null;
   /**
+   * Why a running session's agent is parked on a terminal prompt, e.g.
+   * ``"permission prompt"``, so a reload still says where to answer. ``null``
+   * when it is not parked; absent on older servers.
+   */
+  blocked_on?: string | null;
+  /**
    * The turn has ended while the session waits on background work, such as
    * sub-agents or workers it started; `status` still reads ``"running"``.
    * Absent on older servers.
@@ -406,6 +412,7 @@ function sessionFromWire(wire: SessionResponseWire): Session {
     backgroundTaskCount: wire.background_task_count ?? undefined,
     backgroundTasks: parseBackgroundTasks(wire.background_tasks),
     backgroundAgents: parseBackgroundTasks(wire.background_agents),
+    blockedOn: wire.blocked_on === undefined ? undefined : wire.blocked_on || null,
     createdAt: wire.created_at,
     updatedAt: wire.updated_at ?? null,
     title: wire.title ?? null,
