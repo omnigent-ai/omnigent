@@ -14,6 +14,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import current_user_id
+from omnigent.server.auth import end_http_identity_share
 from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
 
 SINGLE_FLIGHT_ENV = "OMNIGENT_POLL_SINGLE_FLIGHT"
@@ -223,6 +224,9 @@ class PollSingleFlightMiddleware:
 
         async def hold(message: Message) -> None:
             nonlocal body_bytes, streaming
+            if message["type"] == "http.response.start":
+                # The route has started even while its response is buffered here.
+                end_http_identity_share(scope)
             if streaming:
                 if flight.send is not None:
                     await flight.send(message)

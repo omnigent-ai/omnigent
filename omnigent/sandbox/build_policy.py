@@ -93,4 +93,6 @@ disabled = true
 enabled = true
 [frontend."gateway.v0"]
 enabled = false
+[otel]
+socketPath = {quote(state / "otel-grpc.sock")}
 """

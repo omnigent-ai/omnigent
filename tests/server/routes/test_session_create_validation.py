@@ -1,5 +1,7 @@
 """Tests for the shared session-create validation helper.
 
+Permission-mode rows cover launch defaulting, case and whitespace normalization.
+
 Focused on :func:`validate_session_agent`'s owning-session authorization for
 session-scoped agents. The interactive ``POST /v1/sessions`` route and the
 scheduled-task create/fire paths all funnel through here, so a single-user
@@ -407,9 +409,21 @@ async def test_sandbox_preview_authorizes_a_shared_agent_like_binding(
     assert unknown.json() == {"detail": "Agent not found"}
 
 
+# Approval classification follows each launcher's exact-value and whitespace contract.
 @pytest.mark.parametrize(
     ("harness", "mode", "skips"),
     [
+        ("claude-sdk", "bypassPermissions", True),
+        ("cursor", "auto", True),
+        ("cursor", "AUTO", False),
+        ("cursor", "", True),
+        ("genie", "", True),
+        ("claude-sdk", "", False),
+        ("acp:example", "", False),
+        ("cursor", "\u2003auto\u00a0", True),
+        ("genie", "\u2003ask-for-approval\u00a0", False),
+        ("acp:example", "\u2003default\u00a0", False),
+        ("claude-native", "\u2003default\u00a0", True),
         ("cursor", None, True),
         ("cursor", " auto ", True),
         ("cursor", "   ", True),

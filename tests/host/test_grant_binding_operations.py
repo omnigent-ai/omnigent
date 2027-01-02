@@ -22,6 +22,7 @@ from omnigent.host.network_control import (
     HttpNetworkDestination,
     NetworkControlCapabilities,
     NetworkControlLaunch,
+    NetworkGrantChange,
     change_confirmed,
 )
 from omnigent.inner import tcp_egress_wire
@@ -238,6 +239,54 @@ async def real_launch(
             ca_paths=ca_paths,
         )
         provider.close()
+
+
+async def test_local_withdrawal_fences_delayed_first_apply_and_renewal(real_launch):
+    state = real_launch
+    provider, grants = state.provider, state.owned.grants
+    destination = state.target.destination
+    remaining = "independent" if state.mode == "http" else "none"
+    before = len(state.store.lookups), state.store.commit_calls
+    initial = provider.inspect(state.target.host_launch, destination)
+    assert initial.grant.version == 0 and initial.remaining_access == remaining
+    approval = NetworkGrantChange(
+        state.target.host_launch,
+        destination,
+        initial.grant.generation,
+        0,
+        state.reading[0].monotonic + 30,
+    )
+    withdrawal = replace(approval, expires_at=None)
+    observed = provider.change(withdrawal)
+    assert change_confirmed(withdrawal, observed)
+    withdrawn = grants.inspect(destination.host, destination.port)
+    assert withdrawn.version == 1 and not withdrawn.allowed_at_inspection
+    late = provider.change(approval)
+    assert not change_confirmed(approval, late)
+    assert late.grant == withdrawn and late.last_change == withdrawal
+    assert late.remaining_access == remaining and not grants.allows(
+        destination.host, destination.port
+    )
+    assert not await state.allowed()
+
+    fresh = replace(approval, expected_version=1)
+    acknowledged = provider.change(fresh)
+    assert change_confirmed(fresh, acknowledged) and acknowledged.grant.version == 2
+    assert grants.allows(destination.host, destination.port)
+    renewal = replace(fresh, expected_version=2, expires_at=fresh.expires_at + 1)
+    withdrawal = replace(renewal, expires_at=None)
+    observed = provider.change(withdrawal)
+    assert change_confirmed(withdrawal, observed)
+    withdrawn = grants.inspect(destination.host, destination.port)
+    assert withdrawn.version == 3 and not withdrawn.allowed_at_inspection
+    late = provider.change(renewal)
+    assert not change_confirmed(renewal, late)
+    assert late.grant == withdrawn and late.last_change == withdrawal
+    assert late.remaining_access == remaining and not grants.allows(
+        destination.host, destination.port
+    )
+    assert not await state.allowed()
+    assert (len(state.store.lookups), state.store.commit_calls) == before
 
 
 def _count_inspections(monkeypatch, provider):

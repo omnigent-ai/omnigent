@@ -1030,7 +1030,7 @@ function ProjectHomeActionsMenu({
       {editingStages !== null && editingStages === stagesProjectId && (
         <FactoryStagesDialog
           projectId={editingStages}
-          owner={factory.owner}
+          creatorControls={factory.creatorControls}
           onClose={() => setEditingStages(null)}
         />
       )}
