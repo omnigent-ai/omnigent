@@ -232,6 +232,13 @@ describe("useOmnigentPageView", () => {
     expect(analytics).toHaveBeenCalledExactlyOnceWith({ type: "page_view", pageId: "chat" });
   });
 
+  it("reports nothing for a null page id", () => {
+    const analytics = vi.fn();
+    setOmnigentHostConfig({ analytics });
+    renderHook(() => useOmnigentPageView(null), { wrapper: atPath("/settings") });
+    expect(analytics).not.toHaveBeenCalled();
+  });
+
   it("does not re-fire on re-render at the same path", () => {
     const analytics = vi.fn();
     setOmnigentHostConfig({ analytics });

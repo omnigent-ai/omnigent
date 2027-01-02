@@ -42,12 +42,14 @@ import { emitOmnigentAnalytics } from "@/lib/analyticsEmit";
  * matching the Databricks unified router, where a same-page param change (chat
  * `/c/a` → `/c/b`) is still a distinct page view. So a component that stays
  * mounted across such a navigation (ChatPage does) still emits one page view per
- * destination, all under the same `pageId`.
+ * destination, all under the same `pageId`. A `null` id reports nothing, for a
+ * URL that is about to be replaced by its canonical form.
  */
-export function useOmnigentPageView(pageId: string): void {
+export function useOmnigentPageView(pageId: string | null): void {
   const { pathname } = useLocation();
   const lastFired = useRef<string | null>(null);
   useEffect(() => {
+    if (pageId === null) return;
     // Key on pageId + pathname so a mounted page re-emits on a param change but
     // not on unrelated re-renders.
     const key = `${pageId} ${pathname}`;

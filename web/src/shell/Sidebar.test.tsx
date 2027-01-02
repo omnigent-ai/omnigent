@@ -5630,6 +5630,18 @@ describe("Sidebar open/close motion", () => {
     fireEvent.pointerUp(edge, { pointerId: 1, button: 0 });
     expect(aside).toHaveAttribute("data-sidebar-motion");
   });
+
+  it("opens at full width on entering Settings, then animates again", async () => {
+    mockConversations(THREE_TYPE_CONVERSATIONS);
+    const { container, setOpen } = renderSidebar(false);
+    const aside = container.querySelector("aside.conversations-sidebar")!;
+    fireEvent.click(screen.getByTestId("sidebar-profile-settings"));
+    // AppShell pins the sidebar open for the Settings nav before the first paint.
+    setOpen(true);
+    expect(aside).not.toHaveAttribute("data-collapsed");
+    expect(aside).not.toHaveClass("md:transition-[width,opacity]");
+    await waitFor(() => expect(aside).toHaveClass("md:transition-[width,opacity]"));
+  });
 });
 
 describe("Sidebar docked resize gutter", () => {
