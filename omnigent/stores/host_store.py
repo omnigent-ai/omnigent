@@ -316,18 +316,21 @@ def _delete_host_row(session: Session, row: SqlHost) -> None:
     )
 
 
-def delete_host_in_session(session: Session, row: SqlHost) -> Host:
+def delete_host_in_session(
+    session: Session, row: SqlHost, *, unbind_sessions: bool = True
+) -> Host:
     """Delete an already locked host while retaining pending provider cleanup."""
     host_id = row.host_id
     deleted = _row_to_host(row)
-    session.execute(
-        update(SqlConversationMetadata)
-        .where(
-            SqlConversationMetadata.workspace_id == current_workspace_id(),
-            SqlConversationMetadata.host_id == host_id,
+    if unbind_sessions:
+        session.execute(
+            update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.host_id == host_id,
+            )
+            .values(host_id=None)
         )
-        .values(host_id=None)
-    )
     if row.sandbox_provider is None or (
         row.sandbox_id is None and row.terminating_sandbox_id is None
     ):
@@ -355,7 +358,14 @@ def delete_unused_host_in_session(session: Session, row: SqlHost) -> Host | None
     """Claim teardown under the host lock only after every binding is released."""
     if row.sandbox_provider is None or host_has_bindings_in_session(session, row):
         return None
-    return delete_host_in_session(session, row)
+    # The host row is locked FOR UPDATE (or BEGIN IMMEDIATE on SQLite) and
+    # host_has_bindings_in_session just proved no session is bound to it; skip the
+    # redundant unbounded UPDATE when bounded reads are on (retain legacy detachment
+    # on cloudflare_d1 where server-side row locking is not guaranteed).
+    skip_unbind = (
+        bounded_store_reads_enabled() and session.get_bind().dialect.name != "cloudflare_d1"
+    )
+    return delete_host_in_session(session, row, unbind_sessions=not skip_unbind)
 
 
 def require_room_for_pinned_task(session: Session, host_id: str) -> None:
@@ -419,9 +429,16 @@ def host_has_bindings_in_session(
     ]
     if except_conversation_id is not None:
         bound_filters.append(SqlConversationMetadata.id != except_conversation_id)
-    bound = session.scalar(
+    bound_stmt = (
         select(SqlConversationMetadata.id).where(*bound_filters).limit(1).with_for_update()
     )
+    if bounded_store_reads_enabled():
+        bound_stmt = bound_stmt.with_hint(
+            SqlConversationMetadata,
+            "FORCE INDEX (ix_conversation_metadata_host_id)",
+            dialect_name="mysql",
+        )
+    bound = session.scalar(bound_stmt)
     return bound is not None
 
 

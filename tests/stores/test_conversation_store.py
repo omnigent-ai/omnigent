@@ -4945,6 +4945,476 @@ async def test_delete_conversation_scopes_policy_cleanup(
     assert doomed_policy.id not in remaining
 
 
+@pytest.mark.asyncio
+async def test_bounded_delete_conversation_pages_children_and_tears_down_host(
+    db_uri: str,
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bounded delete_conversation drains comments/policies/permissions in <=200-key pages
+    and skips the redundant host-unbind UPDATE during unused sandbox teardown."""
+    from sqlalchemy import insert as sa_insert
+    from sqlalchemy import select as sa_select
+
+    from omnigent.db.db_models import (
+        SqlComment,
+        SqlConversationMetadata,
+        SqlHost,
+        SqlPolicy,
+        SqlSessionPermission,
+    )
+    from omnigent.db.enum_codecs import (
+        encode_comment_status,
+        encode_policy_scope,
+        encode_policy_type,
+    )
+
+    engine = conversation_store._engine
+    dialect_name = engine.dialect.name
+
+    def _seed_subtree(tag: str, *, num_children: int = 24) -> tuple[str, str, list[str], str]:
+        """Seed a (1 + num_children)-session subtree + kept session + sandbox host + ws 7."""
+        host_id = f"99{tag[:2]}{'0' * 28}"
+        with engine.begin() as conn:
+            conn.execute(
+                sa_insert(SqlHost),
+                [
+                    {
+                        "workspace_id": 0,
+                        "host_id": host_id,
+                        "user_id": "user-1",
+                        "name": f"sandbox-{tag}",
+                        "status": 1,
+                        "created_at": 1,
+                        "updated_at": 1,
+                        "sandbox_provider": "modal",
+                        "sandbox_id": f"sbx-{tag}",
+                    }
+                ],
+            )
+        root = conversation_store.create_conversation(
+            title=f"root-{tag}", host_id=host_id, workspace="/work"
+        )
+        kept = conversation_store.create_conversation(title=f"kept-{tag}")
+        # Default 24 children -> 25 sessions (>20 UNION batch: 20 + 5):
+        # - root: 0 comments/policies/permissions (empty branch)
+        # - child[0]: 200 comments, 200 policies, 200 permissions (exact page boundary)
+        # - child[1]: 450 comments, 250 policies, 250 permissions (multi-page tail)
+        # - child[2..]: 0-2 comments/policies/permissions each
+        children = [
+            conversation_store.create_conversation(
+                title=f"child-{tag}-{idx}",
+                parent_conversation_id=root.id,
+                host_id=host_id,
+                workspace="/work",
+            )
+            for idx in range(num_children)
+        ]
+        subtree_ids = [root.id, *(c.id for c in children)]
+        shared_comment_id = f"{'a' * 30}{tag[:2]}"
+        comment_rows: list[dict[str, Any]] = []
+        policy_rows: list[dict[str, Any]] = []
+        perm_rows: list[dict[str, Any]] = []
+        c_seq = 1
+        p_seq = 1
+
+        def _add_comments(ws: int, cid: str, count: int, include_shared: bool = False) -> None:
+            nonlocal c_seq
+            open_status = encode_comment_status("draft")
+            if include_shared:
+                comment_rows.append(
+                    {
+                        "workspace_id": ws,
+                        "conversation_id": cid,
+                        "id": shared_comment_id,
+                        "path": "a.md",
+                        "body": "shared-id",
+                        "status": open_status,
+                        "start_index": 0,
+                        "end_index": 1,
+                        "created_at": 1,
+                        "updated_at": 1,
+                    }
+                )
+            for _ in range(count):
+                comment_rows.append(
+                    {
+                        "workspace_id": ws,
+                        "conversation_id": cid,
+                        "id": f"c{tag[1:2]}{c_seq:030x}",
+                        "path": "a.md",
+                        "body": "b",
+                        "status": open_status,
+                        "start_index": 0,
+                        "end_index": 1,
+                        "created_at": 1,
+                        "updated_at": 1,
+                    }
+                )
+                c_seq += 1
+
+        def _add_policies(ws: int, cid: str | None, scope: str, count: int) -> None:
+            nonlocal p_seq
+            encoded_scope = encode_policy_scope(scope)
+            encoded_type = encode_policy_type("python")
+            for _ in range(count):
+                pid = f"f{tag[1:2]}{p_seq:030x}"
+                policy_rows.append(
+                    {
+                        "workspace_id": ws,
+                        "id": pid,
+                        "scope": encoded_scope,
+                        "session_id": cid,
+                        "name": f"p-{tag}-{p_seq}",
+                        "type": encoded_type,
+                        "handler": "mod.fn",
+                        "enabled": True,
+                        "created_at": 1,
+                        "updated_at": 1,
+                    }
+                )
+                p_seq += 1
+
+        def _add_perms(ws: int, cid: str, count: int) -> None:
+            for idx in range(count):
+                perm_rows.append(
+                    {
+                        "workspace_id": ws,
+                        "user_id": f"u-{tag}-{idx:04d}",
+                        "conversation_id": cid,
+                        "level": 1,
+                    }
+                )
+
+        # Exact-page child (200) and multi-page child (450 / 250 / 250), plus shared comment id.
+        _add_comments(0, children[0].id, 199, include_shared=True)
+        _add_comments(0, children[1].id, 450)
+        _add_policies(0, children[0].id, "session", 200)
+        _add_policies(0, children[1].id, "session", 250)
+        _add_perms(0, children[0].id, 200)
+        _add_perms(0, children[1].id, 250)
+        for idx, child in enumerate(children[2:]):
+            _add_comments(0, child.id, (idx % 3))
+            _add_policies(0, child.id, "session", (idx % 2))
+            _add_perms(0, child.id, (idx % 2))
+
+        # Kept session (shares the exact same comment id!), default policy, and workspace 7 rows.
+        _add_comments(0, kept.id, 3, include_shared=True)
+        _add_policies(0, kept.id, "session", 2)
+        _add_policies(0, None, "default", 1)
+        _add_perms(0, kept.id, 2)
+        # Same conversation_id in workspace 7 must stay untouched.
+        _add_comments(7, children[0].id, 2)
+        _add_policies(7, children[0].id, "session", 2)
+        _add_perms(7, children[0].id, 2)
+
+        with engine.begin() as conn:
+            for start in range(0, len(comment_rows), 500):
+                conn.execute(sa_insert(SqlComment), comment_rows[start : start + 500])
+            for start in range(0, len(policy_rows), 500):
+                conn.execute(sa_insert(SqlPolicy), policy_rows[start : start + 500])
+            for start in range(0, len(perm_rows), 500):
+                conn.execute(sa_insert(SqlSessionPermission), perm_rows[start : start + 500])
+        return root.id, kept.id, subtree_ids, host_id
+
+    def _counts_for(
+        subtree_ids: list[str], kept_id: str, host_id: str
+    ) -> tuple[int, int, int, int, int, int, int, int, int, int, bool]:
+        with engine.connect() as conn:
+            ws0_c = conn.execute(
+                sa_select(SqlComment.id).where(
+                    SqlComment.workspace_id == 0, SqlComment.conversation_id.in_(subtree_ids)
+                )
+            ).all()
+            ws0_p = conn.execute(
+                sa_select(SqlPolicy.id).where(
+                    SqlPolicy.workspace_id == 0, SqlPolicy.session_id.in_(subtree_ids)
+                )
+            ).all()
+            ws0_perm = conn.execute(
+                sa_select(SqlSessionPermission.user_id).where(
+                    SqlSessionPermission.workspace_id == 0,
+                    SqlSessionPermission.conversation_id.in_(subtree_ids),
+                )
+            ).all()
+            ws0_meta = conn.execute(
+                sa_select(SqlConversationMetadata.id).where(
+                    SqlConversationMetadata.workspace_id == 0,
+                    SqlConversationMetadata.id.in_(subtree_ids),
+                )
+            ).all()
+            kept_c = conn.execute(
+                sa_select(SqlComment.id).where(
+                    SqlComment.workspace_id == 0, SqlComment.conversation_id == kept_id
+                )
+            ).all()
+            kept_p = conn.execute(
+                sa_select(SqlPolicy.id).where(
+                    SqlPolicy.workspace_id == 0, SqlPolicy.session_id == kept_id
+                )
+            ).all()
+            kept_perm = conn.execute(
+                sa_select(SqlSessionPermission.user_id).where(
+                    SqlSessionPermission.workspace_id == 0,
+                    SqlSessionPermission.conversation_id == kept_id,
+                )
+            ).all()
+            ws7_c = conn.execute(
+                sa_select(SqlComment.id).where(
+                    SqlComment.workspace_id == 7, SqlComment.conversation_id.in_(subtree_ids)
+                )
+            ).all()
+            ws7_p = conn.execute(
+                sa_select(SqlPolicy.id).where(
+                    SqlPolicy.workspace_id == 7, SqlPolicy.session_id.in_(subtree_ids)
+                )
+            ).all()
+            ws7_perm = conn.execute(
+                sa_select(SqlSessionPermission.user_id).where(
+                    SqlSessionPermission.workspace_id == 7,
+                    SqlSessionPermission.conversation_id.in_(subtree_ids),
+                )
+            ).all()
+            host_row = conn.execute(
+                sa_select(SqlHost.deleted_at).where(
+                    SqlHost.workspace_id == 0, SqlHost.host_id == host_id
+                )
+            ).one()
+            return (
+                len(ws0_c),
+                len(ws0_p),
+                len(ws0_perm),
+                len(ws0_meta),
+                len(kept_c),
+                len(kept_p),
+                len(kept_perm),
+                len(ws7_c),
+                len(ws7_p),
+                len(ws7_perm),
+                host_row[0] is not None,
+            )
+
+    def _classify(
+        stmts: list[tuple[str, Any]],
+    ) -> tuple[list[tuple[str, Any]], list[tuple[str, Any]], list[tuple[str, Any]]]:
+        sels = [(s, p) for s, p in stmts if s.lstrip().upper().startswith(("SELECT", "(SELECT"))]
+        dels = [(s, p) for s, p in stmts if s.lstrip().upper().startswith("DELETE")]
+        upds = [(s, p) for s, p in stmts if s.lstrip().upper().startswith("UPDATE")]
+        return sels, dels, upds
+
+    # Run legacy path (flag OFF) vs bounded path (flag ON) on identical subtrees.
+    off_root, off_kept, off_subtree, off_host = _seed_subtree("01")
+    on_root, on_kept, on_subtree, on_host = _seed_subtree("02")
+    meta_tables = (
+        "comments",
+        "policies",
+        "session_permissions",
+        "omnigent_conversation_metadata",
+        "hosts",
+    )
+
+    with serving_features(set()) as active:
+        active.discard(Feature.BOUNDED_STORE_READS)
+        with _capture_sql_with_params(engine) as off_stmts:
+            assert await conversation_store.delete_conversation(off_root) is True
+        off_selects, _, off_updates = _classify(off_stmts)
+
+        off_counts = _counts_for(off_subtree, off_kept, off_host)
+        assert off_counts == (0, 0, 0, 0, 4, 2, 2, 2, 2, 2, True)
+        # Legacy path issues the unbind UPDATE on omnigent_conversation_metadata, ZERO child
+        # SELECT probes, and no hints on metadata/child tables owned by delete_metadata.
+        assert any("omnigent_conversation_metadata" in s for s, _ in off_updates)
+        assert not any(
+            any(f"FROM {tbl}" in s for tbl in ("comments", "policies", "session_permissions"))
+            for s, _ in off_selects
+        )
+        assert all(
+            "FORCE INDEX" not in s
+            for s, _ in off_selects
+            if any(f"FROM {tbl}" in s for tbl in meta_tables)
+        )
+
+        active.add(Feature.BOUNDED_STORE_READS)
+        child_txn_rows: list[int] = []
+        pending_child_rows: dict[Any, int] = {}
+
+        def _count_child_del(conn: Any, cursor: Any, stmt: str, *_args: Any) -> None:
+            if stmt.lstrip().upper().startswith("DELETE") and any(
+                f"FROM {t}" in stmt for t in ("comments", "policies", "session_permissions")
+            ):
+                pending_child_rows[conn] = pending_child_rows.get(conn, 0) + max(
+                    cursor.rowcount, 0
+                )
+
+        def _on_child_commit(conn: Any) -> None:
+            deleted_in_txn = pending_child_rows.pop(conn, 0)
+            if deleted_in_txn:
+                child_txn_rows.append(deleted_in_txn)
+
+        event.listen(engine, "after_cursor_execute", _count_child_del)
+        event.listen(engine, "commit", _on_child_commit)
+        try:
+            with _capture_sql_with_params(engine) as on_stmts:
+                assert await conversation_store.delete_conversation(on_root) is True
+        finally:
+            event.remove(engine, "after_cursor_execute", _count_child_del)
+            event.remove(engine, "commit", _on_child_commit)
+        on_selects, on_deletes, on_updates = _classify(on_stmts)
+
+        on_counts = _counts_for(on_subtree, on_kept, on_host)
+        assert on_counts == off_counts
+
+        # Verify zero volatile host-unbind UPDATE on omnigent_conversation_metadata.
+        assert not any("omnigent_conversation_metadata" in s for s, _ in on_updates)
+
+        # Verify every committed child-delete transaction deletes at most 200 total rows.
+        assert child_txn_rows and max(child_txn_rows) <= 200
+
+        # Verify bounded probe queries use UNION ALL / equality seeks with <= 20 branches and
+        # LIMIT 200 (no IN before ORDER BY ... LIMIT) and MySQL FORCE INDEX hints.
+        for tbl, hint in (
+            ("FROM comments", "FORCE INDEX (PRIMARY)"),
+            ("FROM policies", "FORCE INDEX (ix_policies_scope_session)"),
+            ("FROM session_permissions", "FORCE INDEX (ix_session_permissions_conversation_id)"),
+        ):
+            probes = [(s, p) for s, p in on_selects if tbl in s]
+            assert probes, f"expected probe SELECTs on {tbl}"
+            assert any("UNION ALL" in s for s, _ in probes)
+            for stmt, params in probes:
+                assert "conversation_id IN" not in stmt
+                assert "session_id IN" not in stmt
+                limits = _extract_sql_limits(stmt, params)
+                assert limits and all(val == 200 for val in limits)
+                assert len(limits) <= 20 and sum(limits) <= 4_000
+                if dialect_name == "mysql":
+                    assert hint in stmt
+
+        # Verify every DELETE targets exact PKs in <= 200-key batches and uses MySQL hints.
+        comment_dels = [(s, p) for s, p in on_deletes if "FROM comments" in s]
+        policy_dels = [(s, p) for s, p in on_deletes if "FROM policies" in s]
+        perm_dels = [(s, p) for s, p in on_deletes if "FROM session_permissions" in s]
+        meta_dels = [(s, p) for s, p in on_deletes if "FROM omnigent_conversation_metadata" in s]
+        assert len(comment_dels) >= 4  # >= 650 comments across 200-row pages
+        assert len(policy_dels) >= 3  # >= 450 policies across 200-row pages
+        assert len(perm_dels) >= 3  # >= 450 permissions across 200-row pages
+        assert len(meta_dels) == 1
+        for stmt, params in comment_dels:
+            assert "comments.id IN (" in stmt
+            assert len(params) <= 202
+            if dialect_name == "mysql":
+                assert "/*+ INDEX(comments PRIMARY) */" in stmt
+        for stmt, params in policy_dels:
+            assert "policies.scope =" in stmt
+            assert "policies.session_id =" in stmt
+            assert "policies.id IN (" in stmt
+            # workspace_id + scope + session_id + <=200 policy IDs = <=203 binds.
+            assert len(params) <= 203
+            if dialect_name == "mysql":
+                assert "/*+ INDEX(policies PRIMARY) */" in stmt
+        for stmt, params in perm_dels:
+            assert "session_permissions.user_id IN (" in stmt
+            assert len(params) <= 202
+            if dialect_name == "mysql":
+                assert "/*+ INDEX(session_permissions PRIMARY) */" in stmt
+        if dialect_name == "mysql":
+            assert "/*+ INDEX(omnigent_conversation_metadata PRIMARY) */" in meta_dels[0][0]
+            assert any(
+                "FORCE INDEX (ix_conversation_metadata_host_id)" in s for s, _ in on_selects
+            )
+
+        # Empty session deletion executes zero child DELETE statements.
+        empty_conv = conversation_store.create_conversation(title="empty-bounded")
+        with _capture_sql_with_params(engine) as empty_stmts:
+            assert await conversation_store.delete_conversation(empty_conv.id) is True
+        _, empty_dels, _ = _classify(empty_stmts)
+        assert not any(
+            tbl in s
+            for s, _ in empty_dels
+            for tbl in ("comments", "policies", "session_permissions")
+        )
+
+        # Late-insert race regression: a comment committed after delete_metadata commits
+        # (right before the post-metadata comments probe runs) must still be drained cleanly.
+        race_conv = conversation_store.create_conversation(title="late-comment-race")
+        saw_meta_del = False
+        race_inserted = False
+
+        def _inject_late_comment(_conn: Any, _cur: Any, stmt: str, *_args: Any) -> None:
+            nonlocal saw_meta_del, race_inserted
+            upper = stmt.lstrip().upper()
+            if upper.startswith("DELETE") and "FROM omnigent_conversation_metadata" in stmt:
+                saw_meta_del = True
+                return
+            if (
+                saw_meta_del
+                and not race_inserted
+                and upper.startswith(("SELECT", "(SELECT"))
+                and "FROM comments" in stmt
+            ):
+                race_inserted = True
+                with engine.begin() as conn:
+                    conn.execute(
+                        sa_insert(SqlComment),
+                        [
+                            {
+                                "workspace_id": 0,
+                                "conversation_id": race_conv.id,
+                                "id": f"e{999_999:031x}",
+                                "path": "late.py",
+                                "body": "late-racer",
+                                "status": encode_comment_status("draft"),
+                                "start_index": 0,
+                                "end_index": 1,
+                                "created_at": 1,
+                                "updated_at": 1,
+                            }
+                        ],
+                    )
+
+        event.listen(engine, "before_cursor_execute", _inject_late_comment)
+        try:
+            assert await conversation_store.delete_conversation(race_conv.id) is True
+        finally:
+            event.remove(engine, "before_cursor_execute", _inject_late_comment)
+        assert race_inserted
+        with engine.connect() as conn:
+            surviving = conn.execute(
+                sa_select(SqlComment.id).where(
+                    SqlComment.workspace_id == 0,
+                    SqlComment.conversation_id == race_conv.id,
+                )
+            ).all()
+        assert surviving == []
+
+        # Simulated Cloudflare D1 check on SQLite past the 95-session metadata batch limit:
+        # every metadata/child SELECT & DELETE stays <= 100 binds, metadata deletes split across
+        # two batches (95 + 5), and all persisted child/metadata/host outcomes match legacy.
+        if dialect_name == "sqlite":
+            d1_root, d1_kept, d1_subtree, d1_host = _seed_subtree("03", num_children=99)
+            with (
+                monkeypatch.context() as d1_mp,
+                _capture_sql_with_params(engine) as d1_all_stmts,
+            ):
+                d1_mp.setattr(engine.dialect, "name", "cloudflare_d1")
+                assert await conversation_store.delete_conversation(d1_root) is True
+            d1_owned = [
+                (s, p)
+                for s, p in d1_all_stmts
+                if s.lstrip().upper().startswith(("SELECT", "(SELECT", "DELETE"))
+                and any(f"FROM {tbl}" in s for tbl in meta_tables)
+            ]
+            assert d1_owned
+            assert all(len(p) <= 100 for _, p in d1_owned)
+            d1_meta_dels = [
+                (s, p)
+                for s, p in d1_owned
+                if s.lstrip().upper().startswith("DELETE")
+                and "FROM omnigent_conversation_metadata" in s
+            ]
+            assert len(d1_meta_dels) == 2  # 95 + 5 sessions
+            assert _counts_for(d1_subtree, d1_kept, d1_host) == off_counts
+
+
 # ── List conversations pagination ────────────────────
 
 
@@ -15648,3 +16118,357 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bounded", [False, True], ids=["off", "on"])
+async def test_delete_conversation_d1_raw_bind_limit(
+    monkeypatch: pytest.MonkeyPatch, bounded: bool
+) -> None:
+    """Exercise D1's HTTP parameter limit across AP, metadata, child and journal queries."""
+    import sqlite3
+
+    import httpx
+    import respx
+    import sqlalchemy as sa
+    from sqlalchemy_cloudflare_d1 import CloudflareD1Dialect
+
+    from omnigent.db.db_models import (
+        SqlComment,
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        SqlHost,
+        SqlPolicy,
+        SqlSessionJournalEntry,
+        SqlSessionJournalHead,
+        SqlSessionPermission,
+    )
+    from omnigent.db.enum_codecs import (
+        encode_comment_status,
+        encode_policy_scope,
+        encode_policy_type,
+    )
+    from omnigent.db.utils import _engine_cache
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    requests: list[tuple[str, int]] = []
+
+    def raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params", [])
+        requests.append((sql, len(params)))
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        response = _d1_response([col[0] for col in cursor.description or ()], cursor.fetchall())
+        response["result"][0]["meta"]["changes"] = max(cursor.rowcount, 0)
+        return httpx.Response(200, json=response)
+
+    uri = "cloudflare_d1://acct:token@db"
+    with (
+        contextlib.closing(
+            sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+        ) as backing,
+        respx.mock() as router,
+        contextlib.ExitStack() as stack,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+        engine = sa.create_engine(uri)
+        stack.callback(engine.dispose)
+        assert isinstance(engine.dialect, CloudflareD1Dialect)
+        monkeypatch.setitem(_engine_cache, uri, engine)
+        for model in (
+            SqlConversation,
+            SqlConversationItem,
+            SqlConversationLabel,
+            SqlConversationMetadata,
+            SqlHost,
+            SqlComment,
+            SqlPolicy,
+            SqlSessionPermission,
+            SqlSessionJournalHead,
+            SqlSessionJournalEntry,
+        ):
+            model.__table__.create(engine)
+        store = SqlAlchemyConversationStore(uri)
+        # Cross the 95-session metadata boundary while keeping the AP subtree under 100 binds.
+        root, *children = [f"{i:032x}" for i in range(1, 98)]
+        host = "a" * 32
+        with engine.begin() as conn:
+            conn.execute(
+                sa.insert(SqlConversation),
+                [
+                    {
+                        "id": cid,
+                        "root_conversation_id": root,
+                        "parent_conversation_id": None if cid == root else root,
+                        "created_at": 1,
+                        "updated_at": 1,
+                    }
+                    for cid in [root, *children]
+                ],
+            )
+            conn.execute(
+                sa.insert(SqlConversationMetadata),
+                [{"id": cid, "host_id": host, "workspace": "/work"} for cid in [root, *children]],
+            )
+            child = children[0]
+            conn.execute(
+                sa.insert(SqlComment),
+                [
+                    {
+                        "id": f"{i:032x}",
+                        "conversation_id": child,
+                        "path": "a",
+                        "body": "b",
+                        "status": encode_comment_status("draft"),
+                        "start_index": 0,
+                        "end_index": 1,
+                        "created_at": 1,
+                        "updated_at": 1,
+                    }
+                    for i in range(105)
+                ],
+            )
+            conn.execute(
+                sa.insert(SqlPolicy),
+                [
+                    {
+                        "id": f"{i:032x}",
+                        "session_id": child,
+                        "scope": encode_policy_scope("session"),
+                        "name": f"policy-{i}",
+                        "type": encode_policy_type("python"),
+                        "handler": "mod.fn",
+                        "created_at": 1,
+                    }
+                    for i in range(105)
+                ],
+            )
+            conn.execute(
+                sa.insert(SqlSessionPermission),
+                [
+                    {"user_id": f"user-{i}", "conversation_id": child, "level": 1}
+                    for i in range(105)
+                ],
+            )
+
+        start = len(requests)
+        with serving_features({Feature.BOUNDED_STORE_READS} if bounded else set()):
+            assert await store.delete_conversation(root, preserve_host_binding=host) is True
+        deletes = [sql for sql, _ in requests[start:] if sql.startswith("DELETE")]
+        for model in (SqlComment, SqlPolicy, SqlSessionPermission, SqlConversationMetadata):
+            assert sum(f"FROM {model.__tablename__} " in sql for sql in deletes) == (
+                2 if bounded else 1
+            )
+        with engine.connect() as conn:
+            for model in (SqlConversation, SqlComment, SqlPolicy, SqlSessionPermission):
+                assert conn.scalar(sa.select(sa.func.count()).select_from(model)) == 0
+            assert conn.execute(
+                sa.select(SqlConversationMetadata.id, SqlConversationMetadata.host_id)
+            ).all() == [(root, host)]
+        assert not [(sql, count) for sql, count in requests if count > 100]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preserve", [False, True], ids=["teardown", "reserve"])
+@pytest.mark.parametrize("bounded", [False, True], ids=["off", "on"])
+async def test_delete_conversation_wide_subtree_parity_and_mysql_hints(
+    split_db_conversation_store: SqlAlchemyConversationStore, bounded: bool, preserve: bool
+) -> None:
+    """The same host and child keys span three metadata batches and two workspaces."""
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import (
+        SqlComment,
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        SqlHost,
+        SqlPolicy,
+        SqlSessionPermission,
+        workspace_scope,
+    )
+    from omnigent.db.enum_codecs import (
+        encode_comment_status,
+        encode_policy_scope,
+        encode_policy_type,
+    )
+    from omnigent.stores.conversation_store import DeletedConversation
+
+    store = split_db_conversation_store
+    ws = 42
+    host, project = "a" * 32, "b" * 32
+    ids = [f"{i:032x}" for i in range(1, 204)]
+    root, *children, grandchild = ids
+    labels = {PROJECT_IDENTITY_LABEL_KEY: "role"}
+
+    def seed() -> None:
+        with store._conv_engine.begin() as conn:
+            conn.execute(
+                sa.insert(SqlConversation).values(
+                    root_conversation_id=root, created_at=1, updated_at=1
+                ),
+                [
+                    {"id": root, "parent_conversation_id": None},
+                    *({"id": cid, "parent_conversation_id": root} for cid in children),
+                    {"id": grandchild, "parent_conversation_id": children[-1]},
+                ],
+            )
+            conn.execute(
+                sa.insert(SqlConversationLabel).values(
+                    key=PROJECT_IDENTITY_LABEL_KEY, value="role", updated_at=1
+                ),
+                [{"conversation_id": cid} for cid in ids],
+            )
+        with store._engine.begin() as conn:
+            conn.execute(
+                sa.insert(SqlHost).values(
+                    host_id=host,
+                    user_id="owner",
+                    name="sandbox",
+                    status=1,
+                    created_at=1,
+                    updated_at=1,
+                    sandbox_provider="modal",
+                    sandbox_id="sandbox",
+                )
+            )
+            conn.execute(
+                sa.insert(SqlConversationMetadata).values(
+                    host_id=host, workspace="/work", project_id=project
+                ),
+                [{"id": cid} for cid in ids],
+            )
+            conn.execute(
+                sa.insert(SqlComment).values(
+                    id="c" * 32,
+                    path="a",
+                    body="b",
+                    status=encode_comment_status("draft"),
+                    start_index=0,
+                    end_index=1,
+                    created_at=1,
+                    updated_at=1,
+                ),
+                [{"conversation_id": cid} for cid in ids],
+            )
+            conn.execute(
+                sa.insert(SqlPolicy).values(
+                    name="policy",
+                    scope=encode_policy_scope("session"),
+                    type=encode_policy_type("python"),
+                    handler="mod.fn",
+                    created_at=1,
+                ),
+                [{"id": cid, "session_id": cid} for cid in ids],
+            )
+            conn.execute(
+                sa.insert(SqlSessionPermission).values(user_id="viewer", level=1),
+                [{"conversation_id": cid} for cid in ids],
+            )
+
+    with workspace_scope(ws):
+        seed()
+    with workspace_scope(ws + 1):
+        seed()
+
+    mysql_sql: list[str] = []
+    dialect = mysql.dialect()
+
+    def compile_mysql(_conn: Any, clause: Any, *_args: Any) -> None:
+        mysql_sql.append(" ".join(str(clause.compile(dialect=dialect)).split()))
+
+    engines = [store._conv_engine, store._engine]
+    notified: list[DeletedConversation] = []
+    with (
+        contextlib.ExitStack() as stack,
+        workspace_scope(ws),
+        serving_features({Feature.BOUNDED_STORE_READS} if bounded else set()),
+    ):
+        stack.callback(store.on_delete(notified.extend))
+        for engine in engines:
+            event.listen(engine, "before_execute", compile_mysql)
+            stack.callback(event.remove, engine, "before_execute", compile_mysql)
+        with recorded_statements(engines=engines) as statements:
+            assert (
+                await store.delete_conversation(
+                    root, preserve_host_binding=host if preserve else None
+                )
+                is True
+            )
+
+    assert sorted(notified, key=lambda row: row.id) == [
+        DeletedConversation(cid, project, labels) for cid in ids
+    ]
+    # Compare every surviving key, including the exact same IDs in the neighboring workspace.
+    survivors = {(ws + 1, cid) for cid in ids}
+    with store._conv_engine.connect() as conn:
+        for key in (SqlConversation.id, SqlConversationLabel.conversation_id):
+            assert set(conn.execute(sa.select(key.table.c.workspace_id, key))) == survivors
+    with store._engine.connect() as conn:
+        for key in (
+            SqlComment.conversation_id,
+            SqlPolicy.session_id,
+            SqlSessionPermission.conversation_id,
+        ):
+            assert set(conn.execute(sa.select(key.table.c.workspace_id, key))) == survivors
+        meta = SqlConversationMetadata
+        bindings = {(workspace, cid, host) for workspace, cid in survivors}
+        if preserve:
+            bindings.add((ws, root, host))
+        assert set(conn.execute(sa.select(meta.workspace_id, meta.id, meta.host_id))) == bindings
+        assert dict(
+            conn.execute(sa.select(SqlHost.workspace_id, SqlHost.deleted_at.is_not(None))).all()
+        ) == {ws: not preserve, ws + 1: False}
+
+    metadata_table = meta.__tablename__
+    child_indexes = {
+        "comments": "PRIMARY",
+        "policies": "ix_policies_scope_session",
+        "session_permissions": "ix_session_permissions_conversation_id",
+    }
+    if not bounded:
+        # AP (12), metadata (9 per batch plus optional host teardown), journals (one read
+        # per session and one head delete per batch). Each transaction also sets up SQLite.
+        work = [s for s in statements if not s.startswith(("PRAGMA", "BEGIN"))]
+        budget = 12 + 3 * 9 + (0 if preserve else 2) + len(ids) + 3
+        assert len(work) <= budget
+        assert len(statements) <= budget + 10 * 3  # 1 AP, 3 metadata, 6 journal transactions
+        assert not any("FORCE INDEX" in s or "/*+ INDEX(" in s for s in statements)
+        # Journal reads always pin PRIMARY on MySQL, independently of the store flag.
+        for sql in mysql_sql:
+            assert "/*+ INDEX(" not in sql
+            assert (
+                "FORCE INDEX" not in sql
+                or "FROM session_journal_entries FORCE INDEX (PRIMARY)" in sql
+            )
+        for table in (*child_indexes, metadata_table):
+            assert sum(s.startswith(f"DELETE FROM {table} ") for s in work) == 3
+        return
+
+    for table, index in {**child_indexes, "hosts": "PRIMARY"}.items():
+        reads = [s for s in mysql_sql if s.startswith("SELECT") and f"FROM {table} " in s]
+        assert reads
+        for sql in reads:
+            assert sql.count(f"FROM {table} FORCE INDEX ({index})") == sql.count(f"FROM {table} ")
+    metadata_reads = [
+        s for s in mysql_sql if s.startswith("SELECT") and f"FROM {metadata_table} " in s
+    ]
+    assert len(metadata_reads) == 3 * 3  # host IDs, projects and binding check per batch
+    for sql in metadata_reads:
+        index = (
+            "ix_conversation_metadata_host_id"
+            if f"{metadata_table}.host_id =" in sql
+            else "PRIMARY"
+        )
+        assert f"FROM {metadata_table} FORCE INDEX ({index})" in sql
+    deletes = [s for s in mysql_sql if s.startswith("DELETE")]
+    assert all("FORCE INDEX" not in s for s in deletes)
+    for table in (*child_indexes, metadata_table):
+        owned = [s for s in deletes if f"FROM {table} " in s]
+        assert owned and all(
+            s.startswith(f"DELETE /*+ INDEX({table} PRIMARY) */ FROM {table} ") for s in owned
+        )
