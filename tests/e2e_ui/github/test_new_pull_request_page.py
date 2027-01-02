@@ -1913,7 +1913,10 @@ def test_an_empty_list_links_a_pasted_pr_in_place(
     session = unlinked_pull_request_session
     take_pull_request_off_branch(session.gh_binary)
     sidebar = _open_pull_request_list(page, session)
-    link_button = sidebar.get_by_role("button", name="Link a PR", exact=True).last
+    # The header's icon, which opens the picker, shows until the list is known to be empty.
+    link_button = sidebar.get_by_role("button", name="Link a PR", exact=True).filter(
+        has_text="Link a PR"
+    )
     link_button.click()
     field = sidebar.get_by_role("textbox", name="Pull request link or number")
     expect(field).to_be_focused(timeout=10_000)
