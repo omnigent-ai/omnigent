@@ -12,8 +12,15 @@ from sqlalchemy.orm import Session
 
 from omnigent.entities import Agent, Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for, not_found
+from omnigent.factory.access import (
+    FactoryAccess,
+    FactoryCaller,
+    creator_controls,
+    factory_for,
+    not_found,
+)
 from omnigent.factory.agent_rules import (
+    PROJECT_OR_SERVER_AGENT,
     find_agent,
     require_agent_keeps_approval,
     usable_by_identities,
@@ -386,7 +393,9 @@ class PlacementChoices:
                 detail=f"{exc.message}. Ask the owner to fix the project's host and folder.",
             ) from exc
 
-    def resolve(self, body: PlacementChange) -> dict[str, Any]:
+    def resolve(self, body: PlacementChange, *, personal: bool = True) -> dict[str, Any]:
+        """The changes *body* makes; *personal* is whether a newly chosen agent may be one
+        of the owner's personal agents (see :func:`usable_by_identities`)."""
         changes: dict[str, Any] = {}
         if body.placement is not None:
             if not any(item["choice"] == body.placement for item in self.placements):
@@ -430,11 +439,18 @@ class PlacementChoices:
                     overrides[key] = changes[key]
         effective = self.effective(overrides)
         self.validate_runtime(effective)
-        agent_id, agent, _ = self._effective_agent(
+        agent_id, agent, chosen = self._effective_agent(
             self.identity.id, changes.get("agent_id", self.identity.agent_id)
         )
         if agent_id and (agent is None or not usable_by_identities(agent, self.project)):
             raise _unlisted()
+        if (
+            agent_changed
+            and chosen
+            and agent is not None
+            and not usable_by_identities(agent, self.project, personal=personal)
+        ):
+            raise HTTPException(status_code=422, detail=PROJECT_OR_SERVER_AGENT)
         if agent is not None:
             try:
                 require_agent_keeps_approval(self.factory, agent, self.identity.name)
@@ -547,6 +563,12 @@ def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
             raise _unlisted() from exc
         if body.placement is None and body.agent is None:
             raise _unlisted()
+        # A non-owner Manager who names an agent reads the team first; a team that can't be
+        # read refuses the write. On a team project that Manager copies only a project or
+        # server agent; on a personal project, also one of the owner's personal agents.
+        personal = caller.is_owner or not await asyncio.to_thread(
+            creator_controls, factory, caller, needed=body.agent is not None
+        )
         owner_user_id = caller.project.user_id
 
         def authorize(project: Project, session: Session) -> None:
@@ -579,8 +601,9 @@ def create_identity_placement_router(access: FactoryAccess) -> APIRouter:
                 identity,
                 identities,
                 list_server_agents=False,
-            ).resolve(body)
+            ).resolve(body, personal=personal)
 
+        # The transaction chooses the host; launch admission covers the derived placement.
         identity, saved = await asyncio.to_thread(
             factory.identities.update_placement,
             caller.project.id,

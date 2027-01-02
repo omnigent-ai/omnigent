@@ -63,6 +63,17 @@ class WatcherHealth:
     reason: str | None = None
 
 
+# A watcher Repair rebuilds; the one repair shape every connection's health starts from.
+NEEDS_REPAIR = WatcherHealth("needs_repair", "repair_watcher")
+
+
+def health_view(health: WatcherHealth, *, can_manage: bool) -> dict[str, Any]:
+    """A connection's health as its reader sees it; only a manager sees the action and why."""
+    if not can_manage:
+        return {"state": health.state}
+    return {"state": health.state, "action": health.action, "reason": health.reason}
+
+
 def watcher_matches(
     task: ScheduledTask, target: WatcherTarget, *, canonical: Mapping[str, Any] | None
 ) -> bool:
@@ -229,7 +240,7 @@ def watcher_health(
     """
 
     def decide() -> WatcherHealth:
-        repair = WatcherHealth("needs_repair", "repair_watcher")
+        repair = NEEDS_REPAIR
         operation = payload.get("manager_operation")
         # A start or Repair holds polling while it runs, before its watcher may exist.
         if operation is not None and (task is None or is_current_watcher(provider, payload, task)):

@@ -19,7 +19,7 @@ from omnigent.db.envelope import (
     EnvelopeWorkspaceError,
 )
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.beta.connection_rules import ConnectionRule
+from omnigent.factory.beta.connection_rules import ConnectionRule, stored_connection_owner
 from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.store import DECODED_LIMITS, BetaStoreError, _open_page
 from omnigent.factory.managed_tasks import (
@@ -36,7 +36,6 @@ from omnigent.factory.project_settings import factory_enabled
 from omnigent.server.routes.scheduled_task_permissions import (
     owned_by_stored_owner,
     owns_scheduled_task,
-    scheduled_task_owner_id,
 )
 
 if TYPE_CHECKING:
@@ -57,8 +56,9 @@ OWNERSHIP_READ_ERRORS = (
 def watcher_owned(
     provider: ConnectionProvider, payload: Mapping[str, Any], task: ScheduledTask
 ) -> bool:
-    """Whether live *task* runs as the account its connection's document names."""
-    return owns_scheduled_task(task, scheduled_task_owner_id(provider.owner(payload)))
+    """Whether live *task* runs as the account its connection's document names, or as the
+    team that account's user stored it under."""
+    return owns_scheduled_task(task, stored_connection_owner(provider.owner(payload), task))
 
 
 def is_current_watcher(
@@ -160,7 +160,7 @@ def managed_tasks(
         # A watcher runs as its connection's account. Only stored owners are compared here;
         # account generations are checked where the task is read or changed.
         if provider is None or not owned_by_stored_owner(
-            task, scheduled_task_owner_id(provider.owner(payload))
+            task, stored_connection_owner(provider.owner(payload), task)
         ):
             continue
         result[task_id] = {
