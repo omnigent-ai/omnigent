@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import AsyncIterator
 
 import httpx
 import pytest
@@ -367,3 +369,43 @@ def test_independent_creation_reports_authorized_creator(creator: str | None) ->
     finally:
         debug_logging.reset_request_audit_attrs()
         debug_logging.set_current_session_id(None)
+
+
+@pytest.mark.asyncio
+async def test_a_creation_request_cancelled_mid_body_is_a_client_closed_warning(
+    client: httpx.AsyncClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A proxy severing a creation request before it is answered is not a server fault."""
+    body_requested = asyncio.Event()
+
+    async def stalled_body() -> AsyncIterator[bytes]:
+        body_requested.set()
+        await asyncio.Event().wait()
+        yield b""  # pragma: no cover
+
+    caplog.clear()
+    with (
+        capture_debug_rows("server") as rows,
+        caplog.at_level(logging.INFO, logger="omnigent.server.app"),
+    ):
+        request = asyncio.create_task(
+            client.post(
+                "/v1/sessions",
+                content=stalled_body(),
+                headers={"content-type": "application/json"},
+            )
+        )
+        await asyncio.wait_for(body_requested.wait(), timeout=10)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+    [completion] = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "Session creation request finished"
+    ]
+    assert completion.levelno == logging.WARNING
+    [end] = [row for row in rows if row["event_name"] == "session_creation_failed"]
+    assert end["attributes"]["status_code"] == "499"
+    assert end["attributes"]["error_code"] == "http_499"
