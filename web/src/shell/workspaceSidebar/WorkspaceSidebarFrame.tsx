@@ -18,7 +18,6 @@ import { TabStripScroller } from "../TabStripScroller";
 import type { TabStripWidth } from "../workspaceTabs/useTabStripWidth";
 import type { TabId } from "../workspaceTabs/workspacePlace";
 import { TAB_GAP } from "../workspaceTabs/tabStripWidth";
-import { useStripControlsWidth } from "./stripControlsWidth";
 import { StripDragContext, type StripDragOut, StripEntryDragKeyContext } from "./stripDrag";
 import { TAB_STRIP_MOTION, tabStripMotionStyle } from "./tabStripMotion";
 import { StripEntryMotionContext, useTabStripPresence } from "./useTabStripPresence";
@@ -68,8 +67,6 @@ export function WorkspaceSidebarFrame({
   trailing,
   banner,
   contentRef,
-  onControlsWidth,
-  panesFloat = false,
   children,
 }: {
   stripWidth: TabStripWidth;
@@ -86,14 +83,9 @@ export function WorkspaceSidebarFrame({
   /** Between the strip and the content, such as a notice about the selected tab. */
   banner?: ReactNode;
   contentRef?: RefObject<HTMLDivElement | null>;
-  /** Told the sidebar width at which the strip's fixed controls, such as Collapse, just fit. */
-  onControlsWidth?: (width: number) => void;
-  /** The content shows floating pane cards, so with floating panes it drops its own card. */
-  panesFloat?: boolean;
   /** The tabs' content: a `WorkspaceSidebarTabPanel` each, and anything shown over them. */
   children: ReactNode;
 }) {
-  useStripControlsWidth(stripWidth.areaRef, onControlsWidth);
   return (
     <>
       <div
@@ -144,7 +136,6 @@ export function WorkspaceSidebarFrame({
       <div
         ref={contentRef}
         data-workspace-panel-content
-        data-panes-float={panesFloat || undefined}
         className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
       >
         {children}
@@ -242,11 +233,17 @@ export function WorkspaceSidebarTabPanel({
   return (
     <div
       data-workspace-tab-panel={tabId}
+      // Hidden by an attribute, not a class: the typography plugin's `[class~="not-prose"] *` rules
+      // make any class change here restyle the whole tab.
+      data-tab-hidden={!selected || undefined}
       className={cn(
         "flex min-h-0 flex-1 flex-col",
-        // Not display:none: hidden rows would measure 0px and collapse
-        // a virtualized tree's height, losing its scroll position.
-        !selected && "invisible absolute inset-0",
+        // Not display:none: hidden rows would measure 0px and collapse a virtualized tree's
+        // height, losing its scroll position. Not visibility either: it's inherited, so each
+        // switch would restyle every row.
+        "data-tab-hidden:absolute data-tab-hidden:inset-0 data-tab-hidden:-z-1 data-tab-hidden:[content-visibility:hidden]",
+        "data-tab-hidden:not-supports-[content-visibility:hidden]:invisible",
+        "data-tab-hidden:not-supports-[content-visibility:hidden]:[&_*]:transition-none",
       )}
     >
       {children}

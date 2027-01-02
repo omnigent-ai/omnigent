@@ -30,6 +30,7 @@ from omnigent.harnesses.opencode_native.app_server import (
 )
 from omnigent.harnesses.opencode_native.bridge import (
     OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY,
+    auth_headers_for_secret,
     bridge_dir_for_bridge_id,
     read_bridge_state,
 )
@@ -158,6 +159,7 @@ def wait_for_idle_after(
     deadline = time.monotonic() + timeout
     idle_since: float | None = None
     items: list[dict[str, Any]] = []
+    snap: dict[str, Any] = {}
     while time.monotonic() < deadline:
         items = session_items(client, session_id)
         snap = session(client, session_id)
@@ -175,8 +177,28 @@ def wait_for_idle_after(
         time.sleep(0.5)
     raise AssertionError(
         f"turn for {session_id} did not finish within {timeout}s "
-        f"(wanted {min_assistant} assistant items):\n{transcript(items)}"
+        f"(wanted {min_assistant} assistant items):\n{transcript(items)}\n"
+        f"session status: {snap.get('status')!r}\n"
+        f"{opencode_messages(client, session_id)}"
     )
+
+
+def opencode_messages(client: httpx.Client, session_id: str) -> str:
+    """Describe the messages OpenCode itself holds, to tell a lost prompt from a lost mirror."""
+    try:
+        state = read_bridge_state(bridge_dir(client, session_id))
+        if state is None:
+            return "OpenCode messages: no bridge state"
+        resp = httpx.get(
+            f"{state.server_base_url}/api/session/{state.opencode_session_id}/message",
+            params={"order": "asc"},
+            headers=auth_headers_for_secret(state.auth_secret),
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        return f"OpenCode messages: {[message.get('type') for message in resp.json()['data']]}"
+    except (httpx.HTTPError, KeyError, ValueError) as exc:
+        return f"OpenCode messages: unavailable ({type(exc).__name__})"
 
 
 def turn(client: httpx.Client, session_id: str, text: str) -> list[dict[str, Any]]:

@@ -25,6 +25,9 @@ _DEFAULT_CACHE_DIR = os.path.expanduser("~/.cache/omnigent-egress")
 _CA_VALIDITY_DAYS = 365
 _CA_KEY_SIZE = 2048
 
+# Verifiers' clocks can lag the minting clock, even on the same host.
+CERTIFICATE_CLOCK_SKEW_ALLOWANCE = datetime.timedelta(minutes=5)
+
 
 def ensure_ca(cache_dir: Path | None = None) -> tuple[Path, Path]:
     """Return ``(ca_cert_path, ca_key_path)``, generating if needed.
@@ -80,7 +83,8 @@ def ensure_ca_bundle(
         if b"-----BEGIN CERTIFICATE-----" not in data:
             logger.warning("Extra CA cert is not PEM, skipping: %s", p)
             continue
-        parts.append(data)
+        certificates = x509.load_pem_x509_certificates(data)
+        parts.extend(cert.public_bytes(serialization.Encoding.PEM) for cert in certificates)
         logger.info("Including extra CA cert: %s", p)
 
     parts.append(ca_cert_path.read_bytes())
@@ -113,7 +117,7 @@ def _generate_ca(cert_path: Path, key_path: Path) -> None:
         .issuer_name(issuer)
         .public_key(key.public_key())
         .serial_number(x509.random_serial_number())
-        .not_valid_before(now)
+        .not_valid_before(now - CERTIFICATE_CLOCK_SKEW_ALLOWANCE)
         .not_valid_after(now + datetime.timedelta(days=_CA_VALIDITY_DAYS))
         .add_extension(
             x509.BasicConstraints(ca=True, path_length=0),

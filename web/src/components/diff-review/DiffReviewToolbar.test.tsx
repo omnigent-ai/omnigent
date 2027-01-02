@@ -2,7 +2,7 @@
 // after the line counts at the left, so the counts and every control keep their place as it
 // comes and goes.
 
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
@@ -11,6 +11,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { diffReviewCommands } from "./diffReviewCommands";
 import { DEFAULT_DIFF_REVIEW_FILTERS, type LineBreakdown } from "./diffReviewModel";
 import { DiffReviewToolbar, DiffReviewToolbarProgress } from "./DiffReviewToolbar";
+import type { ViewedProgress } from "./viewedFiles";
 
 /** One TypeScript file's worth of line counts. */
 function breakdownOf(additions: number, deletions: number): LineBreakdown {
@@ -187,7 +188,80 @@ describe("DiffReviewToolbar's line counts in a narrow review", () => {
       </TooltipProvider>,
     );
     expect(screen.getByRole("button", { name: "More view options" })).toBeInTheDocument();
+    // Narrow, the filters still lead; the test file toggle and collapsing fold into the menu.
+    const bar = screen.getByRole("toolbar", { name: "Diff review" });
+    expect([...bar.children].slice(0, 3)).toEqual([
+      screen.getByRole("button", { name: "Filter changed files" }),
+      bar.querySelector('[data-slot="separator"]'),
+      screen.getByTestId("diff-review-file-count"),
+    ]);
+    // After the divider the count needs no inset of its own.
+    expect(screen.getByTestId("diff-review-file-count")).not.toHaveClass("pl-1");
+    expect(screen.queryByRole("button", { name: "Skip test files" })).toBeNull();
     await user.click(screen.getByTestId("diff-review-line-counts"));
     expect(setLanguagesOpen).toHaveBeenCalledWith(true);
+  });
+});
+
+describe("DiffReviewToolbar's file count", () => {
+  const toolbarWith = (
+    counts: { fileCount: number; allFileCount?: number },
+    viewed?: ViewedProgress,
+  ) => (
+    <TooltipProvider>
+      <DiffReviewToolbar
+        {...counts}
+        {...(viewed ? { viewed } : {})}
+        commands={[]}
+        breakdown={breakdownOf(1, 0)}
+        languagesOpen={false}
+        setLanguagesOpen={() => {}}
+        filters={DEFAULT_DIFF_REVIEW_FILTERS}
+        dispatchFilter={() => {}}
+        languages={[]}
+        testCount={0}
+        generatedCount={0}
+        filtersOpen={false}
+        setFiltersOpen={() => {}}
+      />
+    </TooltipProvider>
+  );
+
+  it("is the ring and the viewed count, first in the toolbar, where files can be marked", () => {
+    render(toolbarWith({ fileCount: 6, allFileCount: 6 }, { viewed: 3, total: 6 }));
+    const count = screen.getByTestId("diff-review-file-count");
+    expect(screen.getByRole("toolbar").firstElementChild).toBe(count);
+    expect(count).toHaveTextContent(/^3 \/ 6 viewed$/);
+    const ring = within(count).getByRole("progressbar", { name: "3 of 6 files viewed" });
+    expect(ring).toHaveAttribute("aria-valuenow", "3");
+    expect(ring).toHaveAttribute("aria-valuemax", "6");
+    expect(ring).toHaveAttribute("aria-valuetext", "3 of 6");
+    // One count of files: no second ring elsewhere in the toolbar.
+    expect(screen.getAllByRole("progressbar")).toHaveLength(1);
+    cleanup();
+  });
+
+  it("notes how many files the filters leave listed, out of all the review's files", () => {
+    render(toolbarWith({ fileCount: 4, allFileCount: 6 }, { viewed: 1, total: 6 }));
+    const count = screen.getByTestId("diff-review-file-count");
+    expect(count).toHaveTextContent("1 / 6 viewed · 4 shown");
+    expect(within(count).getByText("4 files shown")).toHaveClass("sr-only");
+    cleanup();
+  });
+
+  it("names one file in the singular", () => {
+    render(toolbarWith({ fileCount: 1 }, { viewed: 0, total: 1 }));
+    expect(screen.getByRole("progressbar", { name: "0 of 1 file viewed" })).toBeInTheDocument();
+    cleanup();
+  });
+
+  it.each([
+    ["can't keep marks", undefined],
+    ["has no file to mark", { viewed: 0, total: 0 }],
+  ])("is the plain count in a review that %s", (_label, viewed) => {
+    render(toolbarWith({ fileCount: 2, allFileCount: 3 }, viewed));
+    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent(/^2 files$/);
+    expect(screen.queryByRole("progressbar")).toBeNull();
+    cleanup();
   });
 });

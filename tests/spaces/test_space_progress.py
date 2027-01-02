@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -29,10 +30,7 @@ class FakeConversations:
 
     def __init__(self) -> None:
         self.rows: dict[str, SimpleNamespace] = {}
-        self.seen: dict[str, int | None] = {}
         self.reads: list[tuple] = []
-        # Sessions bound to a runner or host, which a missing stamp then means is not running.
-        self.bound: set[str] = set()
 
     def add(
         self,
@@ -57,24 +55,19 @@ class FakeConversations:
             parent_conversation_id=parent,
             root_conversation_id=root,
             live_status=status,
+            runner_last_seen=seen,
+            runner_id="runner_1" if bound else None,
+            host_id=None,
             pending_elicitation_count=pending,
             labels=labels or {},
             background_work_running=background,
             family_id=family,
         )
-        self.seen[session_id] = seen
-        if bound:
-            self.bound.add(session_id)
 
     def set(self, session_id: str, **changes: Any) -> None:
-        if "seen" in changes:
-            self.seen[session_id] = changes.pop("seen")
+        fields = {"status": "live_status", "updated": "updated_at", "seen": "runner_last_seen"}
         for key, value in changes.items():
-            setattr(
-                self.rows[session_id],
-                {"status": "live_status", "updated": "updated_at"}.get(key, key),
-                value,
-            )
+            setattr(self.rows[session_id], fields.get(key, key), value)
 
     def get_conversations(self, ids: list[str]) -> dict:
         return {session_id: self.rows[session_id] for session_id in ids if session_id in self.rows}
@@ -111,17 +104,6 @@ class FakeConversations:
         return {
             family: [row for row in self.rows.values() if row.family_id == family]
             for family in family_ids
-        }
-
-    def get_session_connectivity(self, ids: list[str]) -> dict:
-        return {
-            session_id: SimpleNamespace(
-                runner_last_seen=self.seen.get(session_id),
-                runner_id="runner_1" if session_id in self.bound else None,
-                host_id=None,
-            )
-            for session_id in ids
-            if session_id in self.rows
         }
 
 
@@ -314,8 +296,11 @@ def test_a_child_session_keeps_the_action_running_after_the_space_session_hands_
     conversations.set("s_child", status="idle", updated=NOW + 21)
     assert status(service, app, action_id) == ("needs_input", None)
 
-    # The runner goes away mid-action: the action is interrupted, not left running.
+    # The runner goes away mid-action: the question is still open, so the action still waits for
+    # the person. Once it is gone too, the action is interrupted, not left running.
     conversations.set("s_space", seen=NOW - 600)
+    assert status(service, app, action_id) == ("needs_input", None)
+    conversations.rows["s_grandchild"].pending_elicitation_count = 0
     assert status(service, app, action_id) == ("interrupted", "runner_offline")
     item = service.action_progress(app["id"], [action_id])["items"][0]
     assert "s_old_child" not in item["session_ids"]
@@ -399,8 +384,7 @@ def test_asking_again_for_an_open_action_joins_it(
         assert status(service, app, first) == ("finished_unreported", None)
     else:
         # Its runner stopped reporting and stayed gone past the start grace.
-        conversations.set("s_space", seen=NOW - 3600)
-        conversations.bound.add("s_space")
+        conversations.set("s_space", seen=NOW - 3600, runner_id="runner_1")
         clock["now"] = NOW + progress_module.RUNNER_START_GRACE_S + 1
         assert status(service, app, first) == ("interrupted", "runner_offline")
     fresh = service.request_action(
@@ -427,6 +411,23 @@ def test_actions_that_never_start_or_never_arrive_are_interrupted(
     assert status(service, app, undelivered) == ("pending", None)
     clock["now"] = NOW + service_module.UNDELIVERED_TTL_S + 1
     assert status(service, app, undelivered) == ("interrupted", "not_delivered")
+
+
+def test_a_question_open_on_the_action_session_is_needs_input_whatever_its_runner_reports(
+    spaces: Fixture, clock: dict
+) -> None:
+    conversations = FakeConversations()
+    # The session stopped reporting from its runner, and a question is still open in it.
+    conversations.add("s_space", status="idle", pending=1, seen=NOW - 3600)
+    service = progress_service(spaces, conversations)
+    app = publish_actions_board(service)
+    service.set_space_session(app["id"], {"session_id": "s_space"})
+    action_id = request_and_deliver(service, app, "c1")
+
+    assert status(service, app, action_id) == ("needs_input", None)
+    # Past the start grace period it still waits for the answer, not "never started".
+    clock["now"] = NOW + progress_module.START_GRACE_S + 2
+    assert status(service, app, action_id) == ("needs_input", None)
 
 
 def test_deliveries_go_only_to_the_callers_own_space_session_and_unreadable_sessions_stay_private(
@@ -683,15 +684,18 @@ def test_the_space_session_status_ignores_the_owners_other_sessions(
     assert service.space_session_status(app["id"])["status"] == "idle"
 
 
-def test_the_reader_follows_a_real_conversation_store(db_uri: str) -> None:
+def test_the_reader_follows_a_real_conversation_store(db_uri: str, clock: dict) -> None:
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
     store = SqlAlchemyConversationStore(db_uri)
-    parent = store.create_conversation(title="Space session")
+    parent = store.create_conversation(title="Space session", runner_id="runner_1")
     child = store.create_conversation(title="Worker", parent_conversation_id=parent.id)
     # A session it started on its own: in its family, labelled with its creator.
     independent = store.create_conversation(
-        title="Independent worker", labels={"omnigent.created_by_session_id": parent.id}
+        title="Independent worker",
+        host_id="a" * 32,
+        workspace="/work",
+        labels={"omnigent.created_by_session_id": parent.id},
     )
     store.add_new_sibling(parent.id, independent.id, user_id=None, move_existing=True)
     store.create_conversation(title="Someone else's work")
@@ -705,9 +709,22 @@ def test_the_reader_follows_a_real_conversation_store(db_uri: str) -> None:
     store.list_conversations = list_conversations  # type: ignore[method-assign]
     reader = SessionStateReader(store, lambda _session_id: True, user_id="viewer@example.com")
 
-    states = reader.read([parent.id])
+    # The session rows already carry the heartbeat and bindings on each poll.
+    store.touch_runner_liveness(["runner_1"], clock["now"])
+    with patch.object(
+        store, "get_session_connectivity", wraps=store.get_session_connectivity
+    ) as connectivity:
+        states = reader.read([parent.id])
+        store.clear_runner_liveness("runner_1")
+        disconnected = reader.read([parent.id])
+    connectivity.assert_not_called()
     assert set(states) == {parent.id, child.id, independent.id}
     assert states[child.id].parent_id == parent.id
+    assert states[parent.id].runner_online
+    assert states[child.id].runner_online
+    assert not states[independent.id].runner_online
+    assert not disconnected[parent.id].runner_online
+    assert not disconnected[child.id].runner_online
     # Bounded reads only: trees through the root index (list_spawn_tree reads it in id order),
     # never a workspace-wide or per-owner listing, which scan the session history.
     assert listings

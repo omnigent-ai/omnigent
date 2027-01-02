@@ -1,4 +1,4 @@
-// Reveal Active File: what the Files tree header's focus button and its ⌘K row do
+// Reveal active file: what the Files tree header's focus button and its ⌘K row do
 // for the viewed file, and when they can. Both entry points post one request, which
 // the session's Files panel takes up once it's on screen.
 
@@ -13,9 +13,9 @@ import {
 import { activeFileTreePath } from "./activeFileTreePath";
 
 /** The header button's name, beside the tree it acts on. */
-export const REVEAL_ACTIVE_FILE_LABEL = "Reveal Active File";
+export const REVEAL_ACTIVE_FILE_LABEL = "Reveal active file";
 /** The same command's ⌘K name, which says where it reveals the file. */
-export const REVEAL_ACTIVE_FILE_PALETTE_LABEL = "Reveal Active File in Files Tree";
+export const REVEAL_ACTIVE_FILE_PALETTE_LABEL = "Reveal active file in Files tree";
 export const NO_ACTIVE_FILE_REASON = "Open a file to reveal it in the Files tree.";
 export const OUTSIDE_WORKSPACE_REASON = "The open file is outside this workspace’s Files tree.";
 export const HIDDEN_FILE_REASON = "The open file is hidden. Show hidden files to reveal it.";

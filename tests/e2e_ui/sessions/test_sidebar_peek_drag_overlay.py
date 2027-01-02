@@ -1,4 +1,4 @@
-"""Session previews use viewport coordinates even inside the translated peek sidebar."""
+"""Session drags in the peek sidebar keep the preview on the pointer and drop where released."""
 
 from __future__ import annotations
 
@@ -7,12 +7,17 @@ import re
 import uuid
 
 import httpx
+import pytest
 from playwright.sync_api import Page, expect
 
 from tests._helpers.polling import poll_until
 from tests._helpers.session import post_session_bundle
 from tests.e2e_ui.conftest import _build_hello_world_bundle
-from tests.e2e_ui.sessions._sidebar_helpers import sidebar_row, wait_for_sidebar_collapse
+from tests.e2e_ui.sessions._sidebar_helpers import (
+    sidebar_row,
+    wait_for_sidebar_collapse,
+    wait_for_sidebar_peek,
+)
 
 # A visible dot glued to the real pointer so recorded failure footage shows
 # the preview drifting away from the cursor. Inert for assertions.
@@ -97,8 +102,21 @@ def _peek_sidebar(page: Page) -> None:
         toggle_box["x"] + toggle_box["width"] / 2,
         toggle_box["y"] + toggle_box["height"] / 2,
     )
-    page.wait_for_timeout(700)
-    expect(page.locator("aside.conversations-sidebar")).to_have_class(re.compile(r"is-peek"))
+    wait_for_sidebar_peek(page)
+
+
+def _drag_row_and_hover(page: Page, session_id: str, target_x: float, target_y: float) -> None:
+    """Drag a session other than the open one; only those mount split drop zones over the chat."""
+    row_box = sidebar_row(page, session_id).bounding_box()
+    assert row_box is not None
+    grab_x, grab_y = row_box["x"] + 60, row_box["y"] + row_box["height"] / 2
+    page.mouse.move(grab_x, grab_y)
+    page.mouse.down()
+    page.mouse.move(grab_x + 4, grab_y + 4)
+    page.mouse.move(grab_x + 12, grab_y + 12)
+    page.mouse.move(target_x, target_y, steps=20)
+    # Hold longer than the peek card's 200 ms close delay, as a person would.
+    page.wait_for_timeout(500)
 
 
 def _seed_rows(base_url: str, count: int = 8) -> tuple[list[str], list[str]]:
@@ -154,8 +172,11 @@ def test_docked_drag_overlay_tracks_pointer(page: Page, seeded_session: tuple[st
         _cleanup(base_url, sids)
 
 
-def test_peek_drop_on_folder_files_session(page: Page, seeded_session: tuple[str, str]) -> None:
-    """Releasing a session over a folder in the PEEKING sidebar files it there."""
+@pytest.mark.parametrize("peek", [False, True], ids=["docked", "peek"])
+def test_drop_on_folder_files_session(
+    page: Page, seeded_session: tuple[str, str], peek: bool
+) -> None:
+    """Releasing a session over a folder header files it there and keeps the chat as is."""
     base_url, session_id = seeded_session
     titles, sids = _seed_rows(base_url, count=4)
     folder = f"Drop folder {uuid.uuid4().hex[:6]}"
@@ -173,20 +194,17 @@ def test_peek_drop_on_folder_files_session(page: Page, seeded_session: tuple[str
         page.set_viewport_size({"width": 1280, "height": 720})
         page.goto(f"{base_url}/c/{session_id}")
         expect(page.get_by_role("link", name=titles[-1], exact=True)).to_be_visible(timeout=15000)
-        _peek_sidebar(page)
+        page.evaluate(_CURSOR_DOT_JS)
+        if peek:
+            _peek_sidebar(page)
 
         header = page.get_by_role("button", name=folder, exact=True)
         expect(header).to_be_visible()
         header_box = header.bounding_box()
-        row_box = sidebar_row(page, dragged_id).bounding_box()
-        assert header_box is not None and row_box is not None
-        grab_x, grab_y = row_box["x"] + 60, row_box["y"] + row_box["height"] / 2
-        page.mouse.move(grab_x, grab_y)
-        page.mouse.down()
-        page.mouse.move(grab_x + 4, grab_y + 4)
-        page.mouse.move(grab_x + 12, grab_y + 12)
-        page.mouse.move(header_box["x"] + 40, header_box["y"] + header_box["height"] / 2, steps=20)
-        page.wait_for_timeout(500)
+        assert header_box is not None
+        _drag_row_and_hover(
+            page, dragged_id, header_box["x"] + 40, header_box["y"] + header_box["height"] / 2
+        )
         page.mouse.up()
 
         def filed() -> bool:
@@ -197,10 +215,12 @@ def test_peek_drop_on_folder_files_session(page: Page, seeded_session: tuple[str
             poll_until(filed, timeout_s=5.0, interval_s=0.25)
         except AssertionError:
             raise AssertionError(
-                f"session released over folder {folder!r} in the peek card was not filed "
-                f"into it; the page is at {page.url.removeprefix(base_url)}"
+                f"session released over folder {folder!r} was not filed into it; the page "
+                f"is at {page.url.removeprefix(base_url)} with "
+                f"{page.locator('[data-grid-session]').count()} chat pane(s)"
             ) from None
         expect(page).to_have_url(f"{base_url}/c/{session_id}")
+        expect(page.locator("[data-grid-session]")).to_have_count(1)
     finally:
         _cleanup(base_url, sids)
         if project_id is not None:
@@ -208,15 +228,20 @@ def test_peek_drop_on_folder_files_session(page: Page, seeded_session: tuple[str
                 httpx.delete(f"{base_url}/v1/projects/{project_id}", timeout=10.0)
 
 
-def test_peek_drop_on_row_reorders_session(page: Page, seeded_session: tuple[str, str]) -> None:
-    """Releasing a session over another row in the PEEKING sidebar moves it there."""
+@pytest.mark.parametrize("peek", [False, True], ids=["docked", "peek"])
+def test_drop_on_row_reorders_session(
+    page: Page, seeded_session: tuple[str, str], peek: bool
+) -> None:
+    """Releasing a session over another row moves it to that slot."""
     base_url, session_id = seeded_session
     titles, sids = _seed_rows(base_url, count=4)
     try:
         page.set_viewport_size({"width": 1280, "height": 720})
         page.goto(f"{base_url}/c/{session_id}")
         expect(page.get_by_role("link", name=titles[-1], exact=True)).to_be_visible(timeout=15000)
-        _peek_sidebar(page)
+        page.evaluate(_CURSOR_DOT_JS)
+        if peek:
+            _peek_sidebar(page)
 
         def seeded_order() -> list[str]:
             listed = page.locator("li[data-sidebar-session-id]").evaluate_all(
@@ -226,16 +251,11 @@ def test_peek_drop_on_row_reorders_session(page: Page, seeded_session: tuple[str
 
         before = seeded_order()
         assert sorted(before) == sorted(sids), before
-        row_box = sidebar_row(page, before[-1]).bounding_box()
         target_box = sidebar_row(page, before[1]).bounding_box()
-        assert row_box is not None and target_box is not None
-        grab_x, grab_y = row_box["x"] + 60, row_box["y"] + row_box["height"] / 2
-        page.mouse.move(grab_x, grab_y)
-        page.mouse.down()
-        page.mouse.move(grab_x + 4, grab_y + 4)
-        page.mouse.move(grab_x + 12, grab_y + 12)
-        page.mouse.move(grab_x, target_box["y"] + target_box["height"] / 2, steps=20)
-        page.wait_for_timeout(500)
+        assert target_box is not None
+        _drag_row_and_hover(
+            page, before[-1], target_box["x"] + 60, target_box["y"] + target_box["height"] / 2
+        )
         expect(page.get_by_test_id("session-order-insertion")).to_be_visible()
         page.mouse.up()
 
@@ -247,13 +267,14 @@ def test_peek_drop_on_row_reorders_session(page: Page, seeded_session: tuple[str
 
 
 def test_peek_drag_out_over_chat_splits_it(page: Page, seeded_session: tuple[str, str]) -> None:
-    """A session dragged from the PEEKING sidebar out over the chat still opens as a split."""
+    """A session dragged from the peeking sidebar out over the chat opens as a split."""
     base_url, session_id = seeded_session
     titles, sids = _seed_rows(base_url, count=3)
     try:
         page.set_viewport_size({"width": 1280, "height": 720})
         page.goto(f"{base_url}/c/{session_id}")
         expect(page.get_by_role("link", name=titles[-1], exact=True)).to_be_visible(timeout=15000)
+        page.evaluate(_CURSOR_DOT_JS)
         _peek_sidebar(page)
 
         row_box = sidebar_row(page, sids[1]).bounding_box()
@@ -269,7 +290,6 @@ def test_peek_drag_out_over_chat_splits_it(page: Page, seeded_session: tuple[str
         page.mouse.move(
             zone_box["x"] + zone_box["width"] / 2, zone_box["y"] + zone_box["height"] / 2, steps=20
         )
-        # Hold past the peek card's close grace period before releasing.
         page.wait_for_timeout(600)
         expect(page.get_by_test_id("grid-drop-ghost")).to_be_visible()
         page.mouse.up()

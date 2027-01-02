@@ -6,6 +6,10 @@ import pytest
 
 from omnigent.db.db_models import SqlConversation
 from omnigent.errors import OmnigentError
+from omnigent.stores.conversation_store.overrides import (
+    _SESSION_OVERRIDE_KEYS,
+    decode_session_overrides,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 
@@ -25,3 +29,12 @@ def test_encoded_override_limit_preserves_prior_row(
     saved = store.get_conversation(conv.id)
     assert saved.model_override == model
     assert saved.title == "original"
+
+
+@pytest.mark.parametrize("raw", [None, "", "{}"])
+def test_decoding_no_stored_overrides_returns_a_new_all_unset_dict(raw: str | None) -> None:
+    """Callers read, modify and write the result, so it must never be shared."""
+    first = decode_session_overrides(raw)
+    assert list(first.items()) == [(key, None) for key in _SESSION_OVERRIDE_KEYS]
+    first["model_override"] = "changed"
+    assert decode_session_overrides(raw)["model_override"] is None

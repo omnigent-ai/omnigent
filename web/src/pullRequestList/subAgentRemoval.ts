@@ -226,12 +226,11 @@ export function removalOutcome(
 }
 
 /**
- * Where removing several rows unlinks them from: in a sentence and in title case for labels,
- * and a detail naming every session they leave and every one that still links them.
+ * Where removing several rows unlinks them from, in a sentence, and a detail naming every
+ * session they leave and every one that still links them.
  */
 export function removalPlace(removals: readonly RowRemoval[]): {
   text: string;
-  title: string;
   detail: string | null;
 } {
   const own = removals.some((removal) => removal.targets.length > removal.fromSubAgents.length);
@@ -245,7 +244,7 @@ export function removalPlace(removals: readonly RowRemoval[]): {
     [...kept.values()],
     removals.some((removal) => removal.ownershipPending),
   );
-  if (agents.size === 0) return { text: "this session", title: "This Session", detail: keptNote };
+  if (agents.size === 0) return { text: "this session", detail: keptNote };
   const detail = [
     `Unlinks them from ${names([...(own ? [THIS_SESSION] : []), ...agents.values()])}.`,
     keptNote,
@@ -254,9 +253,9 @@ export function removalPlace(removals: readonly RowRemoval[]): {
     .join(" ");
   if (!own && agents.size === 1) {
     const name = [...agents.values()][0]!.name;
-    return { text: name, title: name, detail };
+    return { text: name, detail };
   }
   return own
-    ? { text: "this session and its agents", title: "This Session and Its Agents", detail }
-    : { text: "this session’s agents", title: "This Session’s Agents", detail };
+    ? { text: "this session and its agents", detail }
+    : { text: "this session’s agents", detail };
 }

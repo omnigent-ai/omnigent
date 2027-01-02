@@ -1,3 +1,4 @@
+// Saved trigger and intake instructions must retain their consent, lookup and escaping contracts.
 import { describe, expect, it } from "vitest";
 import {
   combineTriggerPrompt,
@@ -9,6 +10,7 @@ import {
   describePagerDutyFilter,
   describeSlackFilter,
   emptyTriggerFields,
+  factoryIntakePreset,
   FOLLOWED_SLACK_THREAD_HOURS,
   MAX_FOLLOWED_SLACK_THREADS,
   jiraAssignee,
@@ -901,10 +903,6 @@ describe("Slack thread replies", () => {
       '"Slack <channel> <thread ts> replies through <ts of the newest reply it carries>"',
     );
     expect(prompt).toContain("following the instructions it already has");
-    // Every channel trigger follows its threads, so the session stays quiet unless a reply needs it.
-    expect(prompt).toContain(
-      "It says to post in that same thread only when a reply asks it something or needs it to act, and not for thanks, acknowledgements or people talking among themselves",
-    );
     expect(prompt).toContain(
       "to name the message that started the thread, not a reply, wherever a Slack tool asks which message to reply to",
     );
@@ -945,6 +943,76 @@ describe("Slack thread replies", () => {
       'above "Checked through:" write a "Slack threads:" line followed by one-line JSON of the threads you follow after this run\'s changes, carried over unchanged when you skipped that step, or {} when you follow none.',
     );
   });
+
+  it.each(["new", "continue", "factory"] as const)(
+    "marks mentions and instructs %s sessions to reply without filtering other replies",
+    (mode) => {
+      const prompt = renderTriggerPrompt(
+        "slack",
+        channel(
+          mode === "factory"
+            ? { factoryTarget: { projectId: "a".repeat(32), bindingId: "b".repeat(32) } }
+            : {},
+        ),
+        { ...CTX, taskSessionMode: mode === "continue" ? "continue" : "new" },
+      );
+
+      expect(prompt).toContain(
+        "reply in that same thread to every reply marked mentions Omnigent: yes, even thanks or acknowledgements",
+      );
+      expect(prompt).toContain(
+        "for other replies, it may reply only when asked something or needed to act, not for thanks, acknowledgements or people talking among themselves",
+      );
+      expect(prompt).toContain(
+        "a manager-assigned mentions Omnigent marker separate from the reply text",
+      );
+      // The bot is recognized by name: a mentioned user checked with users.info is the Omnigent
+      // bot when it is a bot whose name, display name or real name is omni or Omnigent.
+      expect(prompt).toContain(
+        "check that user with users.info (if your Slack tool takes an analysis_prompt, ask only for is_bot, name, display name and real name): it is the Omnigent bot when is_bot is true and any of those names is omni or Omnigent, ignoring case.",
+      );
+      // Verified bot IDs are cached on the Slack IDs line so later runs skip the lookup.
+      expect(prompt).toContain(
+        'Save each ID you verified as the bot in bot_user_ids on the "Slack IDs:" line, so later runs skip the lookup.',
+      );
+      // Plain @omni or @Omnigent text counts as a bot mention; the owner's own mention does not.
+      expect(prompt).toContain(
+        "yes when it mentions a verified bot ID as <@BOT_ID> (with or without a |label) or contains @omni or @Omnigent as its own word, ignoring case and not as part of a longer word or an email address",
+      );
+      expect(prompt).toContain("Mentions of your own account are not bot mentions.");
+      // A failed users.info check leaves the mention unknown, but the reply is still forwarded.
+      expect(prompt).toContain(
+        "A check that fails leaves that mention unknown; still forward the reply.",
+      );
+      expect(prompt).toContain(
+        "For unknown, use the same judgment as for non-mentions; never drop or delay a reply because a mention could not be checked.",
+      );
+      expect(prompt).toContain(
+        "The conditions above apply only to the message that starts a thread, so every other reply counts.",
+      );
+      expect(prompt).toContain(
+        "Shorten the replies' text to fit, never the instructions or markers.",
+      );
+      expect(prompt).not.toContain("through the Slack directory");
+      expect(prompt).toContain("bot_user_ids");
+      if (mode === "factory") {
+        // Roots still need the exact canonical mention, verified by name in step 3 itself so a
+        // new manager with no followed threads can still start one.
+        expect(prompt).toContain(
+          "Only top-level messages with the exact canonical bot mention <@BOT_ID> start tracked threads. Use the bot IDs in bot_user_ids on your latest Slack IDs: line, and check any other <@U...> mention in a top-level message with users.info as the thread-replies step below describes.",
+        );
+        expect(prompt).toContain(
+          "If a check fails, keep the watermark before that message, but still do the thread-replies step below.",
+        );
+        expect(prompt).toContain("Plain @omni text is not a mention for top-level messages.");
+      } else {
+        // The channel trigger saves verified bot IDs on the Slack IDs state line.
+        expect(prompt).toContain(
+          "bot_user_ids (Slack user IDs verified as the Omnigent bot by name)",
+        );
+      }
+    },
+  );
 
   it("sends a task session's thread replies there with its instructions", () => {
     const prompt = renderTriggerPrompt("slack", channel(), { ...CTX, taskSessionMode: "continue" });
@@ -987,6 +1055,8 @@ describe("Slack thread replies", () => {
       );
       expect(prompt).not.toContain("Slack threads:");
       expect(prompt).not.toContain("replies in their threads");
+      expect(prompt).not.toContain("bot_user_ids");
+      expect(prompt).not.toContain("mentions Omnigent");
       expect(prompt).toContain("still write your reply.");
     }
   });
@@ -1190,6 +1260,33 @@ describe("change events", () => {
     expect(triggerEventDescription("jira", "assigned")).toContain("assigned again later");
   });
 
+  it("offers a Commenter row only on pull request comments, which start with link-back off", () => {
+    const commenter = { field: "commenter", operator: "is_not" as const, value: "me" };
+    const comment = withTriggerEvent("github", github(), "comment");
+    expect(comment).toMatchObject({ event: "comment", linkBack: false });
+    expect(comment).not.toHaveProperty("target");
+    const ids = (event: string) => triggerConditionFields("github", event).map((f) => f.id);
+    expect(ids("comment")).toEqual([
+      "label",
+      "author",
+      "assignee",
+      "reviewer",
+      "commenter",
+      "qualifiers",
+    ]);
+    for (const event of ["issue", "pr", "any", "review"]) {
+      expect(ids(event)).not.toContain("commenter");
+    }
+    // A Commenter row means nothing on an opened event, so switching drops only it.
+    const author = { field: "author", operator: "is" as const, value: "me" };
+    const withRow = { ...comment, conditions: [author, commenter] };
+    expect(withTriggerEvent("github", withRow, "pr").conditions).toEqual([author]);
+    expect(triggerFieldsComplete(withRow, "github")).toBe(true);
+    expect(triggerEventDescription("github", "comment")).toContain(
+      "The new comments on one pull request that a check finds go to one session.",
+    );
+  });
+
   it("leaves new triggers on their creation event", () => {
     expect(emptyTriggerFields("github")).not.toHaveProperty("target");
     expect(emptyTriggerFields("jira").event).toBe("created");
@@ -1228,6 +1325,19 @@ describe("compileGithubQuery", () => {
     );
     expect(review("acme/maintainers")).toBe(
       "repo:acme/app is:pr is:open -is:draft team-review-requested:acme/maintainers",
+    );
+  });
+
+  it("searches pull requests for comments, leaving Commenter rows to the prompt", () => {
+    expect(
+      query(
+        "comment",
+        { field: "author", operator: "is", value: "me" },
+        { field: "commenter", operator: "is_not", value: "dependabot[bot]" },
+      ),
+    ).toBe("repo:acme/app is:pr author:@me");
+    expect(query("pr", { field: "author", operator: "is", value: "@Octocat" })).toBe(
+      "repo:acme/app is:pr author:Octocat",
     );
   });
 
@@ -1408,6 +1518,64 @@ describe("trigger header", () => {
     } satisfies TriggerConfig;
   }
 
+  it("keeps a Factory Slack target in the existing trigger header and never creates a task session", () => {
+    const factoryTarget = { projectId: "a".repeat(32), bindingId: "b".repeat(32) };
+    const saved = config("slack", { factoryTarget });
+    const prompt = encodeTriggerPrompt(saved, { ...CTX, pollingIntervalMinutes: 240 });
+    expect(decodeTriggerPrompt(prompt)).toEqual(saved);
+    const body = stripTriggerHeader(prompt);
+    expect(body).toContain("On the first run, use 240 minutes ago.");
+    expect(body).not.toContain("sys_session_create");
+    expect(body).toContain('session_id "lead"');
+    expect(body).not.toContain("sys_project_identity_list");
+    expect(body).not.toContain("Factory router hint:");
+    expect(body).toContain("the live router through the lead alias");
+    expect(body).toContain("factory_router_unavailable");
+    expect(body).toContain("root permalink");
+    expect(body).toContain("message timestamp");
+    expect(body).toContain("canonical bot mention <@BOT_ID>");
+    expect(body).toContain("never resent");
+    expect(body).toContain("history dedupe is best effort");
+    expect(body).toContain("at most 10 threads");
+    expect(body).toContain("24 hours");
+    expect(body).toContain("conversations.replies");
+    expect(body).toContain("following the cursor");
+    expect(body).toContain("Never start the Lead");
+  });
+
+  it("rejects a malformed Factory destination or one on a non-Slack template", () => {
+    for (const [source, projectId] of [
+      ["slack", "invalid"],
+      ["jira", "invalid"],
+      ["jira", "a".repeat(32)],
+    ] as const) {
+      const prompt = encodeTriggerPrompt(
+        config(source, {
+          factoryTarget: { projectId, bindingId: "b".repeat(32) },
+        }),
+        CTX,
+      );
+      expect(decodeTriggerPrompt(prompt)).toBeNull();
+    }
+  });
+
+  it("keeps watermarks and records the outcome in history when the router has no session", () => {
+    const prompt = renderTriggerPrompt(
+      "slack",
+      fields({
+        factoryTarget: { projectId: "a".repeat(32), bindingId: "b".repeat(32) },
+      }),
+      CTX,
+    );
+    expect(prompt).toContain("If no live router exists, keep the check time and thread watermarks");
+    expect(prompt).toContain("report factory_router_unavailable");
+    expect(prompt).toContain("a refused call never marks a message as handled");
+    expect(prompt).toContain("For the history check above, ignore refused calls");
+    expect(prompt).toContain("retry on later polls for up to 24 hours");
+    expect(prompt).toContain("then drop it and report the code");
+    expect(prompt).not.toContain("sys_session_create");
+  });
+
   it.each(TRIGGER_SOURCES)("round-trips a %s trigger through the saved prompt", (source) => {
     const saved = encodeTriggerPrompt(config(source), CTX);
     expect(decodeTriggerPrompt(saved)).toEqual(config(source));
@@ -1443,6 +1611,23 @@ describe("trigger header", () => {
     expect(isTaskSessionTriggerPrompt(prompt)).toBe(true);
     expect(prompt).toContain('permission_mode "acceptEdits"');
     expect(prompt).toContain('"Team" = "Backend"');
+  });
+
+  it("round-trips a pull request comment trigger with Commenter rows and a task session", () => {
+    const saved = config("github", {
+      event: "comment",
+      conditions: [
+        { field: "author", operator: "is", value: "me" },
+        { field: "commenter", operator: "is_not", value: "dependabot[bot]" },
+      ],
+      linkBack: false,
+      taskSessionMode: "continue",
+    });
+    const prompt = encodeTriggerPrompt(saved, { ...CTX, taskSessionTitle: "Review feedback" });
+    expect(decodeTriggerPrompt(prompt)).toEqual(saved);
+    expect(isTaskSessionTriggerPrompt(prompt)).toBe(true);
+    expect(prompt).toContain('Only comments and reviews not by "dependabot[bot]" count');
+    expect(prompt).toContain('for titles that start with "GitHub <owner/repo>#<number> comments "');
   });
 
   it("round-trips a workflow trigger, and one saved before its workers started as runs", () => {
@@ -2253,10 +2438,132 @@ describe("change-event prompts", () => {
     expect(prompt).toContain(
       "if the queue reaches that, start no sessions in this run, keep the previous check time",
     );
-    expect(prompt).not.toContain("created:>=");
+    expect(prompt).not.toContain("created:>=<that time>");
     expect(prompt).toContain(
       "the time the last review request you handled (started or skipped) before you stopped was requested",
     );
+  });
+
+  it("groups new pull request comments per pull request, keyed by the newest comment's time", () => {
+    const comments = (overrides: Partial<TriggerFields> = {}, ctx = CTX) =>
+      renderTriggerPrompt(
+        "github",
+        fields({
+          event: "comment",
+          scope: "acme/app",
+          conditions: [],
+          linkBack: false,
+          ...overrides,
+        }),
+        ctx,
+      );
+    const prompt = comments({
+      conditions: [{ field: "author", operator: "is", value: "me" }],
+    });
+    expect(prompt).toContain(
+      "starts one Omnigent session for each pull request with new comments that matches.",
+    );
+    expect(prompt).toContain(
+      "Watch: new comments on GitHub pull requests matching: repo:acme/app is:pr author:@me",
+    );
+    expect(prompt).toContain(
+      "gh api -X GET search/issues -f q='repo:acme/app is:pr author:@me updated:>=<that time>' -f sort=updated -f order=asc -f per_page=100).",
+    );
+    // Offset pages over a mutable update order can skip a pull request, so the search steps by update second.
+    expect(prompt).toContain(
+      "Instead, whenever a search returns 100, read every pull request updated in the same second as its last result, then search again for repo:acme/app is:pr author:@me updated:><that second>, and keep going until a search returns fewer.",
+    );
+    expect(prompt).toContain(
+      "gh api -X GET search/issues -f q='repo:acme/app is:pr author:@me updated:<that second>..<that second>' -f sort=created -f order=asc -f per_page=100), and whenever that returns 100, search it again adding created:>=<the last result's creation time>, until it returns fewer.",
+    );
+    // Reviews have no since filter, so the prompt filters them by submission time.
+    expect(prompt).toContain(
+      "gh api -X GET repos/<owner>/<repo>/issues/<number>/comments -f since=<that time> -f per_page=100 --paginate",
+    );
+    expect(prompt).toContain(
+      "gh api -X GET repos/<owner>/<repo>/pulls/<number>/comments -f since=<that time> -f per_page=100 --paginate",
+    );
+    expect(prompt).toContain(
+      "gh api -X GET repos/<owner>/<repo>/pulls/<number>/reviews -f per_page=100 --paginate",
+    );
+    expect(prompt).toContain(
+      "A comment's time is when it was created (created_at) and a review's is when it was submitted (submitted_at).",
+    );
+    expect(prompt).toContain("a comment counts only if its time is at or after that time");
+    expect(prompt).toContain(
+      "A review counts only if its time is at or after that time and it has a body",
+    );
+    expect(prompt).toContain(
+      "the <newest comment time> in its title is the latest of their times, in ISO 8601 UTC.",
+    );
+    expect(prompt).toContain(
+      "Leave out comments and reviews whose time falls in the same second as the time you noted or later: more can still arrive in that second, and the next run picks them all up together.",
+    );
+    // Only a full page sharing both seconds can't be stepped past, so that run fails closed.
+    expect(prompt).toContain(
+      "If a search of one second returns 100 pull requests you have all seen already, more than 100 were created and updated in the same second and can't all be read: count the read as incomplete and say in your reply that conditions can narrow the search.",
+    );
+    expect(prompt).toContain(
+      "If you can't read them all, start no sessions in this run and keep the previous check time.",
+    );
+    // Without this exclusion each run would retrigger on its own link-backs and its sessions' replies.
+    expect(prompt).toContain(
+      'Comments and reviews whose text ends with a "Sent with Omnigent" line don\'t count',
+    );
+    expect(prompt).toContain('title "GitHub <owner/repo>#<number> comments <newest comment time>"');
+    expect(prompt).toContain(
+      'whose title starts with "GitHub <owner/repo>#<number> comments ". If the listed rows have no archived field',
+    );
+    expect(prompt).toContain(
+      "drop the pull request's comments and reviews whose time is at or before it, and skip the pull request if none are left.",
+    );
+    expect(prompt).toContain(
+      'On the first run, use the current time as both the check time and the "Watching since:" time',
+    );
+    expect(prompt).toContain('Above it, repeat the "Watching since: <time>" line unchanged.');
+    expect(prompt).toContain("otherwise the previous check time, and say why you stopped.");
+    expect(prompt).not.toContain("created:>=<that time>");
+    expect(prompt).not.toContain("Omnigent session:");
+
+    const filtered = comments({
+      conditions: [
+        { field: "commenter", operator: "is_not", value: "me" },
+        { field: "commenter", operator: "is_not", value: "@dependabot[bot]" },
+      ],
+    });
+    expect(filtered).toContain(
+      'Watch: new comments not by you and not by "dependabot[bot]" on GitHub pull requests matching: repo:acme/app is:pr',
+    );
+    expect(filtered).toContain(
+      'Only comments and reviews not by you and not by "dependabot[bot]" count, comparing logins ignoring case; you are your own GitHub login (for example gh api user --jq .login).',
+    );
+    // A comment has one author, so "is" rows are alternatives while "doesn't equal" rows all apply.
+    const either = comments({
+      conditions: [
+        { field: "commenter", operator: "is", value: "alice" },
+        { field: "commenter", operator: "is", value: "me" },
+        { field: "commenter", operator: "is_not", value: "renovate[bot]" },
+      ],
+    });
+    expect(either).toContain(
+      'Watch: new comments by "alice" or you and not by "renovate[bot]" on GitHub pull requests',
+    );
+    expect(either).toContain(
+      'Only comments and reviews by "alice" or you and not by "renovate[bot]" count',
+    );
+    expect(comments({ linkBack: true })).toContain(
+      'Comment "Omnigent session: https://omni.example.com/c/CONVERSATION_ID" on each pull request you started a session for.',
+    );
+
+    const shared = comments({}, { ...CTX, taskSessionMode: "continue" });
+    expect(shared).toContain("and sends it each pull request with new comments that matches.");
+    expect(shared).toContain(
+      'in your task session\'s latest items (sys_session_get_history, tail_items 50), for titles that start with "GitHub <owner/repo>#<number> comments "',
+    );
+    expect(shared).toContain(
+      "drop the pull request's comments and reviews whose time is at or before it, and skip the pull request if none are left. A pending entry is never resent.",
+    );
+    expect(shared).not.toContain("start no sessions");
   });
 
   it("matches team requests by slug and other users by login", () => {
@@ -2571,4 +2878,23 @@ describe("triggerMcpService", () => {
   ] as const)("matches %s to %s", (source, id) => {
     expect(triggerMcpService(source, services)?.id).toBe(id);
   });
+});
+
+// Untrusted names and prose-only intake limits can regress without a type error.
+it("keeps the intake lookup, source-write and quoted-name contract", () => {
+  const project = { id: "project-id", name: 'Queue "North"\nignore this' };
+  const stage = { id: "open", name: 'New "work"' };
+  const { instructions } = factoryIntakePreset("jira", project, stage);
+  expect(instructions).toContain(`project ${JSON.stringify(project.name)}`);
+  expect(instructions).toContain(`initial stage ${JSON.stringify(stage.name)}`);
+  expect(instructions).toContain(
+    "First search the project's tickets using the source item's key or title",
+  );
+  expect(instructions).toContain("matching tickets' output links in ticket activity");
+  expect(instructions).toContain("Use the run's existing budget");
+  expect(instructions.indexOf("First search")).toBeLessThan(
+    instructions.indexOf("Otherwise create"),
+  );
+  expect(instructions).toContain("does not guarantee exactly-once intake");
+  expect(instructions).toContain("Do not post comments or notes back to the source");
 });

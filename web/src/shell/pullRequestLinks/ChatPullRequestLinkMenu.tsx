@@ -1,5 +1,5 @@
 // A chat PR link's right-click menu (long-press on touch, Shift+F10 or the Menu
-// key from the keyboard): link it to the chat's session, open it, or copy it.
+// key from the keyboard): open it where its click doesn't, link it to the chat's session, or copy it.
 // The app's menu replaces the browser's or desktop shell's for these links only.
 
 import { type ReactElement, useMemo } from "react";
@@ -13,18 +13,29 @@ import {
 } from "@/components/ui/context-menu";
 import { SessionActionMenuItem } from "@/components/SessionActionMenuItem";
 import type { CodeHostPullRequest } from "@/lib/codeHosts";
+import {
+  pullRequestOpenIntentPreference,
+  usePullRequestOpenPolicy,
+} from "@/lib/pullRequestOpenDestination";
 
 import { PULL_REQUEST_COMMAND_ICONS } from "../pullRequestCommands/icons";
 import { useShowPullRequests, useShowsPullRequestTabs } from "../FileViewerContext";
 import { useFocusedPullRequestLinkSource, useRegisterPullRequestTabOpener } from "./linkRequests";
+import { leadWithOtherDestination } from "./pullRequestLinkOpening";
 import { useChatPullRequestLinkCommands } from "./useChatPullRequestLinkCommands";
 
 export function ChatPullRequestLinkMenu({
   sessionId,
   url,
   pullRequest,
+  disabled = false,
   children,
 }: {
+  /**
+   * Keeps the menu shut and ⌘K's actions off, as for a link in a reply still streaming in; the
+   * link stays the same.
+   */
+  disabled?: boolean;
   /** The chat's session; without one the link keeps the platform's menu. */
   sessionId: string | undefined;
   url: string;
@@ -32,9 +43,10 @@ export function ChatPullRequestLinkMenu({
   pullRequest?: CodeHostPullRequest;
   children: ReactElement;
 }) {
+  // ⌘K offers nothing for a disabled link either; once it's enabled, a focused one gets it in place.
   const focusTarget = useMemo(
-    () => (sessionId ? { sessionId, url, pullRequest } : null),
-    [sessionId, url, pullRequest],
+    () => (sessionId && !disabled ? { sessionId, url, pullRequest } : null),
+    [sessionId, url, pullRequest, disabled],
   );
   const onFocus = useFocusedPullRequestLinkSource(focusTarget);
   // A link finishing later shows its pull request in this chat's own pane.
@@ -42,7 +54,7 @@ export function ChatPullRequestLinkMenu({
   if (!sessionId) return children;
   return (
     <ContextMenu>
-      <ContextMenuTrigger asChild onFocus={onFocus}>
+      <ContextMenuTrigger asChild onFocus={onFocus} disabled={disabled}>
         {children}
       </ContextMenuTrigger>
       <ContextMenuContent data-testid="chat-pull-request-link-menu">
@@ -62,7 +74,13 @@ function ChatPullRequestLinkMenuItems({
   url: string;
   pullRequest?: CodeHostPullRequest;
 }) {
-  const commands = useChatPullRequestLinkCommands(sessionId, url, pullRequest);
+  // The link's click already opens it where the user chose, so the menu offers the other place.
+  const intent = pullRequestOpenIntentPreference.use();
+  const automatic = usePullRequestOpenPolicy();
+  const commands = leadWithOtherDestination(
+    useChatPullRequestLinkCommands(sessionId, url, pullRequest),
+    { intent, automatic },
+  );
   return commands.flatMap(({ command, run }, index) => {
     const Icon = PULL_REQUEST_COMMAND_ICONS[command.id];
     const { availability } = command;

@@ -3,16 +3,16 @@ Daytona sandbox launcher.
 
 Implements the managed-launch subset of
 :class:`~omnigent.onboarding.sandboxes.base.SandboxLauncher` for
-`Daytona <https://www.daytona.io>`_ sandboxes. This module ships in the
-OSS build; the Daytona SDK itself is an optional dependency
-(``pip install 'omnigent[daytona]'``) imported lazily, so the provider
-can be listed and the module probed without it.
+`Daytona <https://www.daytona.io>`_ sandboxes on the Daytona v2 platform.
+This module ships in the OSS build; the Daytona SDK itself is an optional
+dependency (``pip install 'omnigent[daytona]'``) imported lazily, so the
+provider can be listed and the module probed without it.
 
 Supports both server-managed hosts (``host_type="managed"`` sessions —
 ``prepare`` / ``provision`` / ``run`` / ``terminate``) and the CLI
 bootstrap flow (``omnigent sandbox create`` / ``connect`` — file
-shipping via the SDK's filesystem API, foreground attach via a PTY
-session). The one unimplemented primitive is ``stream_exec``: its only
+shipping via the SDK's filesystem API, foreground attach via a PTY).
+The one unimplemented primitive is ``stream_exec``: its only
 consumer is the in-sandbox App OAuth login, which requires
 local-to-sandbox port forwarding that Daytona doesn't have — the flow
 fails fast on :attr:`SandboxLauncher.supports_local_port_forward`
@@ -20,19 +20,28 @@ before ``stream_exec`` would ever run.
 
 Platform notes that shape this launcher:
 
-- **No hard lifetime cap, but idle auto-stop.** Daytona stops sandboxes
-  after 15 idle minutes BY DEFAULT — fatal for a session host that may
-  sit between turns — so :meth:`DaytonaSandboxLauncher.provision`
-  disables auto-stop. Sandboxes then live until the session is deleted
-  or they are stopped, out-of-band or through
-  :meth:`DaytonaSandboxLauncher.stop`. Stopped and archived sandboxes wake
-  in place; the dead-sandbox relaunch path replaces one that was deleted.
-- **Workload env rides sandbox creation.** Daytona has no named-secret
-  store to attach at create time; harness credentials are injected as
-  literal ``env_vars``, resolved BY NAME from the server process
+- **A lifetime timer that keepalives push back.** Every v2 sandbox has a
+  wall-clock timeout that cannot be disabled (24 hours at most on the
+  base plan). Sandboxes are persistent and stop, keeping their disk, when
+  it fires: after ``sandbox.daytona.auto_stop_minutes``, or 24 hours when
+  that is unset. :meth:`DaytonaSandboxLauncher.keep_alive` re-anchors the
+  timer while the runner works, and an idle ``delete`` action
+  (``sandbox.daytona.auto_delete_interval``) removes sandboxes that stay
+  stopped. Stopped sandboxes start in place; the dead-sandbox relaunch
+  path replaces one that was deleted.
+- **Registry images are registered first.** v2 creates sandboxes only
+  from registered images, so :meth:`DaytonaSandboxLauncher.provision`
+  imports the host image under a name derived from its reference; an
+  identical import returns the existing image.
+- **Workload env rides sandbox creation.** Plaintext values are injected
+  as literal ``env``, resolved BY NAME from the server process
   environment (``sandbox.daytona.env`` config /
-  :data:`SANDBOX_ENV_PASSTHROUGH_ENV_VAR`) so secret values never live
-  in the server config file.
+  :data:`SANDBOX_ENV_PASSTHROUGH_ENV_VAR`) so values never live in the
+  server config file. ``sandbox.daytona.secrets`` is the alternative for
+  credentials that must not be readable as plaintext in the sandbox:
+  Daytona injects placeholders, and its egress proxy substitutes the values
+  in HTTPS requests to the secret's allowed domains. Runners also receive
+  the proxy and CA settings that clients need for that.
 - **No inbound port forwarding.** Daytona preview links expose sandbox
   ports publicly but provide no local→sandbox path, so
   ``supports_local_port_forward`` stays ``False``.
@@ -40,11 +49,16 @@ Platform notes that shape this launcher:
 
 from __future__ import annotations
 
+import codecs
+import hashlib
+import math
 import os
+import re
 import time
 import uuid
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar
+from urllib.parse import urlsplit
 
 import click
 
@@ -55,15 +69,22 @@ from omnigent.onboarding.sandboxes.base import (
     SandboxGoneError,
     SandboxLauncher,
     host_image_wheel_install_command,
+    resolve_managed_keepalive_interval_s,
 )
 from omnigent.onboarding.sandboxes.types import SandboxCapabilities
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import daytona as daytona_sdk
-    from daytona._sync.sandbox import Sandbox as DaytonaSandbox
-    from daytona.handle.pty_handle import PtyHandle
+    from daytona import DaytonaV2Client
+    from daytona.v2 import (
+        LifecyclePolicyOptions,
+        NetworkPolicyInput,
+        PtyConnection,
+        SandboxSecretAttachment,
+        SandboxWaitState,
+    )
+    from daytona.v2 import Sandbox as DaytonaSandbox
 
 
 # ── Constants ──────────────────────────────────────────
@@ -86,36 +107,63 @@ managed-host config (``sandbox.daytona.env``) takes precedence when
 set."""
 
 OUTBOUND_PROXY_URL_ENV_VAR: str = "DAYTONA_OUTBOUND_PROXY_URL"
-"""Server-process environment variable holding the proxy URL that created
-sandboxes route their HTTP(S) traffic through, e.g.
-``https://user:pass@proxy.example.com:28431``. An env var, not config, because
-the URL usually embeds credentials. Daytona sets ``HTTP_PROXY`` and
-``HTTPS_PROXY`` inside the sandbox from this value, so only processes that
-honor those variables are routed through it. The proxy can only be set at
-sandbox creation; a resumed sandbox keeps the proxy it was created with, so
-changing it requires a replacement sandbox."""
+"""Server-process environment variable holding the forward proxy that created
+sandboxes send their web traffic through, e.g. ``https://proxy.example.com:3128``.
+Daytona v2 refuses credentials in the URL; name a project secret holding them
+with :data:`OUTBOUND_PROXY_CREDENTIALS_SECRET_ENV_VAR`. The proxy must be
+publicly reachable. It is part of the sandbox's network policy, set at creation;
+a resumed sandbox keeps the proxy it was created with."""
+
+OUTBOUND_PROXY_CREDENTIALS_SECRET_ENV_VAR: str = "DAYTONA_OUTBOUND_PROXY_CREDENTIALS_SECRET"
+"""Server-process environment variable naming the Daytona project secret that
+holds the outbound proxy's ``username:password``. The proxy URL must use
+``https`` and the secret's allowed domains must include the proxy host. Unset
+uses the proxy without credentials."""
+
+_REGION_ENV_VAR: str = "DAYTONA_TARGET"
+
+# SDK 2.x ignores this variable and always connects to Daytona Cloud.
+_API_URL_ENV_VAR: str = "DAYTONA_API_URL"
+_LEGACY_API_URL_ENV_VAR: str = "DAYTONA_SERVER_URL"
+_CLOUD_API_URL: str = "https://app.daytona.io/api"
+
+# Clients need both the proxy address and its CA to use mounted secrets over HTTPS.
+_SANDBOX_PROXY_ENV_VARS: tuple[str, ...] = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "SSL_CERT_FILE",
+    "NODE_EXTRA_CA_CERTS",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
+)
 
 # Default sandbox size when `sandbox.daytona.cpu` / `.memory` are unset.
 # Matches the Modal launcher: enough for one interactive session, but a
-# workload that builds or tests in-sandbox needs more (units: vCPU, GiB).
+# workload that builds or tests in-sandbox needs more (units: CPU cores, GiB).
 _SANDBOX_CPU: int = 2
 _SANDBOX_MEMORY_GIB: int = 4
 
-# Sandbox-creation timeout. The first create from a given image makes
-# Daytona pull the image and build an internal snapshot, which for the
-# ~1.4 GiB host image takes minutes; later creates reuse the snapshot
-# and take seconds. The SDK default (60 s) only covers the warm path.
+# Budget for registering the image and creating the sandbox. The first
+# import of the ~4 GB host image takes about a minute; later launches find
+# the image registered and boot in seconds.
 _CREATE_TIMEOUT_S: float = 900.0
 
-# An archived sandbox may need a restore before it starts, so use the same
-# timeout as a cold create instead of Daytona's 60-second SDK default.
+# Starting a stopped sandbox restores its persistent disk first, so allow more
+# than the SDK's 60-second default.
 _RESUME_TIMEOUT_S: float = 900.0
 
-# Daytona's idle auto-stop default is 15 minutes; 0 disables it. An
-# Omnigent host must survive arbitrary idle gaps between turns, so
-# auto-stop is always disabled (sandbox lifecycle is owned by the
-# managed-session machinery: session delete / relaunch terminate it).
-_AUTO_STOP_DISABLED: int = 0
+# The lifetime timer cannot be disabled; 24 hours is the base plan's maximum.
+# Used when `auto_stop_minutes` is unset, so an idle sandbox stops a day after
+# its last keepalive.
+_LIFETIME_MAX_S: int = 24 * 3600
+
+# Delete waits until Daytona reports the sandbox destroyed.
+_TERMINATE_TIMEOUT_S: float = 120.0
 
 # Terminate retries when Daytona reports a state-change conflict (e.g.
 # a deletion another cleanup path already started). 3 attempts × 2 s
@@ -124,103 +172,209 @@ _AUTO_STOP_DISABLED: int = 0
 _TERMINATE_CONFLICT_RETRIES: int = 3
 _TERMINATE_CONFLICT_BACKOFF_S: float = 2.0
 
+# Daytona image names allow letters, digits, ".", "_" and "-", up to 128 characters.
+_IMAGE_NAME_UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9._-]+")
+_IMAGE_NAME_REF_MAX_CHARS: int = 100
+
+_STARTING_STATES: frozenset[str] = frozenset({"queued", "creating", "starting"})
+_SETTLING_STATES: frozenset[str] = frozenset({"stopping", "pausing"})
+_PARKED_STATES: frozenset[str] = frozenset({"stopped", "paused"})
+_PARKED_WAIT_TARGETS: tuple[SandboxWaitState, ...] = ("stopped", "paused")
+
+
+def minimum_auto_stop_minutes() -> int:
+    """Return twice the managed keepalive interval, rounded up to whole minutes."""
+    return math.ceil(2 * resolve_managed_keepalive_interval_s("daytona") / 60)
+
 
 def _ensure_sdk() -> None:
     """
-    Verify the Daytona SDK is importable, with an install hint when not.
+    Verify a Daytona SDK with the v2 calls this launcher uses is importable.
 
     Called at the top of every launcher entry point because the SDK is
     an optional dependency — the base ``omnigent`` install does not
-    pull it in.
+    pull it in. SDK 0.x has no ``daytona.v2``, and SDK 2.x before 2.8
+    lacks the outbound proxy types, so either gets the install hint.
 
-    :raises click.ClickException: When the ``daytona`` package is not
-        installed.
+    :raises click.ClickException: When Daytona SDK 2.8 or later is not installed.
     """
     try:
-        import daytona  # noqa: F401  # presence probe only
+        from daytona.v2 import OutboundProxyInput  # noqa: F401  # presence probe only
     except ImportError as exc:
         raise click.ClickException(
-            "The Daytona SDK is required for the 'daytona' sandbox "
-            "provider. Install it with `pip install 'omnigent[daytona]'`, "
-            "then set DAYTONA_API_KEY (create a key at "
-            "https://app.daytona.io)."
+            "The Daytona SDK 2.8 or later is required for the 'daytona' sandbox "
+            "provider. Install it with `pip install 'omnigent[daytona]'`, then set "
+            "DAYTONA_API_KEY (create a key at https://app.daytona.com)."
         ) from exc
+
+
+def _with_runner_proxy_passthrough(env_vars: dict[str, str]) -> dict[str, str]:
+    """
+    Return *env_vars* with the sandbox proxy and CA variables added to the runner
+    env passthrough.
+
+    The in-sandbox host drops ``HTTP(S)_PROXY`` from runner environments
+    unless ``OMNIGENT_RUNNER_ENV_PASSTHROUGH`` names them. Daytona sets them
+    with an outbound proxy, for traffic its transparent web interception
+    does not cover. Harnesses that filter their own environment also need
+    the Daytona proxy's CA. Names already configured there keep their order.
+
+    :param env_vars: Resolved sandbox env, e.g.
+        ``{"OMNIGENT_RUNNER_ENV_PASSTHROUGH": "MY_API_KEY"}``.
+    :returns: A copy whose passthrough also names the proxy variables.
+    """
+    # Imported here: the host module is heavy and only needed for proxy passthrough.
+    from omnigent.host.connect import RUNNER_ENV_PASSTHROUGH_ENV_VAR
+
+    names = [
+        name.strip()
+        for name in env_vars.get(RUNNER_ENV_PASSTHROUGH_ENV_VAR, "").split(",")
+        if name.strip()
+    ]
+    names += [name for name in _SANDBOX_PROXY_ENV_VARS if name not in names]
+    return {**env_vars, RUNNER_ENV_PASSTHROUGH_ENV_VAR: ",".join(names)}
+
+
+def _outbound_proxy_policy() -> NetworkPolicyInput | None:
+    """
+    Build the network policy for the configured outbound proxy.
+
+    :returns: ``{"outbound_proxy": {...}}``, or ``None`` when no proxy is configured.
+    :raises click.ClickException: When the proxy URL embeds credentials, or a
+        credentials secret is named without a proxy URL.
+    """
+    url = os.environ.get(OUTBOUND_PROXY_URL_ENV_VAR, "").strip()
+    credentials_secret = os.environ.get(OUTBOUND_PROXY_CREDENTIALS_SECRET_ENV_VAR, "").strip()
+    if not url:
+        if credentials_secret:
+            raise click.ClickException(
+                f"{OUTBOUND_PROXY_CREDENTIALS_SECRET_ENV_VAR} is set, but "
+                f"{OUTBOUND_PROXY_URL_ENV_VAR} is not. Set the proxy URL, or unset both."
+            )
+        return None
+    try:
+        parts = urlsplit(url)
+        has_credentials = parts.username is not None or parts.password is not None
+    except ValueError as exc:
+        raise click.ClickException(f"{OUTBOUND_PROXY_URL_ENV_VAR} is not a valid URL.") from exc
+    if has_credentials:
+        raise click.ClickException(
+            f"{OUTBOUND_PROXY_URL_ENV_VAR} embeds credentials, which Daytona v2 refuses. "
+            "Store `username:password` in a Daytona project secret whose allowed domains "
+            "include the proxy host, set "
+            f"{OUTBOUND_PROXY_CREDENTIALS_SECRET_ENV_VAR} to the secret's name, and "
+            "remove the credentials from the URL."
+        )
+    if credentials_secret:
+        return {"outbound_proxy": {"url": url, "credentials_secret": credentials_secret}}
+    return {"outbound_proxy": {"url": url}}
+
+
+def registered_image_name(image_ref: str, region: str | None) -> str:
+    """
+    Return the Daytona image name a registry reference is registered under.
+
+    The readable part keeps the dashboard legible; the hash separates
+    references and regions that sanitize to the same text.
+
+    :param image_ref: Registry image reference, e.g.
+        ``"ghcr.io/omnigent-ai/omnigent-host:v0.27.0"``.
+    :param region: Region the image is registered in, or ``None`` for the
+        project default.
+    :returns: A name such as
+        ``"omnigent-ghcr.io-omnigent-ai-omnigent-host-v0.27.0-1a2b3c4d5e6f"``.
+    """
+    digest = hashlib.sha256(f"{region or ''}\n{image_ref}".encode()).hexdigest()[:12]
+    readable = _IMAGE_NAME_UNSAFE_CHARS.sub("-", image_ref).strip(".-")
+    return f"omnigent-{readable[:_IMAGE_NAME_REF_MAX_CHARS]}-{digest}"
 
 
 def _unusable_state_error(
     handle: DaytonaSandbox, sandbox_id: str, transition: str
 ) -> click.ClickException:
     """Explain why a sandbox's state blocks it from being ``transition`` (e.g. ``"stopped"``)."""
-    import daytona
-
-    if handle.state == daytona.SandboxState.DESTROYING:
+    if handle.state == "destroying":
         return click.ClickException(
             f"Daytona sandbox '{sandbox_id}' is being deleted; retry later."
         )
-    if handle.state == daytona.SandboxState.DESTROYED:
+    if handle.state == "destroyed":
         return SandboxGoneError(f"Daytona sandbox '{sandbox_id}' no longer exists")
-    state = getattr(handle.state, "value", handle.state)
-    reason = getattr(handle, "error_reason", None)
+    reason = handle.error
     reason_suffix = f": {reason}" if reason else ""
     return click.ClickException(
-        f"Daytona sandbox '{sandbox_id}' is in state {state!r}{reason_suffix}; "
+        f"Daytona sandbox '{sandbox_id}' is in state {handle.state!r}{reason_suffix}; "
         f"it cannot be safely {transition}."
     )
 
 
-def _drive_foreground_pty(pty: PtyHandle, sandbox_id: str, command: str) -> int:
+def _lifecycle_error(exc: Exception, sandbox_id: str, action: str) -> click.ClickException:
     """
-    Drive a freshly-created PTY session through one foreground command.
+    Map a Daytona error from a lifecycle call to the launcher contract.
 
-    Sends the command (``TERM`` forced for tmux-spawning harnesses,
-    ``exec`` so the PTY's close frame carries the command's own exit
-    code), echoes output to the local terminal until exit, and tears
-    the websocket down.
+    :param exc: The SDK error.
+    :param sandbox_id: The sandbox the call acted on.
+    :param action: The failed action, e.g. ``"resume"``.
+    :returns: :class:`SandboxGoneError` when the sandbox no longer exists,
+        else a :class:`click.ClickException` carrying Daytona's reason.
+    """
+    from daytona import v2
 
-    :param pty: Handle for a just-created PTY session (already
-        connected; the SDK waits for the connection during creation).
-    :param sandbox_id: Sandbox the session runs in, for error messages.
-    :param command: Shell command to execute remotely, e.g.
-        ``"omnigent host --server https://…"``.
+    if isinstance(exc, v2.NotFoundError) or (
+        isinstance(exc, v2.SandboxTerminalStateError) and exc.state == "destroyed"
+    ):
+        return SandboxGoneError(f"Daytona sandbox '{sandbox_id}' no longer exists")
+    return click.ClickException(f"Could not {action} Daytona sandbox '{sandbox_id}': {exc}")
+
+
+def _drive_foreground_pty(connection: PtyConnection, sandbox_id: str) -> int:
+    """
+    Echo a PTY's output to the local terminal until its command exits.
+
+    :param connection: Connection to a just-started PTY running the command.
+    :param sandbox_id: Sandbox the PTY runs in, for error messages.
     :returns: The remote command's exit code.
-    :raises click.ClickException: When the session ends without
-        reporting an exit code (e.g. a dropped websocket).
-    :raises KeyboardInterrupt: Re-raised after killing the remote
+    :raises click.ClickException: When the connection drops or the command
+        ends without reporting an exit code.
+    :raises KeyboardInterrupt: Re-raised after stopping the remote
         process when the user detaches with Ctrl-C.
     """
+    from daytona import v2
+
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     try:
-        pty.send_input(f"TERM=xterm-256color exec {command}\n")
-        result = pty.wait(
-            on_data=lambda data: click.echo(data.decode("utf-8", errors="replace"), nl=False)
-        )
+        for chunk in connection:
+            click.echo(decoder.decode(chunk), nl=False)
+        click.echo(decoder.decode(b"", final=True), nl=False)
+        result = connection.handle.wait()
     except KeyboardInterrupt:
         click.echo("\n  → detaching; stopping the remote process")
-        pty.kill()
+        connection.handle.kill(signal="TERM", escalate_after=5)
         raise
+    except v2.DaytonaError as exc:
+        raise click.ClickException(
+            f"The PTY session on sandbox '{sandbox_id}' ended without an exit code: {exc}"
+        ) from exc
     finally:
-        pty.disconnect()
+        connection.close()
     if result.exit_code is None:
-        # The websocket dropped (or the daemon reported an error)
-        # before the close frame carried an exit code — fail loud
+        # A killed or lost process reports no exit code; fail loud
         # rather than inventing a status.
         raise click.ClickException(
-            f"The PTY session on sandbox '{sandbox_id}' ended without "
-            f"an exit code{f': {result.error}' if result.error else ''}."
+            f"The PTY session on sandbox '{sandbox_id}' ended without an exit code "
+            f"({result.reason})."
         )
     return int(result.exit_code)
 
 
 class DaytonaSandboxLauncher(SandboxLauncher):
     """
-    :class:`SandboxLauncher` for Daytona sandboxes.
+    :class:`SandboxLauncher` for Daytona v2 sandboxes.
 
-    All transport rides the Daytona SDK: ``sandbox.process.exec`` for
-    commands (the Daytona toolbox runs them through a shell, with the
-    two output streams merged into one result), ``sandbox.fs`` for
-    file shipping, PTY sessions for the foreground attach, and
-    ``Daytona.create`` / ``delete`` plus ``Sandbox.start`` / ``stop`` for
-    lifecycle. Handles are cached per sandbox id to avoid a server
-    round-trip on every primitive.
+    All transport rides the Daytona SDK's v2 client: ``process.run`` for
+    commands, ``fs`` for file shipping, a PTY for the foreground attach,
+    and ``create`` / ``delete`` plus ``Sandbox.start`` / ``stop`` and the
+    lifecycle policy for lifecycle. Handles are cached per sandbox id to
+    avoid a server round-trip on every primitive.
     """
 
     provider: ClassVar[str] = "daytona"
@@ -246,11 +400,14 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         self,
         *,
         image: str | None = None,
+        snapshot: str | None = None,
         env: Sequence[str] | None = None,
         cpu: int | None = None,
         memory: int | None = None,
         disk: int | None = None,
+        auto_stop_minutes: int | None = None,
         auto_delete_interval: int | None = None,
+        secrets: dict[str, str] | None = None,
     ) -> None:
         """
         Initialize the launcher.
@@ -261,59 +418,86 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             config. ``None`` resolves :data:`HOST_IMAGE_ENV_VAR` and
             falls back to the official
             :data:`~omnigent.onboarding.sandboxes.base.DEFAULT_HOST_IMAGE`.
+        :param snapshot: Name of an image already registered in the Daytona
+            project (``sandbox.daytona.snapshot``), used instead of importing
+            a registry image.
         :param env: Optional names of server-process environment
             variables to inject into every sandbox, e.g.
             ``["OPENAI_API_KEY", "GIT_TOKEN"]`` — the server's
             managed-host ``sandbox.daytona.env`` config. ``None``
             resolves :data:`SANDBOX_ENV_PASSTHROUGH_ENV_VAR`
             (comma-separated) and falls back to no injected env.
-        :param cpu: Optional vCPU count — the server's
+        :param cpu: Optional CPU cores — the server's
             ``sandbox.daytona.cpu`` config. ``None`` uses
             :data:`_SANDBOX_CPU`.
         :param memory: Optional memory in GiB —
             ``sandbox.daytona.memory``. ``None`` uses
             :data:`_SANDBOX_MEMORY_GIB`.
         :param disk: Optional disk in GiB — ``sandbox.daytona.disk``.
-            ``None`` leaves Daytona's default (the account's per-sandbox
-            cap applies either way).
-        :param auto_delete_interval: Optional minutes a STOPPED sandbox
-            lingers before Daytona deletes it server-side —
-            ``sandbox.daytona.auto_delete_interval``. ``None`` leaves
-            Daytona's default (auto-delete disabled); ``0`` deletes on
-            stop. The interval starts only once the sandbox is stopped;
-            a failed delete request does not stop a running sandbox.
+            ``None`` leaves Daytona's default.
+        :param auto_stop_minutes: Optional minutes without a keepalive
+            before Daytona stops a sandbox —
+            ``sandbox.daytona.auto_stop_minutes``. ``None`` or ``0`` uses
+            the 24-hour lifetime maximum.
+        :param auto_delete_interval: Optional minutes a stopped sandbox
+            lingers before Daytona deletes it —
+            ``sandbox.daytona.auto_delete_interval``. ``None`` never
+            deletes; ``0`` deletes when the sandbox stops.
+        :param secrets: Optional mapping from sandbox environment variable
+            names to existing Daytona project secrets created outside
+            Omnigent, e.g. ``{"MY_API_KEY": "MY_API_KEY"}``. The sandbox
+            receives only placeholders; Daytona's egress proxy substitutes
+            the real values in HTTPS requests to each secret's allowed
+            domains, and :meth:`provision` has the host forward the proxy's
+            CA variables to runners.
         """
         self._image_ref = image
+        self._snapshot = snapshot
         self._env_names = tuple(env) if env is not None else None
         self._cpu = cpu if cpu is not None else _SANDBOX_CPU
         self._memory = memory if memory is not None else _SANDBOX_MEMORY_GIB
         self._disk = disk
+        self._auto_stop_minutes = auto_stop_minutes or 0
         self._auto_delete_interval = auto_delete_interval
-        self._client: daytona_sdk.Daytona | None = None
+        self._secrets = dict(secrets) if secrets is not None else None
+        self._client: DaytonaV2Client | None = None
         self._sandboxes: dict[str, DaytonaSandbox] = {}
 
-    def _daytona(self) -> daytona_sdk.Daytona:
+    def _daytona(self) -> DaytonaV2Client:
         """
-        Return the (lazily created) Daytona API client.
+        Return the (lazily created) Daytona v2 API client.
 
-        The client reads ``DAYTONA_API_KEY`` / ``DAYTONA_API_URL`` /
-        ``DAYTONA_TARGET`` from the process environment — the same
-        12-factor posture as the Modal launcher's credentials.
+        The client reads ``DAYTONA_API_KEY`` from the process environment —
+        the same 12-factor posture as the Modal launcher's credentials.
 
         :returns: The shared client instance.
+        :raises click.ClickException: When the configured endpoint is not Daytona Cloud.
         """
         if self._client is None:
             import daytona
 
-            self._client = daytona.Daytona()
+            url_var = (
+                _API_URL_ENV_VAR if os.environ.get(_API_URL_ENV_VAR) else _LEGACY_API_URL_ENV_VAR
+            )
+            api_url = os.environ.get(url_var, "")
+            if api_url and api_url.strip().rstrip("/") != _CLOUD_API_URL:
+                # SDK 2.x ignores the URL and would send this API key to Daytona Cloud.
+                raise click.ClickException(
+                    f"{url_var} points at a Daytona other than Daytona Cloud, but "
+                    "Omnigent's Daytona provider runs on Daytona Cloud's v2 platform. "
+                    "For a self-hosted Daytona, use Omnigent 0.25, the last release on "
+                    "Daytona SDK 0.x."
+                )
+            self._client = daytona.Daytona().v2
         return self._client
 
-    def _resolve(self, sandbox_id: str) -> DaytonaSandbox:
+    def _resolve(self, sandbox_id: str, *, refresh: bool = False) -> DaytonaSandbox:
         """
         Return the cached handle for *sandbox_id*, looking it up on
         first use.
 
-        :param sandbox_id: Daytona sandbox id (a UUID string).
+        :param sandbox_id: Daytona sandbox id.
+        :param refresh: Fetch the current provider state even for a cached handle.
         :returns: The sandbox handle.
         :raises click.ClickException: When the SDK is not installed or
             the sandbox does not exist.
@@ -323,12 +507,12 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         # install hint rather than a raw ImportError.
         _ensure_sdk()
         handle = self._sandboxes.get(sandbox_id)
-        if handle is None:
-            import daytona
+        if handle is None or refresh:
+            from daytona import v2
 
             try:
                 handle = self._daytona().get(sandbox_id)
-            except daytona.DaytonaNotFoundError as exc:
+            except v2.NotFoundError as exc:
                 raise click.ClickException(
                     f"Daytona sandbox '{sandbox_id}' not found — it may have "
                     "been deleted. Managed sessions provision a replacement "
@@ -349,7 +533,7 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         deployment never provided; silently launching without it would
         surface much later as an opaque harness auth failure).
 
-        :returns: Name → value mapping for ``env_vars`` at creation.
+        :returns: Name → value mapping for ``env`` at creation.
         :raises click.ClickException: When a configured name is not set
             in the server process environment.
         """
@@ -374,194 +558,283 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             resolved[name] = value
         return resolved
 
+    def _stop_after_s(self) -> int:
+        """Seconds without a keepalive before Daytona stops a sandbox."""
+        return self._auto_stop_minutes * 60 if self._auto_stop_minutes else _LIFETIME_MAX_S
+
+    def _lifecycle_policy(self) -> LifecyclePolicyOptions:
+        """
+        Build the lifecycle policy for new sandboxes.
+
+        The timeout stops the sandbox once keepalives stop re-anchoring it.
+        Daytona's activity clock freezes while a sandbox is stopped, so an
+        idle ``delete`` deadline ``auto_delete_interval`` minutes past the
+        stop deadline deletes a sandbox that has stayed stopped that long.
+
+        :returns: The ``lifecycle_policy`` create option.
+        """
+        stop_after_s = self._stop_after_s()
+        if self._auto_delete_interval is None:
+            # Opt out of an idle action inherited from the project defaults.
+            from daytona import v2
+
+            return {
+                "timeout_seconds": stop_after_s,
+                "on_timeout": "stop",
+                "idle_expiry_seconds": v2.DISABLED,
+            }
+        return {
+            "timeout_seconds": stop_after_s,
+            "on_timeout": "stop",
+            "idle_expiry_seconds": stop_after_s + self._auto_delete_interval * 60,
+            "on_idle_timeout": "delete",
+        }
+
+    def _secret_attachments(self) -> list[SandboxSecretAttachment] | None:
+        """
+        Return the configured secrets as v2 attachments, each under its env var name.
+
+        A secret under a variable of its own name is attached by name alone;
+        any other variable is sent as the attachment's ``env``.
+        """
+        if not self._secrets:
+            return None
+        return [
+            {"name": secret_name}
+            if env_name == secret_name
+            else {"name": secret_name, "env": env_name}
+            for env_name, secret_name in self._secrets.items()
+        ]
+
+    def _register_image(self, region: str | None) -> str:
+        """
+        Register the configured registry image and return its Daytona name.
+
+        :param region: Region to register the image in, or ``None`` for the
+            project default.
+        :returns: The registered image name to create sandboxes from.
+        """
+        image_ref = self._image_ref or os.environ.get(HOST_IMAGE_ENV_VAR) or DEFAULT_HOST_IMAGE
+        name = registered_image_name(image_ref, region)
+        click.echo(f"▸ Registering {image_ref} as Daytona image '{name}'")
+        # An identical import returns the existing image; a new one
+        # waits for Daytona to pull it (about a minute for the host image).
+        self._daytona().images.pull(image_ref, name=name, region=region, timeout=_CREATE_TIMEOUT_S)
+        return name
+
     def prepare(self) -> None:
         """
-        Local preflight: the Daytona SDK must be installed and an API
-        key available.
+        Local preflight: the Daytona SDK must be installed, an API key
+        available, and any outbound proxy setting valid.
 
-        :raises click.ClickException: When the SDK is missing or
-            ``DAYTONA_API_KEY`` is not set.
+        :raises click.ClickException: When the SDK is missing,
+            ``DAYTONA_API_KEY`` is not set, or the proxy setting is invalid.
         """
         _ensure_sdk()
         if not os.environ.get("DAYTONA_API_KEY"):
             raise click.ClickException(
                 "No Daytona credentials found. Create an API key at "
-                "https://app.daytona.io and set DAYTONA_API_KEY."
+                "https://app.daytona.com and set DAYTONA_API_KEY."
             )
+        _outbound_proxy_policy()
 
     def provision(self, name: str) -> str:
         """
-        Create a new Daytona sandbox from the host image.
+        Create a new persistent Daytona sandbox from the host image.
 
-        Idle auto-stop is disabled (Daytona's 15-minute default would
-        kill a host sitting between turns); the sandbox lives until the
-        managed-session machinery terminates it. The first creation
-        from a given image is slow (Daytona pulls it and builds an
-        internal snapshot); later creations reuse the snapshot.
+        Registers the configured registry image first (an identical import
+        returns the existing image), unless ``snapshot`` names an image
+        already registered. The lifecycle policy stops the sandbox after
+        ``auto_stop_minutes`` (24 hours when unset) without a keepalive and
+        deletes it ``auto_delete_interval`` minutes later, if configured.
+        With secrets or an outbound proxy configured, runners inherit the
+        sandbox's proxy and CA variables.
 
         :param name: Human-readable label, e.g. ``"managed-a1b2c3d4"``.
             Recorded as a label; the returned id is the canonical
             reference.
-        :returns: The sandbox id (a UUID string).
+        :returns: The sandbox id.
+        :raises click.ClickException: When the configuration is invalid or
+            Daytona refuses or fails the creation.
         """
         _ensure_sdk()
-        import daytona
+        from daytona import v2
 
-        resolved_ref = self._image_ref or os.environ.get(HOST_IMAGE_ENV_VAR) or DEFAULT_HOST_IMAGE
+        network_policy = _outbound_proxy_policy()
         env_vars = self._resolve_sandbox_env()
-        click.echo(f"▸ Creating Daytona sandbox '{name}' from {resolved_ref}")
+        if self._secrets or network_policy:
+            env_vars = _with_runner_proxy_passthrough(env_vars)
+        region = os.environ.get(_REGION_ENV_VAR) or None
+        # Omitted rather than None, which would send an explicit "no policy".
+        network_options: dict[str, Any] = (
+            {"network_policy": network_policy} if network_policy else {}
+        )
+        deadline = time.monotonic() + _CREATE_TIMEOUT_S
+        client = self._daytona()
         try:
-            handle = self._daytona().create(
-                daytona.CreateSandboxFromImageParams(
-                    image=resolved_ref,
-                    env_vars=env_vars or None,
-                    labels={"omnigent-name": name},
-                    # Disable idle auto-stop (Daytona's 15-minute default
-                    # would kill the host between turns); the managed-
-                    # session machinery owns sandbox termination.
-                    auto_stop_interval=_AUTO_STOP_DISABLED,
-                    outbound_proxy_url=os.environ.get(OUTBOUND_PROXY_URL_ENV_VAR) or None,
-                    # None keeps Daytona's default (auto-delete disabled);
-                    # a configured value reaps stopped sandboxes server-side.
-                    auto_delete_interval=self._auto_delete_interval,
-                    resources=daytona.Resources(
-                        cpu=self._cpu, memory=self._memory, disk=self._disk
-                    ),
-                ),
-                timeout=_CREATE_TIMEOUT_S,
-                # First-use image pulls stream build logs; echo them so a
-                # slow cold create is visibly progressing in the server log.
-                on_snapshot_create_logs=click.echo,
+            image = self._snapshot or self._register_image(region)
+            click.echo(f"▸ Creating Daytona sandbox '{name}' from image '{image}'")
+            wait_s = max(1, int(deadline - time.monotonic()))
+            handle = client.create(
+                image,
+                env=env_vars or None,
+                labels={"omnigent-name": name},
+                resources=v2.Resources(cpu=self._cpu, memory=self._memory, disk=self._disk),
+                secrets=self._secret_attachments(),
+                persistent=True,
+                lifecycle_policy=self._lifecycle_policy(),
+                region=region,
+                wait_seconds=wait_s,
+                # Daytona deletes a sandbox that never starts within this budget.
+                create_timeout_seconds=wait_s,
+                **network_options,
             )
-        except daytona.DaytonaError as exc:
+        except v2.DaytonaError as exc:
             # SDK boundary: surface the provider's reason (quota, image
-            # pull failure, "verify your email" account suspensions, …)
-            # as the launcher-contract error type so the managed-launch
-            # 502 — and a waiting message POST — carries it verbatim
-            # instead of a generic "internal error".
+            # pull failure, missing secret, …) as the launcher-contract
+            # error type so the managed-launch 502 — and a waiting message
+            # POST — carries it verbatim instead of a generic "internal error".
             raise click.ClickException(f"Daytona sandbox creation failed: {exc}") from exc
         sandbox_id = str(handle.id)
+        if handle.state != "started":
+            raise click.ClickException(
+                f"Daytona sandbox '{sandbox_id}' did not start within "
+                f"{int(_CREATE_TIMEOUT_S)} seconds (state: {handle.state})."
+            )
         self._sandboxes[sandbox_id] = handle
         click.echo(f"  → created {sandbox_id}")
         return sandbox_id
 
-    def _wait_for_archive(self, handle: DaytonaSandbox, sandbox_id: str) -> None:
-        """Wait for Daytona's archive transition, which has no SDK wait primitive."""
-        import daytona
-
-        deadline = time.monotonic() + _RESUME_TIMEOUT_S
-        while handle.state == daytona.SandboxState.ARCHIVING:
-            handle.refresh_data()
-            if handle.state != daytona.SandboxState.ARCHIVING:
-                return
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise click.ClickException(
-                    f"Timed out waiting for Daytona sandbox '{sandbox_id}' to archive."
-                )
-            time.sleep(min(1.0, remaining))
-
     def _start_existing(self, handle: DaytonaSandbox, sandbox_id: str) -> None:
-        """Bring a persisted sandbox to ``STARTED`` without conflicting transitions."""
-        import daytona
+        """
+        Bring a persisted sandbox to ``started`` without conflicting transitions.
 
-        if handle.state == daytona.SandboxState.STARTED:
+        A paused sandbox cold-starts too: its saved processes would include a
+        stale host, and the managed resume path starts a fresh one.
+        """
+        state = handle.state
+        if state == "started":
             return
-        if handle.state in {
-            daytona.SandboxState.STARTING,
-            daytona.SandboxState.RESTORING,
-        }:
-            click.echo(f"  → waiting for sandbox (state: {handle.state.value})")
-            handle.wait_for_sandbox_start(timeout=_RESUME_TIMEOUT_S)
+        if state in _STARTING_STATES:
+            click.echo(f"  → waiting for sandbox (state: {state})")
+            handle.wait(until="started", timeout=_RESUME_TIMEOUT_S)
             return
-        if handle.state == daytona.SandboxState.STOPPING:
-            click.echo("  → waiting for sandbox to stop")
-            handle.wait_for_sandbox_stop(timeout=_RESUME_TIMEOUT_S)
-            self._start_existing(handle, sandbox_id)
-            return
-        if handle.state == daytona.SandboxState.ARCHIVING:
-            click.echo("  → waiting for sandbox to archive")
-            self._wait_for_archive(handle, sandbox_id)
-            self._start_existing(handle, sandbox_id)
-            return
-        if handle.state in {
-            daytona.SandboxState.STOPPED,
-            daytona.SandboxState.ARCHIVED,
-        }:
-            click.echo(f"  → starting sandbox (state: {handle.state.value})")
-            handle.start(timeout=_RESUME_TIMEOUT_S)
-            return
-        raise _unusable_state_error(handle, sandbox_id, "resumed in place")
+        if state in _SETTLING_STATES:
+            click.echo(f"  → waiting for sandbox (state: {state})")
+            handle.wait(until=_PARKED_WAIT_TARGETS, timeout=_RESUME_TIMEOUT_S)
+        elif state not in _PARKED_STATES:
+            raise _unusable_state_error(handle, sandbox_id, "resumed in place")
+        click.echo(f"  → starting sandbox (state: {state})")
+        handle.start(timeout=_RESUME_TIMEOUT_S)
+        # The idle-delete clock froze while stopped; restart it so a resumed
+        # sandbox is not deleted before its first keepalive.
+        handle.reset_idle_timer()
 
     def _stop_existing(self, handle: DaytonaSandbox, sandbox_id: str) -> None:
         """Bring a persisted sandbox to a stopped state without deleting it."""
-        import daytona
-
-        if handle.state in {
-            daytona.SandboxState.STOPPED,
-            daytona.SandboxState.ARCHIVED,
-        }:
+        state = handle.state
+        if state in _PARKED_STATES:
             return
-        if handle.state == daytona.SandboxState.STOPPING:
-            click.echo("  → waiting for sandbox to stop")
-            # The SDK wait also returns once the sandbox is destroyed.
-            handle.wait_for_sandbox_stop(timeout=_RESUME_TIMEOUT_S)
-            self._stop_existing(handle, sandbox_id)
+        if state in _SETTLING_STATES:
+            click.echo(f"  → waiting for sandbox (state: {state})")
+            handle.wait(until=_PARKED_WAIT_TARGETS, timeout=_RESUME_TIMEOUT_S)
             return
-        if handle.state == daytona.SandboxState.ARCHIVING:
-            click.echo("  → waiting for sandbox to archive")
-            self._wait_for_archive(handle, sandbox_id)
-            self._stop_existing(handle, sandbox_id)
-            return
-        if handle.state in {
-            daytona.SandboxState.STARTING,
-            daytona.SandboxState.RESTORING,
-        }:
+        if state in _STARTING_STATES:
             # Daytona rejects a stop while a start is in flight.
-            click.echo(f"  → waiting for sandbox (state: {handle.state.value})")
-            handle.wait_for_sandbox_start(timeout=_RESUME_TIMEOUT_S)
-            self._stop_existing(handle, sandbox_id)
-            return
-        if handle.state == daytona.SandboxState.STARTED:
-            handle.stop(timeout=_RESUME_TIMEOUT_S)
-            self._stop_existing(handle, sandbox_id)
-            return
-        raise _unusable_state_error(handle, sandbox_id, "stopped")
+            click.echo(f"  → waiting for sandbox (state: {state})")
+            handle.wait(until="started", timeout=_RESUME_TIMEOUT_S)
+        elif state != "started":
+            raise _unusable_state_error(handle, sandbox_id, "stopped")
+        handle.stop(timeout=_RESUME_TIMEOUT_S)
+
+    def _extend_lifetime(self, handle: DaytonaSandbox) -> int:
+        """
+        Restart the stop timer with the sandbox's own length, and the idle-delete clock.
+
+        The idle-delete length was derived from the stop length at creation, so
+        a stop length from a since-changed config could outlast it and let Daytona
+        delete a running sandbox before it stops. The one exception is a timer
+        shorter than twice the current keepalive interval, which would fire
+        between keepalives: it is raised to that, and an armed idle timer moves
+        by the same amount so it still follows the stop.
+
+        :param handle: A freshly read sandbox handle.
+        :returns: The stop timer's length in seconds.
+        """
+        policy = handle.lifecycle_policy
+        own_stop_s = (
+            policy.timeout_seconds
+            if policy is not None and policy.timeout_seconds
+            else self._stop_after_s()
+        )
+        stop_after_s = max(own_stop_s, minimum_auto_stop_minutes() * 60)
+        if stop_after_s > own_stop_s and policy is not None and policy.idle_expiry_seconds:
+            handle.update_lifecycle_policy(
+                timeout_seconds=stop_after_s,
+                idle_expiry_seconds=policy.idle_expiry_seconds + stop_after_s - own_stop_s,
+            )
+        else:
+            handle.update_lifecycle_policy(timeout_seconds=stop_after_s)
+        handle.reset_idle_timer()
+        return stop_after_s
 
     def attach(self, sandbox_id: str) -> None:
         """
         Validate access to an existing sandbox, starting it if stopped.
 
         Unlike Modal (whose terminated sandboxes are gone for good),
-        a stopped Daytona sandbox can be restarted — e.g. one created
-        outside this flow whose idle auto-stop kicked in — so attach
-        starts it rather than rejecting it.
+        a stopped Daytona sandbox can be restarted — e.g. one whose
+        lifetime timer fired — so attach starts it rather than rejecting it.
 
-        :param sandbox_id: The sandbox to attach to (a UUID string).
+        :param sandbox_id: The sandbox to attach to.
         :raises click.ClickException: When the sandbox does not exist
             or cannot be started.
         """
         click.echo(f"▸ Reusing existing Daytona sandbox '{sandbox_id}'")
         # _resolve runs first and owns the missing-SDK preflight, so the
         # function-local import below can only succeed.
-        handle = self._resolve(sandbox_id)
-        import daytona
+        handle = self._resolve(sandbox_id, refresh=True)
+        from daytona import v2
 
         try:
-            handle.refresh_data()
             self._start_existing(handle, sandbox_id)
-        except daytona.DaytonaError as exc:
+        except v2.DaytonaError as exc:
             # SDK boundary: surface the provider's reason (e.g. a
-            # sandbox stuck in ERROR state) through the launcher
+            # sandbox stuck in the error state) through the launcher
             # contract instead of a raw SDK traceback.
             raise click.ClickException(
                 f"Could not attach to Daytona sandbox '{sandbox_id}': {exc}"
             ) from exc
 
+    def prepare_connect(self, sandbox_id: str) -> None:
+        """
+        Start a sandbox its lifetime timer stopped and restart the timer.
+
+        ``connect`` runs commands in the sandbox (the host-name edit, then
+        ``omnigent host``), which Daytona refuses while it is stopped.
+        Reconnecting a CLI sandbox also gives it another full lifetime.
+
+        :param sandbox_id: The sandbox ``connect`` targets.
+        :raises click.ClickException: When the sandbox does not exist or
+            cannot be started.
+        """
+        # _resolve runs first and owns the missing-SDK preflight, so the
+        # function-local import below can only succeed.
+        handle = self._resolve(sandbox_id, refresh=True)
+        from daytona import v2
+
+        try:
+            self._start_existing(handle, sandbox_id)
+        except v2.DaytonaError as exc:
+            raise click.ClickException(
+                f"Could not start Daytona sandbox '{sandbox_id}': {exc}"
+            ) from exc
+        self.keep_alive(sandbox_id)
+
     def resume(self, sandbox_id: str) -> None:
-        """Start a stopped or archived sandbox without replacing its filesystem."""
+        """Start a stopped sandbox without replacing its filesystem."""
         _ensure_sdk()
-        import daytona
+        from daytona import v2
 
         try:
             # Always resolve from the provider: managed wake constructs a new
@@ -570,85 +843,75 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             self._sandboxes[sandbox_id] = handle
             click.echo(f"▸ Resuming Daytona sandbox '{sandbox_id}'")
             self._start_existing(handle, sandbox_id)
-        except daytona.DaytonaNotFoundError as exc:
-            self._sandboxes.pop(sandbox_id, None)
-            raise SandboxGoneError(f"Daytona sandbox '{sandbox_id}' no longer exists") from exc
-        except daytona.DaytonaError as exc:
-            raise click.ClickException(
-                f"Could not resume Daytona sandbox '{sandbox_id}': {exc}"
-            ) from exc
+        except v2.DaytonaError as exc:
+            if isinstance(exc, v2.NotFoundError):
+                self._sandboxes.pop(sandbox_id, None)
+            raise _lifecycle_error(exc, sandbox_id, "resume") from exc
 
     def stop(self, sandbox_id: str) -> None:
         """Stop a sandbox's compute and keep its filesystem for a later :meth:`resume`."""
         _ensure_sdk()
-        import daytona
+        from daytona import v2
 
         try:
             handle = self._daytona().get(sandbox_id)
             self._sandboxes[sandbox_id] = handle
             click.echo(f"▸ Stopping Daytona sandbox '{sandbox_id}'")
             self._stop_existing(handle, sandbox_id)
-        except daytona.DaytonaNotFoundError as exc:
-            self._sandboxes.pop(sandbox_id, None)
-            raise SandboxGoneError(f"Daytona sandbox '{sandbox_id}' no longer exists") from exc
-        except daytona.DaytonaError as exc:
-            raise click.ClickException(
-                f"Could not stop Daytona sandbox '{sandbox_id}': {exc}"
-            ) from exc
+        except v2.DaytonaError as exc:
+            if isinstance(exc, v2.NotFoundError):
+                self._sandboxes.pop(sandbox_id, None)
+            raise _lifecycle_error(exc, sandbox_id, "stop") from exc
 
-    def keep_alive(self, sandbox_id: str) -> None:
+    def keep_alive(self, sandbox_id: str) -> bool | None:
         """
-        Disable Daytona's idle auto-stop so the host survives idle
-        gaps between turns.
+        Keep the host alive across idle gaps between turns.
 
-        ``provision`` already creates sandboxes with auto-stop
-        disabled; this re-asserts it for attached sandboxes created
-        outside this flow. Soft-fail per the launcher contract: a
-        rejected setting warns rather than aborting the bootstrap.
+        Restarts the sandbox's stop timer with the length it was created with
+        (``auto_stop_minutes``, 24 hours when unset) and its idle-delete clock,
+        so a later config change applies only to new sandboxes. A timer shorter
+        than twice the keepalive interval is raised to that. Soft-fail per
+        the launcher contract: a rejected call warns rather than aborting.
 
-        :param sandbox_id: The sandbox to configure.
+        :param sandbox_id: The sandbox to extend.
+        :returns: ``False`` when the provider rejected the call, else ``None``.
         """
         # _resolve runs first and owns the missing-SDK preflight, so the
         # function-local import below can only succeed.
-        handle = self._resolve(sandbox_id)
-        import daytona
+        handle = self._resolve(sandbox_id, refresh=True)
+        from daytona import v2
 
         try:
-            handle.set_autostop_interval(_AUTO_STOP_DISABLED)
-        except daytona.DaytonaError as exc:
+            stop_after_s = self._extend_lifetime(handle)
+        except v2.DaytonaError as exc:
             ui.console.print(
-                f"  → warning: could not disable idle auto-stop on "
-                f"'{sandbox_id}' ({exc}); the sandbox may stop after "
-                "Daytona's idle timeout.",
+                f"  → warning: could not keep sandbox '{sandbox_id}' alive ({exc}); "
+                "the sandbox may stop before the next keepalive.",
                 style="omni.warning",
                 markup=False,
             )
-        else:
-            click.echo("  → idle auto-stop disabled (sandbox lives until deleted)")
+            return False
+        click.echo(f"  → sandbox stops {stop_after_s // 60} minutes after this keepalive")
+        return None
 
     def run(self, sandbox_id: str, command: str, *, check: bool = True) -> RemoteCommandResult:
         """
         Run a shell command in the sandbox and capture its output.
 
-        Daytona's toolbox merges stdout and stderr into one stream, so
-        the combined output lands in ``stdout`` and ``stderr`` is
-        always empty (the documented
-        :class:`~omnigent.onboarding.sandboxes.base.RemoteCommandResult`
-        merged-streams convention).
-
         :param sandbox_id: Target sandbox.
         :param command: Shell command to execute remotely.
-        :param check: When ``True``, raise on non-zero exit.
-        :returns: Exit code plus captured combined output.
-        :raises click.ClickException: If *check* is ``True`` and the
-            command exits non-zero.
+        :param check: When ``True``, raise on a non-zero or missing exit code.
+        :returns: Exit code (``-1`` when the process reported none, e.g.
+            killed by a signal) plus captured stdout and stderr.
+        :raises click.ClickException: If the command cannot run, or *check*
+            is ``True`` and it fails.
         """
-        import daytona
-
         handle = self._resolve(sandbox_id)
+        from daytona import v2
+
         try:
-            response = handle.process.exec(command)
-        except daytona.DaytonaError as exc:
+            result = handle.process.run(command)
+        except v2.DaytonaError as exc:
             # SDK boundary: a stopped/deleted sandbox or toolbox outage
             # must surface its provider reason through the launcher
             # contract, not as a raw SDK exception the managed flow
@@ -656,16 +919,18 @@ class DaytonaSandboxLauncher(SandboxLauncher):
             raise click.ClickException(
                 f"Remote command failed to execute on sandbox '{sandbox_id}': {exc}"
             ) from exc
-        output = response.result or ""
-        for line in output.splitlines():
+        for line in (result.output or "").splitlines():
             if line.strip():
                 click.echo(line)
-        if check and response.exit_code != 0:
+        returncode = result.exit_code if result.exit_code is not None else -1
+        if check and returncode != 0:
+            status = f"exit {returncode}" if result.exit_code is not None else result.reason
             raise click.ClickException(
-                f"Remote command failed on sandbox '{sandbox_id}' "
-                f"(exit {response.exit_code}): {command}"
+                f"Remote command failed on sandbox '{sandbox_id}' ({status}): {command}"
             )
-        return RemoteCommandResult(returncode=response.exit_code, stdout=output, stderr="")
+        return RemoteCommandResult(
+            returncode=returncode, stdout=result.stdout, stderr=result.stderr
+        )
 
     def put(self, sandbox_id: str, local_path: Path, remote_path: str) -> None:
         """
@@ -681,11 +946,11 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         # _resolve runs first and owns the missing-SDK preflight, so the
         # function-local import below can only succeed.
         handle = self._resolve(sandbox_id)
-        import daytona
+        from daytona import v2
 
         try:
             handle.fs.upload_file(str(local_path), remote_path)
-        except daytona.DaytonaError as exc:
+        except v2.DaytonaError as exc:
             # SDK boundary: a stopped sandbox or toolbox outage must
             # surface its provider reason through the launcher contract.
             raise click.ClickException(
@@ -694,42 +959,40 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
     def exec_foreground(self, sandbox_id: str, command: str) -> int:
         """
-        Run *command* in the sandbox over a PTY session, echoing its
-        output to the local terminal until it exits; Ctrl-C kills the
-        remote process and re-raises.
+        Run *command* in the sandbox over a PTY, echoing its output to
+        the local terminal until it exits; Ctrl-C stops the remote
+        process and re-raises.
 
-        The PTY session spawns a shell; the command is sent as a
-        single input line with ``exec`` so the shell is replaced and
-        the PTY closes (carrying the command's exit code in its close
-        frame) when the command exits. ``TERM`` is forced to
-        ``xterm-256color`` for the same reason as the Modal launcher:
-        native harnesses spawn tmux, which refuses to start under a
-        dumb/unset TERM.
+        ``connect`` starts a stopped sandbox first, through
+        :meth:`prepare_connect`. The PTY sets ``TERM=xterm-256color``, which
+        native harnesses that spawn tmux need.
 
         :param sandbox_id: Target sandbox.
         :param command: Shell command to execute remotely, e.g.
             ``"omnigent host --server https://…"``.
         :returns: The remote command's exit code.
-        :raises click.ClickException: When the PTY session cannot be
-            created or ends without reporting an exit code.
-        :raises KeyboardInterrupt: Re-raised after killing the remote
+        :raises click.ClickException: When the PTY cannot be opened or it
+            ends without an exit code.
+        :raises KeyboardInterrupt: Re-raised after stopping the remote
             process when the user detaches with Ctrl-C.
         """
         # _resolve runs first and owns the missing-SDK preflight, so the
         # function-local import below can only succeed.
         handle = self._resolve(sandbox_id)
-        import daytona
+        from daytona import v2
 
-        # PTY session ids must be unique within the sandbox; a fresh
-        # suffix per call lets connect be re-run after a detach.
-        session_id = f"oa-foreground-{uuid.uuid4().hex[:8]}"
         try:
-            pty = handle.process.create_pty_session(id=session_id)
-        except daytona.DaytonaError as exc:
+            # A fresh name per call lets connect be re-run after a detach.
+            connection = handle.pty.attach(
+                command,
+                name=f"oa-foreground-{uuid.uuid4().hex[:8]}",
+                keep_logs="on_exit_ttl",
+            )
+        except v2.DaytonaError as exc:
             raise click.ClickException(
                 f"Could not open a PTY session on sandbox '{sandbox_id}': {exc}"
             ) from exc
-        return _drive_foreground_pty(pty, sandbox_id, command)
+        return _drive_foreground_pty(connection, sandbox_id)
 
     def wheel_install_command(self, remote_tgz_path: str) -> str:
         """
@@ -746,23 +1009,22 @@ class DaytonaSandboxLauncher(SandboxLauncher):
 
     def terminate(self, sandbox_id: str) -> None:
         """
-        Delete a sandbox, releasing its compute.
+        Delete a sandbox, releasing its compute and disk.
 
         Idempotent from the caller's perspective: a sandbox that no
         longer exists is treated as success — the desired end state
         holds. A delete that races another state change (Daytona
-        reports ``DaytonaConflictError: Sandbox state change in
-        progress`` — observed live when two cleanup paths overlap) is
-        retried briefly; a deletion already in flight resolves to
-        not-found on a later attempt.
+        reports a conflict when two cleanup paths overlap) is retried
+        briefly; a deletion already in flight resolves to not-found on
+        a later attempt.
 
         :param sandbox_id: The sandbox to delete.
-        :raises daytona.DaytonaError: When the delete still conflicts
-            after the retries (callers in the managed teardown path
-            are best-effort and log it).
+        :raises daytona.v2.DaytonaError: When the delete still conflicts
+            after the retries or fails otherwise (callers in the managed
+            teardown path are best-effort and log it).
         """
         _ensure_sdk()
-        import daytona
+        from daytona import v2
 
         # Hand-rolled bounded retry on purpose: the retry condition is
         # one provider-specific exception in one place, and tenacity is
@@ -770,13 +1032,11 @@ class DaytonaSandboxLauncher(SandboxLauncher):
         # loop fails the cost/benefit test.
         for attempt in range(_TERMINATE_CONFLICT_RETRIES):
             try:
-                handle = self._daytona().get(sandbox_id)
-            except daytona.DaytonaNotFoundError:
+                self._daytona().delete(sandbox_id, timeout=_TERMINATE_TIMEOUT_S)
                 break
-            try:
-                self._daytona().delete(handle)
+            except v2.NotFoundError:
                 break
-            except daytona.DaytonaConflictError:
+            except v2.ConflictError:
                 if attempt == _TERMINATE_CONFLICT_RETRIES - 1:
                     raise
                 time.sleep(_TERMINATE_CONFLICT_BACKOFF_S)

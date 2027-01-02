@@ -1,6 +1,7 @@
 """Tests for llms.adapters.gemini — translation logic."""
 
 import asyncio
+import hashlib
 import json
 
 import httpx
@@ -15,10 +16,11 @@ from omnigent.llms.adapters.gemini import (
     _gemini_stream_chunk_to_chat,
     _gemini_to_chat,
     _normalize_finish_reason,
+    _tool_call_id,
     _translate_part_to_gemini,
 )
 from omnigent.llms.errors import ContextWindowExceededError
-from omnigent.llms.types import FunctionCallOutput
+from omnigent.llms.types import FunctionCallOutput, ResponseCompletedEvent, Usage
 from omnigent.runtime.llm_retry import classify_llm_error
 
 # ── Request translation ──────────────────────────────────
@@ -213,6 +215,43 @@ def test_gemini_empty_candidates_returns_empty_response() -> None:
     chat = _gemini_to_chat(resp, "gemini-test")
     assert chat["choices"][0]["message"]["content"] is None
     assert chat["choices"][0]["finish_reason"] == "stop"
+
+
+def test_tool_call_ids_deterministic_sha256() -> None:
+    """
+    Tool-call ids derive from the functionCall content via SHA-256:
+    stable across invocations, identical between the streaming and
+    non-streaming translators, and 12 hex chars long.
+    """
+    fc = {"name": "get_weather", "args": {"city": "London"}}
+    expected = hashlib.sha256(json.dumps(fc, sort_keys=True).encode()).hexdigest()[:12]
+
+    resp = {
+        "candidates": [
+            {
+                "content": {"parts": [{"functionCall": fc}], "role": "model"},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {},
+    }
+    non_stream_id = _gemini_to_chat(resp, "gemini-test")["choices"][0]["message"]["tool_calls"][0][
+        "id"
+    ]
+    stream_id = next(iter(_gemini_stream_chunk_to_chat(resp)))["choices"][0]["delta"][
+        "tool_calls"
+    ][0]["id"]
+
+    assert non_stream_id == f"call_{expected}"
+    assert stream_id == non_stream_id
+
+
+def test_tool_call_ids_vary_by_content() -> None:
+    """Distinct function calls get distinct ids; equal calls get equal ids."""
+    fc_a = {"name": "get_weather", "args": {"city": "London"}}
+    fc_b = {"name": "get_weather", "args": {"city": "Paris"}}
+    assert _tool_call_id(fc_a) != _tool_call_id(fc_b)
+    assert _tool_call_id(dict(fc_a)) == _tool_call_id(fc_a)
 
 
 @pytest.mark.parametrize(
@@ -455,6 +494,79 @@ def test_gemini_stream_usage_only_chunk() -> None:
     assert len(chunks) == 1
     assert chunks[0]["usage"]["prompt_tokens"] == 10
     assert chunks[0]["usage"]["completion_tokens"] == 5
+
+
+@pytest.mark.asyncio
+async def test_gemini_stream_preserves_usage_with_candidates() -> None:
+    """Usage metadata emitted alongside candidates reaches the completed response."""
+    intermediate = {
+        "candidates": [{"content": {"parts": [{"text": "Hel"}], "role": "model"}}],
+        "usageMetadata": {
+            "promptTokenCount": 10,
+            "candidatesTokenCount": 2,
+            "totalTokenCount": 12,
+        },
+    }
+    final = {
+        "candidates": [
+            {
+                "content": {"parts": [{"text": "lo"}], "role": "model"},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 10,
+            "candidatesTokenCount": 5,
+            "totalTokenCount": 15,
+        },
+    }
+
+    intermediate_chunks = list(_gemini_stream_chunk_to_chat(intermediate))
+    assert len(intermediate_chunks) == 2
+    assert intermediate_chunks[0]["choices"][0]["delta"]["content"] == "Hel"
+    assert intermediate_chunks[1]["usage"] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 2,
+        "total_tokens": 12,
+    }
+
+    final_chunks = list(_gemini_stream_chunk_to_chat(final))
+    assert len(final_chunks) == 2
+    assert final_chunks[0]["choices"][0]["delta"]["content"] == "lo"
+    assert final_chunks[1]["choices"][0]["finish_reason"] == "stop"
+    assert final_chunks[1]["usage"] == {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    }
+
+    async def _chunks():
+        for chunk in (*intermediate_chunks, *final_chunks):
+            yield chunk
+
+    events = [
+        event async for event in chat_stream_to_response_events(_chunks(), model="gemini-test")
+    ]
+    completed = events[-1]
+    assert isinstance(completed, ResponseCompletedEvent)
+    assert completed.response.usage == Usage(
+        input_tokens=10,
+        output_tokens=5,
+        total_tokens=15,
+    )
+
+    empty_usage_final = {
+        "candidates": [
+            {
+                "content": {"parts": [{"text": "Done"}], "role": "model"},
+                "finishReason": "STOP",
+            }
+        ],
+        "usageMetadata": {},
+    }
+    empty_usage_chunks = list(_gemini_stream_chunk_to_chat(empty_usage_final))
+    assert len(empty_usage_chunks) == 2
+    assert "usage" not in empty_usage_chunks[1]
 
 
 def test_gemini_stream_empty_candidates_no_usage() -> None:

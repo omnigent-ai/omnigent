@@ -10,8 +10,8 @@ import {
   SWIPE_FLICK_VELOCITY,
   DECIDE_SLOP_PX,
   FLICK_MAX_IDLE_MS,
+  ignoresSidebarSwipeTouch,
   recordTouchSample,
-  startsInHorizontalScroller,
   windowVelocity,
   type TouchSample,
 } from "./useSidebarSwipeToClose";
@@ -19,25 +19,6 @@ import {
 // Touches this close to the left screen edge belong to the OS / shell back or
 // edge-swipe gesture, so this gesture never competes with it.
 export const EDGE_EXCLUSION_PX = 24;
-// Text inputs and terminals handle their own horizontal touch (caret moves,
-// selection, terminal scrollback).
-const OWN_TOUCH_SELECTOR =
-  'input, textarea, select, [contenteditable]:not([contenteditable="false"]), .xterm';
-
-/**
- * True when the touch should be left alone: it is outside `surface`, inside a
- * floating overlay (drawers, popovers, FABs are `position: fixed`), on an
- * element that handles its own touch, or on horizontally scrollable content.
- */
-function ignoresTouch(target: Element, surface: Element): boolean {
-  if (!surface.contains(target)) return true;
-  if (target.closest(OWN_TOUCH_SELECTOR)) return true;
-  for (let node: Element | null = target; node && node !== surface; node = node.parentElement) {
-    if (getComputedStyle(node).position === "fixed") return true;
-  }
-  return startsInHorizontalScroller(target, surface);
-}
-
 export interface SidebarSwipeToOpenOptions {
   /** Listen only while the drawer is closed in the mobile drawer layout. */
   enabled: boolean;
@@ -103,7 +84,7 @@ export function useSidebarSwipeToOpen({
       const target = event.target instanceof Element ? event.target : null;
       if (!drawer || !surface || !target) return;
       const touch = event.touches[0];
-      if (touch.clientX < EDGE_EXCLUSION_PX || ignoresTouch(target, surface)) return;
+      if (touch.clientX < EDGE_EXCLUSION_PX || ignoresSidebarSwipeTouch(target, surface)) return;
       tracking = true;
       startX = touch.clientX;
       startY = touch.clientY;

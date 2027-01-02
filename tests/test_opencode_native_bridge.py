@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
+import textwrap
 import threading
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -35,7 +40,12 @@ from omnigent.harnesses.opencode_native.bridge import (
     write_relay_bridge_config,
     xdg_config_home_for_bridge_dir,
     xdg_data_home_for_bridge_dir,
+    xdg_state_home_for_bridge_dir,
 )
+from omnigent.harnesses.opencode_native.client import OpenCodeClientError
+from omnigent.onboarding.opencode_auth import OpenCodeApiKey
+from tests._helpers.native_bridge import write_dead_owner_marker
+from tests.opencode_v2_fixtures import write_credential_db
 
 
 @pytest.fixture
@@ -62,6 +72,7 @@ def test_prepare_bridge_dir_creates_xdg_roots(bridge_dir: Path) -> None:
     assert bridge_dir.is_dir()
     assert xdg_data_home_for_bridge_dir(bridge_dir).is_dir()
     assert xdg_config_home_for_bridge_dir(bridge_dir).is_dir()
+    assert xdg_state_home_for_bridge_dir(bridge_dir).is_dir()
     # 0700 perms on the bridge dir.
     assert (os.stat(bridge_dir).st_mode & 0o777) == 0o700
 
@@ -358,49 +369,15 @@ def test_seed_opencode_auth_copies_user_auth(
     assert bridge.seeded_provider_ids(bridge_dir) == frozenset({"anthropic"})
 
 
-def test_seed_opencode_auth_merges_v2_db_credentials(
+def test_seed_opencode_auth_merges_real_v2_db(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """v2-only logins live in SQLite; they are written in legacy shape so the
-    per-session DB's one-time import picks them up."""
+    """A stored key replaces a stale legacy key and preserves other providers."""
     share = _user_share(monkeypatch, tmp_path)
     (share / "opencode" / "auth.json").write_text(
         '{"anthropic": {"type": "api", "key": "stale"}, "groq": {"type": "api", "key": "g"}}'
     )
-    monkeypatch.setattr(
-        "omnigent.onboarding.opencode_auth.stored_v2_credentials",
-        lambda db_path=None: {"anthropic": {"type": "api", "key": "fresh"}},
-    )
-    bridge_dir = bridge.prepare_bridge_dir("conv_merge")
-    dest = bridge.seed_opencode_auth(bridge_dir)
-    assert dest is not None
-    assert json.loads(dest.read_text()) == {
-        "anthropic": {"type": "api", "key": "fresh"},
-        "groq": {"type": "api", "key": "g"},
-    }
-
-
-def test_seed_opencode_auth_merges_real_v2_db(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A real v2 SQLite ``credential`` row (no mocking) merges into the seeded file."""
-    import sqlite3
-
-    share = _user_share(monkeypatch, tmp_path)
-    (share / "opencode" / "auth.json").write_text('{"groq": {"type": "api", "key": "g"}}')
-    db_path = share / "opencode" / "opencode.db"
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        "CREATE TABLE credential (id TEXT PRIMARY KEY, integration_id TEXT, label TEXT NOT NULL,"
-        " value TEXT NOT NULL, connector_id TEXT, method_id TEXT, active INTEGER,"
-        " time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL)"
-    )
-    conn.execute(
-        "INSERT INTO credential VALUES ('cred_0', 'anthropic', 'x', ?, NULL, NULL, 1, 0, 1)",
-        (json.dumps({"type": "key", "key": "fresh"}),),
-    )
-    conn.commit()
-    conn.close()
+    write_credential_db(share / "opencode", [("anthropic", {"type": "key", "key": "fresh"}, 1, 1)])
 
     bridge_dir = bridge.prepare_bridge_dir("conv_real_db")
     dest = bridge.seed_opencode_auth(bridge_dir)
@@ -468,7 +445,9 @@ def test_prepare_bridge_dir_writes_owner_pid_marker(
 
     bridge_dir = prepare_bridge_dir("bridge_owner")
 
-    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert (bridge_dir / "owner.pid").read_text(encoding="utf-8").splitlines()[0] == str(
+        os.getpid()
+    )
 
 
 def test_prepare_bridge_dir_excludes_concurrent_orphan_prune(
@@ -481,7 +460,7 @@ def test_prepare_bridge_dir_excludes_concurrent_orphan_prune(
     bridge_dir = bridge_dir_for_bridge_id("same-session")
     bridge_dir.mkdir(parents=True)
     owner_marker = bridge_dir / "owner.pid"
-    owner_marker.write_text("999999", encoding="utf-8")
+    write_dead_owner_marker(owner_marker)
     session_data = xdg_data_home_for_bridge_dir(bridge_dir) / "storage" / "session.json"
     session_data.parent.mkdir(parents=True)
     session_data.write_text("preserve me", encoding="utf-8")
@@ -524,7 +503,7 @@ def test_prepare_bridge_dir_excludes_concurrent_orphan_prune(
     assert prepared_paths == [bridge_dir]
     assert bridge_dir.is_dir()
     assert session_data.read_text(encoding="utf-8") == "preserve me"
-    assert owner_marker.read_text(encoding="utf-8").strip() == str(os.getpid())
+    assert owner_marker.read_text(encoding="utf-8").splitlines()[0] == str(os.getpid())
 
 
 def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
@@ -532,18 +511,13 @@ def test_prune_orphaned_bridge_dirs_only_removes_dead_owners(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Prune removes only provably-dead-owner dirs; live and unmarked survive."""
-    import subprocess
-    import sys
-
     root = tmp_path / "opencode-native"
     root.mkdir(parents=True)
     monkeypatch.setattr(bridge, "_BRIDGE_ROOT", root)
 
-    dead = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead.wait()
     dead_dir = root / "deadowner"
     dead_dir.mkdir()
-    (dead_dir / "owner.pid").write_text(str(dead.pid), encoding="utf-8")
+    write_dead_owner_marker(dead_dir / "owner.pid")
 
     live_dir = root / "liveowner"
     live_dir.mkdir()
@@ -648,6 +622,130 @@ async def test_connect_env_provider_keys_never_posts_aws_chain_vars() -> None:
     )
     assert connected == []
     assert client.calls == []
+
+
+class _IntegrationClient:
+    """Record integration requests and apply errors supplied by each test."""
+
+    def __init__(
+        self,
+        *,
+        present: list[str],
+        env_only: list[str] | None = None,
+        list_error: Exception | None = None,
+    ) -> None:
+        """Set the initial provider connections and optional list error."""
+        self.present = present
+        self.env_only = env_only or []
+        self.connected: list[tuple[str, str, str | None, dict[str, object] | None]] = []
+        self.errors_by_key: dict[str, Exception] = {}
+        self._list_error = list_error
+
+    async def list_integrations(self) -> list[dict[str, object]]:
+        """Return the configured integrations or raise the supplied list error."""
+        if self._list_error is not None:
+            raise self._list_error
+        rows: list[dict[str, object]] = [
+            {
+                "id": name,
+                "connections": [{"type": "credential", "id": f"cred_{name}", "label": "API key"}],
+            }
+            for name in self.present
+        ]
+        rows += [
+            {"id": name, "connections": [{"type": "env", "name": f"{name.upper()}_API_KEY"}]}
+            for name in self.env_only
+        ]
+        rows.append({"id": "mistral", "connections": []})
+        return rows
+
+    async def connect_provider_key(
+        self,
+        provider_id: str,
+        api_key: str,
+        *,
+        label: str | None = None,
+        answer: Mapping[str, object] | None = None,
+    ) -> bool:
+        """Record the attempted connection before reporting any key error."""
+        self.connected.append(
+            (provider_id, api_key, label, None if answer is None else dict(answer))
+        )
+        if api_key in self.errors_by_key:
+            raise self.errors_by_key[api_key]
+        return True
+
+
+async def test_restore_user_api_keys_connects_only_missing_and_survives_failures() -> None:
+    """Only stored credentials block restoration, even with no user keys."""
+    client = _IntegrationClient(present=["anthropic"], env_only=["openai"])
+    client.errors_by_key["g"] = RuntimeError("connection failed")
+    assert await bridge.restore_user_api_keys(client, api_keys={}) == frozenset({"anthropic"})
+    assert client.connected == []
+
+    api_keys = {
+        "anthropic": OpenCodeApiKey("API key", "a"),
+        "groq": OpenCodeApiKey("API key", "g"),
+        "openai": OpenCodeApiKey("API key", "o"),
+        "azure": OpenCodeApiKey("Work", "k", {"resourceName": "res"}),
+    }
+    held = await bridge.restore_user_api_keys(client, api_keys=api_keys)
+    # anthropic already had a credential; groq failed, so the session lacks it.
+    assert held == frozenset({"anthropic", "openai", "azure"})
+    assert client.connected == [
+        ("groq", "g", "API key", None),
+        ("openai", "o", "API key", None),
+        ("azure", "k", "Work", {"resourceName": "res"}),
+    ]
+
+    # Without the list, posting a key could duplicate an existing credential.
+    unavailable = _IntegrationClient(
+        present=[], list_error=OpenCodeClientError("not found", status_code=404)
+    )
+    assert await bridge.restore_user_api_keys(unavailable, api_keys=api_keys) is None
+    assert unavailable.connected == []
+
+
+async def test_restore_user_api_keys_failure_log_omits_the_key(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Neither the saved key nor its environment fallback can appear in logs."""
+    client = _IntegrationClient(present=[])
+    saved, fallback = "saved-value", "fallback-value"
+    client.errors_by_key[saved] = OpenCodeClientError(f"rejected {saved}", status_code=400)
+    client.errors_by_key[fallback] = OpenCodeClientError(f"rejected {fallback}", status_code=403)
+    with caplog.at_level(logging.DEBUG, logger=bridge.__name__):
+        held = await bridge.restore_user_api_keys(
+            client, api_keys={"openai": OpenCodeApiKey("API key", saved)}
+        )
+        assert held == frozenset()
+        connected = await bridge.connect_env_provider_keys(
+            client, stored=held, environ={"OPENAI_API_KEY": fallback}
+        )
+    assert connected == []
+    assert saved not in caplog.text
+    assert fallback not in caplog.text
+    assert "credential restore failed for openai (status 400)" in caplog.text
+    assert "env key connect failed for openai (status 403)" in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
+
+
+async def test_restore_user_api_keys_never_posts_oauth_logins(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A copied rotating refresh token would invalidate the user's own login."""
+    share = _user_share(monkeypatch, tmp_path)
+    (share / "opencode" / "auth.json").write_text(
+        json.dumps(
+            {
+                "groq": {"type": "api", "key": "g"},
+                "openai": {"type": "oauth", "refresh": "r", "access": "a", "expires": 1},
+            }
+        )
+    )
+    client = _IntegrationClient(present=[])
+    assert await bridge.restore_user_api_keys(client) == frozenset({"groq"})
+    assert client.connected == [("groq", "g", "API key", None)]
 
 
 def _make_opencode_db(path: Path, *, claimed: bool) -> None:
@@ -779,6 +877,28 @@ def test_snapshot_opencode_database_copies_any_source_path(tmp_path: Path) -> No
         claim = conn.execute("SELECT time_suspended FROM session_v2").fetchone()[0]
     conn.close()
     assert claim is not None, "the user's live store must never be modified"
+
+
+def test_snapshot_skips_the_copy_without_sqlite(tmp_path: Path) -> None:
+    """The bridge imports on a Python without ``_sqlite3``; the snapshot reports no copy."""
+    source = tmp_path / "opencode.db"
+    source.write_text("not a db", encoding="utf-8")
+    dest_dir = tmp_path / "import-bridge"
+    script = textwrap.dedent(
+        f"""
+        import sys
+        sys.modules["_sqlite3"] = None  # import _sqlite3 -> ImportError
+        from pathlib import Path
+        from omnigent.harnesses.opencode_native.bridge import snapshot_opencode_database
+        assert snapshot_opencode_database(Path({str(source)!r}), Path({str(dest_dir)!r})) is False
+        print("ok")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=300, check=False
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+    assert result.stdout.strip().endswith("ok")
 
 
 def test_snapshot_opencode_database_source_path_with_uri_special_chars(tmp_path: Path) -> None:

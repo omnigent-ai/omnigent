@@ -12,7 +12,9 @@ vi.mock("./CommandPalette", () => ({
   ),
 }));
 vi.mock("@/components/KeyboardShortcutsDialog", () => ({ KeyboardShortcutsDialog: () => null }));
-vi.mock("@/components/onboarding/HostImportReview", () => ({ ImportReviewGate: () => null }));
+vi.mock("@/components/onboarding/HostImportReview", () => ({
+  ImportReviewGate: () => <div data-testid="import-review-gate" />,
+}));
 vi.mock("./RecentSessionsSwitcher", () => ({
   RecentSessionsSwitcher: ({ enabled }: { enabled: boolean }) => (
     <div data-testid="recent-sessions-switcher" data-enabled={String(enabled)} />
@@ -81,13 +83,13 @@ async function renderOverlays(
   const serverInfo =
     features === "loading" ? ("loading" as const) : ({ features } as unknown as ServerInfo);
   const props: AppShellOverlaysProps = {
-    isEmbedded: false,
     serverInfo,
     sessionSearch,
     commandPaletteOpen: true,
     setCommandPaletteOpen: vi.fn(),
     toggleLeftSidebar: vi.fn(),
     toggleRightPanel: vi.fn(),
+    dismissTransientSidebar: vi.fn(),
     goToSession: vi.fn(),
     gridRoute: false,
     serverConversationId: "c1",
@@ -191,5 +193,29 @@ describe("AppShellOverlays pull request link picker", () => {
     });
     expect(queryByTestId("pull-request-link-overlays")).toBeNull();
     expect([...loaded]).toEqual([]);
+  });
+});
+
+describe("AppShellOverlays import review", () => {
+  // Embedded pages too: the desktop app shows a managed server inside the workspace UI.
+  it("always mounts the import review gate", async () => {
+    const { getByTestId } = await renderOverlays({});
+    expect(getByTestId("import-review-gate")).toBeTruthy();
+  });
+});
+
+describe("AppShellOverlays extension slot", () => {
+  afterEach(() => {
+    vi.doUnmock("@/shell/extensionSlots");
+  });
+
+  it("mounts a downstream build's app-wide overlays right after the import review gate", async () => {
+    vi.doMock("@/shell/extensionSlots", () => ({
+      AppShellExtensionOverlays: () => <div data-testid="extension-overlays" />,
+    }));
+    const { getByTestId } = await renderOverlays({});
+    expect(getByTestId("import-review-gate").nextElementSibling).toBe(
+      getByTestId("extension-overlays"),
+    );
   });
 });

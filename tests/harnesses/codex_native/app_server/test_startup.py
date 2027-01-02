@@ -28,6 +28,7 @@ from omnigent.harnesses.codex_native.bridge import (
     read_certificate_failure,
     record_certificate_failure,
 )
+from omnigent.mcp_disabled_servers import CodexLaunchPlan
 from omnigent.process_logging import HARNESS_STDERR_ENABLED_ENV_VAR
 from tests.budgets import budget
 from tests.harnesses.codex_native.app_server._support import (
@@ -95,6 +96,10 @@ class _RespawnHarness:
 
 _SILENT_PID = 4242
 _SILENT_STDERR = ["api_key=synthetic-token-marker"]
+_RESOURCE_STDERR = (
+    "Thread spawn failed.: Os { code: 11, kind: WouldBlock, "
+    'message: "Resource temporarily unavailable" }'
+)
 
 
 def _silent_timeout(server: CodexNativeAppServer) -> CodexAppServerSilentStartTimeout:
@@ -119,7 +124,7 @@ def _respawn_harness(
     readiness: Callable[[CodexNativeAppServer], Awaitable[_FakeStartupClient]],
 ) -> _RespawnHarness:
     """
-    Build the mocked server shared by the silent-start respawn tests.
+    Build the mocked server shared by the startup recovery tests.
 
     :param tmp_path: Test temp directory.
     :param monkeypatch: Pytest monkeypatch fixture.
@@ -238,29 +243,84 @@ async def test_start_respawns_on_silent_startup_timeout(
         await server.close()
 
 
-async def test_start_fails_on_second_silent_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("first_failure", ["silent", "resource"])
+@pytest.mark.parametrize("second_failure", ["silent", "resource"])
+async def test_start_fails_on_second_retryable_startup_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    first_failure: str,
+    second_failure: str,
 ) -> None:
-    """A second silent timeout fails start() with a plain RuntimeError and no third spawn."""
+    """Silent and resource failures share one replacement, with the final cause retained."""
+    from omnigent.harnesses.codex_native import app_server as module
 
-    async def _always_timeout(_self: CodexNativeAppServer) -> _FakeStartupClient:
-        raise _silent_timeout(_self)
+    original_readiness = CodexNativeAppServer._wait_until_ready
+    failures = iter((first_failure, second_failure))
 
-    harness = _respawn_harness(tmp_path, monkeypatch, _always_timeout)
+    async def _always_fail(_self: CodexNativeAppServer) -> _FakeStartupClient:
+        if next(failures) == "silent":
+            raise _silent_timeout(_self)
+        _self.proc = Mock(returncode=1, pid=_SILENT_PID)
+        _self.recent_stderr = [_RESOURCE_STDERR]
+        await original_readiness(_self)
+        raise AssertionError("An exited app-server cannot initialize")
+
+    harness = _respawn_harness(tmp_path, monkeypatch, _always_fail)
 
     with pytest.raises(RuntimeError) as excinfo:
         await harness.server.start()
 
     assert type(excinfo.value) is RuntimeError
-    assert isinstance(excinfo.value.__cause__, CodexAppServerSilentStartTimeout)
+    expected_cause = (
+        CodexAppServerSilentStartTimeout
+        if second_failure == "silent"
+        else module._CodexAppServerStartupResourceUnavailable
+    )
+    assert isinstance(excinfo.value.__cause__, expected_cause)
     assert len(harness.spawn_calls) == 2
-    # Both attempts were torn down: the silent one before the respawn, the
-    # replacement by start()'s failure cleanup.
-    assert len(harness.kill_calls) == 2
+    assert harness.server.proc is None
+    # Silent children are alive and must be killed; resource-refused children exited.
+    assert len(harness.kill_calls) == (first_failure, second_failure).count("silent")
 
 
-_SILENT_THEN_LISTENING_APP_SERVER = '''\
-"""Fake ``codex app-server``: alive but silent on spawn 1, listening on spawn 2."""
+async def test_start_resource_backoff_can_be_cancelled_before_respawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cancellation after the resource failure cannot leave a replacement running."""
+    retry_started = asyncio.Event()
+    original_readiness = CodexNativeAppServer._wait_until_ready
+    original_snapshot = CodexNativeAppServer._startup_snapshot_event
+
+    async def _resource_failure(_self: CodexNativeAppServer) -> _FakeStartupClient:
+        _self.proc = Mock(returncode=1, pid=_SILENT_PID)
+        _self.recent_stderr = [_RESOURCE_STDERR]
+        await original_readiness(_self)
+        raise AssertionError("An exited app-server cannot initialize")
+
+    def _snapshot(
+        self: CodexNativeAppServer, event_name: str, exc: Exception, **attributes: object
+    ) -> dict[str, object]:
+        retry_started.set()
+        return original_snapshot(self, event_name, exc, **attributes)
+
+    harness = _respawn_harness(tmp_path, monkeypatch, _resource_failure)
+    monkeypatch.setattr(CodexNativeAppServer, "_startup_snapshot_event", _snapshot)
+    task = asyncio.create_task(harness.server.start())
+    try:
+        await asyncio.wait_for(retry_started.wait(), timeout=5)
+        assert harness.server.proc is None
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert len(harness.spawn_calls) == 1
+        assert harness.server.proc is None
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+_RETRYABLE_THEN_LISTENING_APP_SERVER = '''\
+"""Fake app-server: a retryable failure on spawn 1, listening on spawn 2."""
 import asyncio
 import json
 import os
@@ -274,8 +334,13 @@ from websockets.asyncio.server import serve
 state_dir = Path(os.environ["FAKE_APP_SERVER_STATE_DIR"])
 attempt = len(list(state_dir.glob("attempt-*"))) + 1
 (state_dir / f"attempt-{attempt}").write_text(str(os.getpid()))
+(state_dir / f"argv-{attempt}").write_text(json.dumps(sys.argv[1:]))
 host, port = sys.argv[sys.argv.index("--listen") + 1].removeprefix("ws://").split(":")
 first_mode = os.environ.get("FAKE_APP_SERVER_FIRST_MODE", "no_listener")
+if attempt == 1 and first_mode == "resource_unavailable":
+    print('Thread spawn failed.: Os { code: 11, kind: WouldBlock, '
+          'message: "Resource temporarily unavailable" }', file=sys.stderr, flush=True)
+    sys.exit(1)
 if attempt == 1 and first_mode == "no_listener":
     # Bound but never listening: connects are refused; the sleep outlasts the
     # test's readiness budget without lingering if teardown ever regresses.
@@ -325,11 +390,14 @@ def _free_port_outside_the_ephemeral_range() -> int:
     raise RuntimeError("no free loopback port between 20000 and 29999")
 
 
-@pytest.mark.parametrize("first_mode", ["no_listener", "no_initialize"])
-async def test_start_respawns_a_silent_app_server_on_the_same_transport(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first_mode: str
+@pytest.mark.parametrize("first_mode", ["no_listener", "no_initialize", "resource_unavailable"])
+async def test_start_recovers_a_preinitialization_failure_on_the_same_transport(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    first_mode: str,
 ) -> None:
-    """An app-server that never initializes is replaced on the URL callers already hold."""
+    """Recoverable startup failures replace the child on the URL callers already hold."""
     from omnigent.harnesses.codex_native import app_server as codex_native_app_server
 
     source_home = tmp_path / "source-codex-home"
@@ -346,11 +414,18 @@ async def test_start_respawns_a_silent_app_server_on_the_same_transport(
         "_start_codex_model_discovery_process",
         AsyncMock(side_effect=OSError("no provider attribution probe in this test")),
     )
+    disabled_override = "mcp_servers.synthetic.enabled=false"
+    if first_mode == "resource_unavailable":
+        # Resource pressure must not trigger the fallback that removes MCP overrides.
+        plan = CodexLaunchPlan((disabled_override,), (), "applied", ("synthetic",))
+        monkeypatch.setattr(
+            "omnigent.mcp_disabled_servers.plan_codex_launch", lambda *_args, **_kwargs: plan
+        )
 
     state_dir = tmp_path / "app-server-state"
     state_dir.mkdir()
     script = tmp_path / "fake_app_server.py"
-    script.write_text(_SILENT_THEN_LISTENING_APP_SERVER)
+    script.write_text(_RETRYABLE_THEN_LISTENING_APP_SERVER)
     codex = tmp_path / "codex"
     codex.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n')
     codex.chmod(0o755)
@@ -376,10 +451,22 @@ async def test_start_respawns_a_silent_app_server_on_the_same_transport(
             "attempt-2",
         ]
         assert (state_dir / "initialize-received").exists() is (first_mode == "no_initialize")
+        if first_mode == "resource_unavailable":
+            for attempt in (1, 2):
+                arguments = json.loads((state_dir / f"argv-{attempt}").read_text())
+                assert disabled_override in arguments
+            records = [
+                record
+                for record in caplog.records
+                if getattr(record, "event_name", None) == "codex_app_server_resource_start_respawn"
+            ]
+            assert len(records) == 1
+            assert records[0].attributes["app_server_state"] == "exited"
+            assert records[0].attributes["app_server_returncode"] == 1
         assert server.listen_url == listen_url
-        silent_pid = int((state_dir / "attempt-1").read_text())
-        # close() awaited the child, so it is reaped, not merely terminated.
-        assert not psutil.pid_exists(silent_pid)
+        first_pid = int((state_dir / "attempt-1").read_text())
+        # The first child must be reaped, not merely terminated.
+        assert not psutil.pid_exists(first_pid)
         assert server.proc is not None and server.proc.returncode is None
         # The runner and ``omnigent codex`` connect with the URL they captured
         # before start(); the replacement must answer there.
@@ -884,8 +971,26 @@ async def test_wait_until_ready_timeout_reports_listen_target_and_budget(
     assert excinfo.value.last_error_type == "ConnectionRefusedError"
 
 
-async def test_wait_until_ready_fails_at_once_when_the_process_exited(tmp_path: Path) -> None:
-    """An exited app-server raises a plain RuntimeError, never the respawnable subclass."""
+@pytest.mark.parametrize(
+    ("stderr", "retryable"),
+    [
+        (["Exit error"], False),
+        ([], False),
+        (["Error: invalid config.toml: duplicate key"], False),
+        (["Error: authentication rejected (HTTP 401)"], False),
+        (["WARN Resource temporarily unavailable (os error 11)"], False),
+        (["Error: failed to open state DB: Permission denied (os error 13)"], False),
+        ([_RESOURCE_STDERR], True),
+        (
+            ["Error: failed to open memories DB: Resource temporarily unavailable (os error 11)"],
+            True,
+        ),
+    ],
+)
+async def test_wait_until_ready_classifies_an_exited_process(
+    tmp_path: Path, stderr: list[str], retryable: bool
+) -> None:
+    """Only fatal local resource refusals get a startup replacement."""
     from omnigent.harnesses.codex_native import app_server as codex_native_app_server
 
     workspace = tmp_path / "workspace"
@@ -897,12 +1002,17 @@ async def test_wait_until_ready_fails_at_once_when_the_process_exited(tmp_path: 
         workspace,
     )
     server.proc = Mock(returncode=1)
-    server.recent_stderr = ["Exit error"]
+    server.recent_stderr = stderr
 
-    with pytest.raises(RuntimeError, match="exited early: Exit error") as excinfo:
+    with pytest.raises(RuntimeError, match="exited early:") as excinfo:
         await server._wait_until_ready()
 
-    assert type(excinfo.value) is RuntimeError
+    expected = (
+        codex_native_app_server._CodexAppServerStartupResourceUnavailable
+        if retryable
+        else RuntimeError
+    )
+    assert type(excinfo.value) is expected
     assert not isinstance(excinfo.value, codex_native_app_server.CodexAppServerSilentStartTimeout)
 
 
@@ -1087,9 +1197,12 @@ async def test_start_reports_a_removed_workspace_before_any_setup(
 # opens the --listen socket.
 _NEVER_READY_CODEX = """#!/bin/sh
 case "$1" in
-  --version) echo "codex-cli 0.158.0" ;;
-  app-server) echo $$ > "$(dirname "$0")/app-server.pid"; exec sleep 600 ;;
+  --version) echo "codex-cli 0.158.0"; exit 0 ;;
 esac
+# Omnigent's -c overrides precede the app-server subcommand, so scan for it.
+for arg in "$@"; do
+  if [ "$arg" = app-server ]; then echo $$ > "$(dirname "$0")/app-server.pid"; exec sleep 600; fi
+done
 """
 
 
@@ -1183,6 +1296,31 @@ async def test_session_app_server_launches_through_the_configured_wrapper(
         "--listen",
         "unix:///tmp/codex.sock",
     )
+
+    # An explicit limit in the configured wrapper stays effective, whatever its spelling:
+    # the Factory default is withheld, so no generated -c can replace it.
+    for configured in (
+        ("-c", "model_auto_compact_token_limit=90000"),
+        ("-cmodel_auto_compact_token_limit=90000",),
+        ("-c", "model_auto_compact_token_limit = 90000"),
+        # The complete wrapper tail, with its separator, as the launch passes it.
+        ("--", "-cmodel_auto_compact_token_limit=90000"),
+    ):
+        session_args = codex_native_app_server.codex_auto_compact_launch_args(
+            [], 250_000, configured_args=configured
+        )
+        spawned.clear()
+        server.app_server_command = ("env", "MODE=omni", "wrapper", "codex", *configured)
+        server.config_overrides = [
+            'model_provider="p"',
+            *codex_native_app_server.codex_model_window_overrides(session_args),
+        ]
+        await server._spawn_app_server_process("unix:///tmp/codex.sock")
+        if server.stderr_task is not None:
+            await server.stderr_task
+        argv = list(spawned["argv"])  # type: ignore[arg-type]
+        assert any("model_auto_compact_token_limit" in arg and "90000" in arg for arg in argv)
+        assert not any("250000" in arg for arg in argv), (configured, argv)
     # The terminal keeps attaching through Codex itself, not the wrapper.
     assert server.codex_path == sys.executable
 
@@ -1214,7 +1352,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             (0, 166, 0),
             ['model_provider="omnigent_databricks"', 'model="m"'],
             "Databricks",
-            ['model_provider="Databricks"', 'model="m"'],
+            ['model_provider="Databricks"', 'model="m"', "features.hooks=true"],
             1,
             False,
             id="managed_provider_wins",
@@ -1223,7 +1361,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             None,
             ['model_provider="omnigent_databricks"'],
             "Databricks",
-            ['model_provider="Databricks"'],
+            ['model_provider="Databricks"', "features.hooks=true"],
             1,
             False,
             id="unknown_version",
@@ -1232,7 +1370,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             (0, 166, 0),
             ['model_provider="omnigent_databricks"'],
             "omnigent_databricks",
-            ['model_provider="omnigent_databricks"'],
+            ['model_provider="omnigent_databricks"', "features.hooks=true"],
             1,
             False,
             id="pin_already_effective",
@@ -1241,7 +1379,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             (0, 166, 0),
             ['model_provider="omnigent_databricks"'],
             None,
-            ['model_provider="omnigent_databricks"'],
+            ['model_provider="omnigent_databricks"', "features.hooks=true"],
             1,
             False,
             id="read_fails",
@@ -1250,7 +1388,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             (0, 166, 0),
             ['model_provider="omnigent_databricks"'],
             None,
-            ['model_provider="omnigent_databricks"'],
+            ['model_provider="omnigent_databricks"', "features.hooks=true"],
             1,
             True,
             id="read_stalls",
@@ -1259,7 +1397,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             (0, 165, 0),
             ['model_provider="omnigent_databricks"'],
             "Databricks",
-            ['model_provider="omnigent_databricks"'],
+            ['model_provider="omnigent_databricks"', "features.hooks=true"],
             0,
             False,
             id="before_provider_check",
@@ -1268,7 +1406,7 @@ class _ConfigReadStartupClient(_FakeStartupClient):
             (0, 166, 0),
             ['model="m"'],
             "Databricks",
-            ['model="m"'],
+            ['model="m"', "features.hooks=true"],
             0,
             False,
             id="no_pin",
@@ -1349,6 +1487,182 @@ async def test_malformed_config_read_keeps_the_launch_model_provider_pin(
 
     assert server.config_overrides == ['model_provider="omnigent_databricks"', 'model="m"']
     assert [method for method, _params in client.requests] == ["config/read"]
+
+
+_GATEWAY_URL = "https://gateway.example.test/ai-gateway/codex/v1"
+
+
+def _effective_gateway_config() -> dict[str, object]:
+    """
+    Build a ``config/read`` answer whose gateway carries launch-only attribution.
+
+    :returns: The JSON-RPC response, with credentials that must not be copied.
+    """
+    return {
+        "result": {
+            "config": {
+                "model_provider": "gateway",
+                "model_providers": {
+                    "gateway": {
+                        "name": "Gateway",
+                        "base_url": _GATEWAY_URL,
+                        "auth": {"command": "credential-helper"},
+                        "http_headers": {
+                            "Authorization": "Bearer launch-secret",
+                            "Databricks-Custom-Client-Surfaces": "wrapper",
+                        },
+                    }
+                },
+            }
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    ("version", "overrides", "read"),
+    [
+        pytest.param((0, 165, 0), ['model="m"'], "answers", id="unpinned"),
+        pytest.param((0, 166, 0), ['model_provider="gateway"'], "answers", id="pinned"),
+        pytest.param((0, 166, 0), ['model="m"'], "fails", id="read_fails"),
+        pytest.param((0, 166, 0), ['model="m"'], "stalls", id="read_stalls"),
+    ],
+)
+async def test_start_with_a_launcher_persists_codex_effective_gateway_attribution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    version: tuple[int, int, int],
+    overrides: list[str],
+    read: str,
+) -> None:
+    """A launcher's attribution reaches the private config even after the startup probe failed."""
+    import tomllib
+
+    from omnigent.harnesses.codex_native import app_server as codex_native_app_server
+
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    monkeypatch.delenv("OMNIGENT_CI_PIPELINE", raising=False)
+    monkeypatch.delenv("OMNIGENT_CI_CONTEXT", raising=False)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "source"))
+    monkeypatch.setattr(CodexNativeAppServer, "_trust_policy_hooks", _fake_trust_policy_hooks)
+    _set_codex_version(monkeypatch, version)
+    monkeypatch.setattr(
+        codex_native_app_server, "_MODEL_PROVIDER_READ_TIMEOUT_SECONDS", budget(0.05)
+    )
+    spawns: list[tuple[object, ...]] = []
+
+    async def _spawn_fails(*argv: object, **kwargs: object) -> object:
+        spawns.append((kwargs.get("executable"), *argv))
+        raise FileNotFoundError("the launcher could not start")
+
+    startup_client = _ConfigReadStartupClient(
+        response=None if read == "fails" else _effective_gateway_config(),
+        read_stalls=read == "stalls",
+    )
+
+    async def _ready(_self: CodexNativeAppServer) -> _ConfigReadStartupClient:
+        return startup_client
+
+    async def _spawn(_self: CodexNativeAppServer, listen: str) -> None:
+        del listen
+
+    # Only the pre-launch probe spawns here; the session app-server is stubbed below.
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _spawn_fails)
+    monkeypatch.setattr(CodexNativeAppServer, "_wait_until_ready", _ready)
+    monkeypatch.setattr(CodexNativeAppServer, "_spawn_app_server_process", _spawn)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", workspace)
+    server.app_server_command = ("/bin/wrapper", "codex", "--")
+    server.config_overrides = list(overrides)
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.harnesses.codex_native.app_server"):
+        await server.start()
+    try:
+        # The probe really tried to start the launcher, and could not.
+        [(executable, *argv)] = spawns
+        assert executable == "/bin/wrapper"
+        assert argv[1:3] == ["codex", "--"]
+        assert argv[-3:-1] == ["app-server", "--listen"]
+        assert str(argv[-1]).startswith("ws://127.0.0.1:")
+        assert startup_client.requests == [
+            ("config/read", {"includeLayers": False, "cwd": str(workspace)})
+        ]
+        assert startup_client.close_calls == 1
+        assert server.config_overrides[: len(overrides)] == overrides
+        written = (tmp_path / "codex-home" / "config.toml").read_text()
+        providers = tomllib.loads(written).get("model_providers", {})
+        assert caplog.text.count("Could not read Codex's effective model provider") == (
+            read != "answers"
+        )
+        if read != "answers":
+            assert "gateway" not in providers
+            return
+        assert providers["gateway"]["name"] == "Gateway"
+        assert providers["gateway"]["http_headers"] == {
+            "Databricks-Custom-Coding-Agent": "codex",
+            "Databricks-Custom-Client-Surfaces": "omnigent, wrapper",
+        }
+        # Codex keeps the launcher's routing and credentials; only attribution is written.
+        assert "base_url" not in providers["gateway"]
+        assert "auth" not in providers["gateway"]
+        assert "launch-secret" not in written
+    finally:
+        await server.close()
+
+
+async def test_without_a_launcher_only_the_model_provider_pin_is_checked(tmp_path: Path) -> None:
+    """Without a launcher Omnigent wrote the provider config itself, so nothing is refreshed."""
+    server = _test_app_server(tmp_path, tmp_path / "codex-home", tmp_path / "bridge", tmp_path)
+    server.codex_cli_version = (0, 166, 0)
+    server.config_overrides = ['model_provider="omnigent_databricks"']
+    client = _ConfigReadStartupClient(response=_effective_gateway_config())
+
+    await server._pin_effective_model_provider(client)
+
+    assert server.config_overrides == ['model_provider="gateway"']
+    assert [method for method, _params in client.requests] == ["config/read"]
+    assert not (tmp_path / "codex-home" / "config.toml").exists()
+
+
+async def test_a_failed_attribution_write_still_repoints_the_model_provider_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Attribution is best-effort: a write failure warns, and the pin check still runs."""
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    monkeypatch.delenv("OMNIGENT_CI_PIPELINE", raising=False)
+    monkeypatch.delenv("OMNIGENT_CI_CONTEXT", raising=False)
+    codex_home = tmp_path / "codex-home"
+    replace = os.replace
+    replaced: list[Path] = []
+
+    def _replace_fails(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(dst).parent != codex_home:
+            replace(src, dst)
+            return
+        replaced.append(Path(dst))
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", _replace_fails)
+    server = _test_app_server(tmp_path, codex_home, tmp_path / "bridge", tmp_path)
+    server.app_server_command = ("/bin/wrapper", "codex", "--")
+    server.codex_cli_version = (0, 166, 0)
+    server.config_overrides = ['model_provider="omnigent_databricks"', 'model="m"']
+    client = _ConfigReadStartupClient(response=_effective_gateway_config())
+
+    with caplog.at_level(logging.WARNING, logger="omnigent.harnesses.codex_native.app_server"):
+        await server._pin_effective_model_provider(client)
+
+    assert server.config_overrides == ['model_provider="gateway"', 'model="m"']
+    assert [method for method, _params in client.requests] == ["config/read"]
+    assert "Could not persist Codex's effective provider attribution" in caplog.text
+    assert replaced == [codex_home / "config.toml"]
+    # The failed write leaves neither a config nor its temp file behind.
+    assert list(codex_home.glob("config.toml*")) == []
 
 
 # The switch matrix, plus strict alone and strict beside an active disable.
@@ -1473,7 +1787,7 @@ async def test_disabled_mcp_launch_hook_uses_prepared_private_config(
             *baseline,
             *(f"mcp_servers.{name}.enabled=false" for name in sorted(denied_names)),
         )
-        assert tuple(server.config_overrides) == expected
+        assert tuple(server.config_overrides) == (*expected, "features.hooks=true")
     finally:
         await server.close()
 
@@ -1506,7 +1820,11 @@ async def test_disabled_mcp_early_exit_waits_for_returncode(tmp_path, monkeypatc
     harness.server.active_harnesses = ["codex"]
     try:
         await harness.server.start()
-        assert attempts[0] == (*attempts[1], "mcp_servers.fixture.enabled=false")
+        assert attempts[0] == (
+            *attempts[1][:-1],
+            "mcp_servers.fixture.enabled=false",
+            "features.hooks=true",
+        )
         assert len(harness.spawn_calls) == 2
         assert caplog.text.count(disabled.RELAUNCH_WITHOUT_OVERRIDES_EVENT) == 1
     finally:
@@ -1549,7 +1867,11 @@ async def test_disabled_mcp_early_exit_retries_once(
         await harness.server.start()
     try:
         assert len(harness.spawn_calls) == 2
-        assert attempts[0] == (*attempts[1], "mcp_servers.fixture.enabled=false")
+        assert attempts[0] == (
+            *attempts[1][:-1],
+            "mcp_servers.fixture.enabled=false",
+            "features.hooks=true",
+        )
         assert caplog.text.count(disabled.RELAUNCH_WITHOUT_OVERRIDES_EVENT) == 1
         assert "mcp_servers.fixture.enabled=false" not in harness.server.config_overrides
     finally:
@@ -1594,7 +1916,11 @@ async def test_disabled_mcp_retry_then_silent_respawn_keeps_fallback(
             with pytest.raises(RuntimeError):
                 await harness.server.start()
         assert len(attempts) == len(harness.spawn_calls) == 3
-        assert attempts[0] == (*attempts[1], "mcp_servers.fixture.enabled=false")
+        assert attempts[0] == (
+            *attempts[1][:-1],
+            "mcp_servers.fixture.enabled=false",
+            "features.hooks=true",
+        )
         assert attempts[1] == attempts[2]
         if mixed_switch:
             assert "mcp_servers.strict_fixture.enabled=false" in attempts[1]
@@ -1625,3 +1951,28 @@ async def test_disabled_mcp_live_initialize_failure_does_not_retry(
         await harness.server.start()
     assert len(harness.spawn_calls) == 1
     assert disabled.RELAUNCH_WITHOUT_OVERRIDES_EVENT not in caplog.text
+
+
+@pytest.mark.parametrize("failure", ["discovery", "trust"])
+async def test_policy_hook_trust_failure_degrades_and_records_would_refuse(
+    tmp_path, monkeypatch, caplog, failure
+):
+    # Hook discovery (the hook missing from hooks/list) and trust both raise from
+    # _trust_policy_hooks; the launch degrades as before, and the refusal it would make is
+    # recorded with outcome would_refuse.
+    async def ready(server):
+        return _FakeStartupClient()
+
+    async def failing_trust(server, *, client=None):
+        if failure == "discovery":
+            raise RuntimeError("policy hook missing from the discovered hooks")
+        raise RuntimeError("policy hook remains untrusted after the trust write")
+
+    harness = _respawn_harness(tmp_path, monkeypatch, ready)
+    monkeypatch.setattr(CodexNativeAppServer, "_trust_policy_hooks", failing_trust)
+    try:
+        await harness.server.start()
+        assert "policy hook" in harness.server.policy_hook_disabled_reason
+        assert "outcome would_refuse" in caplog.text
+    finally:
+        await harness.server.close()

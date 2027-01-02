@@ -17,6 +17,8 @@ const agentSchema = z.object({ name: z.string(), harness: z.string().nullable() 
 const previewSchema = z.object({
   agent: agentSchema,
   label: z.string(),
+  /** Agent named before the model; absent for a bare harness pick. */
+  agentName: z.string().optional(),
   model: z.string(),
   effort: z.string(),
   smartRouting: z.boolean(),
@@ -51,6 +53,7 @@ const pickerOptionsSchema = z.object({
     claude: z.array(modelOptionSchema).optional(),
     codex: z.array(modelOptionSchema).optional(),
     pi: z.array(modelOptionSchema).optional(),
+    cursor: z.array(modelOptionSchema).optional(),
   }),
 });
 const storedPickerOptionsSchema = pickerOptionsSchema.extend({
@@ -153,7 +156,7 @@ export function readNewChatPickerOptionsCache(key: string | null): NewChatPicker
   const { catalogVersion, ...options } = cached;
   if (catalogVersion === undefined) {
     // Older caches stored missing catalogs as empty arrays; only populated lists are known.
-    for (const harness of ["claude", "codex", "pi"] as const) {
+    for (const harness of ["claude", "codex", "pi", "cursor"] as const) {
       if (options.models[harness]?.length === 0) options.models[harness] = undefined;
     }
   }

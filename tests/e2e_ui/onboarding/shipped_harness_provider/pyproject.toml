@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "omnigent-shipped-harness-test-provider"
+version = "0.1.0"
+description = "Browser-test provider whose one profile declares the harnesses its image ships"
+requires-python = ">=3.12"
+
+[project.entry-points."omnigent.sandbox_providers"]
+shipped_harness_demo = "omnigent.community.sandbox.shipped_harness_demo:contribution"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["omnigent.community.sandbox.shipped_harness_demo*"]
+namespaces = true

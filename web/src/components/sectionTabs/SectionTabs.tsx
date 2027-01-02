@@ -60,6 +60,9 @@ const SECTION_TAB_CLASS = cn(
   "flex-none px-2 text-muted-foreground dark:text-muted-foreground",
   "data-active:font-semibold data-active:text-foreground dark:data-active:text-foreground",
   "after:bg-brand-accent",
+  // Keyboard focus shows as a soft ring alone: a tab clicked, then a shortcut pressed, would
+  // otherwise frame itself in the ring's solid border and outline.
+  "focus-visible:border-transparent focus-visible:outline-none",
 );
 
 /** A section's tab face: its icon, label and count, the same in the tab and its measure. */

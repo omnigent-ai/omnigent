@@ -51,15 +51,6 @@ def claude_sdk_session(
             respawned.wait(timeout=10)
 
 
-@pytest.fixture
-def clean_title_instructions(live_server: str) -> Iterator[None]:
-    """Leave the shared server without saved instructions after the test."""
-    yield
-    httpx.put(
-        f"{live_server}{_SETTINGS_ROUTE}", json={"instructions": None}, timeout=10.0
-    ).raise_for_status()
-
-
 def _script_first_turn(mock_url: str, nonce: str, title: str) -> str:
     """Queue the agent reply and the title reply for a prompt carrying ``nonce``."""
     prompt = f"{_PROMPT_PREFIX} {nonce}"
