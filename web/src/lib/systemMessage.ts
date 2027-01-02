@@ -48,6 +48,45 @@ function isClaudeAgentMessageText(text: string): boolean {
   );
 }
 
+// Openers of the CLAUDE.md, memory and session context Claude Code injects as
+// `<system-reminder>` blocks; older hosts mirrored these requests as user rows.
+const CLAUDE_INJECTED_CONTEXT_OPENERS = [
+  "Codebase and user instructions are shown below.",
+  "As you answer the user's questions, you can use the following context:",
+  "These instruction files changed",
+  "Instruction files were re-read",
+  "Instructions no longer present:",
+  "The session context has changed",
+  "The session context was re-read",
+];
+// A nested CLAUDE.md or rules file Claude Code loads mid-turn.
+const CLAUDE_CONTEXT_FILE_RE = /^Contents of [^\n]+\.md(?: \([^\n)]*\))?:\n/;
+const SYSTEM_REMINDER_RE = /^<system-reminder>([\s\S]*?)<\/system-reminder>/;
+
+/** Recognize a user row holding only Claude Code's injected instructions or session context. */
+export function isClaudeInjectedContextContent(content: MessageContentBlock[]): boolean {
+  if (content.some((block) => block.type !== "input_text")) return false;
+  const texts = content.map((block) => ("text" in block ? block.text.trim() : "")).filter(Boolean);
+  if (texts.length === 0) return false;
+  let injected = false;
+  for (const text of texts) {
+    let remaining = text;
+    while (remaining) {
+      const match = SYSTEM_REMINDER_RE.exec(remaining);
+      if (!match) return false;
+      const body = (match[1] ?? "").trimStart();
+      if (
+        CLAUDE_INJECTED_CONTEXT_OPENERS.some((opener) => body.startsWith(opener)) ||
+        CLAUDE_CONTEXT_FILE_RE.test(body)
+      ) {
+        injected = true;
+      }
+      remaining = remaining.slice(match[0].length).trimStart();
+    }
+  }
+  return injected;
+}
+
 export type SystemMessageKind =
   | "task_completed"
   | "task_failed"
@@ -326,6 +365,19 @@ export function taskNotificationMarkerContent(
     if (marker !== null) return [{ type: "input_text", text: marker }];
   }
   return null;
+}
+
+// Mirrors _PASTED_CONTENT_RE in the claude-native bridge, which unwraps new rows.
+const PASTED_CONTENT_RE =
+  /<pasted_content id="[^"]*">([\s\S]*?)<\/pasted_content(?: id="[^"]*")?>/g;
+
+/** `text` without the `<pasted_content>` wrappers Claude Code adds around pasted input. */
+export function unwrapClaudePastedContent(text: string): string {
+  if (!text.includes("<pasted_content")) return text;
+  const unwrapped = text.replace(PASTED_CONTENT_RE, (_match, inner: string) =>
+    inner.replace(/^\n/, "").replace(/\n$/, ""),
+  );
+  return unwrapped === text ? text : unwrapped.replace(/^\n+|\n+$/g, "");
 }
 
 // Must match UNATTENDED_RUN_NOTE in server/scheduled/fire.py. The browser contract

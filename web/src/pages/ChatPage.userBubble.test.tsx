@@ -107,6 +107,20 @@ describe("UserBubble markdown rendering", () => {
     },
   );
 
+  it("shows a stored Claude paste without its wrapper", async () => {
+    const text = `<pasted_content id="7b3d">\nDaily briefing: **2 items** need you.\n\n${AUTOMATION_CONTEXT_NOTE}\n</pasted_content id="7b3d">\n`;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    renderBubble(userBubble(text));
+    expect(screen.getByText("2 items")).toBeInTheDocument();
+    expect(screen.queryByText(/pasted_content/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/no one is watching/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith("Daily briefing: **2 items** need you."),
+    );
+  });
+
   it("renders **bold** markdown as a strong node, not literal asterisks", () => {
     renderBubble(userBubble("hello **world**"));
     // Streamdown emits bold as an element tagged data-streamdown="strong"

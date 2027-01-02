@@ -209,6 +209,26 @@ describe("itemsToBlocks — flat shape", () => {
     }
   });
 
+  it("hides Claude's injected instructions stored as a mirrored terminal row", () => {
+    const injected =
+      "<system-reminder>\nCodebase and user instructions are shown below. Be sure to adhere to these instructions.\n\n" +
+      "Contents of /home/user/.claude/projects/-home-user/memory/MEMORY.md (user's auto-memory, persists across conversations):\n\n" +
+      "# Memory index\n</system-reminder>";
+    const question = `${injected}\nWhy is this reminder here?`;
+    for (const authorship of [{}, { created_by: "alice@example.com" }]) {
+      const blocks = itemsToBlocks([
+        { ...userMessage("resp_1", "Daily briefing", "msg_prompt"), ...authorship },
+        { ...userMessage("resp_1", injected, "msg_context"), ...authorship },
+        { ...userMessage("resp_2", question, "msg_question"), ...authorship },
+      ]);
+      expect(blocks.map((block) => block.ctx.itemId)).toEqual(["msg_prompt", "msg_question"]);
+    }
+    const typed = { ...userMessage("resp_3", injected, "msg_typed"), user_authored: true };
+    expect(itemsToBlocks([typed])).toMatchObject([
+      { type: "user_message", ctx: { itemId: "msg_typed" } },
+    ]);
+  });
+
   it("carries a message's origin onto its block, so a /loop run can be labelled", () => {
     const typed = { ...userMessage("resp_user", "check CI"), user_authored: true };
     expect(itemsToBlocks([{ ...typed, origin: "loop" }])).toMatchObject([

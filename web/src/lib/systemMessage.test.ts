@@ -4,9 +4,11 @@ import {
   claudeTaskNotificationMarker,
   taskNotificationMarkerContent,
   isClaudeAgentMessageContent,
+  isClaudeInjectedContextContent,
   isSystemUserContent,
   parseSystemMessage,
   stripAutomationContext,
+  unwrapClaudePastedContent,
   AUTOMATION_CONTEXT_NOTE,
   EARLIER_AUTOMATION_CONTEXT_NOTES,
 } from "./systemMessage";
@@ -78,6 +80,78 @@ describe("isClaudeAgentMessageContent", () => {
     expect(taskNotificationMarkerContent(text(result))).toBeNull();
     expect(isClaudeAgentMessageContent([])).toBe(false);
   });
+});
+
+describe("isClaudeInjectedContextContent", () => {
+  const text = (s: string): MessageContentBlock[] => [{ type: "input_text", text: s }];
+  const reminder = (body: string) => `<system-reminder>\n${body}\n</system-reminder>`;
+  const instructions = reminder(
+    "Codebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\n" +
+      "Contents of /home/user/.claude/projects/-home-user/memory/MEMORY.md (user's auto-memory, persists across conversations):\n\n" +
+      "# Memory index\n- [Example](example.md) — an example memory",
+  );
+  const sessionContext = reminder(
+    "As you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is 2026-12-21.\n\n      IMPORTANT: this context may or may not be relevant to your tasks.",
+  );
+
+  it.each([
+    instructions,
+    sessionContext,
+    `\n${instructions}\n\n${sessionContext}\n`,
+    `${reminder("The user opened example.ts in the IDE.")}\n${instructions}`,
+    reminder(
+      "These instruction files changed — each replaces its earlier copy:\n\nContents of CLAUDE.md:",
+    ),
+    reminder("The session context has changed; these values replace the earlier ones:"),
+    reminder("Contents of /repo/.claude/rules/general.md:\n\n# Rules\nKeep changes focused."),
+  ])("hides Claude Code's injected context: %s", (value) => {
+    expect(isClaudeInjectedContextContent(text(value))).toBe(true);
+    expect(isClaudeInjectedContextContent([...text(value), ...text(sessionContext)])).toBe(true);
+  });
+
+  it.each([
+    reminder("The user opened example.ts in the IDE."),
+    `${instructions}\nWhy does Claude see this reminder?`,
+    `Explain this:\n${instructions}`,
+    "<system-reminder>\nCodebase and user instructions are shown below.",
+    reminder("Please read: Codebase and user instructions are shown below."),
+    reminder("Contents of my notes:\nKeep changes focused."),
+  ])("keeps other messages visible: %s", (value) => {
+    expect(isClaudeInjectedContextContent(text(value))).toBe(false);
+  });
+
+  it("keeps typed text and attachments sent with the context visible", () => {
+    expect(
+      isClaudeInjectedContextContent([...text(instructions), ...text("Summarize this.")]),
+    ).toBe(false);
+    expect(
+      isClaudeInjectedContextContent([
+        ...text(instructions),
+        { type: "input_image", file_id: "f1" },
+      ]),
+    ).toBe(false);
+    expect(isClaudeInjectedContextContent([])).toBe(false);
+  });
+});
+
+describe("unwrapClaudePastedContent", () => {
+  it.each([
+    ['<pasted_content id="7b3d">\nDaily briefing\n</pasted_content id="7b3d">\n', "Daily briefing"],
+    ['\n<pasted_content id="ab12">\nline one\nline two\n</pasted_content>', "line one\nline two"],
+    [
+      'Compare <pasted_content id="a1">\nfirst\n</pasted_content id="a1"> with <pasted_content id="b2">\nsecond\n</pasted_content id="b2">',
+      "Compare first with second",
+    ],
+  ])("unwraps %j", (raw, expected) => {
+    expect(unwrapClaudePastedContent(raw)).toBe(expected);
+  });
+
+  it.each(["Explain the <pasted_content> tag.", '<pasted_content id="7b3d">\nunterminated'])(
+    "leaves text without a complete wrapper unchanged: %j",
+    (raw) => {
+      expect(unwrapClaudePastedContent(raw)).toBe(raw);
+    },
+  );
 });
 
 describe("parseSystemMessage", () => {

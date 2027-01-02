@@ -3264,6 +3264,53 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       );
     });
 
+    const injectedContent = [
+      {
+        type: "input_text" as const,
+        text: "<system-reminder>\nCodebase and user instructions are shown below.\n</system-reminder>",
+      },
+    ];
+
+    it.each([{}, { createdBy: "alice@example.com" }])(
+      "keeps Claude's injected instructions out of the transcript and queue: %j",
+      (authorship) => {
+        const pending = [
+          { tempId: "queued", content: [{ type: "input_text" as const, text: "Still queued" }] },
+        ];
+        useChatStore.setState({ blocks: [], pendingUserMessages: pending });
+        handleSessionEvent({
+          type: "session_input_consumed",
+          itemId: "msg_context",
+          itemType: "message",
+          ...authorship,
+          data: { role: "user", content: injectedContent },
+        });
+        expect(useChatStore.getState().pendingUserMessages).toEqual(pending);
+        expect(useChatStore.getState().blocks).toEqual([]);
+      },
+    );
+
+    it.each([
+      ["a named receipt", { clearedPendingId: "typed" }, {}],
+      ["typed-input provenance", {}, { user_authored: true }],
+    ])("promotes a sent reminder-only message on %s", (_label, receipt, provenance) => {
+      useChatStore.setState({
+        blocks: [],
+        pendingUserMessages: [{ tempId: "typed", content: injectedContent }],
+      });
+      handleSessionEvent({
+        type: "session_input_consumed",
+        itemId: "msg_typed",
+        itemType: "message",
+        ...receipt,
+        data: { role: "user", content: injectedContent, ...provenance },
+      });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+      expect(useChatStore.getState().blocks).toMatchObject([
+        { type: "user_message", ctx: { itemId: "msg_typed" }, content: injectedContent },
+      ]);
+    });
+
     it.each([false, true])(
       "keeps unrelated input queued with named acknowledgement = %s",
       (named) => {
