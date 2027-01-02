@@ -18,6 +18,10 @@ to customize.
   items; each option shows the service's logo (a clock for Schedule), as do the
   gallery items. Gallery items preselect their integration. Switching types preserves each
   draft until the dialog closes, including the schedule and any custom prompt edits.
+- `first-pass-review`: the **First-pass reviews** card opens the GitHub form on **Review
+  requested from me** with its name and instructions filled in, so only the repository is
+  missing. Each request starts a session that reviews the pull request, posts nothing, and
+  asks what to post.
 - `omnigent-events`: with the `session_triggers` feature on,
   Trigger type also offers **Omnigent events** (a lightning icon). It hides the
   schedule and shows session and Factory ticket events to pick, an optional
