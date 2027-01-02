@@ -146,12 +146,12 @@ def test_expanded_command_output_stays_expanded_while_streaming(
                 },
             ),
             _event("item/started", item=_command(status="inProgress")),
-            *(_output(n) for n in range(_FIRST_LINES)),
         )
 
+        page.get_by_role("button", name="Running 1 command", exact=True).click()
+        page.get_by_title(_COMMAND, exact=True).click()
+        codex.send(*(_output(n) for n in range(_FIRST_LINES)))
         terminal = page.get_by_test_id("shell-tool-terminal")
-        if not terminal.is_visible():
-            page.locator('[data-slot="collapsible-trigger"]', has_text=_COMMAND).first.click()
         expect(terminal.get_by_text("Previewing output")).to_be_visible(timeout=30_000)
         page.get_by_role("button", name="Expand", exact=True).click()
         expect(page.get_by_text("Showing full output")).to_be_visible()

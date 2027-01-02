@@ -2,15 +2,10 @@
 // (errors included) with the raw payload one toggle away. Kept light so the
 // assistant's prose reads first; per-tool views plug in through `toolViews.ts`.
 
-import {
-  ChevronRightIcon,
-  CircleSlashIcon,
-  ClockIcon,
-  Loader2Icon,
-  XCircleIcon,
-} from "lucide-react";
+import { ChevronRightIcon, CircleSlashIcon, ClockIcon, XCircleIcon } from "lucide-react";
 import type { CSSProperties, ReactNode } from "react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { RunningDot } from "@/components/RunningDot";
 import {
   CodeBlockActions,
   type CodeColorScheme,
@@ -26,8 +21,6 @@ import { TraceDisclosureTrigger } from "@/components/ai-elements/TraceDisclosure
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { useInertRef } from "@/hooks/useInertRef";
-import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import type { RenderItem, ToolState } from "@/lib/renderItems";
 import { dropTrailingPartialEscape, showControlCharacters, stripAnsi } from "@/lib/ansi";
 import { type ShellOutputFormat, parseShellToolOutput } from "@/lib/shellToolOutput";
@@ -38,7 +31,6 @@ import { mcpServerDisplayName } from "@/lib/mcpServerName";
 import type { LineCounts, ToolCall } from "@/lib/toolResultSummary";
 import {
   type ToolRunCall,
-  toolCallCategory,
   type ToolTitle,
   formatToolRunLabel,
   formatToolTitle,
@@ -155,8 +147,6 @@ interface ToolCardProps {
   output: string | null;
   state: ToolState;
   explicitlyCancelled?: boolean;
-  livePreview?: boolean;
-  onExpandedChange?: (open: boolean) => void;
   /** Seconds from the page's performance clock when the tool call rendered. */
   startedAt?: number | null;
   /** Completed runtime in seconds. Undefined when historical data lacks timing. */
@@ -170,8 +160,6 @@ export function ToolCard({
   output,
   state,
   explicitlyCancelled = false,
-  livePreview = false,
-  onExpandedChange,
   startedAt,
   duration,
 }: ToolCardProps) {
@@ -208,10 +196,7 @@ export function ToolCard({
   return (
     <Collapsible
       defaultOpen={false}
-      onOpenChange={(open) => {
-        handleOpenChange(open);
-        onExpandedChange?.(open);
-      }}
+      onOpenChange={handleOpenChange}
       className="group not-prose w-full"
       onContextMenu={outputPathMenu.onContextMenu}
     >
@@ -222,7 +207,6 @@ export function ToolCard({
         nativeToolType={nativeToolType}
         state={state}
         explicitlyCancelled={explicitlyCancelled}
-        livePreview={livePreview}
         duration={displayDuration}
         lineCounts={lineCounts}
         agentRequestStatus={agentRequestStatus}
@@ -486,11 +470,7 @@ export function runItemKey(item: RenderItem, index: number): string {
   return item.kind === "tool" ? `tool:${item.execution.callId}` : `native:${item.itemId ?? index}`;
 }
 
-function RunToolRow({
-  item,
-  livePreview,
-  onExpandedChange,
-}: { item: RenderItem } & Pick<ToolCardProps, "livePreview" | "onExpandedChange">) {
+function RunToolRow({ item }: { item: RenderItem }) {
   if (item.kind === "tool") {
     return (
       <ToolCard
@@ -501,8 +481,6 @@ function RunToolRow({
         explicitlyCancelled={item.explicitlyCancelled}
         startedAt={item.startedAt}
         duration={item.duration}
-        livePreview={livePreview}
-        onExpandedChange={onExpandedChange}
       />
     );
   }
@@ -514,142 +492,13 @@ function RunToolRow({
         arguments={item.data}
         output={null}
         state="output-available"
-        livePreview={livePreview}
-        onExpandedChange={onExpandedChange}
       />
     );
   }
   return null;
 }
 
-const LIVE_TOOL_HEADINGS = {
-  shell: "Running commands",
-  list: "Listing directories",
-  read: "Reading files",
-  edit: "Editing files",
-  search: "Searching",
-  other: "Using tools",
-};
-
-/** An ordinary tool stretch keeps its inspected row even when a dispatch follows it. */
-export function ToolRun({ tools, live }: { tools: RenderItem[]; live: boolean }) {
-  const [pinnedKey, setPinnedKey] = useState<string | null>(null);
-  const pinnedIndex =
-    pinnedKey === null ? -1 : tools.findIndex((tool, i) => runItemKey(tool, i) === pinnedKey);
-  if (!live && pinnedIndex < 0) return settledToolRows(tools);
-
-  const index = pinnedIndex < 0 ? tools.length - 1 : pinnedIndex;
-  const item = tools[index]!;
-  const history = tools.filter((_, i) => i !== index);
-  return (
-    <div>
-      {live ? (
-        history.length ? (
-          <ToolGroupSummary tools={history} live />
-        ) : (
-          <div className="py-1 text-ui text-muted-foreground">
-            <span className="motion-safe:shimmer">
-              {LIVE_TOOL_HEADINGS[toolCallCategory(toolRunCall(item))]}
-            </span>
-          </div>
-        )
-      ) : (
-        settledToolRows(history)
-      )}
-      <RollingToolRow
-        tools={tools}
-        index={index}
-        livePreview={live && index === tools.length - 1}
-        setPinnedKey={setPinnedKey}
-      />
-    </div>
-  );
-}
-
-/** Completed calls fold together. A running call remains visible until it finishes. */
-function settledToolRows(tools: RenderItem[]): ReactNode[] {
-  const rows: ReactNode[] = [];
-  for (let i = 0; i < tools.length; i += 1) {
-    const item = tools[i]!;
-    const key = runItemKey(item, i);
-    if (item.kind === "tool" && item.state === "input-available") {
-      rows.push(<RunToolRow key={key} item={item} />);
-      continue;
-    }
-    const start = i;
-    while (i + 1 < tools.length) {
-      const next = tools[i + 1]!;
-      if (next.kind === "tool" && next.state === "input-available") break;
-      i += 1;
-    }
-    rows.push(<ToolGroupSummary key={key} tools={tools.slice(start, i + 1)} />);
-  }
-  return rows;
-}
-
-function RollingToolRow({
-  tools,
-  index,
-  livePreview,
-  setPinnedKey,
-}: {
-  tools: RenderItem[];
-  index: number;
-  livePreview: boolean;
-  setPinnedKey: (key: string | null) => void;
-}) {
-  const item = tools[index]!;
-  const currentKey = runItemKey(item, index);
-  const reduceMotion = usePrefersReducedMotion();
-  const inertRef = useInertRef<HTMLDivElement>(true);
-  const [slide, setSlide] = useState<{ current: string; leaving: string | null }>({
-    current: currentKey,
-    leaving: null,
-  });
-  if (slide.current !== currentKey || (reduceMotion && slide.leaving !== null)) {
-    setSlide({ current: currentKey, leaving: reduceMotion ? null : slide.current });
-  }
-  const leaving =
-    slide.leaving !== null && !reduceMotion
-      ? tools.find((tool, i) => runItemKey(tool, i) === slide.leaving)
-      : undefined;
-
-  return (
-    <div className="min-w-0 py-1">
-      <div className={cn("relative", leaving && "overflow-clip")}>
-        {leaving && (
-          <div
-            key={`leaving:${slide.leaving}`}
-            ref={inertRef}
-            aria-hidden="true"
-            className="tool-row-leaving pointer-events-none absolute inset-x-0 top-0"
-          >
-            <RunToolRow item={leaving} livePreview />
-          </div>
-        )}
-        <div
-          key={currentKey}
-          className={leaving ? "tool-row-entering" : undefined}
-          onAnimationEnd={(event) => {
-            if (leaving && event.target === event.currentTarget)
-              setSlide({ current: currentKey, leaving: null });
-          }}
-        >
-          <RunToolRow
-            item={item}
-            livePreview={livePreview}
-            onExpandedChange={(open) => {
-              setPinnedKey(open ? currentKey : null);
-              if (open && leaving) setSlide({ current: currentKey, leaving: null });
-            }}
-          />
-        </div>
-      </div>
-    </div>
-  );
-}
-
-/** The header counts the calls available in its disclosure. Parallel calls can still be running. */
+/** One disclosure per tool run; rows mount when the reader opens the heading. */
 export function ToolGroupSummary({ tools, live = false }: { tools: RenderItem[]; live?: boolean }) {
   const cancelled = tools.filter((item) => item.kind === "tool" && item.explicitlyCancelled).length;
   const completed = tools.filter(
@@ -690,8 +539,8 @@ export function ToolGroupSummary({ tools, live = false }: { tools: RenderItem[];
             live ? "pb-1" : "mb-1",
           )}
         >
-          {tools.map((item, i) => (
-            <RunToolRow key={runItemKey(item, i)} item={item} />
+          {tools.map((item, index) => (
+            <RunToolRow key={runItemKey(item, index)} item={item} />
           ))}
         </CollapsibleContent>
       )}
@@ -720,7 +569,6 @@ function ToolTriggerRow({
   nativeToolType,
   state,
   explicitlyCancelled,
-  livePreview,
   duration,
   lineCounts,
   agentRequestStatus,
@@ -733,7 +581,6 @@ function ToolTriggerRow({
   nativeToolType: string | undefined;
   state: ToolState;
   explicitlyCancelled: boolean;
-  livePreview: boolean;
   duration: number | undefined;
   lineCounts: LineCounts | null;
   agentRequestStatus: "pending" | "blocked" | null;
@@ -755,7 +602,6 @@ function ToolTriggerRow({
           <StatusIcon
             name={name}
             nativeToolType={nativeToolType}
-            livePreview={livePreview}
             state={agentRequestStatus === "blocked" ? "output-error" : state}
           />
         )}
@@ -1077,12 +923,7 @@ function ShellStatus({
 }) {
   let status: ReactNode;
   if (state === "input-available") {
-    status = (
-      <span className="flex items-center gap-1.5 text-muted-foreground">
-        <Loader2Icon className="size-3 animate-spin" />
-        running
-      </span>
-    );
+    status = <span className="text-muted-foreground">running</span>;
   } else if (timedOut) {
     status = <span className="text-destructive">timed out</span>;
   } else if (exitCode !== null) {
@@ -1101,24 +942,17 @@ function ShellStatus({
   return <div className="px-3 pb-2 font-mono text-sm tabular-nums">{status}</div>;
 }
 
-/**
- * Icon shown at the start of a tool-call row. The transient states
- * take priority. In a live preview the spinner also marks the group
- * as active between calls, including calls that finish in one frame.
- */
 function StatusIcon({
   name,
   nativeToolType,
   state,
-  livePreview,
 }: {
   name: string;
   nativeToolType: string | undefined;
   state: ToolState;
-  livePreview: boolean;
 }): ReactNode {
-  if (state === "input-available" || (livePreview && state === "output-available")) {
-    return <Loader2Icon className="size-3.5 shrink-0 animate-spin" />;
+  if (state === "input-available") {
+    return <RunningDot className="size-3.5 text-current motion-reduce:animate-none" />;
   }
   if (state === "output-error") {
     return <XCircleIcon className="size-3.5 shrink-0 text-destructive" />;
@@ -1151,13 +985,10 @@ function ToolPendingOutput({
   }
   return (
     <div className="rounded-md border border-dashed bg-muted/30 p-3">
-      <div className="flex items-center gap-2 text-muted-foreground text-ui">
-        <Loader2Icon className="size-4 animate-spin" />
-        <span>
-          Waiting for output
-          {duration !== undefined ? ` for ${formatToolDuration(duration)}` : ""}
-        </span>
-      </div>
+      <p className="text-muted-foreground text-ui">
+        Waiting for output
+        {duration !== undefined ? ` for ${formatToolDuration(duration)}` : ""}
+      </p>
       <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-muted">
         <div className="h-full w-1/3 animate-pulse rounded-full bg-info/70" />
       </div>

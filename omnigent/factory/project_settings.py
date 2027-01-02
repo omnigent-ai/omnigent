@@ -155,6 +155,14 @@ HOME_SPACE_SETTING = "home_space_id"
 HOME_SPACE_SUGGESTION_SETTING = "home_space_suggestion_id"
 #: Set once the owner hides the Home suggestion, so no later one shows (owner-only).
 HOME_SPACE_SUGGESTION_DISMISSED_SETTING = "home_space_suggestion_dismissed"
+#: Owner-only even for a team's Manager: the Home keys because a Space's readers come from
+#: its own grants, and ``landing`` because it acts as the owner.
+CREATOR_EXCLUDED_KEYS = (
+    HOME_SPACE_SETTING,
+    HOME_SPACE_SUGGESTION_SETTING,
+    HOME_SPACE_SUGGESTION_DISMISSED_SETTING,
+    "landing",
+)
 #: The settings a write may name. Keys a newer server stored are kept, but only that
 #: server writes them; ``stages`` changes through
 #: :meth:`SqlAlchemyFactorySettingsStore.update_stages`.
@@ -211,14 +219,18 @@ def project_config_view(
     """*config* for a response. With *open_settings* false, a sealed Factory part shows
     only its plain flags, so no key call is made for an owner whose Factory is off."""
     settings = config.get(FACTORY_CONFIG_KEY)
+    if isinstance(settings, dict) and (open_settings or SEALED_SETTINGS_KEY not in settings):
+        return {**config, FACTORY_CONFIG_KEY: factory_settings(config)}
+    return flags_only_view(config)
+
+
+def flags_only_view(config: Mapping[str, Any]) -> dict[str, Any]:
+    """*config* with its Factory part, sealed or not, reduced to the plain flags."""
+    settings = config.get(FACTORY_CONFIG_KEY)
     if not isinstance(settings, dict):
         return dict(config)
-    if open_settings or SEALED_SETTINGS_KEY not in settings:
-        return {**config, FACTORY_CONFIG_KEY: factory_settings(config)}
-    return {
-        **config,
-        FACTORY_CONFIG_KEY: {k: settings[k] for k in PLAIN_SETTINGS_KEYS if k in settings},
-    }
+    plain = {k: settings[k] for k in PLAIN_SETTINGS_KEYS if k in settings}
+    return {**config, FACTORY_CONFIG_KEY: plain}
 
 
 def _changed(before: Mapping[str, Any], after: Mapping[str, Any]) -> bool:
@@ -454,12 +466,17 @@ def _check_identity_settings(session: Session, project_id: str, settings: dict[s
 
 
 def _require_allowed(
-    row: SqlProject, keys: list[str], actor_user_id: str | None, actor_level: int | None
+    row: SqlProject,
+    keys: list[str],
+    actor_user_id: str | None,
+    actor_level: int | None,
+    creator_controls: bool = False,
 ) -> None:
     """Refuse unless the actor owns the project or holds each key's level in it.
 
     The owner is the locked row's ``user_id``, never a level: a Manager holds MANAGE
-    too, but can't change an owner-only key.
+    too, but can't change an owner-only key unless *creator_controls*, read before the
+    transaction, gives a verified team's Manager all but :data:`CREATOR_EXCLUDED_KEYS`.
     """
     if row.user_id == actor_user_id:
         return
@@ -470,6 +487,8 @@ def _require_allowed(
             "Only a signed-in person can change these settings", code=ErrorCode.FORBIDDEN
         )
     owner_only = sorted(key for key in keys if key not in NON_OWNER_SETTINGS)
+    if creator_controls:
+        owner_only = [key for key in owner_only if key in CREATOR_EXCLUDED_KEYS]
     if owner_only:
         raise OmnigentError(
             f"Only the project owner can change {', '.join(owner_only)}",
@@ -479,7 +498,7 @@ def _require_allowed(
     if (
         actor_level is None
         or actor_level not in GRANTABLE_LEVELS
-        or not all(actor_level >= NON_OWNER_SETTINGS[key] for key in keys)
+        or not all(actor_level >= NON_OWNER_SETTINGS.get(key, LEVEL_MANAGE) for key in keys)
     ):
         raise OmnigentError(
             f"You don't have access to change {', '.join(sorted(keys))}",
@@ -703,6 +722,7 @@ class SqlAlchemyFactorySettingsStore:
         require_no_home_space: bool = False,
         authorize: Callable[[Project, Session], None] | None = None,
         home_space_caller: Literal["viewer", "agent"] = "viewer",
+        creator_controls: bool = False,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
 
@@ -711,6 +731,8 @@ class SqlAlchemyFactorySettingsStore:
         their level in the project as the caller resolved it, to reach each key's level
         in :data:`NON_OWNER_SETTINGS`; both are checked against the locked row. An
         *authorize* callback may recheck live access on the locked write connection.
+        *creator_controls*, read before the transaction, lets a verified team's Manager
+        change approvals and every owner-only key other than :data:`CREATOR_EXCLUDED_KEYS`.
         Turning ``enabled`` on also creates the project's Lead when it has none, in the
         same transaction. The first enable discards settings accepted before owner
         opt-in; other settings writes require an existing Lead.
@@ -761,7 +783,7 @@ class SqlAlchemyFactorySettingsStore:
             )
             if row is None:
                 return None
-            _require_allowed(row, list(checked), actor_user_id, actor_level)
+            _require_allowed(row, list(checked), actor_user_id, actor_level, creator_controls)
             if authorize is not None:
                 authorize(project_entity(row), session)
             config = decode_config(row.config)
@@ -793,8 +815,8 @@ class SqlAlchemyFactorySettingsStore:
             if isinstance(proposed, list) and proposed:
                 added = set(proposed) - set(settings.get("board_readers") or [])
                 if added:
-                    # Only the caller's own projects are checked: another owner's can't be
-                    # inspected here, and the read side grants a plain project nothing.
+                    # Only the writer's own projects are checked, owner or team Manager alike:
+                    # no one else's can be inspected here, and reads grant a plain project nothing.
                     readers = session.scalars(
                         select(SqlProject).where(
                             SqlProject.workspace_id == current_workspace_id(),
@@ -844,7 +866,9 @@ class SqlAlchemyFactorySettingsStore:
                         raise OmnigentError(
                             "Reload work rules before saving", code=ErrorCode.CONFLICT
                         )
-                    store_work_rules(settings, value, owner=row.user_id == actor_user_id)
+                    store_work_rules(
+                        settings, value, owner=row.user_id == actor_user_id or creator_controls
+                    )
                     if not isinstance(value, KindEdit):
                         _check_approvers(
                             session,
