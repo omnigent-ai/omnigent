@@ -2,7 +2,8 @@
 
 An identity's sessions run with the project owner's credentials. The owner starts
 any identity's session in person; Managers may also start the Lead in person and
-get one initial start for a role they create. The
+get one initial start for a role they create, and on a verified team's project start
+any identity's session in person, still with the owner's credentials. The
 owner's verified agent sessions and the current router session in the project start
 any but the Lead's. Each start
 goes through the server's own session create
@@ -29,7 +30,14 @@ from omnigent.db.account_authority import current_account_user, target_account_s
 from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Agent, Conversation, Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.access import FactoryAccess, FactoryAuthority, FactoryCaller, factory_for
+from omnigent.factory.access import (
+    FactoryAccess,
+    FactoryAuthority,
+    FactoryCaller,
+    creator_controls,
+    factory_for,
+    manager_in_person,
+)
 from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
 from omnigent.factory.agent_selection import resolve_fallback_agent
 from omnigent.factory.identities import _RoleAgents, identity_launch_settings, router_identity
@@ -526,12 +534,16 @@ async def _authorized_start_identity_session(
         and caller.source_session_id is not None
         and await asyncio.to_thread(is_live_router)
     )
+    # A Manager in person starts the Lead or a role they just created, and on a verified
+    # team's project any role. Only that last start reads the team, before any lock.
     manager_start = (
         not caller.is_owner
-        and (identity_key(identity_id) == LEAD_IDENTITY_UUID or identity_id == created_identity_id)
-        and caller.level >= LEVEL_MANAGE
-        and caller.source_session_id is None
-        and caller.level_cap is None
+        and manager_in_person(caller)
+        and (
+            identity_key(identity_id) == LEAD_IDENTITY_UUID
+            or identity_id == created_identity_id
+            or await asyncio.to_thread(creator_controls, factory, caller, needed=True)
+        )
     )
     audit_router_start = router_start or (
         caller.user_id not in (None, caller.project.user_id)
@@ -983,7 +995,7 @@ async def _start_identity_session(
             level = await asyncio.to_thread(factory.project_level, project, started_by)
             if level is None or level < LEVEL_MANAGE:
                 raise OmnigentError(
-                    "Only the project owner or a Manager can start the Lead in person",
+                    "Only the project owner or a Manager can start this role in person",
                     code=ErrorCode.FORBIDDEN,
                 )
 
@@ -1002,6 +1014,7 @@ async def _start_identity_session(
         factory.live_identity_session(project, identity)
         return identity
 
+    # Saved overrides are checked on save; launch admission covers this derived host.
     snapshot = await asyncio.to_thread(check_existing_start)
     from omnigent.server.routes._host_launch import routed_slice_key
     from omnigent.server.routes._session_create_validation import (
@@ -1497,8 +1510,9 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
     ) -> dict[str, Any]:
         """Resume the identity's live session, or start one.
 
-        The owner may start any identity in person, and Managers may start the Lead.
-        The owner's verified agents in the project may start any identity but the Lead.
+        The owner may start any identity in person, and Managers may start the Lead; on a
+        verified team's project they may start any identity. The owner's verified agents in
+        the project may start any identity but the Lead.
         """
         factory = factory_for(request, caller.project.user_id)
         if await request.body():
@@ -1529,12 +1543,7 @@ def create_identity_session_router(access: FactoryAccess) -> APIRouter:
         identity_id: str,
         attempt: dict[str, Any],
     ) -> dict[str, Any]:
-        if (
-            identity_key(identity_id) != LEAD_IDENTITY_UUID
-            or caller.level < LEVEL_MANAGE
-            or caller.source_session_id is not None
-            or caller.level_cap is not None
-        ):
+        if identity_key(identity_id) != LEAD_IDENTITY_UUID or not manager_in_person(caller):
             raise OmnigentError(
                 "Only the project owner or a Manager can stop the Lead in person",
                 code=ErrorCode.FORBIDDEN,

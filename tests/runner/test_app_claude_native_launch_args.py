@@ -1693,6 +1693,7 @@ async def _auto_create_claude_terminal_for_test(
     registry: object,
     publish_event: object | None = None,
     agent_spec: object | None = None,
+    server_client: object | None = None,
 ) -> None:
     """
     Run ``_auto_create_claude_terminal`` with host config and diagnostics stubbed.
@@ -1703,6 +1704,7 @@ async def _auto_create_claude_terminal_for_test(
     :param registry: Session resource registry double.
     :param publish_event: Event publisher double; a plain ``Mock`` by default.
     :param agent_spec: The session's agent spec, or ``None`` for none.
+    :param server_client: The server client; an ``AsyncMock`` by default.
     :returns: None. Raises whatever the auto-create path raises.
     """
     from unittest.mock import AsyncMock, Mock
@@ -1720,7 +1722,7 @@ async def _auto_create_claude_terminal_for_test(
         session_id,
         registry,
         publish_event if publish_event is not None else Mock(),
-        server_client=AsyncMock(spec=httpx.AsyncClient),
+        server_client=server_client or AsyncMock(spec=httpx.AsyncClient),
         session_init=_claude_auto_create_session_init(session_id, workspace),
         auth_token_factory=lambda: None,
         resolve_launch_config=AsyncMock(return_value=None),
@@ -1930,12 +1932,14 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
     from tests.runner.helpers import make_test_terminal_instance
 
     session_id = "conv_timed_launch"
-    for state in ("_latest", "_given", "_pending"):
+    for state in ("_latest", "_latest_update", "_given", "_pending"):
         monkeypatch.setattr(instructions, state, {})
     monkeypatch.setattr(instructions, "_retired", set())
     instructions.remember_given_instructions(session_id, "A")
     instructions.transfer_session_instructions(session_id, "conv_replacement")
-    instructions.remember_session_instructions(session_id, "C")
+    update_text = "Shared project guidance."
+    launch_text = f"Saved checkpoint.\n\n{update_text}"
+    instructions.remember_session_instructions(session_id, launch_text, update_text)
     delayed = instructions.claim_instructions_publication()
     prepare_bridge_dir = bridge.prepare_bridge_dir
 
@@ -1956,6 +1960,9 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
 
     async def launch(**kwargs):
         nonlocal delayed
+        args = kwargs["spec"].args
+        startup = Path(args[args.index("--append-system-prompt-file") + 1]).read_text()
+        assert launch_text in startup
         if publication_stage == "during-launch":
             delayed = instructions.claim_instructions_publication()
         instance = make_test_terminal_instance("claude", "main", bridge_dir)
@@ -1990,7 +1997,10 @@ async def test_auto_create_claude_terminal_logs_stage_timings(
         bridge.CLAUDE_STARTUP_INSTRUCTIONS_UPDATE_FILE,
     ):
         assert not (shared / name).exists()
-    assert instructions._given[session_id] == "C"
+    instructions.remember_session_instructions(
+        session_id, f"Newer checkpoint.\n\n{update_text}", update_text
+    )
+    assert instructions.session_instructions_update(session_id) is None
     newest = instructions.claim_instructions_publication(session_id)
     assert newest > 0
     instructions.deliver_in_claim_order(shared, "D", publication=newest)
@@ -2404,13 +2414,14 @@ async def test_sandboxed_auto_launch_resumes_a_local_transcript_in_its_launch_pr
     wrapped: bool,
     shape: str,
 ) -> None:
-    from unittest.mock import AsyncMock, Mock
+    from unittest.mock import Mock
 
     from claude_agent_sdk._internal.sessions import _sanitize_path
 
     from omnigent.harnesses.claude_native import bridge as native_bridge
     from omnigent.harnesses.claude_native import main as native_main
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
+    from omnigent.native import native_terminal
     from omnigent.runner.native import orchestration
     from omnigent.runner.resource_registry import SessionResourceRegistry
     from omnigent.spec.types import AgentSpec
@@ -2449,11 +2460,13 @@ async def test_sandboxed_auto_launch_resumes_a_local_transcript_in_its_launch_pr
     native_bridge.record_hook_event(
         session_bridge, {"hook_event_name": "SessionStart", "session_id": native_id}
     )
-    monkeypatch.setattr(
-        native_main,
-        "_fetch_all_session_items_for_claude_resume",
-        AsyncMock(side_effect=native_main._ResumeHistoryUnavailableError("unavailable")),
-    )
+
+    async def no_sleep(delay: float) -> None:
+        del delay
+
+    # The server can't return the session's history, so the local transcript is resumed.
+    monkeypatch.setattr(native_terminal, "_sleep", no_sleep)
+    history = httpx.MockTransport(lambda _request: httpx.Response(500, json={"error": {}}))
     fallback = Mock(wraps=native_main._is_resumable_claude_transcript)
     monkeypatch.setattr(native_main, "_is_resumable_claude_transcript", fallback)
     resolve_cwd = Mock(wraps=orchestration._claude_terminal_launch_cwd)
@@ -2471,14 +2484,16 @@ async def test_sandboxed_auto_launch_resumes_a_local_transcript_in_its_launch_pr
             sandbox=OSEnvSandboxSpec(type="linux_bwrap", env_passthrough=["CLAUDE_CONFIG_DIR"]),
         ),
     )
-    with pytest.raises(RuntimeError, match="stop at launch"):
-        await _auto_create_claude_terminal_for_test(
-            monkeypatch,
-            session_id=session_id,
-            workspace=workspace,
-            registry=registry,
-            agent_spec=sandboxed,
-        )
+    async with httpx.AsyncClient(transport=history, base_url="https://example.com") as client:
+        with pytest.raises(RuntimeError, match="stop at launch"):
+            await _auto_create_claude_terminal_for_test(
+                monkeypatch,
+                session_id=session_id,
+                workspace=workspace,
+                registry=registry,
+                agent_spec=sandboxed,
+                server_client=client,
+            )
     root = native_bridge.sandboxed_transcript_root(session_bridge)
     assert fallback.call_args.args == (target, root)
     assert root == project
@@ -2491,25 +2506,28 @@ async def test_sandboxed_auto_launch_resumes_a_local_transcript_in_its_launch_pr
         native_bridge.open_transcript(outside, root)
 
 
+@pytest.mark.parametrize(
+    "name", ["shared-project_1", "", "../other", "a/b", "a\\b", ".", "..", "a" * 65, "CON", "lpt0"]
+)
+def test_launch_project_folder_name_override(tmp_path: Path, name: str) -> None:
+    from omnigent.errors import OmnigentError
+    from omnigent.runner.native import orchestration
+
+    env = {"CLAUDE_CONFIG_DIR": "config", "CLAUDE_CODE_PROJECT_DIR_NAME": name}
+    if name != "shared-project_1":
+        with pytest.raises(OmnigentError, match="CLAUDE_CODE_PROJECT_DIR_NAME"):
+            orchestration._claude_launch_project_dir(tmp_path, env)
+        return
+    project = orchestration._claude_launch_project_dir(tmp_path, env)
+    assert project == tmp_path / "config" / "projects" / name
+
+
 @pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "env-wrapper"])
 @pytest.mark.parametrize(
     "name,config_home,expected_config_home",
     [
-        *[
-            (name, "config", "config")
-            for name in [
-                "shared-project_1",
-                "",
-                "../other",
-                "a/b",
-                "a\\b",
-                ".",
-                "..",
-                "a" * 65,
-                "CON",
-                "lpt0",
-            ]
-        ],
+        ("shared-project_1", "config", "config"),
+        ("../other", "config", "config"),
         pytest.param(None, "relcfg/cafe\u0301", "relcfg/caf\u00e9", id="nfc-explicit-config-home"),
         pytest.param(None, None, "home/caf\u00e9/.claude", id="nfc-default-config-home"),
     ],

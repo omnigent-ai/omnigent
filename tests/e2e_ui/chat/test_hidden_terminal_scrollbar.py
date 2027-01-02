@@ -257,6 +257,8 @@ def test_hidden_terminal_scrollbar_never_paints_over_foreground(
         expect(page.get_by_test_id("transcript-scrollbar-thumb")).to_be_visible()
 
         _select_view(page, "terminal")
+        # xterm fades the bar half a second after output unless the pointer is over the terminal.
+        surface.locator(".xterm-screen").hover()
         expect(surface).to_have_attribute("data-visible", "true")
         expect(surface).not_to_have_attribute("inert", "")
         assert surface.locator(".xterm-screen").evaluate(_RECT) == screen_size

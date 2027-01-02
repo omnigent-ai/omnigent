@@ -379,6 +379,9 @@ LOOP_TIMER_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "current"
 # Server-owned: set once another session supersedes this one (/clear, /rewind). No loop
 # arms or fires here afterwards, so one armed as its viewers moved on can't tick unseen.
 LOOP_TIMER_SUPERSEDED_LABEL_KEY = LOOP_TIMER_LABEL_PREFIX + "superseded"
+# Server-owned: a repeating timer's wakes in a row that reached no runner, as
+# ``<count>:<first failed at>`` under the timer's ID.
+TIMER_WAKE_FAILURE_LABEL_PREFIX = "omnigent.timer_wake_failures."
 
 
 class LoopSessionSupersededError(Exception):
@@ -929,6 +932,18 @@ def apply_session_usage_delta(current: dict[str, Any], delta: dict[str, Any]) ->
                     _add_usage_increment(bucket, sub_key, sub_value)
         else:
             _add_usage_increment(current, key, value)
+
+
+@dataclass(frozen=True)
+class SessionRepairMember:
+    """Metadata and surviving archive state fenced by a missing-history repair."""
+
+    id: str
+    project_id: str | None
+    family_id: str | None
+    runner_id: str | None
+    host_id: str | None
+    archived: bool | None
 
 
 @dataclass(frozen=True)
@@ -2521,6 +2536,16 @@ class ConversationStore(ABC):
 
     def get_session_family(self, session_id: str) -> list[Conversation]:
         """Return family members in stable creation order, including archived members."""
+        raise NotImplementedError
+
+    def get_session_repair_members(self, session_id: str) -> list[SessionRepairMember]:
+        """Read one bounded metadata family, including members with missing history."""
+        raise NotImplementedError
+
+    def repair_missing_session(
+        self, session_id: str, expected: list[SessionRepairMember], labels: dict[str, str]
+    ) -> bool:
+        """Unfile a stopped, archived family only if its complete snapshot still matches."""
         raise NotImplementedError
 
     def get_session_families(self, family_ids: list[str]) -> dict[str, list[Conversation]]:
