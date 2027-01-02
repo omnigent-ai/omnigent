@@ -191,7 +191,7 @@ class CommentStore(ABC):
     ) -> dict[str, CommentsFingerprint]:
         """Return a change-detection fingerprint per conversation, batched.
 
-        One aggregate query for the whole batch — called per tick by the
+        Batched across conversations — called per tick by the
         ``WS /v1/sessions/updates`` stream and per page by
         ``GET /v1/sessions``, so it must not fan out per conversation.
 

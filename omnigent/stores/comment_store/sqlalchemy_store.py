@@ -5,26 +5,87 @@ from __future__ import annotations
 import json
 import uuid
 
-from sqlalchemy import Engine, delete, func, select
+from sqlalchemy import (
+    CompoundSelect,
+    Engine,
+    Select,
+    delete,
+    func,
+    literal_column,
+    select,
+    union_all,
+)
+from sqlalchemy.dialects.sqlite.base import SQLiteDialect
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlComment, current_workspace_id
+from omnigent.db.db_models import SqlComment, current_workspace_id, uuid_to_bytes
 from omnigent.db.enum_codecs import decode_comment_status, encode_comment_status
 from omnigent.db.utils import (
     SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch_us,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
 from omnigent.entities import Comment, CommentsFingerprint
 from omnigent.entities.comment import PullRequestCommentAnchor
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.feature_flags import bounded_store_reads_enabled
 from omnigent.stores.comment_store import (
     MAX_COMMENT_PAGE_SIZE,
     CommentStore,
     serialize_comment_anchor,
 )
+
+# Bounds for ``get_comments_fingerprints`` behind ``bounded_store_reads``:
+# each UNION ALL batch reads at most 20 * 500 = 10,000 rows (<= 10,001).
+# Rendering the internal branch ordinal as an integer SQL literal keeps a 20-branch
+# statement plus optional outer LIMIT at <= 82 binds under the SQLite-based D1 shim
+# (<= 100 D1 bind limit). Total rows scanned across the entire call are capped at 10,000.
+_FINGERPRINT_UNION_CONVS = 20
+_FINGERPRINT_FIRST_PAGE_SIZE = 500
+_FINGERPRINT_MAX_ROWS_PER_CALL = 10_000
+
+
+def _build_fingerprint_batch_stmt(
+    workspace_id: int,
+    batch_ids: list[str],
+    branch_limit: int,
+    *,
+    is_sqlite_family: bool,
+    batch_limit: int | None = None,
+) -> Select[tuple[str, int, int]] | CompoundSelect[tuple[str, int, int]]:
+    """Build one bounded equality-seek statement for *batch_ids* on ``comments`` PK."""
+    branches = [
+        select(
+            SqlComment.conversation_id,
+            SqlComment.updated_at,
+            literal_column(str(branch_idx)).label("branch_idx"),
+        )
+        .with_hint(SqlComment, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+        .where(
+            SqlComment.workspace_id == workspace_id,
+            SqlComment.conversation_id == cid,
+        )
+        .order_by(SqlComment.id)
+        .limit(branch_limit)
+        for branch_idx, cid in enumerate(batch_ids)
+    ]
+    if len(branches) == 1:
+        if batch_limit is not None and batch_limit < branch_limit:
+            return branches[0].limit(batch_limit)
+        return branches[0]
+    if is_sqlite_family:
+        # SQLite and Cloudflare D1 reject parenthesized per-branch ORDER BY/LIMIT inside
+        # UNION ALL; subquery wrapping keeps <= 20 branches within D1's 100-bind ceiling.
+        compound = union_all(*(select(branch.subquery()) for branch in branches))
+    else:
+        compound = union_all(*branches)
+    if batch_limit is not None:
+        compound = compound.limit(batch_limit)
+    return compound
 
 
 def _to_entity(row: SqlComment) -> Comment:
@@ -125,6 +186,11 @@ class SqlAlchemyCommentStore(CommentStore):
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.comment_store",
+        )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.comment_store",
+            reuse_shared_reads=False,
         )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
@@ -269,6 +335,109 @@ class SqlAlchemyCommentStore(CommentStore):
         """Return per-conversation comment fingerprints. See base class for contract."""
         if not conversation_ids:
             return {}
+        if bounded_store_reads_enabled():
+            workspace_id = current_workspace_id()
+            # Deduplicate by Uuid16 bind bytes: canonicalize 16-byte UUIDs while preserving
+            # accepted short-decoded and invalid strings verbatim so bind semantics and
+            # returned database-decoded keys stay identical to legacy.
+            seen_bytes: set[bytes] = set()
+            canonical_ids: list[str] = []
+            passthrough_ids: list[str] = []
+            for cid in dict.fromkeys(conversation_ids):
+                try:
+                    decoded = uuid_to_bytes(cid)
+                except ValueError:
+                    passthrough_ids.append(cid)
+                    continue
+                if decoded in seen_bytes:
+                    continue
+                seen_bytes.add(decoded)
+                if len(decoded) == 16:
+                    canonical_ids.append(decoded.hex())
+                else:
+                    passthrough_ids.append(cid)
+            query_ids = sorted(canonical_ids) + passthrough_ids
+            dialect = self._engine.dialect
+            is_sqlite_family = (
+                isinstance(dialect, SQLiteDialect) or dialect.name == "cloudflare_d1"
+            )
+            # Release any ambient shared_read_scope() checkout before opening sequential
+            # per-statement transactions so pool_size=1, max_overflow=0 never deadlocks.
+            release_shared_read_session(self._engine)
+            fingerprints: dict[str, CommentsFingerprint] = {}
+            rows_read = 0
+            large_bind_ids: list[str] = []
+
+            # Phase 1: probe all conversations at full UNION batch width so an early heavy
+            # conversation never degrades subsequent batches into per-conversation fan-out.
+            # When len(batch_ids) * branch_limit exceeds the remaining call budget, an outer
+            # LIMIT (remaining + 1) caps cumulative rows fetched across the call at <= 10,001.
+            for start in range(0, len(query_ids), _FINGERPRINT_UNION_CONVS):
+                batch_ids = query_ids[start : start + _FINGERPRINT_UNION_CONVS]
+                remaining = _FINGERPRINT_MAX_ROWS_PER_CALL - rows_read
+                branch_limit = max(
+                    1, min(_FINGERPRINT_FIRST_PAGE_SIZE, remaining // len(batch_ids))
+                )
+                outer_limit = remaining + 1 if len(batch_ids) * branch_limit > remaining else None
+                batch_stmt = _build_fingerprint_batch_stmt(
+                    workspace_id,
+                    batch_ids,
+                    branch_limit,
+                    is_sqlite_family=is_sqlite_family,
+                    batch_limit=outer_limit,
+                )
+                with self._unshared_session("select_comment_fingerprints") as session:
+                    batch_rows = list(session.execute(batch_stmt).all())
+                rows_read += len(batch_rows)
+                if rows_read > _FINGERPRINT_MAX_ROWS_PER_CALL:
+                    raise OmnigentError(
+                        f"Comment fingerprint scan limit ({_FINGERPRINT_MAX_ROWS_PER_CALL}) "
+                        "exceeded",
+                        code=ErrorCode.INTERNAL_ERROR,
+                    )
+                by_branch: dict[int, list[tuple[str, int]]] = {}
+                for conv_id, updated_at, branch_idx in batch_rows:
+                    by_branch.setdefault(int(branch_idx), []).append((conv_id, updated_at))
+                for branch_idx, bind_id in enumerate(batch_ids):
+                    branch_rows = by_branch.get(branch_idx)
+                    if not branch_rows:
+                        continue
+                    if len(branch_rows) < branch_limit:
+                        # Entire conversation fit in one atomic statement.
+                        fingerprints[branch_rows[0][0]] = CommentsFingerprint(
+                            count=len(branch_rows),
+                            last_updated_at=max(ts for _, ts in branch_rows),
+                        )
+                    else:
+                        large_bind_ids.append(bind_id)
+
+            # Phase 2: reread each heavy conversation in ONE single atomic statement within
+            # the remaining call budget so concurrent mutations never mix snapshots.
+            for bind_id in large_bind_ids:
+                rem_full = _FINGERPRINT_MAX_ROWS_PER_CALL - rows_read
+                full_limit = rem_full + 1
+                full_stmt = _build_fingerprint_batch_stmt(
+                    workspace_id,
+                    [bind_id],
+                    full_limit,
+                    is_sqlite_family=is_sqlite_family,
+                )
+                with self._unshared_session("select_comment_fingerprints") as session:
+                    full_rows = list(session.execute(full_stmt).all())
+                rows_read += len(full_rows)
+                if rows_read > _FINGERPRINT_MAX_ROWS_PER_CALL:
+                    raise OmnigentError(
+                        f"Comment fingerprint scan limit ({_FINGERPRINT_MAX_ROWS_PER_CALL}) "
+                        "exceeded",
+                        code=ErrorCode.INTERNAL_ERROR,
+                    )
+                if full_rows:
+                    fingerprints[full_rows[0][0]] = CommentsFingerprint(
+                        count=len(full_rows),
+                        last_updated_at=max(ts for _, ts, _ in full_rows),
+                    )
+            return fingerprints
+
         stmt = (
             select(
                 SqlComment.conversation_id,
