@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -10,12 +11,16 @@ import pytest
 
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import app as app_module
+from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.oidc import mint_session_cookie
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.server.integration.oidc_fixtures import TEST_SIGNING_KEY, make_oidc_config
 
 # --------------------------------------------------------------------------- #
 # Pure helpers
@@ -227,7 +232,14 @@ def _make_web_ui(tmp_path: Path) -> Path:
     return web_ui_dist
 
 
-def _make_app(db_uri: str, tmp_path: Path, base_path: str | None) -> Any:
+def _make_app(
+    db_uri: str,
+    tmp_path: Path,
+    base_path: str | None,
+    *,
+    auth_provider: UnifiedAuthProvider | None = None,
+    permission_store: SqlAlchemyPermissionStore | None = None,
+) -> Any:
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
     return app_module.create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
@@ -239,6 +251,8 @@ def _make_app(db_uri: str, tmp_path: Path, base_path: str | None) -> Any:
             cache_dir=tmp_path / "cache",
         ),
         base_path=base_path,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
     )
 
 
@@ -324,3 +338,45 @@ async def test_base_path_read_from_env(
         root = await client.get("/absproxy/6767/")
     assert root.status_code == 200
     assert 'window.__OMNIGENT_BASE_PATH__ = "/absproxy/6767"' in root.text
+
+
+async def test_oidc_invite_link_opens_sign_in_under_base_path(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An OIDC invite minted under the base path opens the IdP sign-in from the mount.
+
+    A subpath-only proxy routes nothing outside it, so the link must carry the mount."""
+    monkeypatch.setenv("OMNIGENT_ADMIN_LIST_PATH", str(tmp_path / "admins"))
+    config = replace(
+        make_oidc_config(),
+        redirect_uri="https://app.example.com/omnigent/auth/callback",
+        provider_type="oidc",
+        allow_invites=True,
+    )
+    permission_store = SqlAlchemyPermissionStore(db_uri)
+    permission_store.ensure_user("admin@example.com", is_admin=True)
+    app = _make_app(
+        db_uri,
+        tmp_path,
+        "/omnigent",
+        auth_provider=UnifiedAuthProvider(source="oidc", oidc_config=config),
+        permission_store=permission_store,
+    )
+    admin_token = mint_session_cookie("admin@example.com", TEST_SIGNING_KEY, 1, "oidc")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport, base_url="https://app.example.com"
+    ) as client:
+        minted = await client.post(
+            "/omnigent/auth/invite", headers={"Authorization": f"Bearer {admin_token}"}
+        )
+        assert minted.status_code == 200, minted.text
+        invite_url = minted.json()["invite_url"]
+        assert invite_url.startswith("https://app.example.com/omnigent/auth/login?invite=")
+        sign_in = await client.get(invite_url)
+
+    assert sign_in.status_code == 302
+    assert sign_in.headers["location"].startswith(config.authorization_endpoint)

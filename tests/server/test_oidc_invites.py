@@ -4,7 +4,8 @@ Covers the pieces that make an individually-invited, off-domain email
 admissible:
 
 1. ``OIDCConfig`` parsing of ``OMNIGENT_OIDC_ALLOW_INVITES`` and the
-   ``base_url`` derivation used to build invite links.
+   ``base_url`` derivation (including a subpath mount) used to build
+   invite links.
 2. ``SqlAlchemyAccountStore.redeem_oidc_invite`` / ``is_email_invited``
    against a real DB — the OIDC invite reuses the existing
    ``account_tokens`` table (no dedicated table): redemption stamps the
@@ -26,6 +27,7 @@ import secrets
 import threading
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -48,13 +50,18 @@ from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissi
 _TEST_SECRET = bytes.fromhex("aa" * 32)
 
 
-def _oidc_config(*, allow_invites: bool, allowed_domains: frozenset[str] | None) -> OIDCConfig:
-    """Build an OIDCConfig over plain HTTP (so TestClient cookies work)."""
+def _oidc_config(
+    *,
+    allow_invites: bool,
+    allowed_domains: frozenset[str] | None,
+    redirect_uri: str = "http://localhost:8000/auth/callback",
+) -> OIDCConfig:
+    """Build an OIDCConfig over plain HTTP (so TestClient cookies work) by default."""
     return OIDCConfig(
         issuer="https://accounts.google.com",
         client_id="cid",
         client_secret="secret",
-        redirect_uri="http://localhost:8000/auth/callback",
+        redirect_uri=redirect_uri,
         cookie_secret=_TEST_SECRET,
         scopes="openid email profile",
         session_ttl_hours=8,
@@ -97,10 +104,24 @@ def test_allow_invites_env_parsing(
     assert config.allow_invites is expected
 
 
-def test_base_url_derives_from_redirect_uri() -> None:
-    """``base_url`` strips the callback path to scheme://host[:port]."""
-    config = _oidc_config(allow_invites=True, allowed_domains=None)
-    assert config.base_url == "http://localhost:8000"
+@pytest.mark.parametrize(
+    ("redirect_uri", "expected"),
+    [
+        ("http://localhost:8000/auth/callback", "http://localhost:8000"),
+        ("https://app.example.com/omnigent/auth/callback", "https://app.example.com/omnigent"),
+        (
+            "https://app.example.com:8443/omnigent//auth/callback/",
+            "https://app.example.com:8443/omnigent",
+        ),
+        # Not the auth router's callback path, so no mount can be read from it.
+        ("https://app.example.com/oidc/cb", "https://app.example.com"),
+        ("https://app.example.com/xauth/callback", "https://app.example.com"),
+    ],
+)
+def test_base_url_derives_from_redirect_uri(redirect_uri: str, expected: str) -> None:
+    """``base_url`` keeps scheme://host[:port] plus the mount in front of /auth/callback."""
+    config = _oidc_config(allow_invites=True, allowed_domains=None, redirect_uri=redirect_uri)
+    assert config.base_url == expected
 
 
 # ── Store: invite redemption binds email to the account_tokens row ──
@@ -206,12 +227,19 @@ def test_redeem_admit_chain(tmp_path: Path, db_uri: str) -> None:
 # ── POST /auth/invite route ───────────────────────────────────────
 
 
-@pytest.fixture
-def oidc_invite_client(tmp_path: Path, db_uri: str) -> Iterator[tuple[TestClient, str, AdminList]]:
+@contextmanager
+def _oidc_invite_app(
+    tmp_path: Path,
+    db_uri: str,
+    *,
+    redirect_uri: str = "http://localhost:8000/auth/callback",
+    base_path: str = "",
+) -> Iterator[tuple[TestClient, str, AdminList]]:
     """OIDC router with invites enabled, mounted on a TestClient.
 
     Yields the client, the admin's session JWT (for the Authorization
     header), and the admin list (so tests can list/clear admins).
+    ``base_path`` is the app's deployment base path, as ``create_app`` sets it.
     """
     perm_store = SqlAlchemyPermissionStore(db_uri)
     account_store = SqlAlchemyAccountStore(db_uri)
@@ -222,7 +250,9 @@ def oidc_invite_client(tmp_path: Path, db_uri: str) -> Iterator[tuple[TestClient
     # An admin principal whose JWT we'll present.
     perm_store.ensure_user("admin@example.com", is_admin=True)
 
-    config = _oidc_config(allow_invites=True, allowed_domains=frozenset({"example.com"}))
+    config = _oidc_config(
+        allow_invites=True, allowed_domains=frozenset({"example.com"}), redirect_uri=redirect_uri
+    )
     provider = UnifiedAuthProvider(source="oidc", oidc_config=config)
 
     app = FastAPI()
@@ -231,6 +261,7 @@ def oidc_invite_client(tmp_path: Path, db_uri: str) -> Iterator[tuple[TestClient
         prefix="/auth",
     )
     app.state.account_store = account_store
+    app.state.base_path = base_path
     admin_jwt = mint_session_cookie(
         user_id="admin@example.com",
         cookie_secret=config.cookie_secret,
@@ -239,6 +270,13 @@ def oidc_invite_client(tmp_path: Path, db_uri: str) -> Iterator[tuple[TestClient
     )
     with TestClient(app) as client:
         yield client, admin_jwt, admin_list
+
+
+@pytest.fixture
+def oidc_invite_client(tmp_path: Path, db_uri: str) -> Iterator[tuple[TestClient, str, AdminList]]:
+    """Root-deployment invite app; see :func:`_oidc_invite_app`."""
+    with _oidc_invite_app(tmp_path, db_uri) as built:
+        yield built
 
 
 def test_invite_route_admin_mints_link(
@@ -266,6 +304,33 @@ def test_invite_route_admin_mints_link(
     assert body["invite_url"].startswith("http://localhost:8000/auth/login?invite=")
     assert body["token"] in body["invite_url"]
     assert on_loop_calls == [False]
+
+
+@pytest.mark.parametrize(
+    ("redirect_uri", "base_path"),
+    [
+        # A prefix-stripping proxy: only the redirect URI names the mount.
+        ("https://app.example.com/omnigent/auth/callback", ""),
+        # Both name it; the link must carry it once, not twice.
+        ("https://app.example.com/omnigent/auth/callback", "/omnigent"),
+        # A root callback under a base path: the base path supplies the mount.
+        ("https://app.example.com/auth/callback", "/omnigent"),
+    ],
+)
+def test_invite_route_link_keeps_subpath_mount(
+    tmp_path: Path, db_uri: str, redirect_uri: str, base_path: str
+) -> None:
+    """The invite link points at /auth/login under the mount, which carries it exactly once.
+
+    A subpath-only proxy would 404 a link at the bare origin."""
+    invite_app = _oidc_invite_app(tmp_path, db_uri, redirect_uri=redirect_uri, base_path=base_path)
+    with invite_app as (client, admin_jwt, _):
+        resp = client.post("/auth/invite", headers={"Authorization": f"Bearer {admin_jwt}"})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["invite_url"] == (
+        f"https://app.example.com/omnigent/auth/login?invite={body['token']}"
+    )
 
 
 def test_invite_route_requires_auth(
