@@ -12,7 +12,9 @@ route-to-store pipeline without subprocesses.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,7 @@ import pytest
 
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.spec.types import AgentSpec, ExecutorSpec, ToolGroupsConfig
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from tests.server.helpers import create_test_agent
 
 pytestmark = pytest.mark.asyncio
@@ -129,6 +132,38 @@ async def test_file_upload_and_download(client: httpx.AsyncClient) -> None:
     assert res_resp.status_code == 200
     res_ids = [r["id"] for r in res_resp.json()["data"]]
     assert file_id in res_ids
+
+
+async def test_upload_lists_a_file_only_once_its_bytes_are_stored(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listed file can always be opened, so an upload still storing its bytes stays unlisted."""
+    agent = await create_test_agent(client)
+    files_url = (
+        f"/v1/sessions/{(await _create_session(client, agent['id']))['id']}/resources/files"
+    )
+    storing, store = threading.Event(), threading.Event()
+    real_put = LocalArtifactStore.put
+
+    def held_put(self: LocalArtifactStore, key: str, data: bytes) -> None:
+        storing.set()
+        store.wait(30)
+        real_put(self, key, data)
+
+    monkeypatch.setattr(LocalArtifactStore, "put", held_put)
+    upload = asyncio.create_task(
+        client.post(files_url, files={"file": ("hello.txt", b"hello", "text/plain")})
+    )
+    try:
+        while not storing.is_set() and not upload.done():
+            await asyncio.sleep(0.01)
+        listed_while_storing = (await client.get(files_url)).json()["data"]
+    finally:
+        store.set()
+    file_id = (await upload).json()["id"]
+
+    assert listed_while_storing == []
+    assert [item["id"] for item in (await client.get(files_url)).json()["data"]] == [file_id]
 
 
 # ── 4b. Session file tools through the real routes ────────
