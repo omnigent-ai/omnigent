@@ -90,6 +90,7 @@ vi.mock("./ModelViewer", () => ({
 
 import * as permissions from "@/hooks/usePermissions";
 import { isMacPlatform } from "@/lib/hotkeys";
+import { VisibleIntersectionObserver } from "@/test/visibleIntersectionObserver";
 import { saveScrollTop } from "./useScrollRestore";
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -714,26 +715,6 @@ describe("CodeViewer selection actions", () => {
     expect(screen.queryByRole("button", { name: /add comment/i })).toBeNull();
   });
 });
-
-// Streamdown renders a diagram only once an IntersectionObserver reports it
-// visible; report every observed element visible so diagrams render in jsdom.
-class VisibleIntersectionObserver {
-  private readonly callback: IntersectionObserverCallback;
-  constructor(callback: IntersectionObserverCallback) {
-    this.callback = callback;
-  }
-  observe(target: Element) {
-    this.callback(
-      [{ isIntersecting: true, target } as IntersectionObserverEntry],
-      this as unknown as IntersectionObserver,
-    );
-  }
-  unobserve() {}
-  disconnect() {}
-  takeRecords(): IntersectionObserverEntry[] {
-    return [];
-  }
-}
 
 describe("CodeViewer markdown preview rendering (issue #970)", () => {
   // The read-only markdown preview is now the default surface for .md files, so

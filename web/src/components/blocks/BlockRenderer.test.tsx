@@ -17,6 +17,7 @@ import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { TraceExpansionContext } from "@/components/ai-elements/TraceDisclosureTrigger";
 import { FileViewerContext } from "@/shell/FileViewerContext";
+import { VisibleIntersectionObserver } from "@/test/visibleIntersectionObserver";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
 import { BlockRenderer, mayDefineReferenceLink, rendersOnlyWorkedFold } from "./BlockRenderer";
 import { FilePathAwareMessageResponse, linkDestinationParser } from "./ChatMarkdown";
@@ -537,6 +538,84 @@ describe("BlockRenderer dispatch", () => {
     rerender(view("idle"));
     expect(container.querySelector("[data-footnotes]")).toBe(footnotes);
     expect(container.querySelector("[data-footnote-ref]")).toHaveTextContent("1");
+  });
+
+  describe("a streamed reply's diagram fullscreen view", () => {
+    const diagram = "Flow:\n\n```mermaid\nflowchart LR\n  Alpha --> Beta\n```\n\nDone.";
+    const replies: [string, string][] = [
+      ["a plain reply", diagram],
+      [
+        "a reply with a reference link",
+        `${diagram}\n\nSee the [guide][docs].\n\n[docs]: https://example.com/docs`,
+      ],
+    ];
+    const originalGetBBox = Object.getOwnPropertyDescriptor(SVGElement.prototype, "getBBox");
+
+    beforeEach(() => {
+      vi.stubGlobal("IntersectionObserver", VisibleIntersectionObserver);
+      // jsdom has no SVG layout; keep the real Mermaid renderer and supply its measurements.
+      Object.defineProperty(SVGElement.prototype, "getBBox", {
+        configurable: true,
+        value: () => ({ x: 0, y: 0, width: 100, height: 40 }),
+      });
+    });
+
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      if (originalGetBBox) Object.defineProperty(SVGElement.prototype, "getBBox", originalGetBBox);
+      else delete (SVGElement.prototype as { getBBox?: unknown }).getBBox;
+    });
+
+    const queryClient = new QueryClient();
+    const view = (text: string, sessionStatus: "running" | "idle") => (
+      <TestProviders queryClient={queryClient} fileViewerContext={FILE_VIEWER_NOOP}>
+        <BlockRenderer
+          items={[
+            {
+              kind: "text",
+              itemId: "t1",
+              text,
+              final: sessionStatus === "idle",
+              streamKey: "text#0",
+            },
+          ]}
+          sessionStatus={sessionStatus}
+        />
+      </TestProviders>
+    );
+    const renderDrawnWhileRunning = async (text: string) => {
+      const rendered = render(view(text, "running"));
+      await waitFor(
+        () => expect(rendered.container.querySelector('svg[id^="mermaid-"]')).not.toBeNull(),
+        { timeout: 10_000 },
+      );
+      return rendered;
+    };
+
+    it.each(replies)(
+      "stays open as %s settles",
+      async (_reply, text) => {
+        const { rerender } = await renderDrawnWhileRunning(text);
+        fireEvent.click(screen.getByTitle("View fullscreen"));
+        expect(screen.getByTitle("Exit fullscreen")).toBeInTheDocument();
+
+        rerender(view(text, "idle"));
+        expect(screen.queryByTitle("Exit fullscreen")).toBeInTheDocument();
+      },
+      15_000,
+    );
+
+    it.each(replies)(
+      "opens when clicked as %s settles",
+      async (_reply, text) => {
+        const { rerender } = await renderDrawnWhileRunning(text);
+
+        rerender(view(text, "idle"));
+        fireEvent.click(screen.getByTitle("View fullscreen"));
+        expect(await screen.findByTitle("Exit fullscreen")).toBeInTheDocument();
+      },
+      15_000,
+    );
   });
 
   it.each([
