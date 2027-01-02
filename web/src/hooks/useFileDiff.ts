@@ -24,6 +24,22 @@ import {
 // The primary workspace environment is always "default".
 const DEFAULT_ENVIRONMENT_ID = "default";
 
+// The 502 details the server's runner proxy (`_proxy_get_to_runner`) sends when it couldn't
+// reach or read the runner; another attempt may clear them.
+const RUNNER_TRANSPORT_FAILURES = new Set([
+  "no runner available for resource access",
+  "runner resource endpoint unavailable",
+  "runner resource endpoint returned invalid JSON",
+  "runner resource endpoint returned non-object JSON",
+]);
+
+/** Whether a 502 relays the workspace's own failure, such as a git timeout, not a proxy's. */
+function isRelayedWorkspaceFailure(error: ApiError): boolean {
+  // A gateway's 502 carries no server detail, so its message is still the status line.
+  const gatewayFailure = error.message === "502" || error.message.startsWith("502 ");
+  return error.status === 502 && !gatewayFailure && !RUNNER_TRANSPORT_FAILURES.has(error.message);
+}
+
 export interface FileDiffResponse {
   object: "session.environment.filesystem.file_diff";
   path: string;
@@ -108,9 +124,8 @@ export function useFileDiff(
       (isInChangedFiles || !!requestedBeforeDiscovery),
     retry: (failureCount: number, error: Error) => {
       if (error instanceof ApiError) {
-        // A 502 relays the workspace's own failure, such as a git timeout, which
-        // Changes shows at once; the diff reloads when Changes next succeeds.
-        if (error.status === 502) return false;
+        // Changes shows this failure at once; the diff reloads when Changes next succeeds.
+        if (isRelayedWorkspaceFailure(error)) return false;
         // An old diff link may point to a now-unchanged file; don't retry its expected 404.
         if (requestedBeforeDiscovery && error.status === 404) return false;
       }

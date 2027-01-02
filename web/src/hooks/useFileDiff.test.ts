@@ -225,14 +225,9 @@ describe("useFileDiff — requested diff before discovery", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it.each([
-    [404, false],
-    [404, true],
-    [502, false],
-    [502, true],
-  ])(
-    "does not retry an early %i when discovery resolves mid-request: %s",
-    async (status, discoveryResolves) => {
+  it.each([false, true])(
+    "does not retry an early 404 when discovery resolves mid-request: %s",
+    async (discoveryResolves) => {
       setHooks({ serveable: true });
       let resolveResponse!: (response: Response) => void;
       fetchMock.mockReturnValue(
@@ -245,7 +240,7 @@ describe("useFileDiff — requested diff before discovery", () => {
         setHooks({ serveable: true, changedPaths: ["a.ts"] });
         rerender();
       }
-      resolveResponse(mockResponse({}, { ok: false, status }));
+      resolveResponse(mockResponse({}, { ok: false, status: 404 }));
       await waitFor(() => expect(result.current.isError).toBe(true));
       expect(result.current.failureCount).toBe(1);
       expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -329,10 +324,25 @@ describe("useFileDiff — error handling", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the client's retries for a failure another attempt may clear", async () => {
+  it.each([
+    ["a 503", mockResponse({}, { ok: false, status: 503 })],
+    [
+      "a gateway's 502 page",
+      {
+        ok: false,
+        status: 502,
+        statusText: "Bad Gateway",
+        json: async () => JSON.parse("<html>"),
+      } as unknown as Response,
+    ],
+    [
+      "a 502 for a runner the server couldn't reach",
+      mockResponse({ detail: "runner resource endpoint unavailable" }, { ok: false, status: 502 }),
+    ],
+  ])("keeps the client's retries for %s", async (_failure, failedResponse) => {
     setHooks({ serveable: true, changedPaths: ["a.ts"] });
     fetchMock
-      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 503 }))
+      .mockResolvedValueOnce(failedResponse)
       .mockResolvedValueOnce(mockResponse({ path: "a.ts", before: "old", after: "new" }));
     const { result } = renderDiff("conv_1", "a.ts", {}, 3);
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
