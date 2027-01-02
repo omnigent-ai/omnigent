@@ -37,15 +37,14 @@ class SysSessionMessageTool(Tool):
             "with them with edit access or higher. For your own subagents, "
             "use sys_session_send. The server delivers it as a user message labeled with "
             "your session ID, so make it self-contained. Replies are not forwarded (a turn "
-            "it starts in your own sub-agent still reports to sys_read_inbox); read "
-            "them with sys_session_get_history, or if you need an answer back, explicitly "
-            "ask the receiver in the message to reply with sys_session_message (omit "
-            "reply requests on FYIs, final replies, and one-way forwards to avoid "
-            "ping-pong loops). A receiver's sys_session_message call may require "
-            "native approval, so an unattended receiver without pre-approval may stop "
-            "on a prompt. `queued` means accepted, not run. A `refused` delivery means nothing "
-            "was queued, so resending is safe; an `unconfirmed` one may have been queued, so "
-            "never resend it automatically. An associated Slack automation manager may use lead "
+            "it starts in your own sub-agent still reports to sys_read_inbox). "
+            "Read them with sys_session_get_history or set request_reply true to ask "
+            "the receiver to message you back directly. Leave it off for replies, FYIs "
+            "and one-way forwards to avoid loops. The receiver's sys_session_message call "
+            "may require native approval, so an unattended receiver may stop on a prompt. "
+            "`queued` confirms acceptance only. A `refused` delivery means nothing was queued, "
+            "so resending is safe. An `unconfirmed` one may have been queued, so never resend "
+            "it automatically. An associated Slack automation manager may use lead "
             "(or orchestrator) to message its project's live router."
         )
 
@@ -69,6 +68,14 @@ class SysSessionMessageTool(Tool):
                             "type": "string",
                             "minLength": 1,
                             "maxLength": SESSION_MESSAGE_MAX_CHARS,
+                        },
+                        "request_reply": {
+                            "type": "boolean",
+                            "description": (
+                                "Append a request for one direct reply to your session. "
+                                "The request counts toward the message length limit. "
+                                "Requires a session ID. Does not wait for or guarantee an answer."
+                            ),
                         },
                     },
                     "required": ["session_id", "message"],

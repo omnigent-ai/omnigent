@@ -22,6 +22,13 @@ MCP independent creation.
   on the destination's root, inherited by its children and held on a side chat
   itself, while public grants do not count. Shared destinations are allowed
   and their readers see the message. Normal queue/steering applies.
+- `request_reply` on `sys_session_message` asks a peer for one direct answer.
+  The sending runner appends its return address and asks the recipient to
+  leave the option off when replying. The request counts toward the message
+  limit. A reply is a separate, permission-checked send. The tool returns
+  without waiting, and ordinary chat replies stay in the receiving session.
+  Leave the option off for one-way updates and router forwards.
+  Covered by `tests/e2e/test_private_session_orchestration.py`.
 - `sender-attribution`: a delivered message starts with `[Message from session <id>]`.
   The destination's Chat drops that line from the user bubble and shows "From
   @<sender>" as a session pill that opens the sender; the agent still receives
