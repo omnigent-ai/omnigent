@@ -887,24 +887,198 @@ class TestCodexExecutor(unittest.TestCase):
         # A fresh thread replaying multimodal history must keep image bytes as
         # native input_image blocks, not flatten the data URI into prompt text.
         uri = "data:image/png;base64,QUJD"
+        historical_image = {
+            "type": "input_image",
+            "image_url": uri,
+            "filename": "history.png",
+            "file_id": "internal-history-id",
+        }
+        current_image = {
+            "type": "input_image",
+            "image_url": uri,
+            "filename": "current.png",
+            "file_id": "internal-current-id",
+        }
         messages = [
-            {"role": "user", "content": [{"type": "input_image", "image_url": uri}]},
+            {"role": "user", "content": [historical_image]},
             {"role": "assistant", "content": "Saw it."},
             {
                 "role": "user",
                 "content": [
                     {"type": "input_text", "text": "Compare."},
-                    {"type": "input_image", "image_url": uri},
+                    current_image,
                 ],
             },
         ]
         prompt = _build_initial_prompt(messages)
         self.assertIsInstance(prompt, list)
+        self.assertEqual(
+            [block for block in prompt if block.get("type") == "input_image"],
+            [
+                {"type": "input_image", "image_url": uri},
+                {"type": "input_image", "image_url": uri},
+            ],
+        )
         wire = _to_codex_input_items(prompt)
         images = [item for item in wire if item["type"] == "image"]
         self.assertEqual(images, [{"type": "image", "url": uri}, {"type": "image", "url": uri}])
         text = "\n".join(item["text"] for item in wire if item["type"] == "text")
         self.assertNotIn(uri, text)
+        self.assertIn("[Previously shared image: history.png]", text)
+
+    def test_build_initial_prompt_without_user_messages_returns_empty_prompt(self):
+        self.assertEqual(
+            _build_initial_prompt(
+                [
+                    {"role": "assistant", "content": "Earlier response."},
+                    {"role": "tool", "content": "Tool output."},
+                ]
+            ),
+            "",
+        )
+
+    def test_build_initial_prompt_signer_rejects_latest_remote_image(self):
+        messages = [
+            {"role": "user", "content": "Earlier question."},
+            {"role": "assistant", "content": "Earlier answer."},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_image",
+                        "image_url": "https://example.com/image.png",
+                        "filename": "remote.png",
+                    }
+                ],
+            },
+        ]
+
+        prompt = _build_initial_prompt(messages, inline_images_only=True)
+
+        self.assertIsInstance(prompt, list)
+        self.assertFalse(any(block.get("type") == "input_image" for block in prompt))
+        text = "\n".join(block["text"] for block in prompt if block.get("type") == "input_text")
+        self.assertIn("[Unavailable history content: remote input_image]", text)
+
+    def test_historical_attachment_selection_stops_at_count_cap(self):
+        from omnigent.inner import codex_executor
+
+        payload = base64.b64encode(b"img").decode("ascii")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_image",
+                        "image_url": f"data:image/png;base64,{payload}",
+                        "filename": f"old-{index}.png",
+                    }
+                ],
+            }
+            for index in range(4)
+        ]
+        messages.append({"role": "user", "content": "latest"})
+
+        with (
+            patch.object(codex_executor, "_MAX_REPLAYED_HISTORICAL_ATTACHMENTS", 1),
+            patch.object(
+                codex_executor,
+                "_historical_attachment_payload_bytes",
+                wraps=codex_executor._historical_attachment_payload_bytes,
+            ) as payload_size,
+        ):
+            selected = codex_executor._select_replayed_historical_attachments(messages, 4)
+
+        self.assertEqual(selected, {(3, 0)})
+        self.assertEqual(payload_size.call_count, 1)
+
+    def test_build_initial_prompt_limits_historical_attachments_by_recency(self):
+        messages = []
+        for index in range(4):
+            payload = base64.b64encode(f"image-{index}".encode()).decode("ascii")
+            messages.extend(
+                [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_image",
+                                "image_url": f"data:image/png;base64,{payload}",
+                                "filename": f"history-{index}.png",
+                            }
+                        ],
+                    },
+                    {"role": "assistant", "content": f"Saw image {index}."},
+                ]
+            )
+        current_attachment = {
+            "type": "input_file",
+            "file_data": "data:application/pdf;base64,Q1VSUkVOVA==",
+            "filename": "current.pdf",
+            "metadata": {"preserve": True},
+        }
+        messages.append({"role": "user", "content": [current_attachment]})
+
+        prompt = _build_initial_prompt(messages)
+
+        self.assertIsInstance(prompt, list)
+        self.assertIn(current_attachment, prompt)
+        self.assertIs(
+            next(block for block in prompt if block.get("filename") == "current.pdf"),
+            current_attachment,
+        )
+        wire = _to_codex_input_items(prompt)
+        self.assertEqual(len([item for item in wire if item["type"] == "image"]), 3)
+        text = "\n".join(item["text"] for item in wire if item["type"] == "text")
+        self.assertIn("[image previously shared: history-0.png]", text)
+        for index in (1, 2, 3):
+            self.assertIn(f"[Previously shared image: history-{index}.png]", text)
+
+    def test_build_initial_prompt_enforces_historical_byte_budget_but_keeps_latest(self):
+        older_payload = base64.b64encode(b"old").decode("ascii")
+        newer_payload = base64.b64encode(b"new").decode("ascii")
+        current_attachment = {
+            "type": "input_file",
+            "file_data": "data:application/pdf;base64,"
+            + base64.b64encode(b"current too large").decode(),
+            "filename": "current.pdf",
+        }
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_file",
+                        "file_data": f"data:application/pdf;base64,{older_payload}",
+                        "filename": "older.pdf",
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "Read the old file."},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_image",
+                        "image_url": f"data:image/png;base64,{newer_payload}",
+                        "filename": "newer.png",
+                    }
+                ],
+            },
+            {"role": "assistant", "content": "Saw the newer image."},
+            {"role": "user", "content": [current_attachment]},
+        ]
+
+        with patch("omnigent.inner.codex_executor._MAX_REPLAYED_HISTORICAL_ATTACHMENT_BYTES", 4):
+            prompt = _build_initial_prompt(messages)
+
+        self.assertIsInstance(prompt, list)
+        self.assertIn(current_attachment, prompt)
+        wire = _to_codex_input_items(prompt)
+        self.assertEqual(len([item for item in wire if item["type"] == "image"]), 1)
+        text = "\n".join(item["text"] for item in wire if item["type"] == "text")
+        self.assertIn("[file previously shared: older.pdf]", text)
+        self.assertIn("[Previously shared image: newer.png]", text)
 
     def test_goal_objective_requires_a_standalone_command(self):
         self.assertEqual(

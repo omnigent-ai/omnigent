@@ -175,8 +175,13 @@ _CLAUDE_CODE_MIN_THINKING_BUDGET_TOKENS = 1024
 _REPLAYED_HISTORY_WINDOW_SHARE = 0.5
 # Overcounts English and code tokens, and approximates one token per CJK character.
 _REPLAYED_HISTORY_BYTES_PER_TOKEN = 3
-# An image's token cost does not follow its encoded size; this also floors a PDF's estimate.
+# The base attachment estimate covers model-side image/PDF processing beyond payload tokens.
 _REPLAYED_ATTACHMENT_TOKEN_ESTIMATE = 2_000
+# A fresh client keeps only a few recent historical attachments as native blocks.
+_MAX_REPLAYED_HISTORICAL_ATTACHMENTS = 3
+# Base64 data URIs are decoded before accounting, so this is the actual payload limit.
+_MAX_REPLAYED_HISTORICAL_ATTACHMENT_BYTES = 4 * 1024 * 1024
+_VALID_BASE64_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 # The CLI echoes each user message as one stdout line, so a replayed history with many
 # images can exceed 10 MiB; this leaves headroom over the API's 32 MB request limit.
 _CLI_STDOUT_LINE_LIMIT_BYTES = 64 * 1024 * 1024
@@ -643,7 +648,62 @@ def _structured_history_block(block: _JsonObject) -> _JsonObject | None:
     return converted[0] if converted else None
 
 
-def _render_prior_content_blocks(content: object) -> list[_JsonObject]:
+def _historical_attachment_payload_bytes(block: _JsonObject) -> int | None:
+    """Return decoded payload bytes for a resolved base64 attachment, if valid."""
+    if block.get("type") == "input_image":
+        uri = block.get("image_url")
+    elif block.get("type") == "input_file":
+        uri = block.get("file_data")
+    else:
+        return None
+    if not isinstance(uri, str) or not uri.startswith("data:"):
+        return None
+    _media_type, payload = _parse_data_uri(uri)
+    return _base64_payload_size(payload)
+
+
+def _base64_payload_size(payload: str) -> int | None:
+    """Return decoded bytes for valid padded base64 without allocating a buffer."""
+    if len(payload) % 4 or _VALID_BASE64_RE.fullmatch(payload) is None:
+        return None
+    padding = len(payload) - len(payload.rstrip("="))
+    return (len(payload) // 4) * 3 - padding
+
+
+def _select_replayed_historical_attachments(
+    messages: list[Message], latest_index: int
+) -> set[tuple[int, int]]:
+    """Select recent prior attachment blocks within count and decoded-byte limits."""
+    selected: set[tuple[int, int]] = set()
+    total_bytes = 0
+    for message_index in range(len(messages) - 1, -1, -1):
+        if message_index == latest_index:
+            continue
+        content = messages[message_index].get("content")
+        if not isinstance(content, list):
+            continue
+        for block_index in range(len(content) - 1, -1, -1):
+            if len(selected) >= _MAX_REPLAYED_HISTORICAL_ATTACHMENTS:
+                return selected
+            raw_block = content[block_index]
+            if not isinstance(raw_block, dict):
+                continue
+            block = cast(_JsonObject, raw_block)
+            payload_bytes = _historical_attachment_payload_bytes(block)
+            if payload_bytes is None or _structured_history_block(block) is None:
+                continue
+            if total_bytes + payload_bytes > _MAX_REPLAYED_HISTORICAL_ATTACHMENT_BYTES:
+                continue
+            selected.add((message_index, block_index))
+            total_bytes += payload_bytes
+            if len(selected) >= _MAX_REPLAYED_HISTORICAL_ATTACHMENTS:
+                return selected
+    return selected
+
+
+def _render_prior_content_blocks(
+    content: object, *, live_attachment_indexes: set[int] | None = None
+) -> list[_JsonObject]:
     """Render one prior message's content for the ``Conversation so far:``
     replay as Anthropic content blocks.
 
@@ -654,24 +714,19 @@ def _render_prior_content_blocks(content: object) -> list[_JsonObject]:
     historical image/file block's ``file_id`` has already been resolved to a
     ``data:<media>;base64,...`` URI.
 
-    Those resolved attachments are replayed as **structured** ``image`` /
-    ``document`` blocks, interleaved in order with the surrounding text, so the
-    cold-started client can actually inspect the image instead of reading a
-    description of it. Structured blocks are also what keeps the prompt small:
-    ``json.dumps()``-ing the block flattened the whole base64 payload into
-    prompt TEXT, so the model tokenized the bytes as text rather than counting
-    them as an image — seven ~390KB PNGs expand to ~2.5M tokens, and one real
-    shared session hit a 3.5M-token prompt against a 1M limit.
+    The most recent attachments that fit the count and decoded-byte limits are
+    replayed as labeled **structured** ``image`` / ``document`` blocks, so the
+    client can inspect them while recognizing them as earlier context. Older
+    and over-budget attachments become compact placeholders. The limits keep
+    cold replay bounded without flattening base64 payloads into prompt text.
 
     Anything that cannot become a structured block never leaks bytes into text.
     A resolver-produced inline attachment *value* — a whole-string
     ``data:*;base64,...`` under ``image_url`` / ``file_data``, including nested
-    in dict/list values — is redacted, and an unconvertible attachment falls
-    back to a compact ``[image/attachment: <id>, <media_type>, <N> base64
-    chars]`` marker that preserves *that an attachment was present* without its
-    bytes. An attachment the resolver never inlined renders as the visible
-    "could not be loaded" marker. (This does not attempt to cover non-resolver
-    shapes such as a data URI used as a dict key, a tuple member, or a substring
+    in dict/list values — is redacted, and an unconvertible attachment becomes
+    a compact historical placeholder. An attachment the resolver never inlined
+    renders as the visible "could not be loaded" marker. Non-resolver shapes
+    such as a data URI used as a dict key, a tuple member, or a substring
     embedded mid-text — the runner never emits those.)
     """
     if isinstance(content, str):
@@ -681,7 +736,7 @@ def _render_prior_content_blocks(content: object) -> list[_JsonObject]:
         return [_text_block(json.dumps(_redact_inline_base64(content), ensure_ascii=True))]
 
     rendered: list[_JsonObject] = []
-    for raw_block in content:
+    for block_index, raw_block in enumerate(content):
         block = cast(_JsonObject, raw_block) if isinstance(raw_block, dict) else None
         if block is not None:
             block_type = block.get("type")
@@ -693,17 +748,25 @@ def _render_prior_content_blocks(content: object) -> list[_JsonObject]:
             inline_data = _get_inline_data_uri_info(block)
             if inline_data is not None:
                 structured = _structured_history_block(block)
-                if structured is not None:
+                if structured is None:
+                    media_type, payload_chars = inline_data
+                    kind = "image" if block_type == "input_image" else "attachment"
+                    identifier = block.get("filename") or block.get("file_id") or block_type
+                    rendered.append(
+                        _text_block(
+                            f"[{kind}: {identifier}, {media_type}, {payload_chars} base64 chars]"
+                        )
+                    )
+                    continue
+                if live_attachment_indexes is None or block_index in live_attachment_indexes:
+                    kind = "image" if block_type == "input_image" else "file"
+                    name = block.get("filename") or block.get("file_id") or kind
+                    rendered.append(_text_block(f"[Previously shared {kind}: {name}]"))
                     rendered.append(structured)
                     continue
-                media_type, payload_chars = inline_data
-                kind = "image" if block_type == "input_image" else "attachment"
-                identifier = block.get("filename") or block.get("file_id") or block_type
-                rendered.append(
-                    _text_block(
-                        f"[{kind}: {identifier}, {media_type}, {payload_chars} base64 chars]"
-                    )
-                )
+                kind = "image" if block_type == "input_image" else "file"
+                identifier = block.get("filename") or block.get("file_id") or kind
+                rendered.append(_text_block(f"[{kind} previously shared: {identifier}]"))
                 continue
 
             if block.get("file_id"):
@@ -753,7 +816,9 @@ def _resolve_replay_context_window(
     return window if window and window > 0 else DEFAULT_CONTEXT_WINDOW
 
 
-def _render_prior_message(message: Message) -> list[_JsonObject]:
+def _render_prior_message(
+    message: Message, *, live_attachment_indexes: set[int] | None = None
+) -> list[_JsonObject]:
     """
     Render one prior message as role-labelled blocks for the history replay.
 
@@ -762,7 +827,13 @@ def _render_prior_message(message: Message) -> list[_JsonObject]:
     """
     role = str(message.get("role", "user")).replace("_", " ")
     raw_content = message.get("content")
-    rendered = [] if raw_content is None else _render_prior_content_blocks(raw_content)
+    rendered = (
+        []
+        if raw_content is None
+        else _render_prior_content_blocks(
+            raw_content, live_attachment_indexes=live_attachment_indexes
+        )
+    )
     if not rendered:
         rendered = [_text_block("")]
     # Label the message inline when it opens with text; an attachment
@@ -788,9 +859,12 @@ def _estimated_replay_tokens(blocks: list[_JsonObject]) -> int:
             text = block.get("text")
         elif isinstance(source, dict) and source.get("type") == "text":
             text = source.get("data")
-        elif block.get("type") == "document" and isinstance(source, dict):
-            # A PDF is billed per page, so its encoded size stands in for its page count.
-            payload_tokens = len(str(source.get("data", ""))) // _REPLAYED_HISTORY_BYTES_PER_TOKEN
+        elif isinstance(source, dict) and source.get("type") == "base64":
+            payload = source.get("data")
+            payload_bytes = _base64_payload_size(payload) if isinstance(payload, str) else None
+            if payload_bytes is None:
+                payload_bytes = len(payload) * 3 // 4 if isinstance(payload, str) else 0
+            payload_tokens = payload_bytes // _REPLAYED_HISTORY_BYTES_PER_TOKEN
             tokens += max(_REPLAYED_ATTACHMENT_TOKEN_ESTIMATE, payload_tokens)
             continue
         else:
@@ -5978,12 +6052,23 @@ class ClaudeSDKExecutor(Executor):
         # delivery to the Anthropic API.
         latest_content = ClaudeSDKExecutor._extract_latest_user_content(messages)
         latest_index = max(i for i, msg in enumerate(messages) if msg.get("role") == "user")
-        prior = messages[:latest_index] + messages[latest_index + 1 :]
-
+        selected_attachments = _select_replayed_historical_attachments(messages, latest_index)
         kept: list[list[_JsonObject]] = []
         remaining_tokens = history_token_budget
-        for msg in reversed(prior):
-            rendered = _render_prior_message(msg)
+        prior_count = len(messages) - 1
+        prior_messages = [
+            _render_prior_message(
+                msg,
+                live_attachment_indexes={
+                    block_index
+                    for message_index, block_index in selected_attachments
+                    if message_index == index
+                },
+            )
+            for index, msg in enumerate(messages)
+            if index != latest_index
+        ]
+        for rendered in reversed(prior_messages):
             if remaining_tokens is not None:
                 remaining_tokens -= _estimated_replay_tokens(rendered)
                 if remaining_tokens < 0:
@@ -5991,12 +6076,12 @@ class ClaudeSDKExecutor(Executor):
             kept.append(rendered)
 
         prior_blocks: list[_JsonObject] = [_text_block("Conversation so far:")]
-        omitted = len(prior) - len(kept)
+        omitted = prior_count - len(kept)
         if omitted:
             logger.info(
                 "ClaudeSDKExecutor: replaying %d of %d prior messages within %d tokens",
                 len(kept),
-                len(prior),
+                prior_count,
                 history_token_budget,
             )
             prior_blocks.append(

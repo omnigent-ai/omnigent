@@ -154,6 +154,11 @@ logger = logging.getLogger(__name__)
 # (Databricks Unity Gateway or a generic key/gateway provider).
 _GATEWAY_AUTH_REFRESH_MS = 900_000
 _GATEWAY_AUTH_TIMEOUT_MS = 15_000
+# Keep only a few recent historical attachments as structured input on cold replay.
+_MAX_REPLAYED_HISTORICAL_ATTACHMENTS = 3
+# Count decoded data-URI bytes, rather than base64 expansion, against replay payload size.
+_MAX_REPLAYED_HISTORICAL_ATTACHMENT_BYTES = 4 * 1024 * 1024
+_VALID_BASE64_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}")
 
 # ---------------------------------------------------------------------------
 # Type aliases for JSON-shaped Codex App Server boundaries
@@ -2942,6 +2947,55 @@ def _extract_latest_user_content(
     return ""
 
 
+def _historical_attachment_payload_bytes(block: CodexParams) -> int | None:
+    """Return decoded payload bytes for an inline base64 attachment, if valid."""
+    if block.get("type") == "input_image":
+        uri = block.get("image_url")
+    elif block.get("type") == "input_file":
+        uri = block.get("file_data")
+    else:
+        return None
+    if not isinstance(uri, str) or not uri.startswith("data:"):
+        return None
+    _header, separator, payload = uri[5:].partition(",")
+    if not separator:
+        return None
+    if len(payload) % 4 or _VALID_BASE64_RE.fullmatch(payload) is None:
+        return None
+    padding = len(payload) - len(payload.rstrip("="))
+    return (len(payload) // 4) * 3 - padding
+
+
+def _select_replayed_historical_attachments(
+    messages: list[Message], latest_index: int
+) -> set[tuple[int, int]]:
+    """Select recent prior attachment blocks within count and decoded-byte limits."""
+    selected: set[tuple[int, int]] = set()
+    total_bytes = 0
+    for message_index in range(len(messages) - 1, -1, -1):
+        if message_index == latest_index:
+            continue
+        content = messages[message_index].get("content")
+        if not isinstance(content, list):
+            continue
+        for block_index in range(len(content) - 1, -1, -1):
+            if len(selected) >= _MAX_REPLAYED_HISTORICAL_ATTACHMENTS:
+                return selected
+            block = content[block_index]
+            if not isinstance(block, dict):
+                continue
+            payload_bytes = _historical_attachment_payload_bytes(block)
+            if payload_bytes is None:
+                continue
+            if total_bytes + payload_bytes > _MAX_REPLAYED_HISTORICAL_ATTACHMENT_BYTES:
+                continue
+            selected.add((message_index, block_index))
+            total_bytes += payload_bytes
+            if len(selected) >= _MAX_REPLAYED_HISTORICAL_ATTACHMENTS:
+                return selected
+    return selected
+
+
 def _build_initial_prompt(
     messages: list[Message],
     *,
@@ -2950,8 +3004,11 @@ def _build_initial_prompt(
     """
     Build the initial prompt for a fresh Codex thread.
 
-    Replays prior turns with role labels, keeping attachments as native
-    content blocks. Text-only history retains its plain-string format.
+    Replays prior turns with role labels. Recent historical attachments within
+    the count and decoded-byte limits remain native content blocks and are
+    labeled as earlier context; older or over-budget attachments become text
+    placeholders. Attachments on the latest user message stay live. Text-only
+    history retains its plain-string format.
 
     :param messages: Conversation history.
     :param inline_images_only: ``True`` for a signer-backed session, whose
@@ -2973,14 +3030,18 @@ def _build_initial_prompt(
     )
     if has_attachments:
         blocks: list[CodexParams] = [{"type": "input_text", "text": "Conversation so far:"}]
-        for msg in messages:
+        latest_index = max(
+            (i for i, msg in enumerate(messages) if msg.get("role") == "user"), default=-1
+        )
+        selected_attachments = _select_replayed_historical_attachments(messages, latest_index)
+        for message_index, msg in enumerate(messages):
             role = str(msg.get("role", "user")).replace("_", " ")
             blocks.append({"type": "input_text", "text": f"{role}:"})
             content = msg.get("content")
             if isinstance(content, str):
                 blocks.append({"type": "input_text", "text": content})
             elif isinstance(content, list):
-                for block in content:
+                for block_index, block in enumerate(content):
                     if not isinstance(block, dict):
                         continue
                     kind = block.get("type")
@@ -2989,19 +3050,55 @@ def _build_initial_prompt(
                         if isinstance(text, str):
                             blocks.append({"type": "input_text", "text": text})
                     elif kind == "input_image" and isinstance(block.get("image_url"), str):
-                        if inline_images_only and not block["image_url"].startswith("data:"):
-                            # The model signer refuses remote image URLs; dropping one keeps the
-                            # rest of the conversation in the replay.
+                        image_url = block["image_url"]
+                        if inline_images_only and not image_url.startswith("data:"):
                             blocks.append(
                                 {
                                     "type": "input_text",
                                     "text": "[Unavailable history content: remote input_image]",
                                 }
                             )
+                        elif message_index == latest_index:
+                            blocks.append({"type": "input_image", "image_url": image_url})
+                        elif (message_index, block_index) in selected_attachments:
+                            attachment_kind = "image"
+                            name = block.get("filename") or block.get("file_id") or attachment_kind
+                            blocks.append(
+                                {
+                                    "type": "input_text",
+                                    "text": f"[Previously shared {attachment_kind}: {name}]",
+                                }
+                            )
+                            blocks.append({"type": "input_image", "image_url": image_url})
                         else:
-                            blocks.append({"type": "input_image", "image_url": block["image_url"]})
+                            attachment_kind = "image"
+                            name = block.get("filename") or block.get("file_id") or attachment_kind
+                            blocks.append(
+                                {
+                                    "type": "input_text",
+                                    "text": f"[{attachment_kind} previously shared: {name}]",
+                                }
+                            )
                     elif kind == "input_file" and isinstance(block.get("file_data"), str):
-                        blocks.append(block)
+                        if message_index == latest_index:
+                            blocks.append(block)
+                        elif (message_index, block_index) in selected_attachments:
+                            name = block.get("filename") or block.get("file_id") or "file"
+                            blocks.append(
+                                {
+                                    "type": "input_text",
+                                    "text": f"[Previously shared file: {name}]",
+                                }
+                            )
+                            blocks.append(block)
+                        else:
+                            name = block.get("filename") or block.get("file_id") or "file"
+                            blocks.append(
+                                {
+                                    "type": "input_text",
+                                    "text": f"[file previously shared: {name}]",
+                                }
+                            )
                     else:
                         blocks.append(
                             {
