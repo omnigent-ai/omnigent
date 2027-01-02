@@ -72,6 +72,7 @@ function projectMemoryOperations(projectId: string): MemoryOperations {
 export function FactoryProjectMemory({
   projectId,
   canEdit,
+  canManage,
   selectedPath,
   onSelectPath,
   onClose,
@@ -79,6 +80,8 @@ export function FactoryProjectMemory({
 }: {
   projectId: string;
   canEdit: boolean;
+  /** Manager access, which a role's own memory needs; the server is the gate. */
+  canManage: boolean;
   selectedPath: string | null;
   onSelectPath: (path: string | null) => void;
   onClose: () => void;
@@ -122,6 +125,9 @@ export function FactoryProjectMemory({
             scopeKey={scopeKey}
             operations={projectMemoryOperations(projectId)}
             canEdit={canEdit}
+            canEditPath={(path) =>
+              canManage || (path !== "/identities" && !path.startsWith("/identities/"))
+            }
             selectedPath={selectedPath}
             onSelectPath={onSelectPath}
             focusViewed

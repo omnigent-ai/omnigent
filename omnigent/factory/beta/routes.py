@@ -35,6 +35,8 @@ from omnigent.factory.beta.memory import (
     MemorySizeError,
     MemoryWrite,
     ProjectMemory,
+    in_prefix,
+    validate_path,
 )
 from omnigent.factory.beta.store import (
     BetaCapError,
@@ -273,10 +275,15 @@ class BetaRoute(APIRoute):
 
 
 def memory_routes(router: APIRouter, gate: BetaGate) -> None:
-    """Project memory: readers browse it, and editors write and delete entries."""
+    """Readers browse memory; shared writes need Edit and role writes need Manager access."""
     base = "/v1/projects/{project_id}/memory"
     reader = Annotated[BetaCaller, Depends(gate.project())]
     editor = Annotated[BetaCaller, Depends(gate.project(min_level=LEVEL_EDIT))]
+
+    def require_memory_write(caller: BetaCaller, path: str) -> None:
+        # The gate lets only people through, so this Manager acts in person.
+        if in_prefix(validate_path(path), "/identities") and caller.level < LEVEL_MANAGE:
+            raise _needs_more_access()
 
     @router.put(f"{base}/entry")
     async def memory_write(
@@ -284,6 +291,7 @@ def memory_routes(router: APIRouter, gate: BetaGate) -> None:
         body: MemoryWrite,
         caller: editor,
     ) -> dict[str, str]:
+        require_memory_write(caller, body.path)
         memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
         try:
             return await asyncio.to_thread(memory.write, body.path, body.text)
@@ -297,6 +305,7 @@ def memory_routes(router: APIRouter, gate: BetaGate) -> None:
         body: MemoryEdit,
         caller: editor,
     ) -> dict[str, str | int]:
+        require_memory_write(caller, body.path)
         memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
         try:
             return await asyncio.to_thread(memory.edit, body.path, body.edits, body.append_text)
@@ -319,6 +328,7 @@ def memory_routes(router: APIRouter, gate: BetaGate) -> None:
         path: str,
         caller: editor,
     ) -> dict[str, bool]:
+        require_memory_write(caller, path)
         memory = ProjectMemory(request.app.state.factory.beta, caller.project.id)
         return {"deleted": await asyncio.to_thread(memory.delete, path)}
 

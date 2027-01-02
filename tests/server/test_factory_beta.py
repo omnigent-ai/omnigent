@@ -342,6 +342,109 @@ async def test_memory_routes_round_trip_and_share_levels(make: Any, db_uri: str)
     assert (await client.get(f"{base}/entry", params={"path": body["path"]})).status_code == 404
 
 
+#: Each caller's refusal message, or None where the role memory change goes through.
+ROLE_MEMORY_CALLERS = {
+    "owner": None,
+    "reader": "You need more access to the project for this",
+    "editor": "You need more access to the project for this",
+    "personal_manager": None,
+    "team_manager": None,
+    "agent_of_a_manager": "Only a person can do this, not an agent",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+@pytest.mark.parametrize("who", ROLE_MEMORY_CALLERS)
+async def test_role_memory_routes_require_a_manager_in_person(
+    make: Any, db_uri: str, method: str, who: str
+) -> None:
+    """Role memory changes need Manager access in person, on any project; entries stay readable."""
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.factory.team import FactoryTeam
+    from tests._helpers.factory_team import team_hook
+    from tests._helpers.home_space import share_project
+    from tests.server.routes.test_factory_routes import _from_agent
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    team_hook(
+        app.state.factory,
+        FactoryTeam("team", "principal", "host") if who == "team_manager" else None,
+    )
+    levels = {"reader": LEVEL_READ, "editor": LEVEL_EDIT}
+    if who != "owner":
+        share_project(db_uri, project, BOB, levels.get(who, LEVEL_MANAGE))
+    headers = (
+        {}
+        if who == "owner"
+        else _from_agent(db_uri, BOB)
+        if who == "agent_of_a_manager"
+        else {"X-Forwarded-Email": BOB}
+    )
+    endpoint = f"/v1/projects/{project}/memory/entry"
+    path = f"/identities/{LEAD_IDENTITY_UUID}/working-state"
+    original = {"path": path, "text": "Status: pending"}
+    assert (await client.put(endpoint, json=original)).status_code == 200
+    reader = headers if who != "agent_of_a_manager" else {"X-Forwarded-Email": BOB}
+    assert (await client.get(endpoint, params={"path": path}, headers=reader)).json() == original
+    refusal = ROLE_MEMORY_CALLERS[who]
+
+    async def change(target: str) -> httpx.Response:
+        if method == "DELETE":
+            return await client.delete(endpoint, params={"path": target}, headers=headers)
+        body = (
+            {"path": target, "text": "Status: done"}
+            if method == "PUT"
+            else {"path": target, "append_text": "\nNext: review"}
+        )
+        return await client.request(method, endpoint, json=body, headers=headers)
+
+    response = await change(path)
+    assert response.status_code == (403 if refusal else 200), response.text
+    stored = await client.get(endpoint, params={"path": path})
+    if refusal:
+        assert response.json()["error"]["message"] == refusal
+        assert stored.json() == original
+        missing = f"/identities/{LEAD_IDENTITY_UUID}/new-note"
+        assert (await change(missing)).status_code == 403
+        assert (await client.get(endpoint, params={"path": missing})).status_code == 404
+    elif method == "DELETE":
+        assert stored.status_code == 404
+    else:
+        assert stored.json() == {
+            "path": path,
+            "text": "Status: done" if method == "PUT" else "Status: pending\nNext: review",
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+async def test_memory_route_path_validation_precedes_the_manager_check(
+    make: Any, db_uri: str, method: str
+) -> None:
+    """Directory roots and noncanonical paths keep their validation response for Editors."""
+    from tests._helpers.home_space import share_project
+
+    _, client, project, _ = await make("factory", opted_in=True, people=True)
+    share_project(db_uri, project, BOB, LEVEL_EDIT)
+    endpoint = f"/v1/projects/{project}/memory/entry"
+    for path in (
+        "/identities",
+        "/identities/lead",
+        "/identities/lead/../note",
+        "/identities//note",
+    ):
+        options = (
+            {"params": {"path": path}}
+            if method == "DELETE"
+            else {"json": {"path": path, "text" if method == "PUT" else "append_text": "Note"}}
+        )
+        response = await client.request(
+            method, endpoint, headers={"X-Forwarded-Email": BOB}, **options
+        )
+        assert response.status_code == 400, response.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["write", "edit"])
 async def test_memory_routes_stored_payload_size_conflict(make: Any, operation: str) -> None:
