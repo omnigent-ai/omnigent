@@ -678,7 +678,7 @@ async def test_uploaded_output_redacts_runner_credentials(
     # Keep this batch eligible for the tunnel; the larger malformed input is covered by HTTP.
     if delivery in {"tunnel", "content", "preview"}:
         output["nested"][0]["output"][12] = f"prefix kept\n{pem_marker('BEGIN', 'PRIVATE KEY')}"
-        clean["nested"][0]["output"][12] = output["nested"][0]["output"][12]
+        clean["nested"][0]["output"][12] = "prefix kept\n[REDACTED]"
     event = {**_ITEM, "data": {**_ITEM["data"], "item_data": output}}
     expected = {**_ITEM, "data": {**_ITEM["data"], "item_data": clean}}
     if delivery == "preview":
@@ -732,3 +732,39 @@ async def test_uploaded_output_redacts_runner_credentials(
     assert (
         event_redaction.EventRedactor("PRIVATE").redact(pem_block("PRIVATE KEY")) == "[REDACTED]"
     )
+
+
+def test_event_redaction_redacts_pgp_private_output() -> None:
+    from omnigent.runner.event_redaction import EventRedactor
+    from tests.runner.event_samples import pem_block
+
+    private = pem_block("PGP PRIVATE KEY BLOCK")
+    public = pem_block("PGP PUBLIC KEY BLOCK")
+    event = {"output": [private, public]}
+    assert EventRedactor(None).redact(event) == {"output": ["[REDACTED]", public]}
+    assert event == {"output": [private, public]}
+
+
+@pytest.mark.parametrize("cut", ["body", "end-line"])
+def test_event_redaction_redacts_cut_off_private_output(cut: str) -> None:
+    from omnigent.runner.event_redaction import EventRedactor
+    from tests.runner.event_samples import pem_marker
+
+    text = f"prefix kept\n{pem_marker('BEGIN', 'RSA PRIVATE KEY')}\nexample"
+    if cut == "end-line":
+        text += "\n" + pem_marker("END", "RSA PRIVATE KEY").removesuffix("ATE KEY-----")
+    assert EventRedactor(None).redact(text) == "prefix kept\n[REDACTED]"
+
+
+def test_event_redaction_preserves_ordinary_neighbor_output() -> None:
+    from omnigent.runner.event_redaction import EventRedactor
+    from tests.runner.event_samples import credential_neighbor_output
+
+    token, event, expected = credential_neighbor_output()
+    original = dict(event)
+    clean = EventRedactor(token).redact(event)
+    assert clean["id"] == event["id"]
+    assert "status" in clean
+    assert clean["status"] == event["status"]
+    assert clean == expected
+    assert event == original

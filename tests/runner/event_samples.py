@@ -12,6 +12,14 @@ def pem_block(label: str) -> str:
     return "\n".join((pem_marker("BEGIN", label), "example", pem_marker("END", label)))
 
 
+def credential_neighbor_output(
+    identifier: str = "resp_stage_0123",
+) -> tuple[str, dict[str, str], dict[str, str]]:
+    token = "test"
+    output = {"id": identifier, "model": token, "status": "completed"}
+    return token, output, {**output, "model": "[REDACTED]"}
+
+
 def credential_output(token: str) -> tuple[dict[str, Any], dict[str, Any]]:
     labels = (
         "PRIVATE KEY",
@@ -23,6 +31,7 @@ def credential_output(token: str) -> tuple[dict[str, Any], dict[str, Any]]:
     )
     certificate = pem_block("CERTIFICATE")
     public_key = pem_block("PUBLIC KEY")
+    pgp_public_key = pem_block("PGP PUBLIC KEY BLOCK")
     incomplete = "prefix kept\n" + (pem_marker("BEGIN", "PRIVATE KEY") + "\n") * 10_000
     content = [
         token,
@@ -34,6 +43,8 @@ def credential_output(token: str) -> tuple[dict[str, Any], dict[str, Any]]:
         public_key,
         incomplete,
         f"before {pem_marker('BEGIN', 'RSA PRIVATE KEY')}\n{pem_block('EC PRIVATE KEY')} after",
+        pem_block("PGP PRIVATE KEY BLOCK"),
+        pgp_public_key,
     ]
     expected = [
         "[REDACTED]",
@@ -43,8 +54,10 @@ def credential_output(token: str) -> tuple[dict[str, Any], dict[str, Any]]:
         *["[REDACTED]" for _ in labels],
         certificate,
         public_key,
-        incomplete,
-        f"before {pem_marker('BEGIN', 'RSA PRIVATE KEY')}\n[REDACTED] after",
+        "prefix kept\n" + "[REDACTED]" * 10_000,
+        "before [REDACTED][REDACTED] after",
+        "[REDACTED]",
+        pgp_public_key,
     ]
     return (
         {"nested": [{"output": content}], "labels": {token: {"copy": token}}},

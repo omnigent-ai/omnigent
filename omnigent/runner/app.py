@@ -1946,12 +1946,10 @@ def create_runner_app(
         runner_event_redactor,
     )
 
-    app.add_middleware(
-        RunnerEventRedactionMiddleware,
-        redactor=EventRedactor(auth_token)
-        if auth_token
-        else runner_event_redactor() or EventRedactor(None),
-    )
+    event_redactor = runner_event_redactor() or EventRedactor(None)
+    if auth_token:
+        event_redactor = EventRedactor(event_redactor.binding_token, auth_token)
+    app.add_middleware(RunnerEventRedactionMiddleware, redactor=event_redactor)
     mcp_execution_registry = McpExecutionRegistry()
     app.state.mcp_execution_registry = mcp_execution_registry
 

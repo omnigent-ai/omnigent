@@ -5447,3 +5447,20 @@ asyncio.run(run())
             stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=budget(30))
         assert process.returncode == 0, stderr.decode()
         assert b"credential environment cleared" in startup_line + stdout
+
+
+@pytest.mark.parametrize("replacement", [None, ""], ids=["none", "empty"])
+def test_runner_redaction_retains_startup_snapshot(replacement: str | None) -> None:
+    from omnigent.runner.event_redaction import (
+        configure_runner_redaction,
+        runner_binding_token,
+        runner_event_redactor,
+    )
+
+    configure_runner_redaction("snapshot-credential")
+    snapshot = runner_event_redactor()
+    configure_runner_redaction(replacement)
+    assert runner_event_redactor() is snapshot
+    assert runner_binding_token() == "snapshot-credential"
+    assert snapshot is not None
+    assert snapshot.redact("snapshot-credential") == "[REDACTED]"

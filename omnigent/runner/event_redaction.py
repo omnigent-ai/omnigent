@@ -15,8 +15,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 _REDACTED = "[REDACTED]"
 _PRIVATE_KEY = re.compile(
-    r"-----BEGIN (?P<label>(?:[A-Z0-9]+[ -])*PRIVATE KEY)-----"
-    r"(?:(?>[^-]+)|-(?!----BEGIN ))*?-----END (?P=label)-----",
+    r"-----BEGIN (?P<label>(?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)?)-----"
+    r"(?:(?>[^-]+)|-(?!----BEGIN ))*?"
+    r"(?:-----END (?P=label)-----|(?=-----BEGIN |\Z))",
 )
 _EVENT_PATH = re.compile(r"/v1/sessions/[^/]+/events$")
 _THREAD_THRESHOLD = 64 * 1024
@@ -38,8 +39,20 @@ def _strings(value: object) -> Iterator[str]:
 class EventRedactor:
     """Copy only changed branches of an event, without logging its contents."""
 
-    def __init__(self, binding_token: str | None) -> None:
+    def __init__(self, binding_token: str | None, *additional_tokens: str | None) -> None:
         self.binding_token = binding_token
+        self._tokens = tuple(
+            sorted(
+                dict.fromkeys(token for token in (binding_token, *additional_tokens) if token),
+                key=len,
+                reverse=True,
+            )
+        )
+
+    def _redact_tokens(self, text: str) -> str:
+        for token in self._tokens:
+            text = text.replace(token, _REDACTED)
+        return text
 
     def redact(self, value: _Value) -> _Value:
         """Preserve unchanged output and copy only branches containing credentials."""
@@ -50,19 +63,11 @@ class EventRedactor:
                 if parts is None:
                     parts = []
                 prefix = value[end : match.start()]
-                if self.binding_token:
-                    prefix = prefix.replace(self.binding_token, _REDACTED)
-                parts.extend((prefix, _REDACTED))
+                parts.extend((self._redact_tokens(prefix), _REDACTED))
                 end = match.end()
             if parts is None:
-                return cast(
-                    "_Value",
-                    value.replace(self.binding_token, _REDACTED) if self.binding_token else value,
-                )
-            suffix = value[end:]
-            if self.binding_token:
-                suffix = suffix.replace(self.binding_token, _REDACTED)
-            parts.append(suffix)
+                return cast("_Value", self._redact_tokens(value))
+            parts.append(self._redact_tokens(value[end:]))
             return cast("_Value", "".join(parts))
         if isinstance(value, dict):
             updated = None
@@ -100,6 +105,8 @@ _runner_redactor: EventRedactor | None = None
 def configure_runner_redaction(binding_token: str | None) -> None:
     """Install the startup snapshot shared by later upload clients."""
     global _runner_redactor
+    if _runner_redactor is not None and not binding_token:
+        return
     _runner_redactor = EventRedactor(binding_token)
 
 
@@ -172,6 +179,15 @@ class RunnerEventRedactionMiddleware:
                     name.lower() == b"content-type" and value.startswith(b"text/event-stream")
                     for name, value in message.get("headers", [])
                 )
+                if is_sse:
+                    message = {
+                        **message,
+                        "headers": [
+                            (name, value)
+                            for name, value in message.get("headers", [])
+                            if name.lower() != b"content-length"
+                        ],
+                    }
             elif message["type"] == "http.response.body" and is_sse:
                 pending += message.get("body", b"")
                 frames = pending.split(b"\n\n")
@@ -190,6 +206,12 @@ class RunnerEventRedactionMiddleware:
                         try:
                             event = json.loads(payload)
                         except ValueError:
+                            text = payload.decode("utf-8", errors="surrogateescape")
+                            clean_text = await self.redactor.redact_event(text)
+                            if clean_text is not text:
+                                lines[index] = b"data: " + clean_text.encode(
+                                    "utf-8", errors="surrogateescape"
+                                )
                             continue
                         clean = await self.redactor.redact_event(event)
                         if clean is not event:
