@@ -404,6 +404,53 @@ def test_requires_browser_entrypoint_for_pages(monkeypatch: pytest.MonkeyPatch) 
     assert "has no browser entrypoint" in registry.plugin_state().load_errors["review"]
 
 
+def test_frame_page_needs_no_browser_entrypoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = replace(_manifest().pages[0], frame_path="/reports/")
+    manifest = replace(_manifest(), pages=(page,), entrypoints=ExtensionEntrypoints())
+    _install_entry_points(monkeypatch, _EntryPoint("review", manifest))
+
+    state = registry.plugin_state()
+
+    assert state.load_errors == {}
+    assert state.manifests[0].pages[0].frame_path == "/reports/"
+
+
+def test_bundle_page_beside_frame_page_still_needs_browser_entrypoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle_page = _manifest().pages[0]
+    frame_page = replace(bundle_page, id="acme.review.reports", route="reports", frame_path="/r")
+    manifest = replace(
+        _manifest(), pages=(bundle_page, frame_page), entrypoints=ExtensionEntrypoints()
+    )
+    _install_entry_points(monkeypatch, _EntryPoint("review", manifest))
+
+    assert "has no browser entrypoint" in registry.plugin_state().load_errors["review"]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "reports",
+        "//evil.example/reports",
+        "https://evil.example/reports",
+        "/reports/../v1",
+        "/reports/./x",
+        "/",
+        "/reports?tab=one",
+        "/reports#top",
+        "/reports\\x",
+        "/report s",
+        "/reports//x",
+    ],
+)
+def test_rejects_frame_path_off_this_origin_or_not_a_plain_path(value: str) -> None:
+    page = replace(_manifest().pages[0], frame_path=value)
+
+    with pytest.raises(registry.ExtensionValidationError, match="frame_path"):
+        registry.validate_manifest(replace(_manifest(), pages=(page,)))
+
+
 def test_rejects_browser_css_without_browser_entrypoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

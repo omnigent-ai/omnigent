@@ -24,6 +24,7 @@ class ExtensionPageResponse(BaseModel):
     title: str
     route: str
     view: str
+    frame_path: str | None = None
 
 
 class ExtensionPrimaryNavigationResponse(BaseModel):
@@ -105,7 +106,13 @@ def _serialize_manifest(
         []
         if unavailable
         else [
-            ExtensionPageResponse(id=page.id, title=page.title, route=page.route, view=page.view)
+            ExtensionPageResponse(
+                id=page.id,
+                title=page.title,
+                route=page.route,
+                view=page.view,
+                frame_path=page.frame_path,
+            )
             for page in sorted(manifest.pages, key=lambda item: item.id)
         ]
     )
