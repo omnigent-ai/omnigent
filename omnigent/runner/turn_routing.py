@@ -1049,24 +1049,34 @@ def clear_pending_replay(bridge_dir: Path) -> None:
 
 # ── The replay ─────────────────────────────────────────────────────────────
 
-#: Replay and recovery tasks still owed a delivery, by session, with the
-#: bridge dir holding each one's pending record.
-_pending_replay_tasks: dict[str, dict[asyncio.Task[None], Path]] = {}
+#: Where each session's held prompt is recorded, with the replay or recovery
+#: tasks that may still deliver it. An entry outlives its tasks while the record
+#: does, since a failed delivery leaves the prompt for a later launch.
+_held_prompts: dict[str, dict[Path, set[asyncio.Task[None]]]] = {}
+
+
+def _owns_pending_replay(bridge_dir: Path, session_id: str) -> bool:
+    pending = read_pending_replay(bridge_dir)
+    return pending is not None and pending.session_id == session_id
 
 
 def _track_replay(
     session_id: str, task: asyncio.Task[None], bridge_dir: Path
 ) -> asyncio.Task[None]:
-    """Remember *task* until it finishes, so a stop can discard it."""
-    _pending_replay_tasks.setdefault(session_id, {})[task] = bridge_dir
+    """Remember *task* and its record's dir, so a stop can discard them."""
+    _held_prompts.setdefault(session_id, {}).setdefault(bridge_dir, set()).add(task)
 
     def _forget(done: asyncio.Task[None]) -> None:
-        tracked = _pending_replay_tasks.get(session_id)
-        if tracked is None:
+        held = _held_prompts.get(session_id)
+        tasks = held.get(bridge_dir) if held is not None else None
+        if held is None or tasks is None:
             return
-        tracked.pop(done, None)
-        if not tracked:
-            _pending_replay_tasks.pop(session_id, None)
+        tasks.discard(done)
+        if tasks or _owns_pending_replay(bridge_dir, session_id):
+            return
+        held.pop(bridge_dir, None)
+        if not held:
+            _held_prompts.pop(session_id, None)
 
     task.add_done_callback(_forget)
     return task
@@ -1082,15 +1092,15 @@ def discard_pending_replay(session_id: str) -> bool:
     :param session_id: Session/conversation identifier.
     :returns: ``True`` when a pending replay was discarded.
     """
-    tracked = _pending_replay_tasks.pop(session_id, {})
-    for task, bridge_dir in tracked.items():
-        task.cancel()
-        pending = read_pending_replay(bridge_dir)
-        if pending is not None and pending.session_id == session_id:
+    held = _held_prompts.pop(session_id, {})
+    for bridge_dir, tasks in held.items():
+        for task in tasks:
+            task.cancel()
+        if _owns_pending_replay(bridge_dir, session_id):
             clear_pending_replay(bridge_dir)
-    if tracked:
+    if held:
         _logger.info("route-turn: discarded the held prompt for session=%s", session_id)
-    return bool(tracked)
+    return bool(held)
 
 
 def schedule_replay(

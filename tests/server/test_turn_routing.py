@@ -1009,6 +1009,50 @@ async def test_discarding_a_held_prompt_keeps_a_record_another_session_owns(
     assert pending is not None and pending.session_id == "conv_other"
 
 
+@pytest.mark.parametrize("left_by", ["failed_delivery", "readiness_timeout", "unchecked_recovery"])
+async def test_discarding_clears_a_record_a_finished_task_left_for_the_next_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    left_by: str,
+) -> None:
+    """A stop after the replay gave up still keeps the next launch from sending it."""
+    _fast_replay(monkeypatch)
+    _mark(tmp_path)
+    write_pending_replay(tmp_path, session_id="conv_1", prompt="hello", blocked_turn_id="t1")
+    if left_by == "failed_delivery":
+        task = schedule_replay(
+            "conv_1",
+            prompt="hello",
+            bridge_dir=tmp_path,
+            blocked_turn_id="t1",
+            server_client=_FakeServerClient(fail=True),
+            idle=lambda _turn: True,
+        )
+    else:
+        monkeypatch.setattr(turn_routing, "RECOVERY_READY_WAIT_S", 0.05)
+        task = schedule_pending_replay_recovery(
+            "conv_1",
+            bridge_dir=tmp_path,
+            server_client=_FakeServerClient(items_fail=True),
+            ready=lambda: left_by == "unchecked_recovery",
+        )
+    assert task is not None
+    await task
+    assert read_pending_replay(tmp_path) is not None
+
+    assert discard_pending_replay("conv_1") is True
+    assert read_pending_replay(tmp_path) is None
+    assert (
+        schedule_pending_replay_recovery(
+            "conv_1",
+            bridge_dir=tmp_path,
+            server_client=_FakeServerClient(items=[]),
+            ready=lambda: True,
+        )
+        is None
+    )
+
+
 # ── claude-native: settle probe + the runner-side actuator ──────────────
 
 
