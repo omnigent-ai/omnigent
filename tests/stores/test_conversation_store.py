@@ -15648,3 +15648,352 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+def test_session_families_releases_warmed_single_connection_between_batches(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.db import utils as db_utils
+    from omnigent.db.utils import create_small_pool_engine, shared_read_scope
+
+    engine = create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setitem(db_utils._engine_cache, db_uri, engine)
+            store = SqlAlchemyConversationStore(db_uri)
+            assert store._engine is store._conv_engine is engine
+            roots = [store.create_conversation().id for _ in range(25)]
+            for root in roots:
+                store.add_new_sibling(root, store.create_conversation().id, user_id=None)
+
+            # Legacy hydration reacquires the shared checkout after each populated batch.
+            with serving_features(set()) as active:
+                with shared_read_scope():
+                    assert store.get_conversation(roots[0]) is not None
+                    expected = store.get_session_families(roots)
+                    assert all(len(expected[root]) == 2 for root in roots)
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+                with shared_read_scope():
+                    assert store.get_conversation(roots[0]) is not None
+                    assert engine.pool.checkedout() == 1
+                    assert store.get_session_families(roots) == expected
+                    assert store.get_conversation(roots[-1]) == expected[roots[-1]][0]
+                assert engine.pool.checkedout() == 0
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "batches", [[], [1], [10], [10, 10, 5]], ids=["empty", "one", "ten", "25"]
+)
+def test_session_families_batch_parity_and_sql_budget(
+    conversation_store: SqlAlchemyConversationStore, batches: list[int]
+) -> None:
+    from omnigent.db.db_models import SqlConversationMetadata
+
+    store = conversation_store
+    roots = [store.create_conversation(labels={"index": str(i)}).id for i in range(sum(batches))]
+    if roots:
+        with store._engine.begin() as conn:
+            metadata = SqlConversationMetadata.__table__
+            conn.execute(
+                metadata.update().where(metadata.c.id.in_(roots)).values(family_id=metadata.c.id)
+            )
+
+    engines = [store._engine, store._conv_engine]
+    with serving_features(set()) as active:
+        with recorded_statements(engines=engines) as off:
+            expected = store.get_session_families(roots)
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with (
+            recorded_statements(engines=engines) as on,
+            _capture_sql_with_params(store._engine) as captured,
+        ):
+            actual = store.get_session_families(roots)
+    assert actual == expected
+    if not roots:
+        assert actual == {}
+        assert off == on == []
+        return
+
+    assert list(actual) == roots
+    for index, root in enumerate(roots):
+        (member,) = actual[root]
+        assert (member.id, member.family_id, member.labels["index"]) == (root, root, str(index))
+
+    # One family lookup and three hydration queries per populated legacy batch.
+    queries = [sql for sql in off if not sql.lstrip().startswith("PRAGMA")]
+    assert len(queries) == 4 * len(batches)
+    assert all("FORCE INDEX" not in sql for sql in queries)
+    legacy = [sql for sql in queries if ".family_id IN (" in sql]
+    assert len(legacy) == len(batches)
+    assert all("UNION ALL" not in sql for sql in legacy)
+
+    assert all(".family_id IN" not in sql for sql in on)
+    seeks = [(sql, params) for sql, params in captured if ".family_id =" in sql]
+    assert [sql.count("UNION ALL") + 1 for sql, _ in seeks] == batches
+    for (sql, params), size in zip(seeks, batches, strict=True):
+        assert sql.count("omnigent_conversation_metadata.workspace_id =") == size
+        assert sql.count("omnigent_conversation_metadata.family_id =") == size
+        assert sql.count("ORDER BY omnigent_conversation_metadata.id ASC") == size
+        assert _extract_sql_limits(sql, params) == [101] * size
+        if store._engine.dialect.name == "sqlite":
+            assert sql.count("FROM (SELECT") == (size if size > 1 else 0)
+            plan = _explain_driver(store, sql, params)
+            assert plan.count("ix_conversation_metadata_family_id") == size, plan
+            assert "TEMP B-TREE" not in plan, plan
+            assert "SCAN omnigent_conversation_metadata" not in plan, plan
+
+
+@pytest.mark.parametrize("size", [0, 1, 100, 101])
+@pytest.mark.parametrize("mixed", [False, True], ids=["alone", "full-batch"])
+def test_session_families_member_limit_and_order(
+    conversation_store: SqlAlchemyConversationStore, size: int, mixed: bool
+) -> None:
+    from sqlalchemy import insert
+
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from omnigent.errors import ErrorCode
+    from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+    assert MAX_SESSION_FAMILY_MEMBERS == 100
+    store = conversation_store
+    root = "f" * 32
+    neighbors = [f"{i + 1000:032x}" for i in range(9)] if mixed else []
+    requested = [*neighbors[:4], root, *neighbors[4:]]
+    # The root sorts last by either column. Insert timestamp ties in descending id order.
+    peers = [f"{i:032x}" for i in reversed(range(1, size))]
+    created = {peer: i % 3 + 1 for i, peer in enumerate(peers)}
+    members = [root, *peers] if size else []
+    ids = members + neighbors
+    if ids:
+        # Bypass admission so a persisted 101st member reaches the read-side guard.
+        with store._engine.begin() as conn:
+            conn.execute(
+                insert(SqlConversation),
+                [
+                    {
+                        "id": cid,
+                        "root_conversation_id": cid,
+                        "created_at": created.get(cid, 10),
+                        "updated_at": 10,
+                    }
+                    for cid in ids
+                ],
+            )
+            conn.execute(
+                insert(SqlConversationMetadata),
+                [{"id": cid, "family_id": cid if cid in neighbors else root} for cid in ids],
+            )
+
+    with serving_features(set()) as active:
+        if size > MAX_SESSION_FAMILY_MEMBERS:
+            with pytest.raises(OmnigentError) as off:
+                store.get_session_families(requested)
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            with (
+                recorded_statements(engines=[store._engine]) as statements,
+                pytest.raises(OmnigentError) as on,
+            ):
+                store.get_session_families(requested)
+            assert off.value.code == on.value.code == ErrorCode.CONFLICT
+            assert str(off.value) == str(on.value)
+            seeks = [sql for sql in statements if ".family_id =" in sql]
+            assert [sql.count("UNION ALL") + 1 for sql in seeks] == [len(requested)]
+            return
+        expected = store.get_session_families(requested)
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        actual = store.get_session_families(requested)
+    assert actual == expected
+    ordered = sorted(peers, key=lambda cid: (created[cid], cid))
+    expected_ids = {neighbor: [neighbor] for neighbor in neighbors}
+    expected_ids[root] = [root, *ordered] if size else []
+    assert {
+        key: [member.id for member in family] for key, family in actual.items()
+    } == expected_ids
+
+
+def test_session_families_duplicates_unknown_and_workspace_isolation(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import current_workspace_id, workspace_scope
+
+    store = conversation_store
+    ws = current_workspace_id()
+    root = store.create_conversation(title="local").id
+    local = store.create_conversation().id
+    store.add_new_sibling(root, local, user_id=None)
+    unknown = uuid.uuid4().hex
+    with workspace_scope(ws + 1):
+        store.create_conversation(conversation_id=root, title="other")
+        other = store.create_conversation().id
+        store.add_new_sibling(root, other, user_id=None)
+        store.create_conversation(conversation_id=unknown)
+        store.add_new_sibling(unknown, store.create_conversation().id, user_id=None)
+
+    requested = [root, unknown, root, unknown] * 6
+    for workspace, peer, title in [(ws, local, "local"), (ws + 1, other, "other")]:
+        with workspace_scope(workspace), serving_features(set()) as active:
+            expected = store.get_session_families(requested)
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            with recorded_statements(engines=[store._engine]) as statements:
+                actual = store.get_session_families(requested)
+        assert actual == expected
+        assert list(actual) == [root, unknown]
+        assert [member.id for member in actual[root]] == [root, peer]
+        assert actual[root][0].title == title
+        if workspace == ws:
+            assert actual[unknown] == []
+        else:
+            assert len(actual[unknown]) == 2
+        assert sum(sql.count(".family_id =") for sql in statements) == 2
+
+
+def test_session_families_mysql_compiles_bare_indexed_seeks(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = conversation_store
+    roots = [f"{i:032x}" for i in range(1, 11)]
+
+    class CompiledQuery(Exception):
+        pass
+
+    def compile_select(execution):
+        if execution.is_select:
+            raise CompiledQuery(str(execution.statement.compile(dialect=mysql.dialect())))
+
+    # Choose MySQL branches before building the statement. Stop before SQLite executes it.
+    monkeypatch.setattr(store._engine.dialect, "name", "mysql")
+    event.listen(Session, "do_orm_execute", compile_select)
+    try:
+        with serving_features(set()) as active:
+            with pytest.raises(CompiledQuery) as off:
+                store.get_session_families(roots)
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            with pytest.raises(CompiledQuery) as on:
+                store.get_session_families(roots)
+    finally:
+        event.remove(Session, "do_orm_execute", compile_select)
+
+    legacy = " ".join(str(off.value).split())
+    assert "FORCE INDEX" not in legacy and "UNION ALL" not in legacy
+    assert ".family_id IN (" in legacy
+    legacy_order = (
+        "ORDER BY omnigent_conversation_metadata.family_id, omnigent_conversation_metadata.id"
+    )
+    assert legacy_order in legacy
+    bounded = " ".join(str(on.value).split())
+    assert ".family_id IN" not in bounded and legacy_order not in bounded
+    assert "FROM (SELECT" not in bounded
+    branches = bounded.split(" UNION ALL ")
+    assert len(branches) == 10
+    for branch in branches:
+        assert branch.startswith("(SELECT ")
+        assert "FORCE INDEX (ix_conversation_metadata_family_id)" in branch
+        assert ".workspace_id = %s AND omnigent_conversation_metadata.family_id = %s" in branch
+        assert branch.endswith("ORDER BY omnigent_conversation_metadata.id ASC LIMIT %s)")
+
+
+def test_session_families_d1_wrapped_union_bind_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, insert
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils as db_utils
+    from omnigent.db.db_models import (
+        SqlConversation,
+        SqlConversationLabel,
+        SqlConversationMetadata,
+    )
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    roots = [f"{i:032x}" for i in range(1, 13)]
+    seeks = []
+
+    def serve_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params") or []
+        assert len(params) <= 100, sql
+        if ".family_id =" in sql:
+            seeks.append((sql, params))
+        if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing:
+        with respx.mock() as router:
+            router.post(f"{_D1_BASE}/raw").mock(side_effect=serve_raw)
+            engine = create_engine(uri)
+            try:
+                assert isinstance(engine.dialect, CloudflareD1Dialect)
+                monkeypatch.setitem(db_utils._engine_cache, uri, engine)
+                for model in (SqlConversation, SqlConversationLabel, SqlConversationMetadata):
+                    model.__table__.create(engine)
+                store = SqlAlchemyConversationStore(uri)
+                with engine.begin() as conn:
+                    conn.execute(
+                        insert(SqlConversation),
+                        [
+                            {
+                                "id": root,
+                                "root_conversation_id": root,
+                                "created_at": 1,
+                                "updated_at": 1,
+                            }
+                            for root in roots
+                        ],
+                    )
+                    conn.execute(
+                        insert(SqlConversationMetadata),
+                        [{"id": root, "family_id": root} for root in roots],
+                    )
+                with serving_features(set()) as active:
+                    expected = store.get_session_families(roots)
+                    assert not seeks
+                    active.add(Feature.BOUNDED_STORE_READS_P1)
+                    actual = store.get_session_families(roots)
+            finally:
+                engine.dispose()
+    assert actual == expected
+    assert {key: [m.id for m in members] for key, members in actual.items()} == {
+        root: [root] for root in roots
+    }
+    assert [len(params) for _, params in seeks] == [30, 6]
+    for (sql, params), size in zip(seeks, [10, 2], strict=True):
+        assert sql.count("UNION ALL") == size - 1
+        assert sql.count("FROM (SELECT") == size
+        assert sql.count(".family_id =") == size
+        assert _extract_sql_limits(sql, params) == [101] * size
+
+
+@pytest.mark.parametrize(
+    "include_canonical", [False, True], ids=["aliases-only", "with-canonical"]
+)
+def test_session_families_preserves_caller_uuid_spellings(
+    conversation_store: SqlAlchemyConversationStore, include_canonical: bool
+) -> None:
+    store = conversation_store
+    peer = store.create_conversation(conversation_id="1" * 32).id
+    root = store.create_conversation(conversation_id="abcdef01" * 4).id
+    store.add_new_sibling(root, peer, user_id=None)
+    aliases = [root.upper(), str(uuid.UUID(root)), f"conv_{root}"]
+    if include_canonical:
+        aliases.append(root)
+    requested = [*aliases, aliases[0]]
+    with serving_features(set()) as active:
+        # Legacy reads index results by canonical hex, so use that spelling as the baseline.
+        canonical = store.get_session_families([root])[root]
+        assert [member.id for member in canonical] == [root, peer]
+        active.add(Feature.BOUNDED_STORE_READS_P1)
+        with recorded_statements(engines=[store._engine]) as statements:
+            actual = store.get_session_families(requested)
+        assert list(actual) == aliases
+        assert actual == dict.fromkeys(aliases, canonical)
+        assert sum(sql.count(".family_id =") for sql in statements) == 1
