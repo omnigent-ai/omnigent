@@ -91,6 +91,10 @@ _SUPERVISOR_HEALTHY_UPTIME_S = 60.0
 #: Hermes writing the ``sessions`` row once the TUI initializes.
 _DISCOVERY_SKEW_S = 10.0
 
+#: Newest ``sessions`` rows examined per discovery poll. A lone-candidate guess
+#: needs every row, so it is skipped when this budget is exhausted.
+_DISCOVERY_SCAN_LIMIT = 1000
+
 _STATE_FILE = "hermes_forwarder.json"
 
 #: Event type for a one-shot reasoning (thinking) mirror, matching the
@@ -422,6 +426,7 @@ def _discover_session_id(
     launch_epoch_s: float,
     *,
     excluded: frozenset[str] = frozenset(),
+    require_messages: bool = False,
 ) -> str | None:
     """Return this terminal's Hermes ``sessions.id``, or ``None`` if not yet present.
 
@@ -437,6 +442,7 @@ def _discover_session_id(
     :param workspace: The terminal's working directory (realpath-normalized).
     :param launch_epoch_s: Wall-clock seconds when this terminal launched.
     :param excluded: Hermes session ids already claimed by a live sibling.
+    :param require_messages: Only consider root sessions that already have messages.
     :returns: The matching ``sessions.id``, or ``None``.
     """
     con = _connect_ro(db_path)
@@ -447,28 +453,33 @@ def _discover_session_id(
     # Select it only when present; otherwise treat every row as cwd-less and
     # rely on the started_at-since-launch fallback below (the newest lone
     # session started after this terminal launched is this terminal's session).
-    has_cwd = "cwd" in _table_columns(con, "sessions")
+    columns = _table_columns(con, "sessions")
+    cwd_column = "cwd" if "cwd" in columns else "NULL"
+    parent_column = "parent_session_id" if "parent_session_id" in columns else "NULL"
+    has_messages = (
+        "EXISTS (SELECT 1 FROM messages WHERE session_id = sessions.id)"
+        if require_messages
+        else "1"
+    )
     try:
-        if has_cwd:
-            rows = con.execute(
-                "SELECT id, cwd FROM sessions WHERE started_at >= ? ORDER BY started_at DESC",
-                (floor_s,),
-            ).fetchall()
-        else:
-            rows = [
-                (sid, None)
-                for (sid,) in con.execute(
-                    "SELECT id FROM sessions WHERE started_at >= ? ORDER BY started_at DESC",
-                    (floor_s,),
-                ).fetchall()
-            ]
+        rows = con.execute(
+            f"SELECT id, {cwd_column}, {parent_column}, {has_messages} FROM sessions"
+            " WHERE started_at >= ? ORDER BY started_at DESC LIMIT ?",
+            (floor_s, _DISCOVERY_SCAN_LIMIT + 1),
+        ).fetchall()
     except sqlite3.Error as exc:
         _warn_sqlite_once("session discovery", exc)
         return None
     finally:
         con.close()
+    truncated = len(rows) > _DISCOVERY_SCAN_LIMIT
     candidates = [
-        (sid, cwd) for sid, cwd in rows if isinstance(sid, str) and sid and sid not in excluded
+        (sid, cwd)
+        for sid, cwd, parent, populated in rows[:_DISCOVERY_SCAN_LIMIT]
+        if isinstance(sid, str)
+        and sid
+        and sid not in excluded
+        and (not require_messages or (parent is None and populated))
     ]
     # Reliable case: a row whose cwd matches the workspace. Newest (rows are
     # already started_at DESC) wins.
@@ -479,10 +490,34 @@ def _discover_session_id(
     # builds / unusual backends): bind a lone candidate. We never bind a row whose
     # cwd is a *different* real dir — unlike cursor's md5-hashed dirs, Hermes
     # stores the plain path, so a cwd mismatch is a genuine "not my session".
-    if all(not (isinstance(cwd, str) and cwd) for _sid, cwd in candidates):
+    if not truncated and all(not (isinstance(cwd, str) and cwd) for _sid, cwd in candidates):
         if len(candidates) == 1:
             return candidates[0][0]
     return None
+
+
+def _is_unused_root_session(db_path: Path, hermes_session_id: str) -> bool:
+    """Whether *hermes_session_id* is an empty root, like Hermes' startup session."""
+    con = _connect_ro(db_path)
+    if con is None:
+        return False
+    root_filter = (
+        " AND parent_session_id IS NULL"
+        if "parent_session_id" in _table_columns(con, "sessions")
+        else ""
+    )
+    try:
+        row = con.execute(
+            f"SELECT 1 FROM sessions WHERE id = ?{root_filter}"
+            " AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id = sessions.id)",
+            (hermes_session_id,),
+        ).fetchone()
+    except sqlite3.Error as exc:
+        _warn_sqlite_once("startup session check", exc)
+        return False
+    finally:
+        con.close()
+    return row is not None
 
 
 def _discover_child_session(db_path: Path, parent_session_id: str) -> str | None:
@@ -1099,6 +1134,9 @@ async def forward_hermes_store_to_session(
     :returns: Never normally returns; cancel the task to stop it.
     """
     db = db_path or default_state_db()
+    # Sibling terminals can share Hermes' default store, where a populated row
+    # may be another session's chat; only a private store may follow the chat.
+    private_store = db.resolve() != default_state_db().resolve()
     persisted = _read_state(bridge_dir)
     hermes_session_id: str | None = persisted.hermes_session_id
     last_id = persisted.last_id if hermes_session_id is not None else 0
@@ -1124,6 +1162,30 @@ async def forward_hermes_store_to_session(
         compaction_persisted = False
         while True:
             try:
+                if (
+                    private_store
+                    and last_id == 0
+                    and partial_row_id == 0
+                    and (
+                        hermes_session_id is None
+                        or await asyncio.to_thread(_is_unused_root_session, db, hermes_session_id)
+                    )
+                ):
+                    # Keep the startup binding available to clients that wait
+                    # for a session ID, then follow the real chat once it speaks.
+                    populated = await asyncio.to_thread(
+                        _discover_session_id, db, workspace, launch_epoch_s, require_messages=True
+                    )
+                    if (
+                        populated is not None
+                        and populated != hermes_session_id
+                        and not await asyncio.to_thread(
+                            _session_claimed_by_other, bridge_dir, populated, launch_epoch_s
+                        )
+                    ):
+                        hermes_session_id = populated
+                        active_turn_id = None
+                        _external_id_synced = False
                 if hermes_session_id is None:
                     resolved = await asyncio.to_thread(
                         _discover_session_id, db, workspace, launch_epoch_s
