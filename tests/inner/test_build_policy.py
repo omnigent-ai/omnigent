@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from omnigent.inner.egress.ca import ensure_ca, ensure_ca_bundle
 from omnigent.sandbox.build_oci_guard import (
     _RUNC_SHA256,
     _RUNC_SIZE,
@@ -173,6 +174,11 @@ def test_oci_guard_files(case: str, tmp_path: Path) -> None:
     limits = [{"type": "RLIMIT_NPROC", "soft": 128, "hard": 128}]
     profile = harden_oci_spec(spec, limits)["linux"]["seccomp"]
     egress = {"proxy": "http://127.0.0.1:40000", "ca": str(tmp_path / "ca.pem")}
+    if case == "run":
+        cert, key = ensure_ca(tmp_path / "ca")
+        mixed = tmp_path / "mixed.pem"
+        mixed.write_bytes(cert.read_bytes() + key.read_bytes())
+        egress["ca"] = str(ensure_ca_bundle(cert, tmp_path / "ca", [str(mixed)]))
     policy = {"state": str(state), "limits": limits, "seccomp": profile, "egress": egress}
     if case in {"exec", "cap-option"}:
         target = state / "process.json"
@@ -266,6 +272,9 @@ def test_oci_guard_files(case: str, tmp_path: Path) -> None:
                 "options": ["rbind", "ro", "nosuid", "nodev", "noexec"],
             }
         ]
+        if case == "run":
+            delivered = Path(updated["mounts"][0]["source"]).read_bytes()
+            assert cert.read_bytes() in delivered and b"PRIVATE KEY" not in delivered
 
 
 # The standalone guard must not drift from the separately reviewed tool manifest.

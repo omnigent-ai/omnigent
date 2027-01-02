@@ -6,6 +6,7 @@ import contextlib
 import json
 import logging
 import os
+import secrets
 import shlex
 import shutil
 import signal
@@ -18,6 +19,7 @@ import sysconfig
 import tempfile
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -33,7 +35,7 @@ from omnigent.sandbox import build_bootstrap, build_oci_guard
 from omnigent.sandbox.build_egress import BuildEgressGrant, start_build_egress
 from omnigent.sandbox.build_policy import daemon_configuration, payload_seccomp
 from omnigent.sandbox.build_tool_download import FilteredReleaseSource
-from omnigent.sandbox.build_tools import PINNED_RELEASES, _write, prepare_tool_cache
+from omnigent.sandbox.build_tools import PINNED_RELEASES, _write, acquire_lock, prepare_tool_cache
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +43,26 @@ _SYSTEM_PATH = "/usr/bin:/bin"
 _HELPER_EXIT_TIMEOUT_SECONDS = 30
 _HELPER_TERMINATE_TIMEOUT_SECONDS = 5
 _CLEANUP_TIMEOUT_SECONDS = 120
+_SWEEP_ENTRY_LIMIT = 128
+_SWEEP_BUILDER_LIMIT = 4
+_SWEEP_REMOVAL_LIMIT = 256
+_SWEEP_SECONDS = 5
+_SWEEP_CACHE_LIMIT = 16
+
+
+@dataclass
+class _SweepDiscovery:
+    identity: os.stat_result
+    entries: Iterator[os.DirEntry[str]] | None = None
+    pending: dict[str, None] = field(default_factory=dict)
+    resources: contextlib.ExitStack = field(default_factory=contextlib.ExitStack)
+
+    def close(self) -> None:
+        self.resources.close()
+        self.entries = None
+
+
+_SWEEP_DISCOVERY: dict[Path, _SweepDiscovery] = {}
 _SESSION_LOCK = "session.lock"
 # Runs as the mapping's root, which owns every subordinate-owned file the builder wrote.
 _REMOVE_MAPPED = (
@@ -88,6 +110,12 @@ def interpreter_locations() -> set[str]:
             )
         )
     locations.update(str(path) for path in _interpreter_files())
+    if sys.platform.startswith("linux"):
+        for line in Path("/proc/self/maps").read_text().splitlines():
+            fields = line.split(maxsplit=5)
+            if len(fields) == 6 and fields[4] != "0" and fields[5].startswith("/"):
+                location = fields[5].removesuffix(" (deleted)").replace("\\040", " ")
+                locations.update((location, str(Path(location).resolve())))
     return {location for location in locations if location}
 
 
@@ -197,17 +225,22 @@ def _live_or_locked(state: Path) -> list[int] | None:
 @contextlib.contextmanager
 def _cache_lock(cache_root: Path):
     """Serialize sweeps with state-directory creation, so no sweep sees an unlocked new one."""
-    import fcntl  # Unix-only; the module still imports on Windows.
-
     descriptor = os.open(cache_root / ".lock", os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        acquire_lock(descriptor)
         yield
     finally:
         os.close(descriptor)
 
 
-def remove_mapped(rootlesskit: Path, interpreter: Path, scratch: Path, target: Path) -> None:
+def remove_mapped(
+    rootlesskit: Path,
+    interpreter: Path,
+    scratch: Path,
+    target: Path,
+    *,
+    timeout: float = _CLEANUP_TIMEOUT_SECONDS,
+) -> None:
     """Re-enter the subordinate-ID mapping to remove *target*, which the runner cannot.
 
     :param rootlesskit: Verified rootlesskit from the tool cache.
@@ -239,7 +272,7 @@ def remove_mapped(rootlesskit: Path, interpreter: Path, scratch: Path, target: P
             stdin=subprocess.DEVNULL,
             capture_output=True,
             check=True,
-            timeout=_CLEANUP_TIMEOUT_SECONDS,
+            timeout=timeout,
         )
     except subprocess.SubprocessError as error:
         detail = getattr(error, "stderr", b"") or b""
@@ -248,20 +281,136 @@ def remove_mapped(rootlesskit: Path, interpreter: Path, scratch: Path, target: P
         ) from error
 
 
-def _remove_root(root: Path, cleanup: tuple[Path, Path] | None, scratch_parent: Path) -> None:
+def _sweep_tree(path: Path, deadline: float, remaining: list[int]) -> None:
+    """Incrementally remove a tree without following links or exceeding a sweep's work budget."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    def remove_contents(directory: int) -> None:
+        with os.scandir(directory) as entries:
+            while remaining[0] > 0:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Builder sweep work budget exhausted")
+                entry = next(entries, None)
+                if entry is None:
+                    return
+                remaining[0] -= 1
+                if entry.is_dir(follow_symlinks=False):
+                    child = os.open(entry.name, flags, dir_fd=directory)
+                    try:
+                        if remaining[0] == 0 and directory != root_directory:
+                            # Lift the unfinished subtree so the next bounded descent gets farther.
+                            os.rename(
+                                entry.name,
+                                ".sweep-" + secrets.token_hex(16),
+                                src_dir_fd=directory,
+                                dst_dir_fd=root_directory,
+                            )
+                            raise TimeoutError("Builder sweep work budget exhausted")
+                        try:
+                            remove_contents(child)
+                        except TimeoutError:
+                            if time.monotonic() < deadline:
+                                with contextlib.suppress(OSError):
+                                    os.rmdir(entry.name, dir_fd=directory)
+                            raise
+                    finally:
+                        os.close(child)
+                    os.rmdir(entry.name, dir_fd=directory)
+                else:
+                    os.unlink(entry.name, dir_fd=directory)
+            raise TimeoutError("Builder sweep work budget exhausted")
+
+    root_directory = os.open(path, flags)
+    try:
+        remove_contents(root_directory)
+        os.rmdir(path)
+    finally:
+        os.close(root_directory)
+
+
+def _sweep_candidates(cache_root: Path, deadline: float) -> list[str]:
+    """Resume discovery and inspect queued names before newly discovered candidates."""
+    for root, discovery in list(_SWEEP_DISCOVERY.items()):
+        if time.monotonic() >= deadline:
+            return []
+        try:
+            unchanged = os.path.samestat(root.lstat(), discovery.identity)
+        except OSError:
+            unchanged = False
+        if not unchanged:
+            discovery.close()
+            del _SWEEP_DISCOVERY[root]
+    if cache_root not in _SWEEP_DISCOVERY:
+        if len(_SWEEP_DISCOVERY) >= _SWEEP_CACHE_LIMIT:
+            _SWEEP_DISCOVERY.pop(next(iter(_SWEEP_DISCOVERY))).close()
+        _SWEEP_DISCOVERY[cache_root] = _SweepDiscovery(cache_root.lstat())
+    discovery = _SWEEP_DISCOVERY[cache_root]
+    if discovery.entries is None and not discovery.pending:
+        descriptor = os.open(
+            cache_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+        try:
+            if not os.path.samestat(os.fstat(descriptor), discovery.identity):
+                raise OSError(f"Builder cache changed: {cache_root}")
+            discovery.entries = discovery.resources.enter_context(os.scandir(descriptor))
+        finally:
+            os.close(descriptor)
+    bases: set[str] = set()
+    for _ in range(_SWEEP_ENTRY_LIMIT):
+        if (
+            discovery.entries is None
+            or len(discovery.pending) + len(bases) >= _SWEEP_ENTRY_LIMIT
+            or time.monotonic() >= deadline
+        ):
+            break
+        entry = next(discovery.entries, None)
+        if entry is None:
+            discovery.close()
+            break
+        if entry.name.startswith((".builder-", ".cleanup-")):
+            base = entry.name.removesuffix("-rootless").removesuffix("-egress")
+            if base not in discovery.pending:
+                bases.add(base)
+    discovery.pending.update(dict.fromkeys(sorted(bases)))
+    candidates = list(discovery.pending)[:_SWEEP_BUILDER_LIMIT]
+    for base in candidates:
+        del discovery.pending[base]
+    return candidates
+
+
+def _remove_root(
+    root: Path,
+    cleanup: tuple[Path, Path] | None,
+    scratch_parent: Path,
+    *,
+    deadline: float | None = None,
+    remaining: list[int] | None = None,
+) -> None:
     """Remove a builder root the runner owns, else through the mapping that owns it."""
     if not os.path.lexists(root):
         return
+    if root.is_symlink():
+        raise OSError(f"Refusing symlinked builder state: {root}")
     try:
-        shutil.rmtree(root)
+        if deadline is not None and remaining is not None:
+            _sweep_tree(root, deadline, remaining)
+        else:
+            shutil.rmtree(root)
         return
+    except TimeoutError:
+        raise
     except OSError:
         if cleanup is None:
             raise
+    if scratch_parent.is_symlink():
+        raise OSError(f"Refusing symlinked builder state: {scratch_parent}")
     # The sweep removes a stale one of these, since only sweeps create them in the cache root.
     scratch = Path(tempfile.mkdtemp(prefix=".cleanup-", dir=scratch_parent))
     try:
-        remove_mapped(*cleanup, scratch, root)
+        timeout = _CLEANUP_TIMEOUT_SECONDS if deadline is None else deadline - time.monotonic()
+        if timeout <= 0:
+            raise TimeoutError("Builder sweep deadline expired")
+        remove_mapped(*cleanup, scratch, root, timeout=timeout)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
 
@@ -275,12 +424,11 @@ def sweep_stale_builders(cache_root: Path, cleanup: tuple[Path, Path]) -> None:
     :param cache_root: Verified tool-cache directory that holds builder state.
     :param cleanup: ``(rootlesskit, interpreter)`` for the mapped removal.
     """
-    bases = {
-        entry.name.removesuffix("-rootless").removesuffix("-egress")
-        for entry in cache_root.iterdir()
-        if entry.name.startswith((".builder-", ".cleanup-")) and not entry.is_symlink()
-    }
-    for base in sorted(bases):
+    deadline = time.monotonic() + _SWEEP_SECONDS
+    remaining = [_SWEEP_REMOVAL_LIMIT]
+    for base in _sweep_candidates(cache_root, deadline):
+        if time.monotonic() >= deadline:
+            break
         state = cache_root / (base + "-rootless")
         held: list[int] | None = []
         try:
@@ -288,10 +436,14 @@ def sweep_stale_builders(cache_root: Path, cleanup: tuple[Path, Path]) -> None:
                 held = _live_or_locked(state)
                 if held is None:
                     continue
-            _remove_root(cache_root / base, cleanup, cache_root)
+            _remove_root(
+                cache_root / base, cleanup, cache_root, deadline=deadline, remaining=remaining
+            )
             for path in (cache_root / (base + "-egress"), state):
-                if os.path.isdir(path) and not os.path.islink(path):
-                    shutil.rmtree(path)
+                if path.is_symlink():
+                    raise OSError(f"Refusing symlinked builder state: {path}")
+                if path.is_dir():
+                    _sweep_tree(path, deadline, remaining)
         except OSError as error:
             logger.warning("Could not remove stale builder %s: %s", base, error)
         finally:
@@ -457,51 +609,55 @@ class PreparedBuilder:
         if errors:
             raise errors[0]
 
-    def _release(self) -> list[OSError]:
+    def _release(self) -> list[Exception]:
         """Release every resource, attempting each state removal even after one fails."""
-        self.control.close()
-        self.child_control.close()
+        errors: list[Exception] = []
+        for control in (self.control, self.child_control):
+            with _cleanup_step(errors):
+                control.close()
         if self._connection_fd is not None:
-            os.close(self._connection_fd)
+            with _cleanup_step(errors):
+                os.close(self._connection_fd)
             self._connection_fd = None
-        errors: list[OSError] = []
-        paths = [self.rootless_state]
-        try:
-            if self._process is not None:
+        if self._process is not None:
+            with _cleanup_step(errors):
                 _reap_helper(self._process)
-        finally:
-            if self._process is not None and self._process.stderr is not None:
-                self._process.stderr.close()
-            if self.egress is not None:
+            if self._process.stderr is not None:
+                with _cleanup_step(errors):
+                    self._process.stderr.close()
+        if self.egress is not None:
+            with _cleanup_step(errors):
                 self.egress.stop()
-                paths.insert(0, self.egress.socket_path.parent)
-            # A killed bootstrap leaves the root to subordinate IDs; the state directory
-            # holds the mapped removal's scratch, so it goes last.
-            try:
-                _remove_root(self.root, self.cleanup, self.rootless_state)
-            except OSError as error:
-                errors.append(error)
-            for path in paths:
-                try:
-                    if path == self.rootless_state and path.exists():
-                        _remove_state(path)
-                    elif path.exists():
-                        shutil.rmtree(path)
-                except OSError as error:
-                    errors.append(error)
-            if self.state_lock is not None:
+        # Mapped removal needs the rootless state as scratch, so remove that state last.
+        with _cleanup_step(errors):
+            _remove_root(self.root, self.cleanup, self.rootless_state)
+        if self.egress is not None:
+            with _cleanup_step(errors):
+                _remove_root(self.egress.socket_path.parent, None, self.rootless_state)
+        with _cleanup_step(errors):
+            if os.path.lexists(self.rootless_state):
+                _remove_state(self.rootless_state)
+        if self.state_lock is not None:
+            with _cleanup_step(errors):
                 os.close(self.state_lock)
-                self.state_lock = None
+            self.state_lock = None
         return errors
+
+
+@contextlib.contextmanager
+def _cleanup_step(errors: list[Exception]):
+    try:
+        yield
+    except Exception as error:
+        errors.append(error)
+        logger.exception("Builder cleanup failed: %s", error)
 
 
 def _remove_state(path: Path) -> None:
     """Remove a session's state under its directory lock, so no sweep reclaims it midway."""
-    import fcntl  # Unix-only; the module still imports on Windows.
-
     directory = _open_directory(path)
     try:
-        fcntl.flock(directory, fcntl.LOCK_EX)
+        acquire_lock(directory)
         shutil.rmtree(path)
     finally:
         os.close(directory)
@@ -742,16 +898,22 @@ def prepare_builder(
             cleanup=cleanup,
         )
     except BaseException as preparation_error:
+        errors: list[Exception] = []
         for control in (parent, child):
-            if control is not None:
-                control.close()
-        if handle is not None:
-            handle.stop()
+            with _cleanup_step(errors):
+                if control is not None:
+                    control.close()
+        with _cleanup_step(errors):
+            if handle is not None:
+                handle.stop()
         for path in created:
-            try:
-                if path.exists():
-                    shutil.rmtree(path)
-            except OSError as error:
-                preparation_error.add_note(f"Builder cleanup also failed: {error}")
-        os.close(state_lock)
+            with _cleanup_step(errors):
+                if path == rootless_state and os.path.lexists(path):
+                    _remove_state(path)
+                else:
+                    _remove_root(path, None, rootless_state)
+        with _cleanup_step(errors):
+            os.close(state_lock)
+        for error in errors:
+            preparation_error.add_note(f"Builder cleanup also failed: {error}")
         raise
