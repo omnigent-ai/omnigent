@@ -110,6 +110,11 @@ describe("the page snapshot", () => {
   });
 
   it("lists a clickable box with no role once, where its pointer cursor starts", () => {
+    const accounts = [
+      "us-east-1 production account",
+      "us-west-2 staging account",
+      "eu-central-1 development account",
+    ];
     // What a box holds inherits its cursor, as in a browser.
     document.body.innerHTML =
       "<style>.item, .item * { cursor: pointer; }</style>" +
@@ -118,7 +123,9 @@ describe("the page snapshot", () => {
       `<div class="item"><h3>Canary</h3><span>${"failed at stage canary ".repeat(5)}</span></div>` +
       `<div class="item">${"x".repeat(80)}</div>` +
       '<div role="menu" class="item"><div>dev</div><div>prod</div></div>' +
-      '<div class="item" id="account">Account<div style="display: none">Profile</div></div>';
+      '<div class="item" id="account">Account<div style="display: none">Profile</div></div>' +
+      '<ul><li><div class="item">Deploy</div></li></ul>' +
+      `<div class="item"><div>${accounts.map((account) => `<div>${account}</div>`).join("")}</div></div>`;
     // jsdom renders nothing: innerText leaves out what a browser hides.
     Object.defineProperty(document.getElementById("account")!, "innerText", { value: "Account" });
     expect(snapshot()).toBe(
@@ -134,6 +141,15 @@ describe("the page snapshot", () => {
         '  - generic "dev" [cursor=pointer] [ref=7]',
         '  - generic "prod" [cursor=pointer] [ref=8]',
         '- generic "Account" [cursor=pointer] [ref=9]',
+        // Clicking the item by ref would not reach the box inside it.
+        '- list "Deploy" [ref=10]',
+        '  - listitem "Deploy" [ref=11]',
+        '    - generic "Deploy" [cursor=pointer] [ref=12]',
+        // A box too long to name leaves the boxes it holds listed, if they have names.
+        "- generic [cursor=pointer] [ref=13]",
+        ...accounts.map(
+          (account, i) => `  - generic "${account}" [cursor=pointer] [ref=${14 + i}]`,
+        ),
       ].join("\n"),
     );
   });
@@ -362,24 +378,29 @@ describe("the page snapshot", () => {
   });
 
   it("cuts a long run, and stops listing text past the budget with a last line", () => {
+    const options = (select: number) =>
+      Array.from({ length: 20 }, (_, i) => `<option>${select}-${i}`.padEnd(108, "o") + "</option>");
+    // Selects ahead of the text, with more options than their own budget holds.
     document.body.innerHTML =
+      [0, 1].map((i) => `<select aria-label="S${i}">${options(i).join("")}</select>`).join("") +
       `<p>${"a".repeat(300)}</p>` +
       Array.from(
         { length: 30 },
         (_, i) => `<p>${String(i).padStart(3, "0")}${"b".repeat(197)}</p>`,
-      ).join("") +
-      `<select aria-label="Late"><option>${"o".repeat(200)}</option></select>`;
+      ).join("");
     const tree = snapshot();
-    // A select's options are text too: past the budget, the select keeps only its own line.
-    expect(tree).toContain(`- combobox "Late" [value="${"o".repeat(200)}"] [ref=1]`);
-    expect(tree).not.toContain("- option ");
+    expect(tree).toContain(`- combobox "S1" [value="${"1-0".padEnd(100, "o")}"] [ref=2]`);
+    const optionLines = tree.split("\n").filter((line) => line.startsWith("  - option "));
+    expect(optionLines).toHaveLength(20);
+    expect(optionLines.every((line) => line.includes('"0-'))).toBe(true);
     const texts = tree.split("\n").filter((line) => line.startsWith("- text "));
     expect(texts[0]).toBe(`- text "${"a".repeat(200)}…"`);
     expect(texts.at(-1)).toBe('- text "…truncated"');
     const listed = texts
       .slice(0, -1)
       .map((line) => JSON.parse(line.slice("- text ".length)).length);
-    expect(listed.reduce((sum, length) => sum + length, 0)).toBeLessThanOrEqual(4000);
+    // The options took none of the page's text budget.
+    expect(listed.reduce((sum, length) => sum + length, 0)).toBe(201 + 18 * 200);
     expect(texts.filter((line) => line.includes("truncated"))).toHaveLength(1);
   });
 

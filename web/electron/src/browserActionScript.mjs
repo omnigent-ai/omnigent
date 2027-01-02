@@ -225,8 +225,8 @@ const SNAPSHOT_JS = `(() => {
   function nameOf(el, role) {
     const name = getName(el);
     if (typeof el.innerText !== 'string') return name;
-    // A clickable box the page doesn't name is named by what it shows, if that fits: a name
-    // cut short would hide the rest, which then keeps lines of its own.
+    // A clickable box the page doesn't name is named by its text, or not at all when that's over
+    // 80 characters, so the text keeps lines of its own.
     if (role === 'generic' && !['aria-label', 'aria-labelledby', 'title'].some((attr) => el.getAttribute(attr))) {
       const text = el.innerText.trim().replace(/\\s+/g, ' ');
       return text.length > 80 ? '' : text;
@@ -333,28 +333,42 @@ const SNAPSHOT_JS = `(() => {
     });
   }
 
-  // A select's options, which show only while it's open (not ones it hides): what
-  // browser_select_option can set it to. Read, not acted on, they count as text; at most this
-  // many a select.
+  // The options a select offers (not ones the page hides), as ref-less lines: what
+  // browser_select_option can set it to. At most this many a select, and this much in all.
   const MAX_OPTIONS = 20;
+  const MAX_OPTION_CHARS = 2000;
   function addOptions(select, depth, parent, side) {
-    const shows = (node) => !node.hidden && window.getComputedStyle(node).display !== 'none';
-    const options = Array.from(select.options)
-      .filter((option) => shows(option) && (option.parentElement === select || shows(option.parentElement)));
-    for (const option of options.slice(0, MAX_OPTIONS)) {
+    const shows = (node) => window.getComputedStyle(node).display !== 'none';
+    let listed = 0;
+    let more = 0;
+    for (const option of select.options) {
+      const group = option.parentElement === select ? null : option.parentElement;
+      if (option.hidden || (group && group.hidden)) continue;
+      // Past the cap, counted by the hidden attribute alone, without reading styles.
+      if (listed === MAX_OPTIONS) {
+        more++;
+        continue;
+      }
+      if (!shows(option) || (group && !shows(group))) continue;
+      listed++;
       const label = (option.label || option.value).slice(0, MAX_TEXT_RUN);
-      entries.push({ el: null, parent, side, text: true, chars: label.length, line: '  '.repeat(depth) + '- option ' + JSON.stringify(label) });
+      entries.push({ el: null, parent, side, text: true, option: true, chars: label.length, line: '  '.repeat(depth) + '- option ' + JSON.stringify(label) });
     }
-    if (options.length > MAX_OPTIONS) {
-      const more = '… ' + (options.length - MAX_OPTIONS) + ' more options';
-      entries.push({ el: null, parent, side, text: true, chars: more.length, line: '  '.repeat(depth) + '- text ' + JSON.stringify(more) });
+    if (more) {
+      const line = '… ' + more + ' more options';
+      entries.push({ el: null, parent, side, text: true, option: true, chars: line.length, line: '  '.repeat(depth) + '- text ' + JSON.stringify(line) });
     }
   }
+
+  // Roles a click by ref acts on: a clickable box inside a named one is part of it.
+  const CONTROLS = new Set(['button', 'link', 'checkbox', 'radio', 'switch', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'treeitem', 'combobox', 'textbox', 'searchbox', 'slider', 'spinbutton', 'label']);
 
   // Every element with a line, in page order, with the index of the nearest one above it
   // (-1 for none). Lines and refs are given once it's known which fit (see below).
   const entries = [];
-  function walk(el, depth, parent, namedAbove, shown, pointerClaimed) {
+  // pointer: 'claimed' when a listed element above has the pointer cursor the box inherits,
+  // 'unnamed' when only a clickable box too long to name does, '' otherwise.
+  function walk(el, depth, parent, namedAbove, shown, pointer) {
     if (!(el instanceof Element)) return;
     const style = window.getComputedStyle(el);
     // A display: contents box has no box of its own (a 0x0 rect); its children still show,
@@ -362,13 +376,15 @@ const SNAPSHOT_JS = `(() => {
     const contents = style.display === 'contents';
     if (!contents && !isVisible(el, style)) return;
     const found = getRole(el);
-    // A box the page makes clickable but gives no role (a custom menu's item), unless a
-    // control around it already has the pointer it inherits, or a name that says it.
-    const clickable = (found === null || found === 'generic') && style.cursor === 'pointer' && !pointerClaimed &&
-      !(shown && shown.name && !CONTAINERS.has(shown.role));
+    // A box with a pointer cursor but no role (a custom menu's item) is listed where its cursor
+    // starts, unless it's part of a named control. Inside one too long to name, only if it has a name.
+    const pointed = (found === null || found === 'generic') && style.cursor === 'pointer' && pointer !== 'claimed' &&
+      !(shown && shown.name && CONTROLS.has(shown.role));
+    const pointedName = pointed ? nameOf(el, 'generic') : '';
+    const clickable = pointed && (pointedName !== '' || pointer !== 'unnamed');
     const role = clickable ? 'generic' : found;
     const listed = clickable || (role !== null && !UNLISTED.has(role));
-    const name = listed ? nameOf(el, role) : '';
+    const name = clickable ? pointedName : listed ? nameOf(el, role) : '';
     // Left out though they have a role: a live region with nothing in it now (pages keep
     // visually hidden ones for screen readers), and an image with no name inside a named
     // control or region, which says what it shows ("Night meal, 12,50 €").
@@ -390,15 +406,17 @@ const SNAPSHOT_JS = `(() => {
     const childNamed = picked ? !!name : namedAbove;
     // A dropdown's value says the text it shows, as a name would.
     const childShown = picked ? { role, name: name || (role === 'combobox' ? state : '') } : shown;
-    const childClaimed = style.cursor === 'pointer' && (pointerClaimed || (picked && !CONTAINERS.has(role)));
+    const unnamedBox = clickable && !name;
+    const claims = pointer === 'claimed' || (picked && !CONTAINERS.has(role) && !unnamedBox);
+    const childPointer = style.cursor !== 'pointer' ? '' : claims ? 'claimed' : unnamedBox ? 'unnamed' : pointer;
     for (const child of el.childNodes) {
       if (child.nodeType === 3) addText(child, el, childDepth, index, childShown, contents, style);
-      else walk(child, childDepth, index, childNamed, childShown, childClaimed);
+      else walk(child, childDepth, index, childNamed, childShown, childPointer);
     }
   }
 
   // A cursor the page sets on its body (for taps) makes nothing clickable.
-  if (document.body) walk(document.body, 0, -1, false, null, true);
+  if (document.body) walk(document.body, 0, -1, false, null, 'claimed');
 
   // At most this much tree. On a bigger page, what's on screen goes first, then the rest
   // in page order while it fits, each with the lines above it, so the tree keeps its
@@ -406,15 +424,18 @@ const SNAPSHOT_JS = `(() => {
   const MAX_TREE_CHARS = 24000;
   const kept = new Array(entries.length).fill(false);
   // The text budget, given to what's on screen first, then the rest in page order; text left
-  // out is never kept.
+  // out is never kept. Options have a budget of their own, so they don't crowd out the page's text.
   let textChars = 0;
+  let optionChars = 0;
   let textCut = false;
   for (const offScreen of [false, true]) {
     for (const entry of entries) {
       if (!entry.text || !!entry.side !== offScreen) continue;
-      if (textChars + entry.chars > MAX_TEXT_CHARS) {
+      if ((entry.option ? optionChars : textChars) + entry.chars > (entry.option ? MAX_OPTION_CHARS : MAX_TEXT_CHARS)) {
         entry.dropped = true;
         textCut = true;
+      } else if (entry.option) {
+        optionChars += entry.chars;
       } else {
         textChars += entry.chars;
       }
