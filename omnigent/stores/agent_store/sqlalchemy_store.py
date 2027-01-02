@@ -37,6 +37,7 @@ from omnigent.db.utils import (
 )
 from omnigent.entities import Agent, PagedList
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores.agent_store import _UNSET, AgentStore, is_original_agent
 
 # ponytail: fixed read cap per "my agents" call. A user with more fork/switch
@@ -263,7 +264,7 @@ class SqlAlchemyAgentStore(AgentStore):
         def write(session: Session) -> Agent:
             # Template names are unique within a workspace. This can't be a
             # partial unique index (MySQL has none), so enforce it here.
-            conflict = session.execute(
+            conflict_stmt = (
                 select(SqlAgent.id)
                 .with_hint(SqlAgent, "FORCE INDEX (ix_agents_name)", dialect_name="mysql")
                 .where(
@@ -271,7 +272,10 @@ class SqlAlchemyAgentStore(AgentStore):
                     SqlAgent.name == name,
                     SqlAgent.kind == encode_agent_kind("server"),
                 )
-            ).first()
+            )
+            if bounded_store_reads_p2_enabled():
+                conflict_stmt = conflict_stmt.limit(1)
+            conflict = session.execute(conflict_stmt).first()
             if conflict is not None:
                 raise IntegrityError(
                     "Duplicate template agent name",
