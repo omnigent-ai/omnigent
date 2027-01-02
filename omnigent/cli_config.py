@@ -3848,22 +3848,21 @@ def _launch_opencode_auth_login() -> str | None:
     """
     from omnigent.onboarding.harness_install import (
         OPENCODE_KEY,
+        harness_cli_binary,
         harness_cli_installed,
-        harness_install_spec,
     )
     from omnigent.onboarding.interactive import console
     from omnigent.onboarding.opencode_auth import opencode_auth_summary
 
-    if not harness_cli_installed(OPENCODE_KEY):
+    binary = harness_cli_binary(OPENCODE_KEY)
+    if binary is None or not harness_cli_installed(OPENCODE_KEY):
         return "✗ opencode CLI not found"
-    spec = harness_install_spec(OPENCODE_KEY)
-    assert spec is not None
     console.print(
         "  [dim]Launching [bold]opencode auth login[/bold] — pick a provider and "
         "sign in, then return.[/dim]"
     )
     with contextlib.suppress(OSError, KeyboardInterrupt):
-        subprocess.run([spec.binary, "auth", "login"], check=False)
+        subprocess.run([binary, "auth", "login"], check=False)
     summary = opencode_auth_summary()
     if summary.has_provider:
         return f"✓ providers: {summary.describe()}"
@@ -3872,13 +3871,13 @@ def _launch_opencode_auth_login() -> str | None:
 
 def _run_opencode_auth_list() -> None:
     """Show ``opencode auth list`` (stored credentials + detected env providers)."""
-    from omnigent.onboarding.harness_install import OPENCODE_KEY, harness_install_spec
+    from omnigent.onboarding.harness_install import OPENCODE_KEY, harness_cli_binary
 
-    spec = harness_install_spec(OPENCODE_KEY)
-    if spec is None:
+    binary = harness_cli_binary(OPENCODE_KEY)
+    if binary is None:
         return
     with contextlib.suppress(OSError, KeyboardInterrupt):
-        subprocess.run([spec.binary, "auth", "list"], check=False)
+        subprocess.run([binary, "auth", "list"], check=False)
 
 
 def _list_opencode_models() -> list[str]:
@@ -3887,14 +3886,14 @@ def _list_opencode_models() -> list[str]:
     Best-effort: an absent CLI or a failed/empty invocation yields ``[]`` (the
     caller then tells the user to sign a provider in first).
     """
-    from omnigent.onboarding.harness_install import OPENCODE_KEY, harness_install_spec
+    from omnigent.onboarding.harness_install import OPENCODE_KEY, harness_cli_binary
 
-    spec = harness_install_spec(OPENCODE_KEY)
-    if spec is None:
+    binary = harness_cli_binary(OPENCODE_KEY)
+    if binary is None:
         return []
     try:
         result = subprocess.run(
-            [spec.binary, "models"],
+            [binary, "models"],
             capture_output=True,
             text=True,
             timeout=30,

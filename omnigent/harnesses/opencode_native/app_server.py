@@ -147,7 +147,8 @@ def find_opencode_cli(opencode_path: str | None = None) -> str:
     """
     Resolve the ``opencode`` executable.
 
-    :param opencode_path: Explicit path override; ``None`` searches ``PATH``.
+    :param opencode_path: Explicit path override; ``None`` searches ``PATH`` and
+        picks the same copy as the host's readiness check.
     :returns: Absolute path to the ``opencode`` binary.
     :raises OpenCodeCliNotFoundError: When no binary can be resolved.
     """
@@ -163,7 +164,9 @@ def find_opencode_cli(opencode_path: str | None = None) -> str:
         raise OpenCodeCliNotFoundError(
             "opencode CLI not found on PATH; install the '@opencode/cli' npm package"
         )
-    return resolved
+    from omnigent.onboarding.harness_install import OPENCODE_KEY, harness_cli_binary
+
+    return harness_cli_binary(OPENCODE_KEY) or resolved
 
 
 def parse_opencode_version(text: str) -> str | None:
