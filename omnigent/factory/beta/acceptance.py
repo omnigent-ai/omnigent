@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
 
+from omnigent.db.utils import env_int
 from omnigent.factory.beta.kinds import fields_with_extensions, payload_with_extensions
 from omnigent.factory.connectors.types import (
     COVERAGE_GAP_REASONS,
@@ -27,8 +28,8 @@ PAGE_OCCURRENCE_LIMIT = 500
 OVERLAP_SECONDS = 300
 #: Days a delivered or invalidated receipt stays as dedupe history.
 DELIVERY_RETENTION_DAYS = 7
-#: Forwarded occurrences a destination accepts in one clock hour, each waking its router.
-PROJECT_WAKES_PER_HOUR = 20
+#: The most forwarded items a project accepts in one clock hour, each waking its router.
+FORWARDED_ITEMS_PER_HOUR = 60
 DeliveryState = Literal["pending", "held", "invalidated", "delivered"]
 DeliveryTarget = Literal["held", "invalidated", "delivered"]
 OPEN_DELIVERY_STATES = frozenset({"pending", "held"})
@@ -55,6 +56,17 @@ AUTHORITY_FIELDS = frozenset(
         "filters",
     }
 )
+
+
+def forwarded_items_per_hour() -> int:
+    """:data:`FORWARDED_ITEMS_PER_HOUR`, or a lower limit the server sets in
+    ``OMNIGENT_FACTORY_FORWARDED_ITEMS_PER_HOUR``."""
+    return env_int(
+        "OMNIGENT_FACTORY_FORWARDED_ITEMS_PER_HOUR",
+        FORWARDED_ITEMS_PER_HOUR,
+        minimum=1,
+        maximum=FORWARDED_ITEMS_PER_HOUR,
+    )
 
 
 def rule_authority_digest(rule: ConnectionRule) -> str:
@@ -284,7 +296,7 @@ class AcceptForwardedResult:
     :param duplicate: It already has a receipt that isn't pending.
     :param dropped: It is too large for a receipt.
     :param retry_after: Seconds until the next clock hour, when its destination has
-        accepted :data:`PROJECT_WAKES_PER_HOUR` forwarded occurrences in this one.
+        accepted :func:`forwarded_items_per_hour` forwarded occurrences in this one.
     """
 
     receipt: PendingDelivery | None = field(default=None, repr=False)
@@ -301,14 +313,12 @@ class TransitionDeliveryResult:
     changed: bool = False
     mismatch: bool = False
     invalid_transition: bool = False
-    backlog_full: bool = False
     gated: bool = False
 
 
 @dataclass(frozen=True)
 class RecountDeliveryBacklogResult:
     recounted: bool = False
-    incomplete: bool = False
     gated: bool = False
 
 
@@ -316,6 +326,7 @@ class RecountDeliveryBacklogResult:
 class DisconnectConnectionDeliveriesResult:
     disconnected: bool = False
     incomplete: bool = False
+    rule_present: bool = False
     invalidated: int = 0
     gated: bool = False
 

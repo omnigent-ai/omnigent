@@ -95,6 +95,8 @@ OWNER_KEYS = READER_KEYS | {
 REPAIR = {"state": "needs_repair", "action": "repair_watcher", "reason": None}
 # Each chunk of sessions after the first reads its rows, labels and metadata again.
 LABEL_CHUNK_STATEMENTS = 3
+# Statements one rule's page or read runs, for its owner and for a reader.
+RULE_READ_STATEMENTS = {OWNER: 13, VIEWER: 15}
 
 
 class UnsupportedPermissionStore(SqlAlchemyPermissionStore):
@@ -686,8 +688,11 @@ async def test_health_reads_only_continuation_labels(
     assert item["health"]["state"] == "needs_repair"
 
 
+@pytest.mark.parametrize("owner_team", [None, "team-a"], ids=["personal", "team"])
 @pytest.mark.parametrize("user", [OWNER, VIEWER])
-async def test_sql_store_statement_budget(rule_server: Any, db_uri: str, user: str) -> None:
+async def test_sql_store_statement_budget(
+    rule_server: Any, db_uri: str, user: str, owner_team: str | None
+) -> None:
     first = _seed(rule_server, state="shared")
     project = rule_server[2]
     counts = {}
@@ -695,6 +700,9 @@ async def test_sql_store_statement_budget(rule_server: Any, db_uri: str, user: s
         if size == 50:
             for _ in range(49):
                 _seed(rule_server, state="usable")
+        # Store the watchers under the team, or under none.
+        with get_or_create_engine(db_uri).begin() as connection:
+            connection.execute(update(SqlScheduledTask).values(owner_team=owner_team))
         for kind, url in (("list", _url(project)), ("item", _url(project, first))):
             with recorded_statements(db_uri) as statements:
                 response = await _get(rule_server, url, user)
@@ -710,8 +718,14 @@ async def test_sql_store_statement_budget(rule_server: Any, db_uri: str, user: s
     # Past 18 and 36 sessions the label read takes another chunk (the 500-key IN limit).
     label_keys = watcher_session_label_keys()
     assert 500 // len(label_keys) == 18
-    assert counts["list", 50] == counts["list", 1] + 2 * LABEL_CHUNK_STATEMENTS
-    assert counts["item", 1] == counts["item", 50]
+    # A team's watchers run the same statements as a person's.
+    one = RULE_READ_STATEMENTS[user]
+    assert counts == {
+        ("list", 1): one,
+        ("item", 1): one,
+        ("list", 50): one + 2 * LABEL_CHUNK_STATEMENTS,
+        ("item", 50): one,
+    }
 
 
 class DirectPermissionStore(SqlAlchemyPermissionStore):
@@ -751,6 +765,7 @@ def test_sql_permission_batch_eligibility(connections: Any, db_uri: str) -> None
         "no-permissions-owned",
         "no-permissions-ownerless",
         "overridden-direct",
+        "team",
     ],
 )
 def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, case: str) -> None:
@@ -789,6 +804,8 @@ def test_continuation_health_agrees_with_slack(connections: Any, db_uri: str, ca
         conv = replace(conv, labels={**conv.labels, CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"})
     elif case == "host-mismatch":
         task = replace(task, host_id=uuid4().hex)
+    elif case == "team":
+        task = replace(task, owner_team="team")
     store = None if case.startswith("no-permissions") else permissions
     if case == "overridden-direct":
         store = DirectPermissionStore(db_uri)

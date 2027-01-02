@@ -25,12 +25,13 @@ from fastapi import APIRouter, Query, Request
 from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.access import project_access
-from omnigent.factory.project_settings import factory_enabled, project_config_view
+from omnigent.factory.access import FactoryCaller, creator_controls, project_access
+from omnigent.factory.agent_rules import PROJECT_OR_SERVER_AGENT, find_agent, usable_by_identities
+from omnigent.factory.project_settings import factory_enabled, flags_only_view, project_config_view
 from omnigent.factory.session_overlay import auto_compact_window_value
 from omnigent.runner.identity import PROJECT_MOVE_TARGET_HEADER
 from omnigent.server.agent_session_scope import agent_scope_enabled
-from omnigent.server.auth import LEVEL_MANAGE, AuthProvider
+from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.owner_system_prompt import (
     AGENT_SYSTEM_PROMPT_REFUSAL,
     PROJECT_SYSTEM_PROMPT_KEY,
@@ -53,6 +54,7 @@ from omnigent.server.session_orchestration import require_named_source_private
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import (
+    APPROVAL_MEMBERSHIP,
     FACTORY_CONFIG_KEY,
     ProjectOrderPreference,
     ProjectStore,
@@ -146,25 +148,43 @@ def _opens_settings(request: Request, user_id: str | None) -> bool:
     return bool(callable(enabled_for) and enabled_for(user_id))
 
 
-def shared_project_response(project: Project, level: int) -> dict[str, Any]:
-    """A project shared with the caller, without its owner's session defaults."""
+def _creator_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    """*config* as a team project's Manager reads it: the owner's session defaults, and of
+    the Factory part only its plain flags, whether or not this deployment seals the rest."""
+    return {k: v for k, v in flags_only_view(config).items() if k != APPROVAL_MEMBERSHIP}
+
+
+def shared_project_response(
+    project: Project, level: int, *, creator: bool = False
+) -> dict[str, Any]:
+    """A project shared with the caller, without its owner's session defaults unless the
+    caller has the creator's controls; the owner's Factory settings stay closed either way."""
     return {
-        **_to_response(project, config={}),
+        **_to_response(project, _creator_config(project.config) if creator else {}),
         "shared": True,
         "permission_level": level,
         "owner_id": project.user_id,
     }
 
 
-async def _shared_projects(
-    request: Request, user_id: str | None, project_ids: list[str] | None = None
-) -> list[dict[str, Any]]:
-    """Factory projects shared with the caller, gated by each project owner."""
+def _shared_project(
+    request: Request, user_id: str | None, project_id: str
+) -> dict[str, Any] | None:
+    """A Factory project shared with the caller, gated by its owner. Only a Manager in
+    person reads whether it is a team's, whose Managers get its session defaults too."""
+    from omnigent.factory.identities import sees_owner_settings
+
     factory = getattr(request.app.state, "factory", None)
     if factory is None or not factory.may_be_enabled():
-        return []
-    shared = await asyncio.to_thread(factory.shared_projects, user_id, project_ids)
-    return [shared_project_response(project, level) for project, level in shared]
+        return None
+    for project, level in factory.shared_projects(user_id, [project_id]):
+        creator = (
+            level >= LEVEL_MANAGE
+            and not request_from_agent(request)
+            and sees_owner_settings(factory, FactoryCaller(user_id, project, level))
+        )
+        return shared_project_response(project, level, creator=creator)
+    return None
 
 
 async def _shared_page(
@@ -390,9 +410,9 @@ def create_projects_router(
             return await asyncio.to_thread(
                 _to_response_or_plain, project, open_settings=open_settings
             )
-        shared = await _shared_projects(request, user_id, [project_id])
-        if shared:
-            return shared[0]
+        shared = await asyncio.to_thread(_shared_project, request, user_id, project_id)
+        if shared is not None:
+            return shared
         raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
 
     @router.patch("/projects/{project_id}")
@@ -401,46 +421,53 @@ def create_projects_router(
         project_id: str,
         body: UpdateProjectRequest,
     ) -> dict[str, Any]:
-        """Update one of the caller's projects (e.g. rename).
+        """Update one of the caller's projects (e.g. rename), or a team's Factory project
+        that its Manager edits in person, as the owner would. The Factory settings, where
+        only the owner turns Factory on and links the Home space, never change here.
 
         :param request: The incoming request, used to identify the user.
         :param project_id: The project to update.
         :param body: Fields to change; ``None`` fields are left unchanged.
         :returns: The updated project as a serialized dict.
         :raises OmnigentError: 401 if unauthenticated, 404 if not found / not
-            owned, 409 if the new name collides with another of the caller's
-            projects.
+            owned or managed by a team's Manager, 409 if the new name collides with
+            another of the owner's projects, 503 if the project's team can't be read.
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
         expected_runtime_config: dict[str, Any] | None = None
         _check_auto_compact_window(body.config)
         _check_system_prompt(body.config)
+        factory_on = _opens_settings(request, user_id)
+        current: Project | None = None
+        manager: FactoryCaller | None = None
+        if factory_on or (request_from_agent(request) and body.config is not None):
+            current = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+        if factory_on and current is None:
+            # Someone else's project: only a team project's Manager edits it, as its owner.
+            manager = await asyncio.to_thread(_project_to_update, request, project_id, user_id)
+            if manager is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            current = manager.project
+        owner_id = current.user_id if current is not None else user_id
         if request_from_agent(request) and body.config is not None:
             # An agent may resave the prompt it can already see, e.g. when it changes the icon.
-            current = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
             saved_prompt = current.config.get(PROJECT_SYSTEM_PROMPT_KEY) if current else None
             if body.config.get(PROJECT_SYSTEM_PROMPT_KEY) != saved_prompt:
                 raise OmnigentError(AGENT_SYSTEM_PROMPT_REFUSAL, code=ErrorCode.FORBIDDEN)
-        if body.config is not None:
-            factory_enabled_for = getattr(request.app.state, "factory_enabled_for", None)
-            if callable(factory_enabled_for) and factory_enabled_for(user_id):
-                current = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
-                if current is None:
-                    raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-                settings = current.config.get("factory")
-                runtime_changed = factory_project_runtime_target(
-                    body.config
-                ) != factory_project_runtime_target(current.config)
-                if (
-                    runtime_changed
-                    and isinstance(settings, dict)
-                    and settings.get("enabled") is True
-                ):
-                    await _validate_factory_runtime(request, user_id, body.config)
-                expected_runtime_config = current.config
+        # The caller's flag; a Manager only gets here when the owner's Factory is on too.
+        if body.config is not None and current is not None and factory_on:
+            if manager is not None:
+                await asyncio.to_thread(_require_project_agent, request, current, body.config)
+            settings = current.config.get("factory")
+            runtime_changed = factory_project_runtime_target(
+                body.config
+            ) != factory_project_runtime_target(current.config)
+            if runtime_changed and isinstance(settings, dict) and settings.get("enabled") is True:
+                await _validate_factory_runtime(request, owner_id, body.config)
+            expected_runtime_config = current.config
         update_kwargs: dict[str, Any] = {
-            "user_id": user_id,
+            "user_id": owner_id,
             "name": body.name,
             "config": body.config,
         }
@@ -452,9 +479,11 @@ def create_projects_router(
         # A rename/config change is only ever seen by other connected clients
         # (another tab, the mobile app) if it is pushed; nothing else refreshes
         # their projects cache until a full reload.
-        announce_projects_changed(user_id)
-        open_settings = _opens_settings(request, user_id)
-        return await asyncio.to_thread(_to_response_or_plain, project, open_settings)
+        announce_projects_changed(owner_id)
+        if manager is not None:
+            announce_projects_changed(user_id)
+            return shared_project_response(project, manager.level, creator=True)
+        return await asyncio.to_thread(_to_response_or_plain, project, factory_on)
 
     def _project_to_delete(
         request: Request, factory: FactoryRuntime, project_id: str, user_id: str | None
@@ -464,11 +493,33 @@ def create_projects_router(
         :raises OmnigentError: As clearing the project's tickets refuses the caller.
         """
         owned = project_store.get(project_id, user_id=user_id)
-        if owned is not None or not (factory.may_be_enabled() and factory.tables_ready()):
+        if owned is not None or not factory.supports_manager_project_deletion():
             return owned
-        if not factory.enabled_for(user_id):
+        caller = _factory_project(
+            factory, project_id, user_id, min_level=LEVEL_MANAGE, cleanup=True
+        )
+        if caller is not None and request_from_agent(request):
+            raise OmnigentError(
+                "Only a person can do this, not an agent", code=ErrorCode.FORBIDDEN
+            )
+        return caller.project if caller is not None else None
+
+    def _factory_project(
+        factory: FactoryRuntime,
+        project_id: str,
+        user_id: str | None,
+        *,
+        min_level: int,
+        cleanup: bool = False,
+    ) -> FactoryCaller | None:
+        """The caller's access to another owner's Factory project that is on, or ``None``
+        where Factory can't act on it.
+
+        :raises OmnigentError: As :func:`project_access` refuses the caller.
+        """
+        if not (factory.may_be_enabled() and factory.tables_ready()):
             return None
-        if not factory.supports_manager_project_deletion():
+        if not factory.enabled_for(user_id):
             return None
         project = factory.project(project_id, refresh_gate=False)
         if (
@@ -477,14 +528,36 @@ def create_projects_router(
             or not factory.enabled_for(project.user_id)
         ):
             return None
-        project_access(
-            factory, project_id, user_id, min_level=LEVEL_MANAGE, cleanup=True, project=project
+        return project_access(
+            factory, project_id, user_id, min_level=min_level, cleanup=cleanup, project=project
         )
-        if request_from_agent(request):
-            raise OmnigentError(
-                "Only a person can do this, not an agent", code=ErrorCode.FORBIDDEN
-            )
-        return project
+
+    def _project_to_update(
+        request: Request, project_id: str, user_id: str | None
+    ) -> FactoryCaller | None:
+        """A team's Factory project its Manager edits in person. Anyone else gets ``None``,
+        the 404 a personal project's sharers get; only a Manager in person reads the team.
+
+        :raises OmnigentError: 503 when the project's team can't be read.
+        """
+        factory = getattr(request.app.state, "factory", None)
+        if factory is None or request_from_agent(request):
+            return None
+        caller = _factory_project(factory, project_id, user_id, min_level=LEVEL_READ)
+        return caller if caller and creator_controls(factory, caller, needed=True) else None
+
+    def _require_project_agent(
+        request: Request, project: Project, config: Mapping[str, Any]
+    ) -> None:
+        """Refuse a project agent newly chosen by a team project's Manager unless it names a
+        project or server agent; an unchanged one, even the owner's personal agent, is kept."""
+        agent_id = config.get("agent_id")
+        if agent_id is None or agent_id == project.config.get("agent_id"):
+            return
+        factory = request.app.state.factory
+        agent = find_agent(factory, agent_id) if isinstance(agent_id, str) else None
+        if agent is None or not usable_by_identities(agent, project, personal=False):
+            raise OmnigentError(PROJECT_OR_SERVER_AGENT, code=ErrorCode.INVALID_INPUT)
 
     @router.delete("/projects/{project_id}")
     async def delete_project(request: Request, project_id: str) -> dict[str, Any]:

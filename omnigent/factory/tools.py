@@ -1036,8 +1036,9 @@ TOOLS: tuple[_Tool, ...] = (
         "ticket_update",
         "Edit, move, label and comment on a ticket at once, and list the pull requests its "
         "work opened as outputs (Editor). A sign-off needs its giver: product-ok, risk-ok "
-        "and push-ok a Manager in person, owner-ok the owner in person, and approved the "
-        "owner or a current project Reviewer using its own uncapped Manager authority. "
+        "and push-ok a Manager in person, owner-ok the owner in person or on a team project "
+        "a Manager in person, and approved a Manager in person or a current project Reviewer "
+        "using its own uncapped Manager authority. "
         "To ask a person, add needs-human with the exact question in comment and an "
         "@mention of who decides; a plain comment raises no ask. "
         "Pass one-line choices without @ in ask_options; keep them readable in the question too. "
@@ -1075,9 +1076,10 @@ TOOLS: tuple[_Tool, ...] = (
         "identity_list",
         "List the project's identities, its Lead included, oldest first: each one's name, "
         "project-specific instructions, overrides and active session, and which receives "
-        "routed events. The overrides only the owner sets, and each identity's agent, are "
-        "shown only when the owner is the one asking; owner_set lists which are set. Read "
-        "it before adding one, to reuse a suitable role." + _SCOPE,
+        "routed events. The owner-only overrides, and each identity's agent, are shown to "
+        "the owner, the owner's agents and, on a team's project, its Managers in person; "
+        "owner_set lists which are set. Read it before adding one, to reuse a suitable "
+        "role." + _SCOPE,
         _IdentityPage,
         _in_thread(identities.list_identities, with_launch_request=True),
     ),
@@ -1085,8 +1087,8 @@ TOOLS: tuple[_Tool, ...] = (
         "identity_create",
         "Add an identity, a persistent role such as a PM, with its project-specific "
         "instructions (Manager). Names are unique, and Lead and Orchestrator are "
-        "reserved. Only the owner in person sets the agent reference and overrides that "
-        "choose what runs as the owner." + _SCOPE,
+        "reserved. Only the owner, or a Manager of a team's project, in person, sets the "
+        "agent reference and the overrides that choose what runs and where." + _SCOPE,
         IdentityCreate,
         _in_thread(identities.create_identity, with_launch_request=True),
     ),
