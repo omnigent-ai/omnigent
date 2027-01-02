@@ -135,6 +135,8 @@ import {
   type ChatState,
   type PendingInitialPrompt,
   type PendingUserMessage,
+  type QueuedMessage,
+  type StopOptions,
   useChatStore,
 } from "@/store/chatStore";
 import {
@@ -428,6 +430,13 @@ import {
 import { nextTranscriptBottomPin, type TranscriptBottomPin } from "./transcriptBottomPin";
 import { Transcript } from "@/components/chat/Transcript";
 import { canStopResponse, useStopResponsePaletteCommand } from "@/components/chat/stopResponse";
+import {
+  hasSelectedText,
+  isCancelSentPromptKey,
+  trackCancelledPrompt,
+  unansweredPromptText,
+  useCancelledPrompt,
+} from "@/components/chat/cancelSentPrompt";
 import {
   canRunInBackground,
   isRunInBackgroundKey,
@@ -1190,8 +1199,8 @@ export function ChatPage() {
     ],
   );
 
-  const onStop = useCallback(() => {
-    useChatStore.getState().stop();
+  const onStop = useCallback((options?: StopOptions) => {
+    useChatStore.getState().stop(options);
   }, []);
 
   // A client-only conversation has no server session to POST to yet. Keep the
@@ -1511,7 +1520,7 @@ interface MainAgentSurfaceProps {
    * `ComposerProps.onSendSlashCommand`.
    */
   onSendSlashCommand?: (name: string, args: string, replyDraft?: StoredReplyDraft) => boolean;
-  onStop: () => void;
+  onStop: (options?: StopOptions) => void;
   onShowReconnectHelp: () => void;
   /** Sending reconnects the offline Arca host, so the composer stays enabled. */
   sendReconnectsArca: boolean;
@@ -2292,7 +2301,7 @@ interface ComposerProps {
    * the vendor TUI loads the skill itself.
    */
   onSendSlashCommand?: (name: string, args: string, replyDraft?: StoredReplyDraft) => boolean;
-  onStop: () => void;
+  onStop: (options?: StopOptions) => void;
   agents: Agent[] | undefined;
   selectedAgentId: string | null;
   permissionLevel: number | null;
@@ -3867,6 +3876,25 @@ function ComposerImpl(
     if (conversationId) setSessionDraft(conversationId, { text: "", files: [] });
   }, [restoredSendDraft, conversationId, settledConversationId, replaceText, draft]);
 
+  // Take back a prompt Ctrl+C put back if its stop didn't reach the agent, which would get
+  // it twice. Runs once its session's draft shows again; edits and attachments win.
+  const cancelledPrompt = useCancelledPrompt((state) => state.cancelled);
+  useEffect(() => {
+    if (cancelledPrompt === null || cancelledPrompt.text === null) return;
+    if (cancelledPrompt.sessionId !== conversationId) return;
+    if (settledConversationId !== conversationId) return;
+    if (!cancelledPrompt.stopFailed) {
+      if (!stopRequested) useCancelledPrompt.setState({ cancelled: null });
+      return;
+    }
+    useCancelledPrompt.setState({ cancelled: null });
+    if (valueRef.current !== cancelledPrompt.text || filesRef.current.length > 0) return;
+    replaceText("");
+    restoreTaggedMentionsRef.current(undefined);
+    dirtyRef.current = false;
+    setSessionDraft(conversationId, { text: "", files: [] });
+  }, [cancelledPrompt, conversationId, settledConversationId, stopRequested, replaceText]);
+
   /**
    * Execute a slash command by name + optional argument string.
    * Clears the last text field (where commands are typed, after any reply
@@ -4575,20 +4603,22 @@ function ComposerImpl(
     else restoreFiles(loadedFiles);
     textareaRef.current?.focus();
   };
+  // A sent message's text, with its file and session mention markers, back as an editable draft.
+  const loadSentMessageText = (text: string) => {
+    setCommandError(null);
+    dismissMention();
+    const sessionTokens = recallSessionMentions(text).sessions.map((it) => it.token!);
+    const recalled = recallFileMentions(text, sessionTokens);
+    loadIntoComposer(recalled.text, [], { validateFiles: true });
+    // After the load, which clears file mentions while restoring session mentions.
+    setMentionedItems(recalled.files);
+  };
   const { editMessage: editSentMessage, confirmDialog: replaceDraftDialog } = useEditSentMessage({
     target: conversationId,
     // An edited message may land wherever the user could type it.
     canAccept: () => !inputDisabled,
     hasDraft: () => hasDraft,
-    loadText: (text) => {
-      setCommandError(null);
-      dismissMention();
-      const sessionTokens = recallSessionMentions(text).sessions.map((it) => it.token!);
-      const recalled = recallFileMentions(text, sessionTokens);
-      loadIntoComposer(recalled.text, [], { validateFiles: true });
-      // After the load, which clears file mentions while restoring session mentions.
-      setMentionedItems(recalled.files);
-    },
+    loadText: loadSentMessageText,
     focusComposer: () => textareaRef.current?.focus(),
   });
 
@@ -4735,6 +4765,15 @@ function ComposerImpl(
     }
     // Never send without an agent, even when no reason above applies (a read-only composer).
     if (disabled) return;
+    // Sent before its stop lands, a prompt Ctrl+C put back would run twice if the stop fails.
+    if (
+      stopRequested &&
+      cancelledPrompt?.sessionId === conversationId &&
+      !cancelledPrompt.stopFailed
+    ) {
+      toast.info("Still stopping the turn. Send again once it stops.");
+      return;
+    }
     if (highlight.refusal !== null) {
       setCommandError(highlight.refusal);
       return;
@@ -5099,6 +5138,14 @@ function ComposerImpl(
     });
   };
 
+  // Shared by ↑ and Ctrl+C.
+  const recallQueuedMessage = (ta: ComposerTextTarget, queued: QueuedMessage) => {
+    resetCursor();
+    restoreFiles(queued.files ?? []);
+    dequeueMessage(queued.queueId);
+    applyRecall(ta, queued);
+  };
+
   // An empty composer with no attachments or @-mentions; ↑ recalls from the queue here.
   const composerEmptyForRecall =
     fullText === "" && files.length === 0 && !hasMentions && localReviewComments.length === 0;
@@ -5109,6 +5156,41 @@ function ComposerImpl(
       ? stripQueuedMessages.at(-1)?.queueId
       : undefined;
 
+  // Ctrl+C cancels the prompt just sent. A queued one comes back out of the queue and the
+  // turn runs on; otherwise the turn stops, and an unanswered prompt refills an empty composer.
+  const cancelSentPrompt = (e: ComposerKeyboardEvent): boolean => {
+    if (inputDisabled) return false;
+    const queued = stripQueuedMessages.at(-1);
+    if (queued !== undefined) {
+      // A draft would be overwritten, and a stop would send the queued prompt next.
+      if (arrowUpRecallQueueId !== queued.queueId) return false;
+      recallQueuedMessage(e.currentTarget, queued);
+      return true;
+    }
+    if (!canStopResponse({ working: isWorking, readOnly: isReadOnly })) return false;
+    const { blocks, pendingUserMessages } = useChatStore.getState();
+    const prompt =
+      composerEmptyForRecall && draft.quotes.length === 0 && !hasPendingInitialMessage
+        ? unansweredPromptText(blocks, pendingUserMessages)
+        : null;
+    // Nothing to put back (a draft, an answered prompt), so only stop, as Esc does.
+    if (prompt === null) {
+      onStop();
+      return true;
+    }
+    const sessionId = useChatStore.getState().conversationId;
+    if (sessionId === null) {
+      onStop();
+      return true;
+    }
+    const cancelled = trackCancelledPrompt(sessionId);
+    onStop({ onNotStopped: cancelled.stopFailed });
+    loadSentMessageText(prompt);
+    // Read once React shows the load, so the take-back compares what the user sees.
+    queueMicrotask(() => cancelled.shown(valueRef.current));
+    return true;
+  };
+
   const handleKeyDown = (
     e: ComposerKeyboardEvent,
     {
@@ -5118,6 +5200,13 @@ function ComposerImpl(
       shouldInterruptAndSendFromKeyboard,
     }: ComposerKeyIntent,
   ) => {
+    if (isCancelSentPromptKey(e) && !hasSelectedText(e.currentTarget)) {
+      // Holding the keys cancels once: a repeat after a queued recall would stop the turn too.
+      if (e.repeat || cancelSentPrompt(e)) {
+        e.preventDefault();
+        return;
+      }
+    }
     // Ctrl+B backgrounds Claude Code's running task, as it does in the terminal view.
     if (runInBackgroundAvailable && composerSessionId !== null && isRunInBackgroundKey(e)) {
       e.preventDefault();
@@ -5229,10 +5318,7 @@ function ComposerImpl(
           const target = stripQueuedMessages.at(-1);
           if (target !== undefined) {
             e.preventDefault();
-            resetCursor();
-            restoreFiles(target.files ?? []);
-            dequeueMessage(target.queueId);
-            applyRecall(ta, target);
+            recallQueuedMessage(ta, target);
             return;
           }
         }

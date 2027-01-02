@@ -141,6 +141,8 @@ const KNOWN_OVERLAPS: Record<string, readonly ShortcutId[]> = {
   "CmdOrCtrl+L": ["file.expandLineSelection"],
   "CmdOrCtrl+Shift+[": ["file.fold"],
   "CmdOrCtrl+Shift+]": ["file.unfold"],
+  // Off the Mac, Edit > Copy's keys; the composer takes them only with nothing selected to copy.
+  "CmdOrCtrl+C": ["response.cancelPrompt"],
 };
 
 /** App shortcuts that share `accelerator`'s keys, leaving out the ones listed above. */

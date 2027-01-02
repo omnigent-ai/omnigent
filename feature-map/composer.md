@@ -494,6 +494,19 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   desktop app, Ctrl+B toggles the sidebar again once focus leaves the message
   box, for example on Interrupt (`web/src/pages/ChatPage.composer.test.tsx`,
   `web/src/hooks/useSidebarToggleHotkeys.test.tsx`).
+- `cancel-sent-prompt`: Ctrl+C in the message box (Control on macOS too)
+  cancels the prompt just sent. While a turn runs it stops the turn as Esc does,
+  and if the composer is empty and the agent has produced no output since the
+  viewer's own latest prompt, that prompt's text comes back into the composer
+  for editing. A prompt still waiting in the queue is taken back out instead and
+  the turn keeps running. With text selected, or a draft beside a queued prompt,
+  Ctrl+C does nothing new, so copy still works. A queued prompt comes back with
+  its attachments; a sent prompt with attachments, or one delivered from another
+  session, stops the turn without coming back. Sending it waits until the stop
+  lands. If the stop doesn't reach the agent, a restored prompt left unedited,
+  with no attachment added, leaves the composer so it isn't sent twice, once its
+  session is open again (`web/src/pages/ChatPage.composer.test.tsx`,
+  `web/src/components/chat/cancelSentPrompt.test.ts`).
 - `new-session-hotkey`: ⌘+Shift+O on macOS or Ctrl+Shift+O on Windows/Linux
   opens and focuses the new-session composer in browsers. Native shells use
   ⌘/Ctrl+N. Embedded apps require focus inside the app. Where that chord is
@@ -1610,6 +1623,18 @@ node --test e2e/desktop_dictation_availability.e2e.js`): no mic against a
   `tests/server/integration/test_host_session_binding.py::test_managed_launch_action_required_reaches_snapshot_and_stream`
   covers the server. Nothing in this repo emits the stage, so a live check needs
   a deployment that does.
+- **`cancel-sent-prompt`:** no browser-level coverage. Component tests in
+  `web/src/pages/ChatPage.composer.test.tsx` cover the restore, the take-back
+  after a refused stop through the real store (including after a session switch,
+  an added attachment, and Enter while the stop waits), queue recall, key
+  repeats and the no-op cases; `web/src/components/chat/cancelSentPrompt.test.ts` covers which
+  prompts come back. Manually, give the mock model a delayed reply, send a
+  prompt, and press Ctrl+C in the empty message box before the reply: the turn
+  stops and the prompt is back. While a turn runs, send a follow-up so it
+  queues, then press Ctrl+C: it comes back and Interrupt stays. Select text and
+  press Ctrl+C: it copies. In the Windows and Linux desktop app, Edit > Copy is
+  also bound to Ctrl+C; the page still gets the key (checked on Linux with an
+  OS-level key press), and with nothing selected Copy does nothing.
 - **`new-session-hotkey`:**
   `tests/e2e_ui/sessions/test_new_session_hotkey.py::test_new_session_hotkey_from_focused_composer`
 - **`import-bundle`:** no browser-level coverage; the web unit tests for the

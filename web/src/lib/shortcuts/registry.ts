@@ -486,6 +486,13 @@ const APP_BINDINGS = {
     label: "Stop response",
     chords: () => [{ key: "Escape" }],
   },
+  // Literal Control on macOS too, as in Claude Code; with text selected Ctrl+C still copies.
+  "response.cancelPrompt": {
+    handler: elsewhere("The composer's Ctrl+C, which cancels the prompt just sent."),
+    group: "chats",
+    label: "Cancel the prompt just sent",
+    chords: () => [{ ctrl: true, key: "c" }],
+  },
   // Literal Control on macOS too, as Claude Code's terminal reads it.
   "response.runInBackground": {
     handler: elsewhere("The composer's Ctrl+B while a Claude Code native task runs."),

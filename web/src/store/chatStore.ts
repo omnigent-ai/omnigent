@@ -269,6 +269,14 @@ import {
 } from "@/lib/replyDraft";
 import { toast } from "sonner";
 
+export interface StopOptions {
+  /**
+   * Runs if the agent may still be working: the stop was refused or couldn't be confirmed.
+   * A turn that ends, or gives way to a later one, counts as stopped however it ended.
+   */
+  onNotStopped?: () => void;
+}
+
 export interface SendOptions {
   /** Compact is a control event, not a user-message turn. */
   command?: "compact";
@@ -1582,7 +1590,7 @@ export interface ChatActions {
     agentId: string,
     opts?: SendOptions,
   ) => Promise<void>;
-  stop: () => void;
+  stop: (options?: StopOptions) => void;
   switchTo: (conversationId: string | null) => Promise<void>;
   submitApproval: (
     elicitationId: string,
@@ -1779,6 +1787,7 @@ class RateLimitBudgetSpentError extends Error {}
  * `adoptsTurn`: pressed on a turn whose id hadn't arrived yet, so it takes the next one reported.
  * `parked`: the turn was on `waiting` since, so a `running` that doesn't name it may be a later one.
  * `stream`: the stream it was pressed on, the only one that can confirm its turn.
+ * `onNotStopped`: callers to tell if the agent may still be working after all.
  */
 const pendingInterrupts = new Map<
   string,
@@ -1788,6 +1797,7 @@ const pendingInterrupts = new Map<
     adoptsTurn: boolean;
     parked: boolean;
     stream: AbortController | null;
+    onNotStopped: (() => void)[];
   }
 >();
 
@@ -1797,6 +1807,12 @@ const UNCONFIRMED_STOP_NOTICE =
 /** Whether a status ends the turn; a turn parked on `waiting` can still resume. */
 function endsTurn(status: SessionStatus): boolean {
   return status === "idle" || status === "failed";
+}
+
+/** Tell a waiting stop's callers that the agent may still be working on its turn. */
+function notifyNotStopped(pending: { onNotStopped: (() => void)[] } | undefined): void {
+  // Queued, so a failing caller can't cut short the store update that reports it.
+  for (const notify of pending?.onNotStopped ?? []) queueMicrotask(notify);
 }
 
 /** Drop a session's waiting Interrupt, including a rate-limit resend not yet sent. */
@@ -1842,6 +1858,7 @@ function dropUnconfirmedStop(conversationId: string, set: Setter, stream?: Abort
   cancelPendingInterrupt(conversationId);
   set({ stopRequested: false });
   toast.info(UNCONFIRMED_STOP_NOTICE);
+  notifyNotStopped(pending);
 }
 
 /**
@@ -4443,7 +4460,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     }
   },
 
-  stop: () => {
+  stop: (options) => {
     const state = get();
     const sessionId = state.conversationId;
     if (!sessionId) return;
@@ -4468,7 +4485,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       )
         return;
     }
-    if (isTempConvId(sessionId) || state.stopRequested) return;
+    if (isTempConvId(sessionId)) return;
+    if (state.stopRequested) {
+      // Pressed again while the first stop waits: its outcome is this one's too.
+      if (options?.onNotStopped)
+        pendingInterrupts.get(sessionId)?.onNotStopped.push(options.onNotStopped);
+      return;
+    }
     // The agent works on until the server takes the interrupt, so the turn shows as stopping;
     // once taken, the server ends it on the stream, which stays open. The answer lands on
     // this session whether or not it's still on screen.
@@ -4479,14 +4502,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // Only a live response names the turn; a finished one left on screen is the last turn's.
     const responseId =
       state.activeResponse?.state === "streaming" ? state.activeResponse.responseId : null;
-    pendingInterrupts.set(sessionId, {
+    const pending = {
       request,
       responseId,
       adoptsTurn:
         responseId === null && (state.status === "streaming" || state.sessionStatus === "running"),
       parked: state.sessionStatus === "waiting",
       stream: state.abortController ?? null,
-    });
+      onNotStopped: options?.onNotStopped ? [options.onNotStopped] : [],
+    };
+    pendingInterrupts.set(sessionId, pending);
     const owns = () => pendingInterrupts.get(sessionId)?.request === request;
     settle({ stopRequested: true });
     const taken = () => {
@@ -4554,6 +4579,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       } else {
         toast.error("The stop didn't reach the agent, so it's still working. Try again.");
       }
+      notifyNotStopped(pending);
     };
     const attempt = (prior?: RateLimitedRetries) => {
       interruptSession(sessionId, undefined, { signal: request.signal }).then(
@@ -7612,9 +7638,13 @@ function reconnectStatusPatch(
     !superseded &&
     pendingStopTurnUnknown(session.id, session.activeResponseId);
   if (endsTurn(session.status) || stopTurnUnknown || superseded) {
+    const pendingStop = pendingInterrupts.get(session.id);
     patch.stopRequested = false;
     cancelPendingInterrupt(session.id);
-    if (stopTurnUnknown) toast.info(UNCONFIRMED_STOP_NOTICE);
+    if (stopTurnUnknown) {
+      toast.info(UNCONFIRMED_STOP_NOTICE);
+      notifyNotStopped(pendingStop);
+    }
   }
   // `waiting` is a TURN-END snapshot (the turn finished; only background work
   // outlives it), so it settles the local send lifecycle like `idle` — it must
@@ -11454,6 +11484,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       // The turn ended: a stop still waiting for it would only reach the next one.
       if (stopEnds && event.conversationId === sourceConversationId) {
         cancelPendingInterrupt(event.conversationId);
+        if (resumesUnconfirmed) notifyNotStopped(pendingStop);
       }
       // Refetch the snapshot at turn START too: the runner persists
       // turn-scoped labels (e.g. the cost advisor's `cost_control.plan`

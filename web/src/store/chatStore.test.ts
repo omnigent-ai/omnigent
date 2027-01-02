@@ -9458,8 +9458,9 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       },
       "resp_1",
     );
+    const notStopped = vi.fn();
 
-    useChatStore.getState().stop();
+    useChatStore.getState().stop({ onNotStopped: notStopped });
     await drainAsync();
     expect(seen.interrupts).toBe(1);
     // The stream drops and can't reopen before the stop's resend is due.
@@ -9470,6 +9471,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     expect(seen.interrupts).toBe(1);
     expect(bound.get().stopRequested).toBe(false);
     expect(noticed).toHaveBeenCalledWith(UNCONFIRMED_STOP);
+    expect(notStopped).toHaveBeenCalledTimes(1);
     await finish();
   });
 
@@ -9507,8 +9509,9 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       null,
       { hangStops: true },
     );
+    const notStopped = vi.fn();
 
-    useChatStore.getState().stop();
+    useChatStore.getState().stop({ onNotStopped: notStopped });
     await drainAsync();
     expect(seen.interrupts).toBe(1);
     // The snapshot says running but names no turn, so it can't confirm the stop's.
@@ -9517,6 +9520,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
 
     expect(bound.get().stopRequested).toBe(false);
     expect(noticed).toHaveBeenCalledWith(UNCONFIRMED_STOP);
+    expect(notStopped).toHaveBeenCalledTimes(1);
     await finish();
   });
 
