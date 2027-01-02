@@ -231,6 +231,60 @@ def test_empty_database_upgrade_downgrade_and_bootstrap_schema(tmp_path: Path) -
         engine.dispose()
 
 
+def test_replay_accepts_only_the_sequence_index_unique_constraint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MySQL reports a UNIQUE index through both index and constraint reflection."""
+    migration = importlib.import_module(
+        "omnigent.db.migrations.versions.7f6a93c2d810_add_project_grant_tables"
+    )
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'reflection.db'}")
+    for model in _MODELS:
+        model.__table__.create(engine)
+    before = _schema(engine)
+    own_constraint = {
+        "name": _SEQUENCE_INDEX[0],
+        "column_names": list(_SEQUENCE_INDEX[1]),
+        "duplicates_index": _SEQUENCE_INDEX[0],
+    }
+    reflected = {"project_grant_events": [own_constraint]}
+    get_unique_constraints = engine.dialect.get_unique_constraints
+
+    def reflect_unique(connection, table_name, schema=None, **kwargs):
+        if table_name in reflected:
+            return reflected[table_name]
+        return get_unique_constraints(connection, table_name, schema=schema, **kwargs)
+
+    def replay() -> None:
+        with engine.begin() as connection:
+            with Operations.context(MigrationContext.configure(connection)):
+                migration.upgrade()
+
+    try:
+        monkeypatch.setattr(engine.dialect, "get_unique_constraints", reflect_unique)
+        replay()
+        assert _schema(engine) == before
+        for constraints in (
+            [own_constraint | {"column_names": list(reversed(_SEQUENCE_INDEX[1]))}],
+            [own_constraint, {"name": "unrelated", "column_names": ["sequence"]}],
+        ):
+            reflected["project_grant_events"] = constraints
+            with pytest.raises(
+                RuntimeError, match="project_grant_events has conflicting constraints"
+            ):
+                replay()
+            assert _schema(engine) == before
+        reflected["project_grant_events"] = [own_constraint]
+        reflected["project_grants"] = [
+            own_constraint | {"column_names": _PRIMARY_KEYS["project_grants"]}
+        ]
+        with pytest.raises(RuntimeError, match="project_grants has conflicting constraints"):
+            replay()
+        assert _schema(engine) == before
+    finally:
+        engine.dispose()
+
+
 @pytest.mark.parametrize(
     "dialect",
     [mysql.dialect(), postgresql.dialect()],

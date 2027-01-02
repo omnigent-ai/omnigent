@@ -111,10 +111,18 @@ def _create_table(name: str, *elements: sa.Column[Any] | sa.Constraint) -> None:
         for check in expected.constraints
         if isinstance(check, sa.CheckConstraint)
     }
+    # MySQL reflects our unique index as a constraint too.
+    unique_constraints = [
+        (constraint["name"], constraint["column_names"])
+        for constraint in inspector.get_unique_constraints(name)
+    ]
+    expected_unique_constraints = (
+        [(_SEQUENCE_INDEX, _SEQUENCE_COLUMNS)] if name == "project_grant_events" else []
+    )
     if (
         checks != expected_checks
         or inspector.get_foreign_keys(name)
-        or inspector.get_unique_constraints(name)
+        or unique_constraints not in ([], expected_unique_constraints)
     ):
         raise RuntimeError(f"{name} has conflicting constraints")
 
