@@ -55,6 +55,7 @@ from omnigent.factory.beta.source_access import supported_instance
 from omnigent.factory.beta.store import BetaRevisionConflictError
 from omnigent.factory.beta.watcher_health import (
     WatcherHealth,
+    health_view,
     observed_watcher_health,
     unsupported_watcher,
     watcher_session_label_keys,
@@ -131,7 +132,7 @@ def rule_view(
         "destination": {"kind": "lead"},
         "desired_state": rule.desired_state,
         "post_ticket_link": False,
-        "health": {"state": health.state},
+        "health": health_view(health, can_manage=can_manage),
         "can_manage": can_manage,
         **reply_view(provider, rule.extra, factory, team),
     }
@@ -143,7 +144,6 @@ def rule_view(
             destination={"kind": "lead", "stage_id": None},
             destination_project_id=rule.project_id,
             revision=rule.revision,
-            health={"state": health.state, "action": health.action, "reason": health.reason},
             account_user_id=rule.account_ref.principal_user_id,
         )
     return result
