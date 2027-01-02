@@ -125,7 +125,9 @@ export const Connecting: Story = {
     ),
   ],
   render: () => (
-    <ConnectionIndicator liveness={{ kind: "starting" }} onShowReconnectHelp={() => undefined} />
+    <div className="relative mt-10 h-14 w-full rounded-2xl border bg-card">
+      <ConnectionIndicator liveness={{ kind: "starting" }} onShowReconnectHelp={() => undefined} />
+    </div>
   ),
 };
 

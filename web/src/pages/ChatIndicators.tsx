@@ -203,19 +203,21 @@ export function ConnectionIndicator({
     return null;
   }
 
-  // A regular (non-terminal-first) session whose runner is still spinning
-  // up shows a passive "Connecting…" row — no action, no banner, just a
-  // heartbeat so the empty chat doesn't read as broken.
   if (liveness.kind === "starting") {
     return (
       <div
         data-testid="connecting-indicator"
+        role="status"
+        aria-live="polite"
         className={cn(
-          "mx-auto mb-4 flex w-full items-center justify-center gap-2 px-6 py-1.5 text-muted-foreground text-sm",
-          CHAT_COLUMN_WIDTH,
+          "pointer-events-none absolute bottom-full left-0 z-10 mb-2 flex w-fit items-center gap-1 whitespace-nowrap",
+          "rounded-full border border-border bg-background px-2.5 py-1 text-sm text-foreground shadow-sm max-[360px]:px-1.5",
         )}
       >
-        <Loader2Icon className="size-3.5 shrink-0 animate-spin" aria-hidden />
+        <Loader2Icon
+          className="size-3 shrink-0 animate-spin motion-reduce:animate-none"
+          aria-hidden
+        />
         <span>Connecting…</span>
       </div>
     );

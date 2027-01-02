@@ -2022,6 +2022,13 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
     }),
   );
 
+  // The Space dock uses the area above the form for upload errors and retry actions.
+  const showStartingIndicator = dockTarget === null && liveness.kind === "starting";
+  const connectionIndicator = useMemo(
+    () => <ConnectionIndicator liveness={liveness} onShowReconnectHelp={onShowReconnectHelp} />,
+    [liveness, onShowReconnectHelp],
+  );
+
   // Single return so both surfaces keep stable fragment positions across
   // view flips — an early return would change the tree shape and remount
   // the terminal overlays, disposing the live attaches they exist to
@@ -2126,6 +2133,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             showCodexApprovalMode={showCodexApprovalMode}
             showGoalControl={showGoalControl}
             runnerOnline={runnerOnline}
+            startingIndicator={showStartingIndicator ? connectionIndicator : null}
             runnerStarting={
               sandboxStatus?.stage !== "failed" &&
               (sandboxLaunching || liveness.kind === "starting")
@@ -2151,10 +2159,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
             onEscape={dockTarget ? closeSpaceComposerDock : undefined}
           />
 
-          {/* Reconnect-or-fork banner when unreachable, nothing otherwise.
-          Sits below the composer so its position is consistent with the
-          terminal view. */}
-          <ConnectionIndicator liveness={liveness} onShowReconnectHelp={onShowReconnectHelp} />
+          {liveness.kind !== "starting" && connectionIndicator}
         </ChatPaneBody>
       )}
     </ChatPullRequestReferenceScope>
@@ -2336,6 +2341,7 @@ interface ComposerProps {
   runnerOnline?: boolean;
   /** The session is launching or waking its runner or managed sandbox. */
   runnerStarting?: boolean;
+  startingIndicator?: ReactNode;
   /** Show the Claude command-backed Goal control (Claude Code native, or Polly on Claude SDK). */
   showClaudeGoalControl?: boolean;
   /** Show Polly's Codex command-backed Goal control. */
@@ -2688,6 +2694,7 @@ function ComposerImpl(
     showGoalControl = false,
     runnerOnline,
     runnerStarting = false,
+    startingIndicator,
     showClaudeGoalControl = false,
     showPollyCodexGoalControl = false,
     isNativeWrapper = false,
@@ -5435,7 +5442,9 @@ function ComposerImpl(
           inset — a tray's negative-margin tuck only hides its square
           bottom corners when the surface below is at least as wide,
           otherwise page background shows and the tray floats detached. */}
-      <div className={cn("mx-auto", COMPOSER_COLUMN_WIDTH)}>
+      <div className={cn("relative mx-auto", COMPOSER_COLUMN_WIDTH)}>
+        {/* Align with the column and leave the centered jump button clear. */}
+        {startingIndicator}
         {/* Design tool requests still on their way to this session. */}
         <DesignOutboxStrip conversationId={conversationId} widthClassName="mx-3 w-auto" />
         {/* Queued messages — peeks above the workspace bar like the

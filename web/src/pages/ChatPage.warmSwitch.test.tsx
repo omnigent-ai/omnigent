@@ -51,6 +51,11 @@ import {
   useChatStore,
 } from "@/store/chatStore";
 import { clearSessionDrafts, getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
+import {
+  openSpaceComposerDock,
+  resetSpaceComposerDock,
+  setSpaceComposerDockElement,
+} from "@/lib/spaceComposerDock";
 import * as clipboard from "@/lib/clipboard";
 import * as serverOrigin from "@/lib/serverOrigin";
 import * as alwaysSteer from "@/lib/alwaysSteerPreferences";
@@ -461,6 +466,28 @@ afterEach(() => {
 });
 
 describe("ChatPage warm switch", () => {
+  it("floats startup status above the composer without adding a layout row", async () => {
+    renderWarmComposer({ session: { createdAt: Date.now() / 1000 } });
+    const indicator = await screen.findByTestId("connecting-indicator");
+    expect(indicator.closest("form")).not.toBeNull();
+    expect(indicator.parentElement).toHaveClass("relative");
+    expect(indicator).toHaveClass("absolute", "bottom-full", "left-0", "pointer-events-none");
+    expect(indicator).toHaveAttribute("role", "status");
+
+    const dock = document.createElement("div");
+    try {
+      act(() => {
+        openSpaceComposerDock("conv_a", "space_a", null);
+        setSpaceComposerDockElement(dock);
+      });
+      expect(dock.querySelector("form")).not.toBeNull();
+      expect(dock.querySelector('[data-testid="connecting-indicator"]')).toBeNull();
+    } finally {
+      act(() => resetSpaceComposerDock());
+    }
+    expect(screen.getByTestId("connecting-indicator")).toBeInTheDocument();
+  });
+
   it.each([
     ["claude-native", "claude-code-native-ui", "/example-skill check"],
     ["codex-native", "codex-native-ui", "$example-skill check"],
