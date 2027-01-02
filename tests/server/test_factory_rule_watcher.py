@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 import uuid
@@ -14,6 +15,7 @@ import httpx
 import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
+from pydantic import ValidationError
 
 from omnigent.db.db_models import SqlScheduledTask
 from omnigent.db.utils import get_or_create_engine
@@ -29,7 +31,7 @@ from omnigent.factory.beta.connection_rules import (
 )
 from omnigent.factory.beta.rule_watcher import rule_id, rule_payload, rule_target, save_rule
 from omnigent.factory.beta.slack_manager import watcher_configuration
-from omnigent.factory.connectors.jira import browse_url
+from omnigent.factory.connection_ids import browse_url
 from omnigent.factory.managed_tasks import (
     PROVIDERS,
     RULE_PROVIDERS,
@@ -74,7 +76,7 @@ SOURCES = {
     "pagerduty": (
         "example.pagerduty.com",
         {"service_id": "PEXAMPLE", "service": "Example"},
-        "incident_triggered",
+        "incident_created",
     ),
 }
 
@@ -357,6 +359,103 @@ async def test_a_save_without_its_sources_stable_id_stores_nothing(
         assert response.json()["error"]["message"] == message
     assert ConnectionRuleStore(app.state.factory.beta).list_by_project(project).items == []
     assert app.state.scheduled_task_store.list() == []
+
+
+ASSIGNEE = {"assignee_id": "5b10ac8d82e05b22cc7d4ef5"}
+#: A rule's provider, events and filters, and the refusal that names what it can't take, if any.
+_NARROWED = {
+    "other_filter": (
+        "jira",
+        ["assignee_changed"],
+        {"status": "Done"},
+        "Jira assignee_changed events can't be narrowed by status",
+    ),
+    # Jira's watcher reads no assignee filter yet, so no stored value can reach its prompt.
+    "its_filter": (
+        "jira",
+        ["assignee_changed"],
+        ASSIGNEE,
+        "This server can't narrow Jira rules by assignee_id",
+    ),
+    "an_event_without_it": (
+        "jira",
+        ["issue_created", "assignee_changed"],
+        ASSIGNEE,
+        "Jira issue_created events can't be narrowed by assignee_id",
+    ),
+    **{
+        f"account_relative_{value}": (
+            "jira",
+            ["assignee_changed"],
+            {"assignee_id": value},
+            f"Give the assignee_id filter an account's stable id, not {value}",
+        )
+        for value in ("me", "currentUser()", "@me")
+    },
+    "numeric_author": ("github", ["issue_opened"], {"author_id": "583231"}, None),
+    # The watcher is told the value, so it must be the whole id and nothing more.
+    **{
+        f"malformed_author_{name}": (
+            "github",
+            ["issue_opened"],
+            {"author_id": value},
+            "Give the author_id filter an account's stable id",
+        )
+        for name, value in {
+            "newline": "583231\nx",
+            "space": "x y",
+            "zero": "0",
+            "40_digits": "1" * 40,
+        }.items()
+    },
+}
+
+
+@pytest.mark.parametrize("case", list(_NARROWED))
+def test_a_rule_takes_only_filters_that_narrow_each_of_its_events_by_an_id(case: str) -> None:
+    """Each filter must narrow every event and be one its watcher reads, by one account's whole
+    id, as the watcher can't tell whose "me" a save meant. A refusal names what it can't take."""
+    provider, events, filters, refusal = _NARROWED[case]
+    body = json.dumps({**_source_body(provider), "events": events, "filters": filters})
+    if refusal is None:
+        assert connection_rule_reads.RuleBody.model_validate_json(body).filters == filters
+        return
+    with pytest.raises(ValidationError) as refused:
+        connection_rule_reads.RuleBody.model_validate_json(body)
+    assert [error["msg"] for error in refused.value.errors()] == [f"Value error, {refusal}"]
+
+
+@pytest.mark.asyncio
+async def test_a_rules_filter_is_stored_and_its_watcher_reads_it(make: Any) -> None:
+    """A filter the rule's events take is stored and told to its watcher. One they don't take
+    gets a 422 that names it, an event the provider doesn't have gets the save's 409, and
+    neither stores anything."""
+    app, client, project = await rule_project(make)
+    author = {"author_id": "583231"}
+    response = await save(client, project, _body(filters=author))
+    assert response.status_code == 200, response.text
+    assert (response.json()["filters"], response.json()["health"]["state"]) == (author, "healthy")
+    rules = ConnectionRuleStore(app.state.factory.beta)
+    rule = rules.get(project, response.json()["id"])
+    assert rule is not None and rule.filters == author
+    [task] = watchers(app)
+    narrowing = PROVIDERS["github"].filters["author_id"].text.format(value="583231")
+    assert f"leave them out.\n\n{narrowing}\n\n" in task.prompt
+    other = {"repository_id": REPOSITORY_ID + 1, "repository": "example/tools"}
+    body = _body("save-2", source_scope=other, filters={"assignee_id": "583231"})
+    refused = await save(client, project, body)
+    assert refused.status_code == 422, refused.text
+    message = "Value error, GitHub issue_opened events can't be narrowed by assignee_id"
+    assert [error["msg"] for error in refused.json()["detail"]] == [message]
+    unknown = await save(
+        client, project, _body("save-3", source_scope=other, events=["issue_closed"])
+    )
+    assert (unknown.status_code, unknown.json()["error"]["message"]) == (
+        409,
+        "GitHub rules can't watch issue_closed",
+    )
+    assert [item.id for item in rules.list_by_project(project).items] == [rule.id]
+    assert [item.id for item in app.state.scheduled_task_store.list()] == [task.id]
 
 
 @pytest.mark.asyncio
@@ -807,7 +906,7 @@ async def test_a_fire_continues_the_watchers_session_with_its_saved_prompt_only(
     app, _, _, _, task = await saved_rule(make, provider)
     _, scope, event = SOURCES[provider]
     source = scope[PROVIDERS[provider].source_name]
-    poll = PROVIDERS[provider].poll_instructions[event].format(**scope, source=source)
+    poll = str(PROVIDERS[provider].events[event].poll).format(**scope, source=source)
     # The first run looks the source up the way its poll reads it, never by its name.
     lookup = f"first look up the {PROVIDERS[provider].source_name} read-only"
     assert poll in task.prompt and lookup in task.prompt

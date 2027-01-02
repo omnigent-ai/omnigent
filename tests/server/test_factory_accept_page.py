@@ -47,7 +47,7 @@ from omnigent.factory.beta.kinds import COUNTER_KIND_CODE, DOC_KINDS
 from omnigent.factory.beta.receipt_delivery import ReceiptDelivery, deliver_receipt
 from omnigent.factory.beta.slack_forwarding import RuleForward, forward_occurrence
 from omnigent.factory.beta.store import BetaStoreError, SqlAlchemyBetaFactoryStore, day_of
-from omnigent.factory.connectors.jira import browse_url
+from omnigent.factory.connection_ids import browse_url
 from omnigent.factory.connectors.types import (
     CheckpointState,
     PageResult,

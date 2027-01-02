@@ -4,9 +4,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from omnigent.factory.connection_ids import SOURCE_SCOPED_ITEM_IDS, identity_event
+from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS
 from omnigent.util.http_retry import is_rate_limited
 
 RuleProvider = Literal["jira", "linear", "github", "pagerduty"]
@@ -21,25 +22,13 @@ class Capability:
     filters: frozenset[str] = frozenset()
 
 
+#: Each rule provider's events, read from its event entries.
 CAPABILITIES: dict[RuleProvider, dict[str, Capability]] = {
-    "jira": {
-        "issue_created": Capability(True, "Visible issue creation"),
-        "assignee_changed": Capability(
-            True, "Complete issue changelog required", frozenset({"assignee_id"})
-        ),
-    },
-    "linear": {"issue_created": Capability(True, "Visible team issue creation")},
-    "github": {
-        "issue_opened": Capability(True, "Visible issue creation", frozenset({"author_id"})),
-        "pr_opened": Capability(True, "Visible pull request creation", frozenset({"author_id"})),
-        "review_requested": Capability(
-            True, "Review request event history required", frozenset({"reviewer_id"})
-        ),
-        "review_requested_outstanding": Capability(
-            False, "Outstanding review requests only", frozenset({"reviewer_id"})
-        ),
-    },
-    "pagerduty": {"incident_created": Capability(True, "Incident creation, all statuses")},
+    cast(RuleProvider, source): {
+        event: Capability(entry.history_available, entry.label, entry.filters)
+        for event, entry in PROVIDERS[source].events.items()
+    }
+    for source in RULE_PROVIDERS
 }
 
 

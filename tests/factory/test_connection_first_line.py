@@ -183,10 +183,11 @@ def test_a_github_forward_keeps_the_receipt_key_it_always_had() -> None:
 def test_a_rule_providers_definition_reads_the_shared_tables(source: str) -> None:
     provider = PROVIDERS[source]
     assert provider.source_name not in (None, SOURCE_ID_FIELDS[source])
-    assert provider.poll_instructions.keys() <= EVENT_IDS[source].keys()
-    assert EVENT_IDS[source].keys() <= CAPABILITIES[cast(Any, source)].keys()
+    assert list(provider.events) == list(EVENT_IDS[source])
+    assert provider.events.keys() == CAPABILITIES[cast(Any, source)].keys()
     if provider.live:
-        assert provider.poll_instructions and provider.first_line is not None
+        assert any(entry.poll for entry in provider.events.values())
+        assert provider.first_line is not None
 
 
 def test_a_github_rule_watcher_keeps_its_saved_configuration() -> None:
