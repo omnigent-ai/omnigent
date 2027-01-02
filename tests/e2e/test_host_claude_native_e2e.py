@@ -263,7 +263,7 @@ def _claude_native_agent_id(client: httpx.Client) -> str:
     :returns: The ``"ag_..."`` id for ``claude-native-ui``.
     :raises AssertionError: If the server did not auto-register it.
     """
-    resp = client.get("/v1/agents")
+    resp = client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     resp.raise_for_status()
     for agent in resp.json()["data"]:
         if agent["name"] == CLAUDE_NATIVE_AGENT_NAME:

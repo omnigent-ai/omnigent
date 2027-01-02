@@ -462,7 +462,7 @@ def create_routed_session(
         e.g. :func:`bypass_args`.
     :returns: The create response body.
     """
-    agents = client.get("/v1/agents")
+    agents = client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     agents.raise_for_status()
     agent_id = next(
         (a["id"] for a in agents.json()["data"] if a["name"] == agent_name),

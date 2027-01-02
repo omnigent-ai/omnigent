@@ -236,6 +236,14 @@ _UNIFORM_INTERRUPT: dict[str, _UniformInterrupt] = {
         (RuntimeError,),
         True,
     ),
+    "copilot": _UniformInterrupt(
+        "omnigent.harnesses.copilot_native.bridge",
+        "inject_interrupt",
+        "copilot_native_interrupt_failed",
+        "copilot-native interrupt",
+        (RuntimeError,),
+        True,
+    ),
 }
 
 # The seven uniform stop harnesses (claude has a special stop; codex/pi have no
@@ -282,6 +290,12 @@ _UNIFORM_STOP: dict[str, _UniformStop] = {
         "devin_native_stop_failed",
         "devin-native stop",
         "Devin",
+    ),
+    "copilot": _UniformStop(
+        "omnigent.harnesses.copilot_native.bridge",
+        "copilot_native_stop_failed",
+        "copilot-native stop",
+        "Copilot",
     ),
 }
 

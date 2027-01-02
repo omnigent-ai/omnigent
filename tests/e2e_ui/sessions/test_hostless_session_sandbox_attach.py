@@ -116,7 +116,7 @@ def sandbox_rig(
                 time.sleep(0.2)
             else:
                 pytest.fail(f"server did not start:\n{log_path.read_text()[-4000:]}")
-            agents = client.get(f"{base_url}/v1/agents").json()["data"]
+            agents = client.get(f"{base_url}/v1/agents", params={"limit": 100}).json()["data"]
         agent_id = next(agent["id"] for agent in agents if agent["name"] == _AGENT_NAME)
         yield SandboxRig(base_url, agent_id, root)
     finally:

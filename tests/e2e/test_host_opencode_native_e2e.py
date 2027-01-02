@@ -193,7 +193,7 @@ def test_opencode_native_multiturn_item_order(opencode_host: oc.OpenCodeHost) ->
 
 def test_opencode_native_builtin_registered_at_startup(http_client: httpx.Client) -> None:
     """The server auto-registers ``opencode-native-ui`` as a built-in agent."""
-    resp = http_client.get("/v1/agents")
+    resp = http_client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     resp.raise_for_status()
     names = {a["name"] for a in resp.json()["data"]}
     assert OPENCODE_NATIVE_AGENT_NAME in names, (

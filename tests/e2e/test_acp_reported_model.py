@@ -207,7 +207,8 @@ def test_own_auth_acp_session_reports_the_agents_model(
 ) -> None:
     """Before a turn the snapshot claims no model; after the agent reports, it shows that model."""
     client, runner_id = acp_server
-    agent = next(a for a in client.get("/v1/agents").json()["data"] if a["name"] == "pinned")
+    listed = client.get("/v1/agents", params={"limit": 100, "order": "asc"}).json()["data"]
+    agent = next(a for a in listed if a["name"] == "pinned")
     created = client.post(
         "/v1/sessions", json={"agent_id": agent["id"], "harness_override": "grok"}
     )

@@ -357,7 +357,7 @@ def test_transient_launch_config_timeout_does_not_lose_terminal(
     auto-create opencode terminal for <id>`` / ``Could not fetch OpenCode
     launch config``) and this assertion fails.
     """
-    resp = http_client.get("/v1/agents")
+    resp = http_client.get("/v1/agents", params={"limit": 100, "order": "asc"})
     resp.raise_for_status()
     agent_id = next(
         (a["id"] for a in resp.json()["data"] if a["name"] == OPENCODE_NATIVE_AGENT_NAME), None
