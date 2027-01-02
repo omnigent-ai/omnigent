@@ -231,6 +231,45 @@ describe("external chat link clicks", () => {
     expect(openSpy).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["a link", "a browser", false, `${window.location.origin}/c/worker_1`],
+    ["a link", "the desktop shell", true, `${window.location.origin}/c/worker_1`],
+    ["an app path", "a browser", false, "/c/worker_1"],
+    ["an app path", "the desktop shell", true, "/c/worker_1"],
+  ])(
+    "opens %s to a session on this server in the app in %s",
+    async (_form, _label, native, href) => {
+      nativeShell.native = native;
+      const openSpy = vi.spyOn(window, "open").mockReturnValue(null);
+      const link = renderExternalLink(href, "/c/coordinator");
+      expect(link).toHaveAttribute("href", href);
+      const event = click(link);
+
+      expect(event.defaultPrevented).toBe(true);
+      await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/c/worker_1"));
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(followedLinks).toEqual([]);
+    },
+  );
+
+  it("leaves a modifier click on a web session link to this server to the link", () => {
+    const link = renderExternalLink(`${window.location.origin}/c/worker_1`, "/c/coordinator");
+    const event = click(link, { metaKey: true });
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(screen.getByTestId("location")).toHaveTextContent("/c/coordinator");
+  });
+
+  it("leaves a web session link to another server to the desktop shell", () => {
+    nativeShell.native = true;
+    const link = renderExternalLink("https://other.example.com/c/worker_1", "/c/coordinator");
+    expect(link).toHaveAttribute("target", "_blank");
+    const event = click(link);
+
+    expect(event.defaultPrevented).toBe(false);
+    expect(screen.getByTestId("location")).toHaveTextContent("/c/coordinator");
+  });
+
   it("opens an embedded workspace's copied space link in the desktop shell's app", async () => {
     nativeShell.native = true;
     setOmnigentHostConfig({

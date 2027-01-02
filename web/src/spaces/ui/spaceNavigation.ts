@@ -5,6 +5,7 @@ import { useCallback, useLayoutEffect } from "react";
 import { withBasePath } from "@/lib/basePath";
 import { getOmnigentTransformShareLink } from "@/lib/host";
 import { useNavigate } from "@/lib/routing";
+import { sameServerAppPath } from "@/lib/shareLink";
 import { spaceBoardPath } from "@/spaces/host/spacePages";
 import type { SpaceNavigate } from "@/spaces/host/spaceSession";
 
@@ -118,30 +119,10 @@ export function sameServerSpacePath(
   href: string,
   rebasePath: (path: string) => string,
 ): string | null {
-  try {
-    const link = new URL(href, window.location.href);
-    if (link.protocol !== "http:" && link.protocol !== "https:") return null;
-    const segment =
-      SPACE_LINK_SEGMENT.exec(link.hash)?.[1] ?? SPACE_LINK_SEGMENT.exec(link.pathname)?.[1];
-    if (!segment) return null;
-    const spaceId = decodeURIComponent(segment);
-    const own = new URL(spaceLink(spaceId, rebasePath), window.location.href);
-    const trim = (part: string) => part.replace(/\/+$/, "");
-    const query = (url: URL) => {
-      const params = new URLSearchParams(url.search);
-      params.sort();
-      return params.toString();
-    };
-    if (
-      link.origin !== own.origin ||
-      trim(link.pathname) !== trim(own.pathname) ||
-      trim(link.hash) !== trim(own.hash) ||
-      query(link) !== query(own)
-    ) {
-      return null;
-    }
-    return spaceBoardPath(spaceId);
-  } catch {
-    return null;
-  }
+  return sameServerAppPath(
+    href,
+    SPACE_LINK_SEGMENT,
+    (spaceId) => spaceLink(spaceId, rebasePath),
+    spaceBoardPath,
+  );
 }

@@ -1,7 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as host from "@/lib/host";
 import { basenamedRouting, reactRouterRouting } from "@/lib/routing";
-import { getShareableAppLink, getShareableSessionLink } from "./shareLink";
+import {
+  getShareableAppLink,
+  getShareableSessionLink,
+  sameServerSessionLinkPath,
+} from "./shareLink";
 
 vi.mock("@/lib/host", async (importOriginal) => ({
   ...(await importOriginal<typeof host>()),
@@ -166,4 +170,46 @@ describe("getShareableAppLink", () => {
       );
     },
   );
+});
+
+describe("the chat a session link opens on this server", () => {
+  const origin = window.location.origin;
+
+  it.each([
+    ["a link", `${origin}/c/conv_1`],
+    ["a trailing slash", `${origin}/c/conv_1/`],
+    ["an app path", "/c/conv_1"],
+  ])("reads %s", (_label, href) => {
+    expect(sameServerSessionLinkPath(href, standalone)).toBe("/c/conv_1");
+  });
+
+  it.each([
+    ["another server", "https://other.example.com/c/conv_1"],
+    ["another page under it", `${origin}/c/conv_1/files`],
+    ["another page ending in one", `${origin}/projects/web/c/conv_1`],
+    ["a file link", `${origin}/c/conv_1?file=notes.md&fullscreen=1`],
+    ["a fragment", `${origin}/c/conv_1#item_1`],
+    ["an escaped ID", `${origin}/c/conv%201`],
+    ["an Omnigent link", `omnigent://${window.location.host}/c/conv_1`],
+  ])("ignores %s", (_label, href) => {
+    expect(sameServerSessionLinkPath(href, standalone)).toBeNull();
+  });
+
+  it("reads a link under the deployment base path, not one beside it", () => {
+    window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
+    expect(sameServerSessionLinkPath(`${origin}/proxy/6767/c/conv_1`, standalone)).toBe(
+      "/c/conv_1",
+    );
+    expect(sameServerSessionLinkPath(`${origin}/c/conv_1`, standalone)).toBeNull();
+  });
+
+  it("reads the embedding host's link only for its own workspace", () => {
+    vi.mocked(host.getOmnigentTransformShareLink).mockReturnValue(
+      (path: string) => `https://host.example.com/embed#${path}?o=42`,
+    );
+    const link = "https://host.example.com/embed#/ml/omnigent-embed/c/conv_1";
+    expect(sameServerSessionLinkPath(`${link}?o=42`, embedded)).toBe("/c/conv_1");
+    expect(sameServerSessionLinkPath(`${link}?o=7`, embedded)).toBeNull();
+    expect(sameServerSessionLinkPath(`${origin}/c/conv_1`, embedded)).toBeNull();
+  });
 });
