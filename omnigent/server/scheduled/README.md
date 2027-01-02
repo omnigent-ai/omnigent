@@ -1386,7 +1386,7 @@ not have the new delivery correlation.
 | --- | --- | --- |
 | `scheduled_run_occurrence_observed` | A replica reads a valid due occurrence it owns, before the page's startup capacity and stagger checks. No new page is read while startup capacity is full. Repeated polls are suppressed by a per-replica LRU cache of 4,096 tasks. May repeat with overlapping or changed ownership, restarts, or cache eviction; an occurrence with no owner is not logged. | `target`, `observed_at`, `rrule`, `timezone`, `schedule_anchor` |
 | `scheduled_run_claim_attempted` | The owning replica tries a due schedule occurrence, before the DB claim. May repeat on later polls. | `target` |
-| `scheduled_run_claimed` | A due occurrence or Run now request was claimed. | `target`, `host_id`, `claim_delay_seconds` |
+| `scheduled_run_claimed` | A due occurrence or Run now request was claimed. | `target`, `host_id`, `claim_delay_seconds`, `stagger_offset_seconds` (the [fire stagger](#fire-stagger) wait included in the delays; 0 when not staggered) |
 | `scheduled_run_claim_skipped` | The occurrence was already claimed, or the task changed, paused, or was deleted. | `target` |
 | `scheduled_run_session_created` | A new session was created, before owner grants and host/sandbox startup. Continued-session sends do not emit this event. | `session_id`, `session_delay_seconds` |
 | `scheduled_run_session_attached` | The executor attached or replaced its session. | `target`, `session_delay_seconds` |

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 import uuid
 from collections.abc import Callable, Collection, Sequence
 from types import SimpleNamespace
@@ -90,8 +91,9 @@ def test_offset_is_stable_and_inside_the_window() -> None:
 
 
 async def test_tasks_due_together_are_claimed_across_the_window(
-    store: SqlAlchemyScheduledTaskStore,
+    store: SqlAlchemyScheduledTaskStore, caplog: pytest.LogCaptureFixture
 ) -> None:
+    caplog.set_level(logging.INFO)
     tasks = _hourly_tasks(store, 12)
     due = tasks[0].next_run_at
     assert {task.next_run_at for task in tasks} == {due}
@@ -99,8 +101,19 @@ async def test_tasks_due_together_are_claimed_across_the_window(
     claimed_at = await _claim_times(store, due, fire_stagger=lambda: _WINDOW_S, seconds=_WINDOW_S)
 
     # Each occurrence is claimed at the first poll at or past its own offset.
-    assert claimed_at == {task.id: due + fire_offset_seconds(task.id, _WINDOW_S) for task in tasks}
+    offsets = {task.id: fire_offset_seconds(task.id, _WINDOW_S) for task in tasks}
+    assert claimed_at == {task.id: due + offsets[task.id] for task in tasks}
     assert len(set(claimed_at.values())) > 1
+    # The claim event records the planned wait, so a delay metric can leave it out.
+    claimed = [
+        record.attributes
+        for record in caplog.records
+        if getattr(record, "event_name", None) == "scheduled_run_claimed"
+    ]
+    assert {
+        event["task_id"]: (event["claim_delay_seconds"], event["stagger_offset_seconds"])
+        for event in claimed
+    } == {task_id: (offset, offset) for task_id, offset in offsets.items()}
     for task in tasks:
         [run] = store.list_runs(task.id)[0]
         # Only the moment of claiming moved: the occurrence keeps its time and key.
