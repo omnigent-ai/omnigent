@@ -13,7 +13,7 @@ from _thread import LockType
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field, replace
-from itertools import batched
+from itertools import batched, islice
 from threading import Lock
 from time import monotonic
 from typing import Any, Literal
@@ -221,7 +221,8 @@ class AgentSessionScope:
         """
         from omnigent.server.factory_turn_cap import effective_level_cap
 
-        cache = {} if cache is None else dict(cache)
+        # The cap walk reads at most 32 sessions, including its source.
+        cache = {} if cache is None else dict(islice(cache.items(), _MAX_LINEAGE))
         # Ownership reads can be keyed by a noncanonical parent ID.
         cache.update({normalize_uuid(key) or key: row for key, row in cache.items()})
         label_keys = (*SESSION_SCOPE_LABEL_KEYS, FORWARDED_INPUT_CAP_LABEL)

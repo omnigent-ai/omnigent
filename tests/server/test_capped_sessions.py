@@ -551,6 +551,26 @@ async def test_unresolved_parent_caps_allow_only_viewer_access(
                 title=f"Worker {index}",
             ).id
         app.state.permission_store.grant(ALICE, parent_id, LEVEL_OWNER)
+        from omnigent.server.routes._auth_helpers import require_access
+
+        parent_ancestry = {}
+        await require_access(
+            ALICE,
+            parent_id,
+            LEVEL_READ,
+            app.state.permission_store,
+            store,
+            ancestry=parent_ancestry,
+        )
+        assert len(parent_ancestry) == 33
+        loaded_rows = {}
+        with recorded_statements(db_uri, own_work_only=True) as statements:
+            cap = app.state.agent_session_scope.inherited_level_cap(
+                parent_id, cache=parent_ancestry, loaded_rows=loaded_rows
+            )
+        assert cap == LEVEL_READ
+        assert len(loaded_rows) == 32
+        assert statements == []
     else:
         store.set_labels(
             parent_id,
