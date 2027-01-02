@@ -791,11 +791,13 @@ def _invalidate_auth_token_factory(factory: Callable[[], str | None]) -> bool:
 class _InitialAuthTokenFactory:
     """Use a host bearer until rejection or a successful proactive refresh."""
 
-    def __init__(self, token: str, server_url: str) -> None:
+    def __init__(self, token: str, server_url: str, binding_token: str | None = None) -> None:
         """
         :param token: Current bearer obtained from the connected host.
         :param server_url: Omnigent server URL used by the fallback resolver.
+        :param binding_token: Startup credential snapshot retained for renewal.
         """
+        self._binding_token = binding_token
         self._initial_token: str | None = token
         self._last_initial_token: str = token  # retained for managed-mint proxy auth
         self._server_url = server_url
@@ -847,6 +849,7 @@ class _InitialAuthTokenFactory:
         if factory is None:
             factory = _make_auth_token_factory(
                 self._server_url,
+                binding_token=self._binding_token,
                 _allow_initial_token=False,
                 _proxy_bearer=self._last_initial_token,
             )
@@ -858,6 +861,7 @@ class _InitialAuthTokenFactory:
         if token is None and getattr(factory, "proxy_auth_failed", False):
             factory = _make_auth_token_factory(
                 self._server_url,
+                binding_token=self._binding_token,
                 _allow_initial_token=False,
                 _allow_delegated_mint=False,
             )
@@ -955,6 +959,7 @@ class _InitialAuthTokenFactory:
 def _make_auth_token_factory(
     server_url: str | None = None,
     *,
+    binding_token: str | None = None,
     _allow_initial_token: bool = True,
     _allow_delegated_mint: bool = True,
     _proxy_bearer: str | None = None,
@@ -991,6 +996,7 @@ def _make_auth_token_factory(
     - ``omnigent/host/connect.py`` for the host tunnel's WS upgrade
       headers.
 
+    :param binding_token: Startup credential snapshot, reused during renewal.
     :param credential_deadline: Optional monotonic deadline for policy-hook credentials.
         Other callers retain their existing refresh and lock behavior.
     :returns: A sync callable returning a bearer token string, or
@@ -1004,6 +1010,10 @@ def _make_auth_token_factory(
     # Also match when the caller explicitly passes the same URL the runner
     # was started with — in-runner helpers like native_policy_hook pass
     # server_url explicitly but still want the shared factory.
+    from omnigent.runner.event_redaction import runner_binding_token
+
+    if binding_token is None:
+        binding_token = runner_binding_token()
     _runner_url = os.environ.get(_RUNNER_SERVER_URL_ENV_VAR)
     if (
         _runner_auth_factory is not None
@@ -1022,7 +1032,6 @@ def _make_auth_token_factory(
     from omnigent.runner.identity import (
         RUNNER_DELEGATED_AUTH_ENV_VAR,
         RUNNER_INITIAL_AUTH_TOKEN_ENV_VAR,
-        RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR,
     )
 
     # Behind the Databricks Apps proxy (header auth) the server cannot mint a
@@ -1052,12 +1061,11 @@ def _make_auth_token_factory(
             "using host-provided bearer for runner bootstrap",
             extra={"session_id": runner_primary_session_id()},
         )
-        return _InitialAuthTokenFactory(initial_token, resolved_server_url)
+        return _InitialAuthTokenFactory(initial_token, resolved_server_url, binding_token)
 
     # Prefer the host-launched runner's owner-bound capability so user
     # credentials stay out of the runner and credential discovery is skipped.
     delegated_auth = os.environ.get(RUNNER_DELEGATED_AUTH_ENV_VAR, "").strip() == "1"
-    binding_token = os.environ.get(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, "").strip()
     # A binding token the server just refused to mint for (bare request), so
     # the managed fallback below doesn't resend the identical probe.
     refused_binding_token: str | None = None
@@ -1145,12 +1153,8 @@ def _make_auth_token_factory(
     # that binding token — refreshed on demand, so there is no static
     # credential at rest and no fixed session-length cap.
     if _allow_delegated_mint and resolved_server_url:
-        try:
-            fallback_binding_token = _runner_tunnel_binding_token_from_env()
-        except RuntimeError:
-            fallback_binding_token = None
-        if fallback_binding_token is not None and fallback_binding_token != refused_binding_token:
-            return _make_managed_mint_factory(resolved_server_url, fallback_binding_token)
+        if binding_token is not None and binding_token != refused_binding_token:
+            return _make_managed_mint_factory(resolved_server_url, binding_token)
     return None
 
 
@@ -1530,7 +1534,7 @@ def _mint_managed_owner_token(
 
 
 def _runner_tunnel_binding_token_from_env() -> str | None:
-    """Return the optional tunnel binding token from the environment.
+    """Consume the optional tunnel binding token from the environment.
 
     :returns: Secret token used to bind the WebSocket tunnel to its
         runner id, or ``None`` when the runner was started without
@@ -1539,7 +1543,7 @@ def _runner_tunnel_binding_token_from_env() -> str | None:
     """
     from omnigent.runner.identity import RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR
 
-    token = os.environ.get(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR)
+    token = os.environ.pop(RUNNER_TUNNEL_BINDING_TOKEN_ENV_VAR, None)
     if token is None:
         return None
     if not token.strip():
@@ -2133,6 +2137,7 @@ def create_app(
     auth_token_factory: Callable[[], str | None] | None = None,
     *,
     auth_resolved: bool = False,
+    binding_token: str | None = None,
 ) -> FastAPI:
     """Factory for the runner FastAPI app exposing the harness-contract subset.
 
@@ -2143,10 +2148,12 @@ def create_app(
     :param auth_resolved: Whether *auth_token_factory* is the caller's
         finished credential resolution, so ``None`` means "no credentials"
         rather than "resolve again" (which would re-probe the same endpoints).
+    :param binding_token: Consumed launch credential, shared with auth and output redaction.
     :returns: A runner FastAPI app exposing the harness-contract subset.
     """
     from omnigent.cli_auth import open_server_client
     from omnigent.runner.app import create_runner_app
+    from omnigent.runner.event_redaction import configure_runner_redaction
     from omnigent.runner.identity import (
         EXECUTION_SOURCE_ENV_VAR,
         OMNIGENT_INTERNAL_WS_ORIGIN,
@@ -2158,6 +2165,9 @@ def create_app(
     )
     from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
 
+    if binding_token is None:
+        binding_token = _runner_tunnel_binding_token_from_env()
+    configure_runner_redaction(binding_token)
     server_url = _server_url_from_env()
     runner_workspace = _runner_workspace_from_env()
     isolate_session = _runner_isolate_session_from_env()
@@ -2198,8 +2208,7 @@ def create_app(
     # Reuse the caller's factory when given (shares one resolved SDK auth +
     # token cache); otherwise build our own.
     if auth_token_factory is None and not auth_resolved:
-        auth_token_factory = _make_auth_token_factory()
-    binding_token = _runner_tunnel_binding_token_from_env()
+        auth_token_factory = _make_auth_token_factory(binding_token=binding_token)
 
     def _server_client_factory() -> httpx.AsyncClient:
         return open_server_client(
@@ -2513,8 +2522,12 @@ async def _run_tunnel_from_env() -> None:
     asyncio.get_running_loop().set_default_executor(runner_executor)
     watch_thread_pool(runner_executor, thread_name_prefix="runner", process_role="runner")
 
+    from omnigent.runner.event_redaction import configure_runner_redaction
+
+    binding_token = _runner_tunnel_binding_token_from_env()
+    configure_runner_redaction(binding_token)
     server_url = _server_url_from_env()
-    auth_token_factory = _make_auth_token_factory()
+    auth_token_factory = _make_auth_token_factory(binding_token=binding_token)
     # Write the singleton to the canonical module so it is visible to all
     # importers even when this file runs as __main__ (which Python treats as a
     # separate module object from omnigent.runner._entry). Importing the
@@ -2525,7 +2538,6 @@ async def _run_tunnel_from_env() -> None:
     _canonical_entry._set_runner_auth_factory(auth_token_factory)
     _set_runner_auth_factory(auth_token_factory)
     auth_token = auth_token_factory() if auth_token_factory is not None else None
-    binding_token = _runner_tunnel_binding_token_from_env()
     parent_pid = _runner_parent_pid_from_env()
     runner_id = get_stable_runner_id()
 
@@ -2545,7 +2557,9 @@ async def _run_tunnel_from_env() -> None:
 
     # Reuse the tunnel's token factory for the app's httpx client so the
     # runner resolves Databricks auth once at boot, not twice.
-    app = create_app(auth_token_factory=auth_token_factory, auth_resolved=True)
+    app = create_app(
+        auth_token_factory=auth_token_factory, auth_resolved=True, binding_token=binding_token
+    )
     from omnigent.native._native_forwarder_health import (
         last_post_at as native_forwarder_last_post_at,
     )

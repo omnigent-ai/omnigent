@@ -741,7 +741,7 @@ def test_create_app_reuses_a_resolved_no_credential_result(
     monkeypatch.setattr(entry_mod.httpx, "AsyncClient", _TrackingAsyncClient)
     monkeypatch.setattr(entry_mod.httpx, "Client", _TrackingSyncClient)
     monkeypatch.setattr(
-        entry_mod, "_make_auth_token_factory", lambda: resolutions.append(1) or None
+        entry_mod, "_make_auth_token_factory", lambda **_kw: resolutions.append(1) or None
     )
     monkeypatch.setattr("omnigent.runner.identity.get_stable_runner_id", lambda: "runner-test-id")
 
@@ -768,7 +768,7 @@ async def test_tunnel_boot_hands_its_auth_resolution_to_create_app(
 
     monkeypatch.setattr(entry_mod, "_runner_auth_factory", None)
     monkeypatch.setattr(entry_mod, "_server_url_from_env", lambda: "http://runner.test")
-    monkeypatch.setattr(entry_mod, "_make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(entry_mod, "_make_auth_token_factory", lambda **_kw: None)
     monkeypatch.setattr(entry_mod, "_runner_tunnel_binding_token_from_env", lambda: None)
     monkeypatch.setattr(entry_mod, "_runner_parent_pid_from_env", lambda: None)
     monkeypatch.setattr("omnigent.runner.identity.get_stable_runner_id", lambda: "runner-test-id")
@@ -777,7 +777,7 @@ async def test_tunnel_boot_hands_its_auth_resolution_to_create_app(
     with pytest.raises(_Stop):
         await entry_mod._run_tunnel_from_env()
 
-    assert seen == {"auth_token_factory": None, "auth_resolved": True}
+    assert seen == {"auth_token_factory": None, "auth_resolved": True, "binding_token": None}
 
 
 def test_make_auth_token_factory_none_without_creds_or_binding_token(
@@ -3782,8 +3782,9 @@ async def test_runner_shutdown_closes_terminal_registry(
         _terminal_registry_factory,
     )
     monkeypatch.setattr(entry_mod.httpx, "AsyncClient", _async_client_factory)
+    monkeypatch.setattr("omnigent.runner.event_redaction.EventUploadClient", _async_client_factory)
     monkeypatch.setattr(entry_mod.httpx, "Client", _sync_client_factory)
-    monkeypatch.setattr(entry_mod, "_make_auth_token_factory", lambda: None)
+    monkeypatch.setattr(entry_mod, "_make_auth_token_factory", lambda **_kw: None)
     monkeypatch.setattr(
         "omnigent.runner.identity.get_stable_runner_id",
         lambda: "runner-test-id",
@@ -5381,3 +5382,85 @@ async def test_runner_rejects_malformed_policy_modules_header(tmp_path: Path, ra
             "example_org.policies.configured_gate",
             {POLICY_MODULES_HEADER: raw},
         )
+
+
+async def test_runner_startup_keeps_binding_credential_out_of_environment(tmp_path: Path) -> None:
+    from websockets.asyncio.server import ServerConnection, serve
+
+    token = "synthetic-startup-binding"
+    hello = asyncio.get_running_loop().create_future()
+
+    async def handler(connection: ServerConnection) -> None:
+        assert connection.request is not None
+        frame = json.loads(await connection.recv())
+        hello.set_result((connection.request.headers[RUNNER_TUNNEL_TOKEN_HEADER], frame["kind"]))
+        await connection.wait_closed()
+
+    script = """
+import asyncio, os, subprocess, sys
+from omnigent.runner._entry import _run_tunnel_from_env
+from omnigent.runner.identity import strip_runner_auth_secrets
+
+async def run():
+    task = asyncio.create_task(_run_tunnel_from_env())
+    await asyncio.sleep(0)
+    assert 'OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN' not in os.environ
+    child_env = strip_runner_auth_secrets({**os.environ,
+        'OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN': 'synthetic-child-binding'})
+    output = subprocess.check_output([sys.executable, '-c',
+        "import os; print('OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN' in os.environ)"], env=child_env)
+    assert output.strip() == b'False'
+    print('credential environment cleared', flush=True)
+    await task
+
+asyncio.run(run())
+"""
+    async with serve(handler, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            script,
+            env={
+                "PATH": os.defpath,
+                "HOME": str(tmp_path),
+                "XDG_CACHE_HOME": str(tmp_path / "cache"),
+                "PYTHONPATH": str(Path.cwd()),
+                "RUNNER_SERVER_URL": f"http://127.0.0.1:{port}",
+                "OMNIGENT_RUNNER_ID": "runner-redaction-output",
+                "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP": "1",
+                "OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN": token,
+                "OMNIGENT_RUNNER_INITIAL_AUTH_TOKEN": "synthetic-bootstrap-bearer",
+            },
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            assert process.stdout is not None
+            startup_line = await asyncio.wait_for(process.stdout.readline(), timeout=budget(30))
+            assert b"credential environment cleared" in startup_line
+            received = await asyncio.wait_for(hello, timeout=budget(30))
+            assert received == (token, "hello")
+        finally:
+            if process.returncode is None:
+                process.terminate()
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=budget(30))
+        assert process.returncode == 0, stderr.decode()
+        assert b"credential environment cleared" in startup_line + stdout
+
+
+@pytest.mark.parametrize("replacement", [None, ""], ids=["none", "empty"])
+def test_runner_redaction_retains_startup_snapshot(replacement: str | None) -> None:
+    from omnigent.runner.event_redaction import (
+        configure_runner_redaction,
+        runner_binding_token,
+        runner_event_redactor,
+    )
+
+    configure_runner_redaction("snapshot-credential")
+    snapshot = runner_event_redactor()
+    configure_runner_redaction(replacement)
+    assert runner_event_redactor() is snapshot
+    assert runner_binding_token() == "snapshot-credential"
+    assert snapshot is not None
+    assert snapshot.redact("snapshot-credential") == "[REDACTED]"

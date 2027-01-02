@@ -968,7 +968,10 @@ def open_server_client(
             trust_env=trust_env,
             **kwargs,
         )
-    return httpx.AsyncClient(
+    from omnigent.runner.event_redaction import EventUploadClient, runner_event_redactor
+
+    client_type = EventUploadClient if runner_event_redactor() is not None else httpx.AsyncClient
+    return client_type(
         base_url=server_url,
         headers=pinned,
         auth=auth,

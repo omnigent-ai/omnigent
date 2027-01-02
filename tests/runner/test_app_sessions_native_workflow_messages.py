@@ -3216,3 +3216,302 @@ async def test_cold_forward_keeps_initiating_item_id(external_item: bool) -> Non
     )
     messages = _translate_input_to_messages(user_items)
     assert messages[-1]["input_item_id"] == "msg_current"
+
+
+@pytest.mark.parametrize("token", ["aB0_" * 10 + "-xY", "short-token", "z"])
+async def test_session_stream_redacts_runner_credentials(token: str) -> None:
+    from copy import deepcopy
+
+    from omnigent.runtime import pending_elicitations
+    from tests.runner.event_samples import credential_output
+
+    output, clean = credential_output(token)
+    event = {"type": "response.output_item.done", **output}
+    prompt = {
+        "type": "response.elicitation_request",
+        "elicitation_id": "redaction-prompt",
+        **output,
+    }
+    original = deepcopy(event)
+    session_id = "redaction-output"
+    async with httpx.AsyncClient(base_url="http://server.test") as server:
+        app = create_runner_app(server_client=server, auth_token=token)
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        queue.put_nowait(event)
+        queue.put_nowait(None)
+        app.state.session_event_queues[session_id] = queue
+        pending_elicitations.record_publish(session_id, prompt)
+        try:
+            async with _runner_client(app) as client:
+                response = await client.get(
+                    f"/v1/sessions/{session_id}/stream",
+                    headers={"authorization": f"Bearer {token}"},
+                )
+            assert response.status_code == 200
+            events = [
+                json.loads(line[6:])
+                for line in response.text.splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+            assert events == [
+                {"type": "session.heartbeat"},
+                {"type": prompt["type"], "elicitation_id": "redaction-prompt", **clean},
+                {"type": event["type"], **clean},
+            ]
+            assert event == original
+            assert pending_elicitations.snapshot_for(session_id) == [prompt]
+        finally:
+            pending_elicitations.resolve(session_id, "redaction-prompt")
+
+
+async def test_direct_response_redacts_runner_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import tempfile
+
+    from omnigent.runtime.harnesses import _HARNESS_MODULES
+    from omnigent.runtime.harnesses.process_manager import HarnessProcessManager
+    from tests.runner.event_samples import credential_neighbor_output
+
+    monkeypatch.setitem(_HARNESS_MODULES, "redaction-test", "tests._fixtures.runner_test_harness")
+    token, _, _ = credential_neighbor_output()
+    with tempfile.TemporaryDirectory(prefix="redaction-harness-", dir="/tmp") as root:
+        manager = HarnessProcessManager(tmp_parent=Path(root))
+        await manager.start(sweep_orphans=False)
+        try:
+            async with httpx.AsyncClient(
+                base_url="http://server.test",
+                transport=httpx.MockTransport(lambda _request: httpx.Response(200, json={})),
+            ) as server:
+                app = create_runner_app(
+                    server_client=server, process_manager=manager, auth_token=token
+                )
+                async with _runner_client(app) as client:
+                    response = await client.post(
+                        "/v1/sessions/redaction-direct/events",
+                        params={"stream": True},
+                        headers={"authorization": f"Bearer {token}"},
+                        json={
+                            "type": "message",
+                            "role": "user",
+                            "model": "test/turn-opener",
+                            "harness": "redaction-test",
+                            "content": [{"type": "input_text", "text": "hello"}],
+                        },
+                    )
+                assert response.status_code == 200, response.text
+                queue = app.state.session_event_queues["redaction-direct"]
+                published = [queue.get_nowait() for _ in range(queue.qsize())]
+                completed = next(
+                    event
+                    for event in published
+                    if isinstance(event, dict) and event.get("type") == "response.completed"
+                )
+                _, original, expected = credential_neighbor_output(completed["response"]["id"])
+                assert completed["response"] == original
+                assert original["id"] in response.text
+                assert '"status": "completed"' in response.text
+                streamed = [
+                    json.loads(line[6:])
+                    for line in response.text.splitlines()
+                    if line.startswith("data: {")
+                ]
+                assert any(
+                    event.get("type") == "response.completed" and event.get("response") == expected
+                    for event in streamed
+                )
+        finally:
+            await manager.shutdown()
+
+
+async def test_held_report_redacts_runner_credential(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OMNIGENT_RUNNER_HUMAN_WAIT_HOLD_S", "0.001")
+    token = "held-output-token"
+    session_id = "redaction-held-report"
+    body = {"content": [{"type": "input_text", "text": token}]}
+    async with httpx.AsyncClient(base_url="http://server.test") as server:
+        app = create_runner_app(server_client=server, auth_token=token)
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        app.state.session_event_queues[session_id] = queue
+        queue.put_nowait(None)
+        async with _runner_client(app) as client:
+            url = f"/v1/sessions/{session_id}/stream?accepts_input_only_failures=true"
+            headers = {"authorization": f"Bearer {token}"}
+            assert (await client.get(url, headers=headers)).status_code == 200
+            waiter = asyncio.create_task(asyncio.Event().wait())
+            app.state.claude_prompt_waiters[session_id] = waiter
+            app.state.session_message_buffers[session_id] = [body]
+
+            def report_held() -> bool:
+                app.state.has_active_work()
+                return session_id not in app.state.claude_prompt_waiters
+
+            try:
+                await poll_until_async(report_held, timeout_s=budget(5))
+                queue.put_nowait(None)
+                response = await client.get(url, headers=headers)
+                reports = [
+                    json.loads(line[6:])
+                    for line in response.text.splitlines()
+                    if line.startswith("data: {")
+                ]
+                [report] = [event for event in reports if event.get("input_only")]
+                assert report["input_content"] == [{"type": "input_text", "text": "[REDACTED]"}]
+                assert body["content"][0]["text"] == token
+            finally:
+                waiter.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await waiter
+
+
+async def test_runner_stream_redacts_non_json_output() -> None:
+    from fastapi.responses import StreamingResponse
+
+    token = "non-json-runner-credential"
+    async with httpx.AsyncClient(base_url="http://server.test") as server:
+        app = create_runner_app(server_client=server, auth_token=token)
+
+        @app.get("/redaction-output")
+        async def output() -> StreamingResponse:
+            return StreamingResponse(
+                iter([f"data: ordinary output\n\ndata: not-json {token}\n\ndata: [DONE]\n\n"]),
+                media_type="text/event-stream",
+            )
+
+        async with _runner_client(app) as client:
+            response = await client.get(
+                "/redaction-output", headers={"authorization": f"Bearer {token}"}
+            )
+        assert response.status_code == 200
+        assert response.text == (
+            "data: ordinary output\n\ndata: not-json [REDACTED]\n\ndata: [DONE]\n\n"
+        )
+
+
+async def test_session_stream_redacts_distinct_runner_credentials() -> None:
+    from omnigent.runner.event_redaction import configure_runner_redaction
+
+    auth_token = "shared-credential"
+    binding_token = "startup-shared-credential"
+    configure_runner_redaction(binding_token)
+    event = {"type": "response.output_item.done", "output": [binding_token, auth_token, "q" * 43]}
+    async with httpx.AsyncClient(base_url="http://server.test") as server:
+        app = create_runner_app(server_client=server, auth_token=auth_token)
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        queue.put_nowait(event)
+        queue.put_nowait(None)
+        app.state.session_event_queues["distinct-credentials"] = queue
+        async with _runner_client(app) as client:
+            response = await client.get(
+                "/v1/sessions/distinct-credentials/stream",
+                headers={"authorization": f"Bearer {auth_token}"},
+            )
+        assert response.status_code == 200
+        events = [
+            json.loads(line[6:])
+            for line in response.text.splitlines()
+            if line.startswith("data: {")
+        ]
+        assert events[-1] == {
+            "type": "response.output_item.done",
+            "output": ["[REDACTED]", "[REDACTED]", "q" * 43],
+        }
+        assert event["output"] == [binding_token, auth_token, "q" * 43]
+
+
+@pytest.mark.parametrize("media_type", ["text/event-stream", "Text/Event-Stream"])
+async def test_runner_sse_redaction_drops_content_length(media_type: str) -> None:
+    from fastapi.responses import Response
+
+    token = "length-credential-" * 4
+    body = "data: " + json.dumps({"text": token}) + "\n\n"
+    expected = "data: " + json.dumps({"text": "[REDACTED]"}) + "\n\n"
+    assert len(expected) < len(body)
+    async with httpx.AsyncClient(base_url="http://server.test") as server:
+        app = create_runner_app(server_client=server, auth_token=token)
+
+        @app.get("/redaction-buffered-output")
+        async def output() -> Response:
+            return Response(content=body, media_type=media_type)
+
+        async with _runner_client(app) as client:
+            response = await client.get(
+                "/redaction-buffered-output", headers={"authorization": f"Bearer {token}"}
+            )
+        assert response.status_code == 200
+        assert "content-length" not in response.headers
+        assert response.content == expected.encode()
+
+
+@pytest.mark.parametrize("case", ["no-space", "private-key", "mixed-data", "benign"])
+async def test_runner_redacts_joined_sse_data(case: str) -> None:
+    from fastapi.responses import StreamingResponse
+
+    from tests.runner.event_samples import sse_redaction_output
+
+    token = "frame-runner-credential"
+    body, expected, expected_payload = sse_redaction_output(case, token)
+    async with httpx.AsyncClient(base_url="http://server.test") as server:
+        app = create_runner_app(server_client=server, auth_token=token)
+
+        @app.get("/redaction-frame-output")
+        async def output() -> StreamingResponse:
+            return StreamingResponse(
+                iter(body[index : index + 1] for index in range(len(body))),
+                media_type="text/event-stream",
+            )
+
+        async with _runner_client(app) as client:
+            response = await client.get(
+                "/redaction-frame-output", headers={"authorization": f"Bearer {token}"}
+            )
+        assert response.status_code == 200
+        assert response.content == expected
+        data = []
+        for line in response.text.splitlines():
+            name, _, value = line.partition(":")
+            if name == "data":
+                data.append(value.removeprefix(" "))
+        assert "\n".join(data) == expected_payload
+        if case in {"no-space", "mixed-data"}:
+            # The direct-turn consumer decodes only the first data line as JSON.
+            first = next(line for line in response.text.split("\n") if line.startswith("data:"))
+            assert json.loads(first[5:].strip()) == json.loads(expected_payload)
+
+
+async def test_runner_redacts_chunked_sse_like_whole_response() -> None:
+    from itertools import pairwise
+
+    from fastapi.responses import StreamingResponse
+
+    token = "chunked-runner-credential"
+    payload = {"text": token, "kept": "ordinary " * 1024}
+    body = ("event: output\r\nid: frame-1\r\ndata:" + json.dumps(payload) + "\r\n\r\n").encode()
+    expected = (
+        "event: output\nid: frame-1\ndata: "
+        + json.dumps({**payload, "text": "[REDACTED]"})
+        + "\n\n"
+    ).encode()
+    cuts = sorted(
+        {0, len(body), *range(0, len(body), 31)}
+        | {index + 1 for index, value in enumerate(body) if value == 13}
+    )
+    chunks = [body[start:end] for start, end in pairwise(cuts)]
+    assert any(chunk.endswith(b"\r") for chunk in chunks)
+    async with httpx.AsyncClient(base_url="http://server.test") as server:
+        app = create_runner_app(server_client=server, auth_token=token)
+
+        @app.get("/redaction-chunked-output")
+        async def output(fragmented: bool = False) -> StreamingResponse:
+            return StreamingResponse(
+                iter(chunks if fragmented else [body]), media_type="text/event-stream"
+            )
+
+        async with _runner_client(app) as client:
+            headers = {"authorization": f"Bearer {token}"}
+            whole = await client.get("/redaction-chunked-output", headers=headers)
+            fragmented = await client.get(
+                "/redaction-chunked-output", params={"fragmented": True}, headers=headers
+            )
+        assert whole.status_code == fragmented.status_code == 200
+        assert whole.content == fragmented.content == expected

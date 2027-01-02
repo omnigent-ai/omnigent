@@ -529,6 +529,14 @@ def _reset_runner_catalog_cache() -> Generator[None, None, None]:
 
 
 @pytest.fixture(autouse=True)
+def _reset_runner_redaction() -> None:
+    """Each test starts without another runner's credential snapshot."""
+    module = sys.modules.get("omnigent.runner.event_redaction")
+    if module is not None:
+        module._runner_redactor = None
+
+
+@pytest.fixture(autouse=True)
 def _reset_databricks_auth_memory() -> None:
     """
     Start every test without shared Databricks token sources or remembered profiles.

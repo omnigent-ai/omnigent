@@ -1940,6 +1940,16 @@ def create_runner_app(
     from omnigent.runner.logging_context import RunnerLogContextMiddleware
 
     app.add_middleware(RunnerLogContextMiddleware)
+    from omnigent.runner.event_redaction import (
+        EventRedactor,
+        RunnerEventRedactionMiddleware,
+        runner_event_redactor,
+    )
+
+    event_redactor = runner_event_redactor() or EventRedactor(None)
+    if auth_token:
+        event_redactor = EventRedactor(event_redactor.binding_token, auth_token)
+    app.add_middleware(RunnerEventRedactionMiddleware, redactor=event_redactor)
     mcp_execution_registry = McpExecutionRegistry()
     app.state.mcp_execution_registry = mcp_execution_registry
 
@@ -12402,7 +12412,10 @@ def create_runner_app_from_env() -> FastAPI:
     if not server_url:
         raise RuntimeError("RUNNER_SERVER_URL is required for the runner subprocess factory")
     from omnigent.cli_auth import open_server_client
+    from omnigent.runner._entry import _runner_tunnel_binding_token_from_env
+    from omnigent.runner.event_redaction import configure_runner_redaction
 
+    configure_runner_redaction(_runner_tunnel_binding_token_from_env())
     server_client = open_server_client(server_url, timeout=httpx.Timeout(5.0, read=None))
     return create_runner_app(server_client=server_client)
 

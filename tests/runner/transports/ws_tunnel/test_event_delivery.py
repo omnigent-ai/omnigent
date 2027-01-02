@@ -656,3 +656,115 @@ async def test_disconnect_during_failed_send_leaves_no_unretrieved_future_error(
     await asyncio.sleep(0)
     assert dispatcher._pending == {}
     assert not reported
+
+
+@pytest.mark.parametrize("token", ["aB0_" * 10 + "-xY", "short-token", "z"])
+@pytest.mark.parametrize("delivery", ["http", "tunnel", "fallback", "batch", "content", "preview"])
+async def test_uploaded_output_redacts_runner_credentials(
+    monkeypatch: pytest.MonkeyPatch, token: str, delivery: str
+) -> None:
+    from copy import deepcopy
+
+    from omnigent.cli_auth import open_server_client
+    from omnigent.runner._entry import _make_auth_token_factory
+    from tests.runner.event_samples import credential_output, pem_block, pem_marker
+
+    monkeypatch.setenv("RUNNER_SERVER_URL", "http://server.test")
+    monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_BINDING_TOKEN", token)
+    monkeypatch.setenv("OMNIGENT_RUNNER_INITIAL_AUTH_TOKEN", "synthetic-bootstrap-bearer")
+    factory = _make_auth_token_factory(_proxy_bearer="synthetic-bootstrap-bearer")
+    assert factory is not None
+    output, clean = credential_output(token)
+    # Keep this batch eligible for the tunnel; the larger malformed input is covered by HTTP.
+    if delivery in {"tunnel", "content", "preview"}:
+        output["nested"][0]["output"][12] = f"prefix kept\n{pem_marker('BEGIN', 'PRIVATE KEY')}"
+        clean["nested"][0]["output"][12] = "prefix kept\n[REDACTED]"
+    event = {**_ITEM, "data": {**_ITEM["data"], "item_data": output}}
+    expected = {**_ITEM, "data": {**_ITEM["data"], "item_data": clean}}
+    if delivery == "preview":
+        event = {"type": "external_output_text_delta", "data": output}
+        expected = {"type": "external_output_text_delta", "data": clean}
+    original = deepcopy(event)
+    received: list[tuple[str, object]] = []
+    dispatcher = RunnerEventDispatcher()
+
+    async def send(text: str) -> None:
+        frame = decode_frame(text)
+        assert isinstance(frame, EventBatchFrame)
+        received.append(("tunnel", frame.events[0]))
+        dispatcher.acknowledge(EventAckFrame(frame.id, len(frame.events)))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        received.append(("http", json.loads(request.content)))
+        return httpx.Response(202, json={"queued": False})
+
+    if delivery != "fallback":
+        dispatcher.ready(send)
+    value = [event] if delivery == "batch" else event
+    async with open_server_client(
+        "http://server.test",
+        transport=httpx.MockTransport(handler),
+        event_dispatcher=None if delivery == "http" else dispatcher,
+    ) as client:
+        if delivery == "content":
+            content = json.dumps(value).encode()
+            response = await client.post(
+                _URL,
+                content=content,
+                headers={"content-type": "application/json", "content-length": str(len(content))},
+            )
+        else:
+            response = await client.post(_URL, json=value)
+    assert response.status_code == 202
+    transport = "tunnel" if delivery in {"tunnel", "content", "preview"} else "http"
+    assert received == [(transport, [expected] if delivery == "batch" else expected)]
+    assert event == original
+
+    from omnigent.runner import event_redaction
+
+    redactor = event_redaction.runner_event_redactor()
+    assert redactor is not None
+    unchanged = {"output": ["ordinary output", "q" * 43, 12, None, True]}
+    assert redactor.redact(unchanged) is unchanged
+    clean_event = redactor.redact({"safe": unchanged, "output": token})
+    assert clean_event["safe"] is unchanged
+    assert clean_event["output"] == "[REDACTED]"
+    assert (
+        event_redaction.EventRedactor("PRIVATE").redact(pem_block("PRIVATE KEY")) == "[REDACTED]"
+    )
+
+
+def test_event_redaction_redacts_pgp_private_output() -> None:
+    from omnigent.runner.event_redaction import EventRedactor
+    from tests.runner.event_samples import pem_block
+
+    private = pem_block("PGP PRIVATE KEY BLOCK")
+    public = pem_block("PGP PUBLIC KEY BLOCK")
+    event = {"output": [private, public]}
+    assert EventRedactor(None).redact(event) == {"output": ["[REDACTED]", public]}
+    assert event == {"output": [private, public]}
+
+
+@pytest.mark.parametrize("cut", ["body", "end-line"])
+def test_event_redaction_redacts_cut_off_private_output(cut: str) -> None:
+    from omnigent.runner.event_redaction import EventRedactor
+    from tests.runner.event_samples import pem_marker
+
+    text = f"prefix kept\n{pem_marker('BEGIN', 'RSA PRIVATE KEY')}\nexample"
+    if cut == "end-line":
+        text += "\n" + pem_marker("END", "RSA PRIVATE KEY").removesuffix("ATE KEY-----")
+    assert EventRedactor(None).redact(text) == "prefix kept\n[REDACTED]"
+
+
+def test_event_redaction_preserves_ordinary_neighbor_output() -> None:
+    from omnigent.runner.event_redaction import EventRedactor
+    from tests.runner.event_samples import credential_neighbor_output
+
+    token, event, expected = credential_neighbor_output()
+    original = dict(event)
+    clean = EventRedactor(token).redact(event)
+    assert clean["id"] == event["id"]
+    assert "status" in clean
+    assert clean["status"] == event["status"]
+    assert clean == expected
+    assert event == original
