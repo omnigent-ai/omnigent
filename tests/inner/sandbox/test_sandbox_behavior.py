@@ -33,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import pytest
@@ -182,6 +183,62 @@ def test_sandbox_blocks_shell_write_outside_cwd(
         f"Host filesystem mutated at {outside_target!r}; the sandbox failed "
         "to block the write end-to-end."
     )
+
+
+async def test_sandbox_file_tools_isolate_live_workspaces(
+    tmp_path: Path,
+    active_sandbox_spec_factory: Callable[..., OSEnvSandboxSpec],
+    sandbox_pythonpath_env: None,
+) -> None:
+    """File-tool grants and helper lifetimes remain local to each workspace."""
+    environments = []
+    outputs = []
+    phrases = ("Amber apples stay with alpha.\n", "Blue berries stay with beta.\n")
+    with ExitStack() as cleanup:
+        for name, phrase in zip(("alpha", "beta"), phrases, strict=True):
+            workspace = tmp_path / name
+            workspace.mkdir()
+            environment = create_os_environment(
+                OSEnvSpec(
+                    type="caller_process",
+                    cwd=str(workspace),
+                    sandbox=active_sandbox_spec_factory(
+                        write_paths=[str(workspace)],
+                        allow_network=False,
+                    ),
+                )
+            )
+            assert environment is not None
+            environments.append(cleanup.enter_context(closing(environment)))
+            result = await environment.write("note.txt", phrase)
+            assert result.get("created") is True, result
+            result = await environment.read("note.txt")
+            assert result.get("content") == phrase, result
+            outputs.append(workspace / "note.txt")
+
+        processes = [environment._helper._proc for environment in environments]
+        assert all(process is not None and process.poll() is None for process in processes)
+        assert processes[0].pid != processes[1].pid
+
+        for environment, peer_output in zip(environments, reversed(outputs), strict=True):
+            result = await environment.read(str(peer_output))
+            assert "no sandbox read grant" in result.get("error", ""), result
+            result = await environment.write(str(peer_output), "Unexpected replacement.\n")
+            assert "no sandbox write grant" in result.get("error", ""), result
+        assert [output.read_text() for output in outputs] == list(phrases)
+
+        environments[0].close()
+        assert processes[0].wait(timeout=10) is not None
+        result = await environments[1].edit(
+            "note.txt", old_text=phrases[1], new_text="Beta survived alpha closing.\n"
+        )
+        assert "error" not in result, result
+        assert environments[1]._helper._proc is processes[1]
+        assert processes[1].poll() is None
+        assert outputs[1].read_text() == "Beta survived alpha closing.\n"
+
+    for process in processes:
+        assert process.wait(timeout=10) is not None
 
 
 def test_sandbox_provides_writable_scratch_tmpdir(
