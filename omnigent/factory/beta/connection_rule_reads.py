@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import itertools
 import logging
+import re
 from typing import Any, TypeGuard
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -250,11 +251,19 @@ class RuleBody(ReplySettingsBody):
 
 
 def _new_rule(caller: BetaCaller, body: RuleBody, now: int) -> ConnectionRule:
-    """The rule *body* asks for on one source, keyed by that source's stable id alone."""
+    """The rule *body* asks for on one source, keyed by that source's stable id alone, with
+    the fields its items' URLs need."""
     provider = PROVIDERS[body.provider]
     id_field = SOURCE_ID_FIELDS[body.provider]
-    names = (id_field, provider.source_name)
+    names = (id_field, provider.source_name, *provider.url_scope_fields)
     scope = {name: body.source_scope[name] for name in names if name in body.source_scope}
+    for name, pattern in provider.url_scope_fields.items():
+        value = scope.get(name)
+        if value is not None and not (isinstance(value, str) and re.fullmatch(pattern, value)):
+            raise OmnigentError(
+                f"Give the source's {name} as {provider.name} writes it",
+                code=ErrorCode.INVALID_INPUT,
+            )
     scope_key = source_scope_key(body.provider, scope)
     if (
         scope_key is None

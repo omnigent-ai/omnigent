@@ -25,10 +25,17 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRule,
     ConnectionRuleStore,
     connection_owner,
+    parse_first_line,
 )
 from omnigent.factory.beta.rule_watcher import rule_id, rule_payload, rule_target, save_rule
 from omnigent.factory.beta.slack_manager import watcher_configuration
-from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS, watcher_target
+from omnigent.factory.connectors.jira import browse_url
+from omnigent.factory.managed_tasks import (
+    PROVIDERS,
+    RULE_PROVIDERS,
+    first_line_text,
+    watcher_target,
+)
 from omnigent.factory.session_messaging import forwarding_destination
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
@@ -267,8 +274,13 @@ async def test_the_owner_saves_one_rule_per_source_whose_watcher_runs_beside_the
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", RULE_PROVIDERS)
-async def test_a_client_sent_site_url_is_never_stored(make: Any, provider: str) -> None:
+@pytest.mark.parametrize(
+    "provider",
+    [name for name in RULE_PROVIDERS if "site_url" not in PROVIDERS[name].url_scope_fields],
+)
+async def test_a_client_sent_site_url_is_dropped_where_links_dont_use_it(
+    make: Any, provider: str
+) -> None:
     app, client, project = await rule_project(make)
     instance, scope, event = SOURCES[provider]
     sent = {**scope, "site_url": "https://example.test"}
@@ -284,6 +296,35 @@ async def test_a_client_sent_site_url_is_never_stored(make: Any, provider: str) 
         refusal = f"This server can't run this {definition.name} watcher."
         assert (response.status_code, response.json()["error"]["message"]) == (409, refusal)
         assert (rules, app.state.scheduled_task_store.list()) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_a_jira_rule_keeps_the_site_its_forwards_link_to(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Jira rule keeps its site, so its forwards' links can be built; a site that isn't a
+    Jira Cloud address is refused before anything is stored."""
+    make_live(monkeypatch, "jira")
+    app, client, project = await rule_project(make)
+    instance, scope, event = SOURCES["jira"]
+    body = _body(provider="jira", provider_instance=instance, events=[event])
+    other = {**scope, "site_url": "https://jira.example.test"}
+    refused = await save(client, project, {**body, "source_scope": other})
+    assert (refused.status_code, refused.json()["error"]["message"]) == (
+        400,
+        "Give the source's site_url as Jira writes it",
+    )
+    site = {**scope, "site_url": "https://example.atlassian.net"}
+    response = await save(client, project, {**body, "source_scope": site})
+    assert response.status_code == 200, response.text
+    beta = app.state.factory.beta
+    rule = ConnectionRuleStore(beta).get(project, response.json()["id"])
+    assert rule is not None and rule.source_scope == site
+    url = browse_url(site["site_url"], "EXAMPLE-1")
+    line = first_line_text(PROVIDERS["jira"], "EXAMPLE", "1", event, url, "10001")
+    occurrence = parse_first_line(rule, line)
+    assert occurrence is not None
+    assert beta.accept_forwarded(rule, rule.manager_task_id, occurrence).receipt is not None
 
 
 #: Scopes that only name their source, then GitHub repository ids that aren't positive numbers.

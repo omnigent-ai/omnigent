@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import time
 import uuid
 from collections.abc import Callable
@@ -66,6 +65,7 @@ from omnigent.factory.managed_tasks import (
     WatcherTarget,
     connection_label,
     document_provider,
+    first_line_source,
     is_connection_watcher,
     start_failed_reason,
     target_provider,
@@ -154,10 +154,9 @@ def watcher_configuration(
         if (
             provider is None
             or not provider.live
-            or provider.first_line is None
             or not isinstance(source, str)
-            or not re.fullmatch(provider.first_line.source_pattern, source)
             or not isinstance(scope, dict)
+            or first_line_source(provider, scope) is None
             or source_scope_key(provider.source, scope) is None
             or not isinstance(events, list)
             or not events
