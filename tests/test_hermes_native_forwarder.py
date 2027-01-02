@@ -215,6 +215,111 @@ def test_discover_session_id_v11_no_cwd_binds_lone_session(tmp_path: Path) -> No
     assert f._discover_session_id(db, str(tmp_path), 2000.0) is None
 
 
+def test_isolated_discovery_waits_for_transcript(tmp_path: Path) -> None:
+    db = tmp_path / "state.db"
+    _seed_db_v11(db, started_at=1000.0, session_id="startup")
+    with sqlite3.connect(db) as con:
+        con.execute("DELETE FROM messages WHERE session_id = 'startup'")
+        con.execute("INSERT INTO sessions VALUES ('helper', 'local', 1001.0, 'startup')")
+        con.execute(
+            "INSERT INTO messages(session_id, role, content) VALUES (?, 'assistant', 'Helper')",
+            ("helper",),
+        )
+    assert f._discover_session_id(db, str(tmp_path), 999.0, require_messages=True) is None
+    assert f._discover_session_id(db, str(tmp_path), 999.0) is None
+
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO sessions VALUES ('chat', 'local', 1002.0, NULL)")
+        con.execute(
+            "INSERT INTO messages(session_id, role, content) VALUES ('chat', 'assistant', 'Hello')"
+        )
+    assert f._discover_session_id(db, str(tmp_path), 999.0, require_messages=True) == "chat"
+
+    with sqlite3.connect(db) as con:
+        con.execute("INSERT INTO sessions VALUES ('other', 'local', 1003.0, NULL)")
+        con.execute(
+            "INSERT INTO messages(session_id, role, content) VALUES (?, 'assistant', 'Other')",
+            ("other",),
+        )
+    assert f._discover_session_id(db, str(tmp_path), 999.0, require_messages=True) is None
+
+
+@pytest.mark.parametrize("prior_binding", [None, "startup"])
+def test_isolated_forwarder_mirrors_chat_after_empty_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior_binding: str | None
+) -> None:
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, Mock
+
+    bridge_dir = tmp_path / "bridge"
+    home = bridge_dir / "hermes_home"
+    home.mkdir(parents=True)
+    db = home / "state.db"
+    _seed_db_v11(db, started_at=1000.0, session_id="startup")
+    with sqlite3.connect(db) as con:
+        con.execute("DELETE FROM messages")
+    if prior_binding is not None:
+        assert f._write_state(
+            bridge_dir, f._ForwardState(hermes_session_id=prior_binding, launch_epoch_s=999.0)
+        )
+
+    async def verify() -> None:
+        reply_posted = asyncio.Event()
+        client = AsyncMock()
+
+        async def patch(_url, *, json):
+            if json["external_session_id"] == "startup":
+                with sqlite3.connect(db) as con:
+                    con.execute("INSERT INTO sessions VALUES ('chat', 'local', 1001.0, NULL)")
+                    con.executemany(
+                        "INSERT INTO messages(session_id, role, content) VALUES ('chat', ?, ?)",
+                        [("user", "ping"), ("assistant", "PONG_4242")],
+                    )
+            return Mock()
+
+        async def post(_url, *, json):
+            if json["type"] == "external_conversation_item":
+                item = json["data"]["item_data"]
+                if item.get("role") == "assistant":
+                    assert item["content"] == [{"type": "output_text", "text": "PONG_4242"}]
+                    reply_posted.set()
+            return Mock()
+
+        client.patch.side_effect = patch
+        client.post.side_effect = post
+
+        @asynccontextmanager
+        async def fake_server(*_args, **_kwargs):
+            yield client
+
+        monkeypatch.setattr("omnigent.cli_auth.open_server_client", fake_server)
+        task = asyncio.create_task(
+            f.forward_hermes_store_to_session(
+                base_url="http://example.test",
+                headers={},
+                session_id="conv_hermes",
+                bridge_dir=bridge_dir,
+                agent_name="hermes-native-ui",
+                workspace=str(tmp_path),
+                launch_epoch_s=999.0,
+                db_path=db,
+                poll_interval_s=0,
+            )
+        )
+        try:
+            await asyncio.wait_for(reply_posted.wait(), timeout=2.0)
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        session_ids = [
+            call.kwargs["json"]["external_session_id"] for call in client.patch.await_args_list
+        ]
+        assert session_ids == ["startup", "chat"]
+
+    asyncio.run(verify())
+
+
 def test_read_new_items_v11_no_active_column(tmp_path: Path) -> None:
     """Message read must not require the dropped ``active`` column (schema 11)."""
     db = tmp_path / "state.db"

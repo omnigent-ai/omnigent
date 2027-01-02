@@ -422,6 +422,7 @@ def _discover_session_id(
     launch_epoch_s: float,
     *,
     excluded: frozenset[str] = frozenset(),
+    require_messages: bool = False,
 ) -> str | None:
     """Return this terminal's Hermes ``sessions.id``, or ``None`` if not yet present.
 
@@ -437,6 +438,7 @@ def _discover_session_id(
     :param workspace: The terminal's working directory (realpath-normalized).
     :param launch_epoch_s: Wall-clock seconds when this terminal launched.
     :param excluded: Hermes session ids already claimed by a live sibling.
+    :param require_messages: Restrict isolated-store discovery to root sessions with messages.
     :returns: The matching ``sessions.id``, or ``None``.
     """
     con = _connect_ro(db_path)
@@ -447,21 +449,25 @@ def _discover_session_id(
     # Select it only when present; otherwise treat every row as cwd-less and
     # rely on the started_at-since-launch fallback below (the newest lone
     # session started after this terminal launched is this terminal's session).
-    has_cwd = "cwd" in _table_columns(con, "sessions")
+    columns = _table_columns(con, "sessions")
+    cwd_column = "cwd" if "cwd" in columns else "NULL"
+    root_filter = (
+        " AND parent_session_id IS NULL"
+        if require_messages and "parent_session_id" in columns
+        else ""
+    )
+    message_filter = (
+        " AND EXISTS (SELECT 1 FROM messages WHERE session_id = sessions.id)"
+        if require_messages
+        else ""
+    )
     try:
-        if has_cwd:
-            rows = con.execute(
-                "SELECT id, cwd FROM sessions WHERE started_at >= ? ORDER BY started_at DESC",
-                (floor_s,),
-            ).fetchall()
-        else:
-            rows = [
-                (sid, None)
-                for (sid,) in con.execute(
-                    "SELECT id FROM sessions WHERE started_at >= ? ORDER BY started_at DESC",
-                    (floor_s,),
-                ).fetchall()
-            ]
+        rows = con.execute(
+            f"SELECT id, {cwd_column} FROM sessions WHERE started_at >= ?"
+            f"{root_filter}{message_filter}"
+            " ORDER BY started_at DESC",
+            (floor_s,),
+        ).fetchall()
     except sqlite3.Error as exc:
         _warn_sqlite_once("session discovery", exc)
         return None
@@ -1101,6 +1107,7 @@ async def forward_hermes_store_to_session(
     db = db_path or default_state_db()
     persisted = _read_state(bridge_dir)
     hermes_session_id: str | None = persisted.hermes_session_id
+    isolated_store = db.resolve() == (bridge_dir / "hermes_home" / "state.db").resolve()
     last_id = persisted.last_id if hermes_session_id is not None else 0
     # A row whose mirroring failed partway, and how many of its items already
     # posted; both ``0`` when ``last_id`` is a clean fully-mirrored high-water mark.
@@ -1124,6 +1131,22 @@ async def forward_hermes_store_to_session(
         compaction_persisted = False
         while True:
             try:
+                if isolated_store and last_id == 0 and partial_row_id == 0:
+                    # Keep the startup binding available to clients that wait
+                    # for a session ID, then follow the real chat once it speaks.
+                    populated = await asyncio.to_thread(
+                        _discover_session_id, db, workspace, launch_epoch_s, require_messages=True
+                    )
+                    if (
+                        populated is not None
+                        and populated != hermes_session_id
+                        and not await asyncio.to_thread(
+                            _session_claimed_by_other, bridge_dir, populated, launch_epoch_s
+                        )
+                    ):
+                        hermes_session_id = populated
+                        active_turn_id = None
+                        _external_id_synced = False
                 if hermes_session_id is None:
                     resolved = await asyncio.to_thread(
                         _discover_session_id, db, workspace, launch_epoch_s
