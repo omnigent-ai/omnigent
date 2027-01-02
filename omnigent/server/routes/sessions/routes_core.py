@@ -2577,6 +2577,14 @@ def register_core_routes(
                 exc,
             )
             return False
+        except Exception:  # the create already succeeded
+            _logger.warning(
+                "Keeping worktree %s of session %s after its launch failed",
+                worktree_path,
+                session_id,
+                exc_info=True,
+            )
+            return False
         try:
             unbound = await asyncio.to_thread(
                 conversation_store.clear_host_binding,

@@ -998,3 +998,31 @@ async def test_launch_failure_keeps_worktree_it_cannot_safely_remove(
     assert conv.runner_id is not None
     assert conv.git_branch == "feature/leak"
     assert conv.workspace is not None
+
+
+async def test_refused_launch_keeps_worktree_when_the_host_lookup_fails(
+    register_host: RegisterHost,
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host-store error during cleanup still returns the created session, bound as before."""
+    cap = register_host(launch_status="failed")
+    get_host = app.state.host_store.get_host
+
+    def failing_get_host(host_id: str, **kwargs: Any) -> Any:
+        if kwargs.get("include_deleted"):
+            raise RuntimeError("host store unavailable")
+        return get_host(host_id, **kwargs)
+
+    monkeypatch.setattr(app.state.host_store, "get_host", failing_get_host)
+
+    session_id = await _create_git_session(
+        client, "wt-host-lookup-fails-agent", {"branch_name": "feature/leak"}
+    )
+
+    assert cap.remove == []
+    conv = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conv is not None
+    assert (conv.host_id, conv.git_branch) == (_HOST_ID, "feature/leak")
