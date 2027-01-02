@@ -6,7 +6,7 @@ All trusted inputs must be fetched by the owning boundary for each invocation.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Annotated, Literal, Protocol
 
@@ -269,8 +269,49 @@ def _independent(
     return not bool(source_tree & reviewer_tree)
 
 
+def _checked_lookup(original: GrantLookup, verified: VerifiedGrantContext) -> GrantLookup:
+    current = original.current
+    _require(len(current.reviewers) <= MAX_REVIEWER_CANDIDATES, "reviewer_bound")
+    target = original.destination
+    accountable = [
+        session.conversation
+        for session in verified.sessions
+        if session.conversation.id == current.accountable_role.active_session_id
+    ]
+    _require(len(accountable) == 1 and target is not None, "unverified_launch")
+    source = accountable[0]
+    assert target is not None
+    _require(
+        source.project_id == current.project.id
+        and source.labels.get(PROJECT_IDENTITY_LABEL_KEY) == current.accountable_role.id
+        and not source.archived
+        and not is_session_closed(source.labels, source.title, conversation_id=source.id)
+        and (source.id, source.runner_id, source.host_id)
+        == (
+            target.host_launch.session_id,
+            target.host_launch.runner_id,
+            target.host_launch.host_id,
+        ),
+        "unverified_launch",
+    )
+    requester = _actor(current.requester, verified)
+    reviewers = []
+    for candidate in current.reviewers:
+        try:
+            rebuilt = _actor(candidate, verified)
+            if _independent(rebuilt, requester, verified):
+                reviewers.append(rebuilt)
+        except (GrantOperationError, OmnigentError):
+            continue
+    return replace(
+        original,
+        actor=_actor(original.actor, verified),
+        current=replace(current, requester=requester, reviewers=tuple(reviewers)),
+    )
+
+
 class _Attempt:
-    """Forward one frozen lookup and one CAS to the existing operation contract."""
+    """One frozen lookup/CAS, with one receipt-only reread after a CAS loss."""
 
     def __init__(
         self,
@@ -278,30 +319,50 @@ class _Attempt:
         original: GrantLookup,
         checked: GrantLookup,
         enabled: Callable[[], bool],
-        clock: TrustedGrantClock | None = None,
+        verified: VerifiedGrantContext,
     ) -> None:
         self.store, self.original, self.checked = store, original, checked
         self.enabled = enabled
-        self.clock = clock
+        self.verified = verified
         self.used = False
+        self.operation_id: str | None = None
+        self.commit_called = False
+        self.committed: bool | None = None
+        self.committed_record: GrantRecord | None = None
+        self.receipt_lookup_available = False
 
     def lookup(self, key: GrantKey, actor: ActorKey, operation_id: str) -> GrantLookup:
-        _require(not self.used, "conditional_conflict")
         _require(self.enabled(), "unavailable")
-        self.used = True
         _require(
             key == self.checked.key and actor == self.checked.actor.key and bool(operation_id),
             "actor_mismatch",
         )
+        if self.used:
+            _require(
+                self.receipt_lookup_available and operation_id == self.operation_id,
+                "conditional_conflict",
+            )
+            self.receipt_lookup_available = False
+            self.checked = _checked_lookup(
+                self.store.lookup(key, actor, operation_id), self.verified
+            )
+            return self.checked
+        self.used = True
+        self.operation_id = operation_id
         return self.checked
 
     def commit(
         self, expected: GrantLookup, record: GrantRecord, receipt: GrantReceipt, audit: GrantAudit
     ) -> bool:
-        _require(expected == self.checked, "stale_lookup")
+        _require(self.used and not self.commit_called, "conditional_conflict")
+        _require(
+            expected == self.checked and receipt.command.operation_id == self.operation_id,
+            "stale_lookup",
+        )
         _require(self.enabled(), "unavailable")
+        self.commit_called = True
         if receipt.command.action in ("request", "approve"):
-            clock = self.clock
+            clock = self.verified.clock
             refusal = _clock_refusal(
                 clock.host_clock_bound_us if clock is not None else None,
                 self.checked.project_clock_bound_us,
@@ -311,7 +372,12 @@ class _Attempt:
                 clock is not None and clock.destination == self.checked.destination,
                 "unverified_clock_provenance",
             )
-        return self.store.commit(self.original, record, receipt, audit)
+        self.committed = self.store.commit(self.original, record, receipt, audit)
+        if self.committed:
+            self.committed_record = record
+        else:
+            self.receipt_lookup_available = receipt.command.action not in ("ack", "recover_revoke")
+        return self.committed
 
 
 class FactoryGrantAdapter:
@@ -326,13 +392,16 @@ class FactoryGrantAdapter:
         self._store, self._context, self._enabled, self._sink = store, context, enabled, sink
 
     def visible(self) -> bool:
-        return self._enabled is not None and deployment_gate_enabled(
-            self._enabled, "factory_grant_adapter"
+        return (
+            self._store is not None
+            and self._enabled is not None
+            and deployment_gate_enabled(self._enabled, "factory_grant_adapter")
         )
 
     def _prepare(
         self, grant_id: str, operation_id: str
     ) -> tuple[VerifiedGrantContext, GrantLookup, GrantLookup, AuthenticatedGrantActor]:
+        _require(self.visible(), "unavailable")
         verified = self._context()
         _require(len(verified.sessions) <= MAX_REVIEWER_CANDIDATES + 2, "session_bound")
         authenticated = verified.authenticated
@@ -345,55 +414,58 @@ class FactoryGrantAdapter:
         key = GrantKey(authenticated.workspace_id, supplied.caller.project.id, grant_id)
         _require(self.visible(), "unavailable")
         original = self._store.lookup(key, supplied.key, operation_id)
-        current = original.current
-        _require(len(current.reviewers) <= MAX_REVIEWER_CANDIDATES, "reviewer_bound")
-        target = original.destination
-        accountable = [
-            s.conversation
-            for s in verified.sessions
-            if s.conversation.id == current.accountable_role.active_session_id
-        ]
-        _require(len(accountable) == 1 and target is not None, "unverified_launch")
-        source = accountable[0]
-        assert target is not None
-        _require(
-            source.project_id == current.project.id
-            and source.labels.get(PROJECT_IDENTITY_LABEL_KEY) == current.accountable_role.id
-            and not source.archived
-            and not is_session_closed(source.labels, source.title, conversation_id=source.id)
-            and (source.id, source.runner_id, source.host_id)
-            == (
-                target.host_launch.session_id,
-                target.host_launch.runner_id,
-                target.host_launch.host_id,
-            ),
-            "unverified_launch",
-        )
-        requester = _actor(current.requester, verified)
-        reviewers = []
-        for candidate in current.reviewers:
-            try:
-                rebuilt = _actor(candidate, verified)
-                if _independent(rebuilt, requester, verified):
-                    reviewers.append(rebuilt)
-            except (GrantOperationError, OmnigentError):
-                continue
-        checked = replace(
-            original,
-            actor=_actor(original.actor, verified),
-            current=replace(current, requester=requester, reviewers=tuple(reviewers)),
-        )
+        checked = _checked_lookup(original, verified)
         return verified, original, checked, replace(authenticated, actor=supplied)
 
     def invoke(self, arguments: Mapping[str, object]) -> GrantAdapterResult:
+        return self._invoke(arguments)
+
+    async def _invoke_project_action(
+        self,
+        arguments: Mapping[str, object],
+        *,
+        ack_operation_id: str,
+        apply_pending: Callable[
+            [AuthenticatedGrantActor, GrantKey, str, str], Awaitable[GrantReceipt | None]
+        ]
+        | None = None,
+    ) -> GrantAdapterResult:
+        """Inert trusted project action; no delivery right escapes this invocation."""
+        _require(self.visible() and apply_pending is not None, "unavailable")
+        _require(
+            isinstance(ack_operation_id, str)
+            and 0 < len(ack_operation_id) <= 128
+            and ack_operation_id != arguments.get("operation_id"),
+            "invalid_acknowledgement_id",
+        )
+        pending: tuple[AuthenticatedGrantActor, GrantKey, str] | None = None
+
+        def capture(actor: AuthenticatedGrantActor, key: GrantKey, operation_id: str) -> None:
+            nonlocal pending
+            pending = actor, key, operation_id
+
+        result = self._invoke(arguments, on_approval=capture)
+        if pending is not None:
+            actor, key, operation_id = pending
+            pending = None
+            _require(self.visible(), "unavailable")
+            assert apply_pending is not None
+            await apply_pending(actor, key, operation_id, ack_operation_id)
+        return result
+
+    def _invoke(
+        self,
+        arguments: Mapping[str, object],
+        *,
+        on_approval: Callable[[AuthenticatedGrantActor, GrantKey, str], None] | None = None,
+    ) -> GrantAdapterResult:
         _require(self.visible(), "unavailable")
         data = _INPUT.validate_python(arguments)
         operation_id = "inspect" if isinstance(data, InspectGrant) else data.operation_id
         try:
             verified, original, found, authenticated = self._prepare(data.grant_id, operation_id)
-            operations = GrantOperations(
-                _Attempt(self._store, original, found, self.visible, verified.clock)
-            )
+            attempt = _Attempt(self._store, original, found, self.visible, verified)
+            operations = GrantOperations(attempt)
             if isinstance(data, InspectGrant):
                 clock = verified.clock
                 trusted = bool(
@@ -479,10 +551,32 @@ class FactoryGrantAdapter:
             )
             _require(verified.recovery is None, "unverified_recovery")
             receipt = operations.execute(authenticated, command)
+            if attempt.committed is False and isinstance(data, DecideGrant):
+                assert verified.pending is not None
+                self._pending(attempt.checked, verified.pending, replay=True)
+            record = attempt.committed_record
+            if (
+                on_approval is not None
+                and attempt.committed is True
+                and receipt.command.action == "approve"
+                and record is not None
+                and record.status == "approved"
+                and isinstance(record.latest, GrantApproval)
+                and record.latest.request == record.request
+                and record.intent is not None
+                and record.intent == record.approval_intent
+                and record.intent.destination == record.destination
+                and record.intent.expires_at == record.latest.request.expires_at
+                and record.key == record.intent.key == command.key
+                and record.pending_operation == record.intent.operation_id == command.operation_id
+                and record.intent.request_id == record.latest.request.request_id
+            ):
+                attempt.committed_record = None
+                on_approval(authenticated, record.key, command.operation_id)
             return GrantAdapterResult(
                 "denied" if receipt.command.action == "deny" else "recorded",
                 receipt=receipt,
-                delivery=delivery if original.receipt is None else None,
+                delivery=delivery if attempt.committed else None,
             )
         except NotImplementedError:
             return GrantAdapterResult("unsupported")
@@ -539,13 +633,13 @@ class FactoryGrantAdapter:
     def deliver(self, delivery: PendingGrantDelivery) -> GrantAdapterResult:
         _require(self.visible(), "unavailable")
         try:
-            _, original, found, authenticated = self._prepare(
+            verified, original, found, authenticated = self._prepare(
                 delivery.key.grant_id, delivery.operation_id
             )
             # Reuse operation authorization without mutating or probing a host.
-            GrantOperations(_Attempt(self._store, original, found, self.visible)).inspect(
-                authenticated, found.key
-            )
+            GrantOperations(
+                _Attempt(self._store, original, found, self.visible, verified)
+            ).inspect(authenticated, found.key)
             self._pending(found, delivery)
             _require(
                 found.receipt is not None
