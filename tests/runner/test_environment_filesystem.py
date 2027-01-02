@@ -1933,7 +1933,11 @@ async def test_multi_repo_routes_bind_session_git_and_preserve_repository_metada
     assert response.status_code == 200, response.text
     assert response.json()["before"] == "beta original\n"
     assert response.json()["after"] == "beta changed\n"
-    assert calls == [("status", workspace / "beta"), ("show", workspace / "beta")]
+    assert calls == [
+        ("status", workspace / "beta"),
+        ("ls-tree", workspace / "beta"),
+        ("cat-file", workspace / "beta"),
+    ]
     assert app.state.filesystem_registry._run_repository_git is None
 
     # A bounded HEAD-read failure must be an error, not a successful empty original.

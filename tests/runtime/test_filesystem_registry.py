@@ -2005,7 +2005,11 @@ def test_multi_repo_git_command_bounds_and_cold_scoped_read(
     record = cold.get_changed_file("session", "repo-0/same.txt")
     assert record is not None and record["repository_root"] == "repo-0"
     assert cold.get_baseline("repo-0/same.txt") == "original\n"
-    assert calls == [("status", tmp_path / "repo-0"), ("show", tmp_path / "repo-0")]
+    assert calls == [
+        ("status", tmp_path / "repo-0"),
+        ("ls-tree", tmp_path / "repo-0"),
+        ("cat-file", tmp_path / "repo-0"),
+    ]
 
 
 @pytest.mark.parametrize("boundary", ["repositories", "entries", "time"])
@@ -2067,7 +2071,15 @@ def test_multi_repo_baseline_failures_are_not_missing_originals(
     def failed_show(
         argv: list[str], cwd: Path, timeout: float
     ) -> subprocess.CompletedProcess[bytes]:
-        assert argv == ["show", "HEAD:file.txt"]
+        assert argv == [
+            "ls-tree",
+            "-z",
+            "--full-tree",
+            "--no-abbrev",
+            "HEAD",
+            "--",
+            ":(literal)file.txt",
+        ]
         if failure == "deadline":
             raise GitStatusUnavailable("Repository changes exceeded the eight-second budget")
         if failure == "timeout":
@@ -2874,11 +2886,13 @@ def test_a_modified_submodule_is_not_a_missing_baseline(
 def test_session_backed_reader_reports_unavailable_submodule_baseline(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Session-backed readers go through the sandbox helper, which runs only these three commands.
+    # Session-backed readers go through the sandbox helper, which runs only these commands.
     repo = _modified_submodule_repo(tmp_path, monkeypatch)
+    commands: list[str] = []
 
     def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
-        assert argv[0] in {"status", "diff", "show"}, argv
+        assert argv[0] in {"status", "diff", "show", "ls-tree", "cat-file"}, argv
+        commands.append(argv[0])
         return subprocess.run(
             ["git", *argv],
             cwd=cwd,
@@ -2891,6 +2905,8 @@ def test_session_backed_reader_reports_unavailable_submodule_baseline(
 
     with pytest.raises(GitStatusUnavailable, match="could not read the HEAD baseline"):
         registry.get_baseline("sub")
+    # The listing classifies the gitlink; no blob read follows.
+    assert commands == ["ls-tree"]
 
 
 @pytest.mark.parametrize("edit", ["tracked", "untracked", "staged"])
@@ -2984,19 +3000,22 @@ def test_a_moved_submodule_in_a_blobless_clone_is_told_apart_from_a_missing_blob
         registry.get_baseline("a.txt")
 
 
-def test_a_gitlink_check_that_times_out_keeps_the_missing_baseline_error(
+def test_a_baseline_listing_that_times_out_is_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Unknown is not "a submodule": the read still fails closed.
     repo = _modified_submodule_repo(tmp_path, monkeypatch)
+    timed_out: list[list[str]] = []
 
     def helper(argv: list[str], cwd: Path, timeout: float) -> subprocess.CompletedProcess[bytes]:
-        if argv[0] == "status":
+        if argv[0] == "ls-tree":
+            timed_out.append(argv)
             raise subprocess.TimeoutExpired(["git", *argv], timeout)
         return _proxy_git(argv, cwd, timeout)
 
-    with pytest.raises(GitStatusUnavailable, match="not available locally"):
+    with pytest.raises(GitStatusUnavailable, match="could not read the HEAD baseline"):
         GitFilesystemRegistry(repo, repo, run_git=helper).get_baseline("sub")
+    assert len(timed_out) == 1
 
 
 def test_a_gitlink_beneath_the_path_is_not_a_gitlink_at_the_path(tmp_path: Path) -> None:

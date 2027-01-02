@@ -1843,6 +1843,16 @@ def _copy_fd_metadata(source_stat: os.stat_result, fd: int) -> None:
 _GIT_CONTAINING_SANDBOXES = frozenset({"linux_bwrap", "darwin_seatbelt"})
 
 
+def _is_blob_read(args: list[str]) -> bool:
+    """Whether *args* is ``cat-file blob <full object id>``."""
+    return (
+        len(args) == 3
+        and args[1] == "blob"
+        and len(args[2]) in (40, 64)
+        and all(c in "0123456789abcdef" for c in args[2])
+    )
+
+
 def _handle_helper_request(
     *,
     request: OpRequest,
@@ -1871,7 +1881,9 @@ def _handle_helper_request(
             not isinstance(args, list)
             or not args
             or not all(isinstance(arg, str) for arg in args)
-            or args[0] not in {"status", "diff", "show"}
+            or args[0] not in {"status", "diff", "show", "ls-tree", "cat-file"}
+            # Baseline reads take the blob by object id, not a <rev>:<path> revision.
+            or (args[0] == "cat-file" and not _is_blob_read(args))
             or not isinstance(target, str)
             or not isinstance(timeout, (int, float))
             or timeout <= 0
@@ -1892,8 +1904,8 @@ def _handle_helper_request(
                 *args[1:],
             ]
             git_env = _anchored_git_env()
-            if args[0] == "show":
-                # Baseline reads distinguish missing HEAD paths from other Git failures.
+            if args[0] in {"show", "ls-tree"}:
+                # Baseline reads tell an unborn HEAD or missing path from other Git failures.
                 git_env["LC_ALL"] = "C"
             # Only an active bwrap or seatbelt sandbox contains what the repository's
             # configuration makes Git run; otherwise it would run as the session owner.
