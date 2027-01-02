@@ -17,10 +17,10 @@ export interface SandboxModelOptions {
   error?: string;
 }
 
-// Picker previews are reused for 5 min; the selected agent polls separately.
+// Usable picker previews are reused and refreshed every 5 min.
 const PREVIEW_STALE_MS = 5 * 60_000;
 const PREVIEW_GC_MS = 10 * 60_000;
-const SELECTED_PREVIEW_POLL_MS = 15_000;
+const PREVIEW_RETRY_POLL_MS = 15_000;
 
 export function sandboxModelOptionsKey(
   provider: string | null,
@@ -99,7 +99,14 @@ export function useSandboxModelOptions(
   return useQuery({
     ...sandboxModelOptionsQuery(provider ?? "", harness ?? "", agentId, user),
     enabled: active,
-    refetchInterval: active ? SELECTED_PREVIEW_POLL_MS : false,
+    refetchInterval: ({ state }) => {
+      if (!active) return false;
+      return state.status === "success" &&
+        state.data?.status === "ready" &&
+        state.data.models.length > 0
+        ? PREVIEW_STALE_MS
+        : PREVIEW_RETRY_POLL_MS;
+    },
   });
 }
 
