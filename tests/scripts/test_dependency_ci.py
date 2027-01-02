@@ -574,6 +574,22 @@ def test_workspace_versions_are_distinct_from_configuration(scope_module, sectio
     assert selection["dependency"] == str(section != "settings").lower()
 
 
+def test_pr_docker_build_restores_cache_without_saving():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/docker-build.yml").read_text())
+    build_steps = {
+        step["name"]: step
+        for step in workflow["jobs"]["build"]["steps"]
+        if str(step.get("uses", "")).startswith("docker/build-push-action@")
+    }
+    server = build_steps["Build server image (amd64, no push)"]
+    ubi = build_steps["Build UBI server image"]
+    assert server["with"]["cache-from"] == "type=gha"
+    assert "cache-to" not in server["with"]
+    # Publish writes only the default GHA scope, so a UBI restore has no producer.
+    assert "cache-from" not in ubi["with"]
+    assert "cache-to" not in ubi["with"]
+
+
 def test_configured_container_manifests_have_consumer_coverage(scope_module):
     config = yaml.safe_load((ROOT / ".github/dependabot.yml").read_text())
     update = next(row for row in config["updates"] if row["package-ecosystem"] == "docker")

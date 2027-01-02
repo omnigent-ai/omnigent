@@ -90,14 +90,6 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
 
-      - name: Check out base of test merge
-        id: baseline
-        if: github.event_name == 'pull_request'
-        run: |
-          # First parent of the test merge is the exact base it was built on.
-          git rev-parse --verify 'HEAD^2' > /dev/null
-          git worktree add --detach ui-baseline 'HEAD^1'
-
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -127,6 +119,16 @@ jobs:
         run: |
           pnpm install --frozen-lockfile --filter web
           pnpm --filter web run build --outDir "$RUNNER_TEMP/ui-candidate"
+
+      # Create the baseline worktree after cache restore so setup-uv hashes only
+      # the candidate lockfile and can reuse the default-branch cache.
+      - name: Check out base of test merge
+        id: baseline
+        if: github.event_name == 'pull_request'
+        run: |
+          # First parent of the test merge is the exact base it was built on.
+          git rev-parse --verify 'HEAD^2' > /dev/null
+          git worktree add --detach ui-baseline 'HEAD^1'
 
       - name: Build baseline UI
         if: github.event_name == 'pull_request'

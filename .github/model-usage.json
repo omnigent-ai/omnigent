@@ -71,6 +71,7 @@
     "benchmark-ui.yml",
     "benchmark.yml",
     "bump-version.yml",
+    "cache-cleanup.yml",
     "ci.yml",
     "close-superseded-pr.yml",
     "code-coverage.yml",
