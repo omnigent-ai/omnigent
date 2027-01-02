@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import builtins
 import json
 from typing import Any
@@ -23,6 +24,7 @@ from omnigent.db.utils import (
     schema_options,
 )
 from omnigent.entities import PagedList, StoredFile
+from omnigent.server.feature_flags import bounded_store_reads_p2_enabled
 from omnigent.stores.file_store import FileStore
 
 
@@ -299,6 +301,7 @@ class SqlAlchemyFileStore(FileStore):
             owner_predicates = [SqlFile.session_id == session_id]
             if include_unscoped:
                 owner_predicates.append(SqlFile.session_id.is_(None))
+            bounded_p2 = bounded_store_reads_p2_enabled()
             rows: builtins.list[SqlFile] = []
             for owner_predicate in owner_predicates:
                 stmt = (
@@ -311,9 +314,25 @@ class SqlAlchemyFileStore(FileStore):
                     .order_by(sort_fn(SqlFile.created_at), sort_fn(SqlFile.id))
                     .limit(limit + 1)
                 )
+                if bounded_p2:
+                    stmt = stmt.with_hint(
+                        SqlFile,
+                        "FORCE INDEX (ix_files_session_id_created_at)",
+                        dialect_name="mysql",
+                    )
                 rows.extend(session.execute(stmt).scalars().all())
-            # ids are unique lowercase hex, so this matches the SQL byte order.
-            rows.sort(key=lambda row: (row.created_at, row.id), reverse=is_desc)
+            # On Cloudflare D1 Uuid16 sorts as base64 text; elsewhere hex matches raw byte order.
+            if bounded_p2 and self._engine.dialect.name == "cloudflare_d1":
+                rows.sort(
+                    key=lambda row: (
+                        row.created_at,
+                        base64.b64encode(bytes.fromhex(row.id)).decode("ascii"),
+                    ),
+                    reverse=is_desc,
+                )
+            else:
+                # ids are unique lowercase hex, so this matches the SQL byte order.
+                rows.sort(key=lambda row: (row.created_at, row.id), reverse=is_desc)
             has_more = len(rows) > limit
             entities = [_to_entity(r) for r in rows[:limit]]
             return PagedList(
