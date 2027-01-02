@@ -40,6 +40,8 @@ ignore-missing-imports = [
     "e2b.*",
     "google.auth",
     "google.auth.*",
+    "h2",
+    "h2.*",
     "hvac",
     "hvac.*",
     "islo",

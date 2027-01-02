@@ -38,6 +38,7 @@ from omnigent.runner.pull_request_errors import (
     InvalidPullRequestInput,
     PullRequestChangedError,
     PullRequestError,
+    RateLimitedError,
 )
 from omnigent.runner.session_prs import PullRequestRef
 
@@ -308,7 +309,7 @@ def _own_draft(
         raise InvalidPullRequestInput("Invalid draft comment identifier")
     try:
         review = _same_pending_review(root, reference, pending_review_id)
-    except InvalidPullRequestInput:
+    except (InvalidPullRequestInput, RateLimitedError):
         raise
     except PullRequestError as exc:
         raise PullRequestError(_NOT_YOUR_DRAFT) from exc

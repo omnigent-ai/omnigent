@@ -36,7 +36,10 @@ be able to write resources without a separate Omnigent account.
   sign-in finishes or its bounded wait expires. A runner the server refuses on
   credentials before it connects is reported with a sign-in-again instruction
   naming `omnigent login`, not as a runner crash.
-- `proxy-env`: login detects the right mode even with HTTP proxy variables set.
+- `proxy-env`: login detects the right mode and host tunnels connect with HTTP
+  proxy variables set; loopback servers stay direct. Tunnels use CONNECT; if
+  the proxy cannot open it, they log a warning and dial the server directly.
+  Proxied tunnels don't follow WebSocket redirects; use the final server URL.
 - `host-lifecycle`: register in the foreground or background, run as a per-user
   system service, and check status, stop, stop a session, or reset the host ID.
   A machine runs one host per host ID and Databricks workspace, even through
@@ -119,9 +122,12 @@ be able to write resources without a separate Omnigent account.
 
 **Host:** `omnigent host <server-url>` (or `--server`), `omnigent host ""` for a
 local server, `--background`, `--no-open`, `--open-in-desktop` (or
-`OMNIGENT_HOST_OPEN_IN_DESKTOP=1`), `--non-interactive`, and the
-management commands `status`, `stop`, `stop-session`, `reset-id`, `enable`,
-and `disable`. With `--open-in-desktop`, a supported desktop app accepts
+`OMNIGENT_HOST_OPEN_IN_DESKTOP=1`), `--non-interactive`, `--chrome-browser`
+(a host-owned Chrome for the Chrome browser tab; foreground only), and the
+management commands `status`, `stop`, `stop-session`, `attach`, `reset-id`,
+`enable`, and `disable`. `attach <session-id> --workspace <dir> [--host <id>]`
+launches a runner for a session that has none on an online host (this machine's
+by default): the command-line form of the web UI's resume picker. With `--open-in-desktop`, a supported desktop app accepts
 the request before navigating or asking for consent. If it cannot accept within
 five seconds, the browser opens instead. URLs with base paths or selectors keep
 their original destination in the browser. `--no-open` suppresses both.
@@ -137,7 +143,9 @@ the browser, which is how a user switches accounts). To connect a machine over S
 use the SSH field under the `omni host` command (desktop app only; not yet on
 Windows): **Connect new host** in a new session's host menu, or the clone dialog
 (from the header or the reconnect dialog's Clone tab) when no host is online or
-under **Connect another host from your terminal**. Each selects the new host.
+under **Connect another host from your terminal**, or **Project settings → Host →
+Connect new host**. Each selects the new host. Project settings also clears a
+directory from a different host.
 
 **iOS:** Connect on the connect screen to an OIDC server; a server picked in the
 native server menu or the sidebar server picker; relaunching the app, deep links,
@@ -149,7 +157,9 @@ menu, and **Sign out of <server>** in the sidebar server picker.
 the native server menu or the sidebar server picker; relaunching the app and
 notification taps on a signed-in server; **Sign In** on the "Sign in to <host>"
 prompt; and sign-out from the app's settings, **Sign Out** in the native server
-menu, and **Sign out of <server>** in the sidebar server picker.
+menu, and **Sign out of <server>** in the sidebar server picker. The sidebar
+server picker also offers **Reload**. On a Databricks workspace in a release
+build, a picker with **Reload** replaces the floating server pill.
 
 **Embedded API:** construct `create_app(auth_provider=...)` with the embedding
 application's provider and stores, then use its authenticated REST client to
@@ -175,6 +185,12 @@ Never run these commands against the real `~/.omnigent` or `~/.databrickscfg`.
 - **`proxy-env`:**
   `tests/e2e/test_login_accounts_proxy_env.py::test_login_detects_accounts_auth_despite_proxy_env`
   (starts its own accounts server; run with plain `uv run pytest`).
+  `tests/e2e/test_host_tunnel_mandatory_proxy_e2e.py::test_host_comes_online_through_mandatory_proxy`
+  starts its own server and CONNECT proxy and checks host and session-runner
+  connectivity with plain `uv run pytest`. It explicitly opts runners into
+  proxy inheritance through `OMNIGENT_RUNNER_ENV_PASSTHROUGH`; host proxy
+  credentials are excluded from runners by default. List the proxy variable
+  names to forward, including any `NO_PROXY` or empty lowercase overrides.
 - **`profile-selection`:**
   `tests/e2e/test_host_auth_prefers_user_over_m2m_sp_e2e.py::test_resolve_auth_for_host_must_not_select_m2m_sp_over_user_profile`
 - **`workspace-selector-validation`:**

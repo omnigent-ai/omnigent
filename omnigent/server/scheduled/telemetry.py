@@ -147,8 +147,12 @@ def startup_failure_stage(error_code: str | None) -> str | None:
         "managed_sandbox_unavailable": "sandbox_create",
         "continued_session_budget_failed": "budget_validation",
         "continued_session_budget_conflict": "budget_validation",
+        "continued_session_policy_conflict": "session_policies",
+        "session_policies_failed": "session_policies",
+        "automation_policies_disabled": "session_policies",
         "reauthorization_required": "owner_identity",
         "owner_identity_unavailable": "owner_identity",
+        "owner_identity_unavailable_after_move": "owner_identity",
         "owner_deleted": "owner_identity",
         "owner_grant_failed": "owner_grant",
         "session_create_failed": "session_create",
@@ -157,6 +161,7 @@ def startup_failure_stage(error_code: str | None) -> str | None:
         "sandbox_registration_timeout": "sandbox_registration",
         "runner_start_failed": "runner_start",
         "launch_failed": "launch_or_dispatch",
+        "rate_limited": "runner_start",
         "startup_expired": "recovery_unknown",
     }.get(error_code or "")
 

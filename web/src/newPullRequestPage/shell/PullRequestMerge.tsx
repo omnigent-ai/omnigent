@@ -417,7 +417,7 @@ function DirectMergeDialog({
   );
 }
 
-/** Check Again for a merge whose answer was lost: a fresh read settles its hold. */
+/** Check again for a merge whose answer was lost: a fresh read settles its hold. */
 function UnconfirmedMergeCheck({
   conversationId,
   prUrl,
@@ -451,7 +451,7 @@ function UnconfirmedMergeCheck({
       </p>
       <Button size="sm" variant="outline" disabled={checking} onClick={() => void checkAgain()}>
         {checking && <Spinner aria-hidden />}
-        Check Again
+        Check again
       </Button>
     </div>
   );
@@ -465,7 +465,7 @@ interface AutoMergeProps {
 
 /**
  * What turning auto-merge off came to, outside a PR page, where nothing else says it. Mounted
- * whatever the bar shows: a refresh can read auto-merge off while its Check Again still holds.
+ * whatever the bar shows: a refresh can read auto-merge off while its Check again still holds.
  */
 function AutoMergeDisableNotice({ conversationId, prUrl, pr }: AutoMergeProps) {
   const lifecycle = usePullRequestLifecycleActions({
@@ -619,7 +619,7 @@ function MergeQueueAddDialog({
             onClick={() => add.mutate(headSha, { onSuccess: onClose })}
           >
             {busy && <Spinner aria-hidden />}
-            {busy ? "Adding…" : "Add to Merge Queue"}
+            {busy ? "Adding…" : "Add to merge queue"}
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -627,7 +627,7 @@ function MergeQueueAddDialog({
   );
 }
 
-/** Where a queued PR stands, and Remove from Queue where the host serves it. */
+/** Where a queued PR stands, and Remove from queue where the host serves it. */
 function PullRequestMergeQueued({
   queue,
   remove,
@@ -654,7 +654,7 @@ function PullRequestMergeQueued({
           onClick={() => remove.mutate()}
         >
           {remove.isPending && <Spinner aria-hidden />}
-          {remove.isPending ? "Removing…" : "Remove from Queue"}
+          {remove.isPending ? "Removing…" : "Remove from queue"}
         </Button>
       )}
       {failure && (
@@ -828,7 +828,7 @@ function PullRequestMergeSection({
   const label = add
     ? add.isPending
       ? "Adding…"
-      : "Add to Merge Queue"
+      : "Add to merge queue"
     : defaultMethod
       ? MERGE_BUTTON_LABELS[defaultMethod]
       : "Merge pull request";

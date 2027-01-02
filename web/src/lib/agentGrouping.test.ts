@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
@@ -121,6 +122,15 @@ describe("partitionPickerEntries", () => {
       agent({ name: "polly", harness: "claude-sdk" }),
     ]);
     expect(harnesses.map((a) => a.name)).toEqual(["claude-native-ui", "kilocode"]);
+    expect(agents.map((a) => a.name)).toEqual(["polly"]);
+  });
+
+  it("puts the headless genie harness with the native CLIs", () => {
+    const { harnesses, agents } = partitionPickerEntries([
+      agent({ name: "genie", harness: "genie" }),
+      agent({ name: "polly", harness: "claude-sdk" }),
+    ]);
+    expect(harnesses.map((a) => a.name)).toEqual(["genie"]);
     expect(agents.map((a) => a.name)).toEqual(["polly"]);
   });
 

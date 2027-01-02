@@ -1,8 +1,8 @@
-// The diff review's toolbar: what changed (files and lines) at the left, then the view
-// controls, and last the toggle of the file tree docked below it at the right. Each control
-// runs a shared review command.
-// A narrow review gathers the view controls into one menu, and anything that
-// still doesn't fit wraps onto a second row instead of being clipped.
+// The diff review's toolbar: the filters first, so they keep their place as the counts change,
+// then what changed (files, or how many are viewed, and lines), then the view controls at the
+// right, and last the toggle of the file tree docked below it. Each runs a shared review command.
+// A narrow review gathers the view controls into one menu, or with Pull Requests v2 its filters
+// and view controls into Diff options; anything that still doesn't fit wraps onto a second row.
 
 import { useRef, type ReactNode } from "react";
 import { Loader2Icon, MoreHorizontalIcon } from "lucide-react";
@@ -20,10 +20,12 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { FilterChip } from "@/components/ui/filter-menu";
 import { PopoverTrigger } from "@/components/ui/popover";
+import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { type DiffReviewBase, DiffReviewBaseMenu } from "./DiffReviewBaseMenu";
 import type { DiffReviewCommand, DiffReviewCommandId } from "./diffReviewCommands";
 import { DiffReviewOptions } from "./DiffReviewOptions";
+import { DiffReviewFileCount } from "./DiffReviewFileCount";
 import { LanguageBreakdown } from "./LanguageBreakdown";
 import {
   hasActiveFilters,
@@ -34,8 +36,9 @@ import {
   type LineBreakdown,
 } from "./diffReviewModel";
 import { GENERATED_FILES_NOTICE } from "./fileClassification";
+import type { ViewedProgress } from "./viewedFiles";
 
-/** Commands with their own toolbar button, in order after the filter menu. */
+/** View commands a narrow review's menu lists; a wide one leads with tests and collapsing. */
 const VIEW_BUTTONS: readonly DiffReviewCommandId[] = [
   "cycle-test-files",
   "toggle-layout",
@@ -47,7 +50,10 @@ export type { DiffReviewBase, DiffReviewBaseChoice } from "./DiffReviewBaseMenu"
 
 export interface DiffReviewToolbarProps {
   commands: readonly DiffReviewCommand[];
+  /** The files the list shows. */
   fileCount: number;
+  /** Every file in the review, whatever the filters list; the viewed count notes the difference. */
+  allFileCount?: number;
   base?: DiffReviewBase | null;
   filters: DiffReviewFilters;
   dispatchFilter: (action: DiffFilterAction) => void;
@@ -71,17 +77,25 @@ export interface DiffReviewToolbarProps {
   status?: ReactNode;
   /** Gathers the view controls into a "More view options" menu, for a narrow review. */
   compact?: boolean;
+  /** A compact toolbar gathers its filters and view toggles into Diff options instead. */
+  gatherIntoOptions?: boolean;
   /** The tree opens as a popover from its toggle instead of docking beside the diff. */
   treePopover?: boolean;
   /** Shown in place of the base menu, such as Changes review's compared revisions. */
   comparison?: ReactNode;
   /** Commands that keep no toolbar button here; ⌘K still offers them. */
   omit?: readonly DiffReviewCommandId[];
+  /**
+   * How many files are viewed, for a review whose files can be marked: it takes the file count's
+   * place. Absent shows the plain count.
+   */
+  viewed?: ViewedProgress;
 }
 
 export function DiffReviewToolbar({
   commands,
   fileCount,
+  allFileCount,
   base,
   filters,
   dispatchFilter,
@@ -97,9 +111,11 @@ export function DiffReviewToolbar({
   extra,
   status,
   compact = false,
+  gatherIntoOptions = false,
   treePopover = false,
   comparison,
   omit,
+  viewed,
 }: DiffReviewToolbarProps) {
   const byId = new Map(
     commands
@@ -112,18 +128,69 @@ export function DiffReviewToolbar({
   const filterButton = useRef<HTMLButtonElement>(null);
   const viewCommands = VIEW_BUTTONS.flatMap((id) => byId.get(id) ?? []);
   const collapseAll = byId.get("toggle-collapse-all");
+  const showsFilterMenu = filter !== undefined && !(compact && gatherIntoOptions);
+  // A narrow review keeps the test file toggle and collapsing in its view options menu.
+  const testFiles = compact ? undefined : byId.get("cycle-test-files");
+  const leadingCollapseAll = compact ? undefined : collapseAll;
+  const leading = showsFilterMenu || testFiles !== undefined || leadingCollapseAll !== undefined;
+  const layout = byId.get("toggle-layout");
+  const whitespace = byId.get("toggle-whitespace");
+  const filterItems = (
+    <FilterMenuItems
+      filters={filters}
+      dispatchFilter={dispatchFilter}
+      languages={languages}
+      testCount={testCount}
+      generatedCount={generatedCount}
+      ownedFiles={ownedFiles}
+      viewedCount={viewed?.viewed}
+    />
+  );
   return (
     <div
       role="toolbar"
       aria-label="Diff review"
       className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-1 gap-y-0.5 border-b border-border px-2 py-0.5 text-ui"
     >
-      <span
-        className="pl-1 whitespace-nowrap text-muted-foreground"
-        data-testid="diff-review-file-count"
-      >
-        {fileCount} {fileCount === 1 ? "file" : "files"}
-      </span>
+      {filter && showsFilterMenu && (
+        <DropdownMenu open={filtersOpen} onOpenChange={setFiltersOpen}>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  ref={filterButton}
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label={filter.label}
+                  data-state={filter.pressed ? "on" : "off"}
+                  className="data-[state=on]:bg-accent data-[state=on]:text-accent-foreground"
+                >
+                  <filter.icon />
+                </Button>
+              </DropdownMenuTrigger>
+            </TooltipTrigger>
+            <TooltipContent>{filter.label}</TooltipContent>
+          </Tooltip>
+          <DropdownMenuContent align="start" className="w-64">
+            {filterItems}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+      {testFiles && <ToolbarButton command={testFiles} />}
+      {leadingCollapseAll && <ToolbarButton command={leadingCollapseAll} />}
+      {leading && (
+        <Separator
+          orientation="vertical"
+          className="mx-1 data-vertical:h-4 data-vertical:self-center"
+        />
+      )}
+      <DiffReviewFileCount
+        fileCount={fileCount}
+        allFileCount={allFileCount}
+        viewed={viewed}
+        leadsToolbar={!leading}
+      />
       <span className="flex items-center tabular-nums whitespace-nowrap">
         <LanguageBreakdown
           command={byId.get("show-language-breakdown")}
@@ -150,52 +217,50 @@ export function DiffReviewToolbar({
         />
       )}
       <span className="ml-auto flex items-center pr-1">{status}</span>
-      {filter && (
-        <DropdownMenu open={filtersOpen} onOpenChange={setFiltersOpen}>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <DropdownMenuTrigger asChild>
-                <Button
-                  ref={filterButton}
-                  type="button"
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label={filter.label}
-                  data-state={filter.pressed ? "on" : "off"}
-                  className="data-[state=on]:bg-accent data-[state=on]:text-accent-foreground"
-                >
-                  <filter.icon />
-                </Button>
-              </DropdownMenuTrigger>
-            </TooltipTrigger>
-            <TooltipContent>{filter.label}</TooltipContent>
-          </Tooltip>
-          <FilterMenuContent
-            filters={filters}
-            dispatchFilter={dispatchFilter}
-            languages={languages}
-            testCount={testCount}
-            generatedCount={generatedCount}
-            ownedFiles={ownedFiles}
+      {compact && !gatherIntoOptions && (
+        <>
+          <DiffReviewOptions
+            layout={layout}
+            whitespace={whitespace}
+            sort={byId.get("sort-files")}
+            wrap={byId.get("toggle-wrap")}
           />
-        </DropdownMenu>
+          <ViewOptionsMenu
+            commands={viewCommands.filter(
+              (command) => command !== layout && command !== whitespace,
+            )}
+          />
+        </>
       )}
-      {compact ? (
-        <>
-          <DiffReviewOptions sort={byId.get("sort-files")} wrap={byId.get("toggle-wrap")} />
-          <ViewOptionsMenu commands={viewCommands} />
-        </>
-      ) : (
-        <>
-          {viewCommands
-            .filter((command) => command.id !== "toggle-collapse-all")
-            .map((command) => (
-              <ToolbarButton key={command.id} command={command} />
-            ))}
-          {/* Sorting and wrapping share one popover. */}
-          <DiffReviewOptions sort={byId.get("sort-files")} wrap={byId.get("toggle-wrap")} />
-          {collapseAll && <ToolbarButton command={collapseAll} />}
-        </>
+      {compact && gatherIntoOptions && (
+        <DiffReviewOptions
+          sort={byId.get("sort-files")}
+          wrap={byId.get("toggle-wrap")}
+          // The filters' test file choices stand in for the cycling toggle.
+          views={
+            filter
+              ? viewCommands.filter((command) => command.id !== "cycle-test-files")
+              : viewCommands
+          }
+          filter={
+            filter && {
+              command: filter,
+              items: filterItems,
+              open: filtersOpen,
+              onOpenChange: setFiltersOpen,
+            }
+          }
+          triggerRef={filterButton}
+          gathered
+        />
+      )}
+      {!compact && (
+        <DiffReviewOptions
+          layout={layout}
+          whitespace={whitespace}
+          sort={byId.get("sort-files")}
+          wrap={byId.get("toggle-wrap")}
+        />
       )}
       {/* The source's controls wrap as one group, and within it once the group can't fit a row. */}
       {extra && (
@@ -208,24 +273,28 @@ export function DiffReviewToolbar({
   );
 }
 
-function FilterMenuContent({
+/** The filter menu's rows, in its own menu or in the Diff options menu of a narrow review. */
+function FilterMenuItems({
   filters,
   dispatchFilter,
   languages,
   testCount,
   generatedCount,
   ownedFiles,
+  viewedCount,
 }: Pick<
   DiffReviewToolbarProps,
   "filters" | "dispatchFilter" | "languages" | "testCount" | "generatedCount"
 > & {
   /** The shared owned-files command; absent while the reader owns no file. */
   ownedFiles?: DiffReviewCommand;
+  /** How many files are viewed; absent where files can't be marked viewed. */
+  viewedCount?: number;
 }) {
   const ownedOnly = ownedFiles?.setting?.choices.find((choice) => choice.value === "only");
   const filtered = hasActiveFilters(filters);
   return (
-    <DropdownMenuContent align="end" className="w-64">
+    <>
       <DropdownMenuLabel className="flex items-center justify-between">
         Languages
         <button
@@ -281,6 +350,18 @@ function FilterMenuContent({
         <span className="flex-1">Show generated files</span>
         <span className="text-xs text-muted-foreground tabular-nums">{generatedCount}</span>
       </DropdownMenuCheckboxItem>
+      {viewedCount !== undefined && (
+        <DropdownMenuCheckboxItem
+          checked={filters.showViewedFiles}
+          onSelect={(event) => event.preventDefault()}
+          onCheckedChange={(checked) =>
+            dispatchFilter({ type: "setShowViewedFiles", value: checked === true })
+          }
+        >
+          <span className="flex-1">Show viewed files</span>
+          <span className="text-xs text-muted-foreground tabular-nums">{viewedCount}</span>
+        </DropdownMenuCheckboxItem>
+      )}
       {ownedFiles?.setting && ownedOnly && (
         <DropdownMenuCheckboxItem
           checked={ownedFiles.pressed}
@@ -300,7 +381,7 @@ function FilterMenuContent({
           </DropdownMenuItem>
         </>
       )}
-    </DropdownMenuContent>
+    </>
   );
 }
 

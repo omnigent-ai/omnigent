@@ -1,10 +1,9 @@
 """Project entity — persisted in the ``projects`` table.
 
 A :class:`Project` is a user-defined, owner-private container that groups
-related sessions. It exists independently of its member sessions (it can be
-empty), which is why it is a first-class row rather than the implicit
-``omni_project`` label it supersedes. Session membership lives on the
-conversation's metadata row (``project_id``), not here.
+related sessions. It exists independently of its member sessions and can be
+empty. Session membership lives on the conversation's metadata row
+(``project_id``), not here.
 """
 
 from __future__ import annotations
@@ -32,6 +31,9 @@ class Project:
         empty dict when none are stored. The key vocabulary is owned by the
         client; the store persists and returns it whole. These are hints the
         new-chat dialog pre-fills, not enforced requirements.
+    :param owner_team: The team that owns the project, as Factory's project reads map it;
+        ``None`` for a personal project, and on reads that don't map it.
+    :param team_read: Whether this read mapped ``owner_team``, so ``None`` means personal.
     """
 
     id: str
@@ -40,3 +42,13 @@ class Project:
     created_at: int
     updated_at: int | None = None
     config: dict[str, Any] = field(default_factory=dict)
+    owner_team: str | None = None
+    team_read: bool = field(default=False, compare=False, repr=False)
+
+
+def is_project_owner(project: Project | None, user_id: str | None) -> bool:
+    """Whether *user_id* owns *project*, by ``projects.user_id`` and never a share level.
+
+    A Manager holds the owner's level but isn't the owner. A missing project has no owner.
+    """
+    return project is not None and project.user_id == user_id

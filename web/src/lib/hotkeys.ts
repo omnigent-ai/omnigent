@@ -31,9 +31,15 @@ export function hasCommandModifier(
   return isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
 }
 
-/** True while keyboard focus is in a dialog or menu, which keeps its own keys. */
-export function isFocusInDialogOrMenu(): boolean {
-  return !!document.activeElement?.closest('[role="dialog"], [role="alertdialog"], [role="menu"]');
+/**
+ * True while keyboard focus is in a dialog or menu, which keeps its own keys.
+ * @param owner An element whose own enclosing dialog doesn't count (a form inside a popover).
+ */
+export function isFocusInDialogOrMenu(owner?: Element | null): boolean {
+  const dialog = document.activeElement?.closest(
+    '[role="dialog"], [role="alertdialog"], [role="menu"]',
+  );
+  return Boolean(dialog && (!owner || !dialog.contains(owner)));
 }
 
 /**
@@ -66,11 +72,13 @@ const ESCAPE_OWNERS =
  * Whether something that closes on Escape itself is open: one marked `data-escape-owner`
  * (the Files, Execution Logs or Terminals panel, a table of contents, or dictation), or a
  * popover or hover card. It takes Escape first, wherever focus is.
+ * @param owner An element whose enclosing escape owners do not count.
  */
-export function isEscapeOwnerOpen(): boolean {
+export function isEscapeOwnerOpen(owner?: Element | null): boolean {
   // A collapsed workspace rail keeps its panels mounted but inert; those don't count.
   return Array.from(document.querySelectorAll(ESCAPE_OWNERS)).some(
-    (owner) => owner.closest("[inert]") === null,
+    (escapeOwner) =>
+      escapeOwner.closest("[inert]") === null && (!owner || !escapeOwner.contains(owner)),
   );
 }
 

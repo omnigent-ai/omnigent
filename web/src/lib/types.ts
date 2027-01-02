@@ -289,6 +289,8 @@ export interface SessionFamily {
   id: string;
   representative_id: string | null;
   representative_title?: string | null;
+  /** The representative is a worker a role session in this family started. */
+  role_created?: boolean;
   pinned: boolean;
   pinned_at?: string | null;
 }

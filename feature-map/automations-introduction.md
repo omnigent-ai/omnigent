@@ -18,6 +18,18 @@ beside the Automations heading reopens it.
   with its schedule and prompt: a Slack bot answering product questions, a
   first look at new PagerDuty incidents, and a daily Dependabot merge. Back
   returns to the step the viewer left; Done dismisses the guide.
+- `connection-watchers`: Factory's Jira, Linear, GitHub, PagerDuty and Slack
+  watchers stay private to their owner. While Factory is on, current watchers and
+  retiring watchers awaiting cleanup lock edit, share, clone, pause and delete in
+  Automations. A verified watcher names its provider's connection
+  (`factoryWatcherMessage`); an unverified watcher shows `MANAGED_CONNECTION_MESSAGE`
+  to its owner. Readers get "This automation is managed by a connection. Ask the
+  project owner to manage it."
+  Run now follows the server's eligibility and refusal reason.
+  Verified ownership offers **Manage in Connections** (`MANAGE_IN_CONNECTIONS`)
+  on the detail page and in the row's ⋯ and right-click menus. It opens the
+  provider page and selects the managing rule or Slack channel. An unverified
+  target shows guidance without a link.
 - `capabilities`: show periodic Jira/Slack/GitHub/Linear/PagerDuty/Google Calendar checks only with session
   continuity and orchestration; show continuity and sandbox copy only when
   supported. Use the deployment's app name.
@@ -33,6 +45,16 @@ beside the Automations heading reopens it.
 - **Mobile web:** open Automations from navigation or open `/tasks` directly.
 - **Managed embedded:** open Automations through the host app's navigation.
   The same page and dialog render inside the embedded app.
+- **Connection watcher:** open **Connections → Slack → Open**, expand
+  **Connection details**, then choose **Open watcher** for status and run history.
+  The owner returns through **Manage in Connections** on the watcher detail page
+  or its Automations row menu. **Pause**/**Resume**, **Repair** and **Disconnect**
+  are on the Slack page today; the other providers' pages show read-only rules and
+  owner **Set up automation**. Project readers can open a connection link for
+  read-only details; managed watchers themselves remain private. The existing
+  ownership and connection journeys in
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` cover all five providers.
+  Ordinary or unbound tasks keep their normal actions.
 
 ## Driving it with the repro environment
 

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import { isCommandListed } from "@/store/paletteCommands";
@@ -50,5 +51,13 @@ describe("automationDetailActions", () => {
     expect(actionsFor({ shareDisabledReason: "Sharing is off." }).reason("share")).toBe(
       "Sharing is off.",
     );
+  });
+
+  it("keeps a watcher's lock on the owner's actions even when its explanation is empty", () => {
+    const locked = actionsFor({ watcherLock: { message: "", runBlockedReason: "" } });
+    for (const id of ["run-now", "edit", "share", "pause", "delete"] as const)
+      expect(locked.reason(id)).toBe("");
+    const runnable = actionsFor({ watcherLock: { message: "Locked.", runBlockedReason: null } });
+    expect([runnable.reason("run-now"), runnable.reason("edit")]).toEqual([undefined, "Locked."]);
   });
 });

@@ -11,7 +11,12 @@ from pathlib import Path
 import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
-from tests.browser_ui.chat._geometry_helpers import open_live, settled_geometry
+from tests.browser_ui.chat._geometry_helpers import (
+    assert_no_overlap,
+    box,
+    open_live,
+    settled_geometry,
+)
 from tests.browser_ui.chat.session_contract import (
     ChatSessionContract,
     list_payload,
@@ -102,6 +107,23 @@ _SAMPLE_DIAGRAM_FRAMES = """() => {
     };
     requestAnimationFrame(sample);
 }"""
+# Edges of a session message's sender pill and control, and what truncates or overflows.
+_SESSION_MESSAGE_FIT = """(message, control) => {
+    const scroller = document.querySelector('.transcript-hide-native-scrollbar');
+    const pill = message.querySelector('[data-testid="mention-pill"]');
+    const label = pill.querySelector('.truncate');
+    const preview = message.querySelector('[data-testid="expand-session-message"] .truncate');
+    const controlBox = message.querySelector(control).getBoundingClientRect();
+    return {
+        message_right: message.getBoundingClientRect().right,
+        pill_right: pill.getBoundingClientRect().right,
+        control_left: controlBox.left,
+        control_right: controlBox.right,
+        sender_truncated: label.scrollWidth > label.clientWidth,
+        preview_truncated: !!preview && preview.scrollWidth > preview.clientWidth,
+        transcript_overflow: scroller.scrollWidth - scroller.clientWidth,
+    };
+}"""
 _POINTER_CONTEXTS = [
     pytest.param(
         True,
@@ -178,7 +200,7 @@ def test_message_font_size_survives_rotation_and_reload(
             message_px = interface_px
             for element in prose:
                 expect(element).to_have_css("font-size", f"{message_px}px")
-            expect(prose[1]).to_have_css("line-height", f"{message_px * 1.6:g}px")
+            expect(prose[1]).to_have_css("line-height", f"{message_px * 1.45:g}px")
             for selector in ('[data-streamdown="inline-code"]', _CODE_BODY):
                 expect(assistant.locator(selector)).to_have_css(
                     "font-size", f"{message_px * 0.875:g}px"
@@ -220,10 +242,10 @@ def test_large_message_fallback_keeps_message_font_size(
 
 @pytest.mark.only_browser("chromium")
 @pytest.mark.browser_context_args(has_touch=False, is_mobile=False)
-def test_custom_browser_font_default_matches_rendered_sizes_and_settings(
+def test_custom_browser_font_default_keeps_the_desktop_layout(
     page: Page, chat_session_contract: ChatSessionContract
 ) -> None:
-    """A larger browser default moves the rem breakpoint for both CSS and Settings."""
+    """A larger browser default leaves CSS, the sidebar and Settings on the 1181px breakpoint."""
     initial_size = page.evaluate("parseInt(getComputedStyle(document.documentElement).fontSize)")
     cdp = page.context.new_cdp_session(page)
     try:
@@ -238,18 +260,24 @@ def test_custom_browser_font_default_matches_rendered_sizes_and_settings(
                 message_item("custom-user", "user", "User prose.", response_id="custom"),
             ]
         )
-        page.set_viewport_size({"width": 800, "height": 844})
+        # Wider than 1181px, narrower than 73.8125rem at a 20px default (1476px).
+        page.set_viewport_size({"width": 1251, "height": 815})
         page.goto(chat.url)
         assert not page.evaluate("matchMedia('(min-width: 73.8125rem)').matches")
         assert not page.evaluate("matchMedia('(pointer: coarse)').matches")
-        for selector in ('[data-role="user"] p', '[data-testid="assistant-text-section"] p'):
-            expect(page.locator(selector)).to_have_css("font-size", "15px")
+        sidebar = page.get_by_role("complementary", name="Conversations")
+        messages = ('[data-role="user"] p', '[data-testid="assistant-text-section"] p')
+        for selector in messages:
+            expect(page.locator(selector)).to_be_visible()
+            assert_no_overlap(box(sidebar), box(page.locator(selector)))
+        expect(sidebar).not_to_have_css("background-color", "rgba(0, 0, 0, 0)")
+        for selector in messages:
+            expect(page.locator(selector)).to_have_css("font-size", "14px")
         expect(page.get_by_role("textbox", name="Message the agent", exact=True)).to_have_css(
-            "font-size", "15px"
+            "font-size", "14px"
         )
         page.goto(f"{chat.contract.base_url}/settings/appearance")
-        expect(page.get_by_test_id("ui-font-size-input")).to_have_value("15")
-        expect(page.get_by_test_id("ui-font-size-input")).to_have_css("font-size", "15px")
+        expect(page.get_by_test_id("ui-font-size-input")).to_have_value("14")
         assert page.evaluate("localStorage.getItem('omnigent:ui-font-size')") is None
     finally:
         try:
@@ -343,6 +371,44 @@ def test_code_block_wrap_toggle_controls_horizontal_overflow(
     assert Path(download.path()).read_text() == _SCROLL_CODE
     assert abs(scroller.evaluate("el => el.scrollTop") - scroll_top) < 2
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+
+def test_line_number_gutter_grows_per_snippet_and_aligns_wrapped_lines(
+    page: Page, chat_session_contract: ChatSessionContract
+) -> None:
+    """Crossing 100 lines widens only that snippet's gutter, including on wrapped lines."""
+    snippets = []
+    for count in (99, 100):
+        lines = [_LONG_WORD] + ["short"] * (count - 1)
+        snippets.append("```text\n" + "\n".join(lines) + "\n```")
+    _seed_assistant_message(chat_session_contract, "\n\n".join(snippets))
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(chat_session_contract.url)
+
+    starts = []
+    for index, count in enumerate((99, 100)):
+        # Highlighting replaces every row, so find and measure them in one step.
+        measured = page.wait_for_function(
+            """([selector, index, count]) => {
+            const body = document.querySelectorAll(selector)[index];
+            const rows = [...(body?.querySelectorAll("pre > code > span") ?? [])];
+            if (rows.length !== count) return null;
+            const left = rows[0].getBoundingClientRect().left;
+            const textOffsets = row => {
+                const range = document.createRange();
+                range.selectNodeContents(row.querySelector("span"));
+                return [...range.getClientRects()].filter(r => r.width).map(r => r.left - left);
+            };
+            const offsets = [...textOffsets(rows[0]), ...textOffsets(rows.at(-1))];
+            // At least two fragments of the long first line, then the last numbered line.
+            return offsets.length >= 3 ? offsets : null;
+        }""",
+            arg=[_CODE_BODY, index, count],
+        )
+        offsets = measured.json_value()
+        assert offsets == pytest.approx([offsets[0]] * len(offsets), abs=1)
+        starts.append(offsets[0])
+    assert starts[1] > starts[0] + 1
 
 
 def test_code_block_highlights_against_the_built_bundle(
@@ -774,12 +840,7 @@ def test_worked_fold_forms_without_jolting_the_answer(
     chat_session_contract: ChatSessionContract,
     reduced_motion: bool,
 ) -> None:
-    """The fold that forms over a finished turn's trace moves the answer only toward its rest.
-
-    The fold mounts open over the trace and closes. It used to mount with the trace
-    indented and padded under a row that could not shrink below its padding, so the
-    answer below dropped about 16px in one frame and slid back during the collapse.
-    """
+    """Replacing a single tool summary with the worked row keeps the answer in place."""
     chat = chat_session_contract
     response_id = "fold-in-place"
     answer = "The repo has one README and nothing else."
@@ -804,18 +865,50 @@ def test_worked_fold_forms_without_jolting_the_answer(
     bubble = page.locator('[data-testid="message-bubble"]', has=page.get_by_text(answer)).first
     expect(bubble).to_be_visible()
     page.evaluate(_TRACK_ANSWER_TOP, answer)
+    page.wait_for_function("() => window.__answerTops.length > 0")
 
     chat.emit_idle(response_id)
     expect(bubble.get_by_test_id("turn-worked-fold")).to_have_count(1, timeout=15_000)
     # The trace's content is hidden once its collapse animation ends.
     expect(bubble.locator(".turn-fold-content")).to_be_hidden(timeout=15_000)
     tops = page.evaluate("() => window.__answerTops")
-    before, rest = tops[0], tops[-1]
-    low, high = min(before, rest) - 1, max(before, rest) + 1
-    assert all(low <= top <= high for top in tops), (
-        f"the answer moved past where it settled ({before:.1f} -> {rest:.1f}): "
-        f"{[round(top, 1) for top in tops]}"
+    tops.append(
+        bubble.locator("p", has_text=answer).evaluate("el => el.getBoundingClientRect().top")
     )
+    assert max(tops) - min(tops) <= 1, f"the answer moved: {[round(top, 1) for top in tops]}"
+
+
+@pytest.mark.parametrize("width", [1280, 390], ids=["desktop", "mobile"])
+def test_one_line_reply_uses_the_space_reserved_by_working(
+    page: Page, chat_session_contract: ChatSessionContract, width: int
+) -> None:
+    """A text-only reply and its actions occupy the same space before and after idle."""
+    chat = chat_session_contract
+    response_id = "one-line"
+    chat.set_items([message_item("ask", "user", "Say hello.", response_id=response_id)])
+    chat.update_session(status="running")
+    open_live(page, chat, {"width": width, "height": 800})
+    chat.emit_busy(response_id)
+    working = page.get_by_test_id("working-indicator")
+    expect(working).to_be_visible()
+    height_from_user = """el => el.getBoundingClientRect().bottom -
+      document.querySelector('[data-user-message-id="ask"]').getBoundingClientRect().bottom"""
+    reserved = working.evaluate(height_from_user)
+
+    reply = message_item("reply", "assistant", "Hello!", response_id=response_id)
+    reply["phase"] = "final_answer"
+    chat.emit({"event": "response.output_item.done", "data": {"item": reply}})
+    bubble = page.get_by_test_id("message-bubble").filter(has_text="Hello!")
+    expect(bubble.get_by_test_id("copy-message-link")).to_be_attached()
+    expect(working).to_have_count(0)
+    assert bubble.evaluate(height_from_user) == pytest.approx(reserved, abs=1)
+
+    interrupt = page.get_by_role("button", name="Interrupt", exact=True)
+    expect(interrupt).to_be_visible()
+    chat.emit_idle(response_id)
+    expect(interrupt).to_be_hidden()
+    expect(bubble.get_by_test_id("copy-message-link")).to_be_visible()
+    assert bubble.evaluate(height_from_user) == pytest.approx(reserved, abs=1)
 
 
 def test_streamed_reply_stays_mounted_as_its_turn_commits_and_ends(
@@ -1363,6 +1456,66 @@ def test_automation_context_is_hidden_from_transcript(
     expect(user).not_to_contain_text("no one is watching")
     expect(user).not_to_contain_text("omnigent-automation-context")
     expect(user).not_to_contain_text("Run time:")
+
+
+def test_long_session_message_sender_truncates_inside_its_message(
+    page: Page, chat_session_contract: ChatSessionContract
+) -> None:
+    """A long sender label truncates inside its message instead of widening a phone transcript."""
+    chat = chat_session_contract
+    chat.seed_sidebar_sessions(
+        ["W5 audit", "W2 PMBench gold nuggets persisted for KPI pool versioning"]
+    )
+    for row in chat.sidebar_sessions:
+        chat.contract.json(f"/v1/sessions/{row['id']}", row)
+    short_sender, long_sender = (row["id"] for row in chat.sidebar_sessions)
+    chat.set_items(
+        [
+            message_item("fan-out", "user", "Fan out the checks.", response_id="fan-out"),
+            message_item(
+                "short-report",
+                "user",
+                f"[Message from session {short_sender}]\n"
+                "Gold-source index covers 47 of 50 questions so far.",
+                response_id="short-report",
+            ),
+            message_item(
+                "long-report",
+                "user",
+                f"[Message from session {long_sender}]\nPersisted 312 gold nuggets.",
+                response_id="long-report",
+            ),
+        ]
+    )
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(chat.url)
+
+    rows = page.get_by_test_id("collapsed-session-message")
+    short_message = rows.filter(has_text="@W5 audit")
+    long_message = rows.filter(has_text="@W2 PMBench")
+    expect(long_message).to_be_visible()
+    chevron = '[data-testid="expand-session-message"] svg'
+    short_row = short_message.evaluate(_SESSION_MESSAGE_FIT, chevron)
+    long_row = long_message.evaluate(_SESSION_MESSAGE_FIT, chevron)
+    for row in (long_row, short_row):
+        assert row["pill_right"] <= row["control_left"], row
+        assert row["control_right"] <= row["message_right"] + 1, row
+        assert row["transcript_overflow"] <= 1, row
+    assert not short_row["sender_truncated"] and short_row["preview_truncated"], short_row
+    assert long_row["sender_truncated"], long_row
+
+    long_message.get_by_test_id("expand-session-message").click()
+    bubble = page.get_by_test_id("user-message-content").filter(has_text="312 gold nuggets")
+    expect(bubble.get_by_test_id("collapse-session-message")).to_be_visible()
+    expanded = bubble.evaluate(_SESSION_MESSAGE_FIT, '[data-testid="collapse-session-message"]')
+    assert expanded["pill_right"] <= expanded["control_left"], expanded
+    assert expanded["control_right"] <= expanded["message_right"] + 1, expanded
+    assert expanded["sender_truncated"], expanded
+    assert expanded["transcript_overflow"] <= 1, expanded
+
+    page.set_viewport_size({"width": 1280, "height": 844})
+    wide_row = short_message.evaluate(_SESSION_MESSAGE_FIT, chevron)
+    assert not wide_row["sender_truncated"] and not wide_row["preview_truncated"], wide_row
 
 
 @pytest.mark.parametrize("width", [1280, 390], ids=["desktop", "mobile"])

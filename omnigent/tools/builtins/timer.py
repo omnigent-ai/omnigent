@@ -42,6 +42,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from typing import Any
 
 from omnigent.tools.base import Tool, ToolContext
@@ -59,6 +60,39 @@ MAX_TIMER_SECONDS = 1_000_000
 # A timer this long or longer in a top-level session is saved on the server, which fires
 # it at most one scheduler poll late. A shorter one stays in the runner's memory.
 DURABLE_TIMER_MIN_SECONDS = 120
+# Test-only override. Production config files do not read this name, and an unset
+# or invalid value keeps :data:`DURABLE_TIMER_MIN_SECONDS`.
+_DURABLE_TIMER_MIN_ENV = "OMNIGENT_TEST_DURABLE_TIMER_MIN_SECONDS"
+
+
+def resolve_durable_timer_min_seconds() -> float:
+    """Return the shortest timer the server will save, in seconds.
+
+    Honors :envvar:`OMNIGENT_TEST_DURABLE_TIMER_MIN_SECONDS` when it is a
+    positive finite number. Any other value keeps :data:`DURABLE_TIMER_MIN_SECONDS`.
+    """
+    raw = os.environ.get(_DURABLE_TIMER_MIN_ENV)
+    if not raw:
+        return float(DURABLE_TIMER_MIN_SECONDS)
+    try:
+        value = float(raw)
+    except ValueError:
+        _logger.warning(
+            "%s=%r is not a number; using default %ss",
+            _DURABLE_TIMER_MIN_ENV,
+            raw,
+            DURABLE_TIMER_MIN_SECONDS,
+        )
+        return float(DURABLE_TIMER_MIN_SECONDS)
+    if not math.isfinite(value) or value <= 0:
+        _logger.warning(
+            "%s=%r is not a positive finite number; using default %ss",
+            _DURABLE_TIMER_MIN_ENV,
+            raw,
+            DURABLE_TIMER_MIN_SECONDS,
+        )
+        return float(DURABLE_TIMER_MIN_SECONDS)
+    return value
 
 
 def validate_timer_set_args(

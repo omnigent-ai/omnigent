@@ -22,11 +22,13 @@ _INSTRUCTIONS = "OMNI_PI_AUTHORED_ROLE: act as the chief of staff."
 _USER_ADDITION = "OMNI_PI_USER_ADDITION: keep replies concise."
 _OBSERVER = """const fs = require('fs');
 module.exports = function(pi) {
-  pi.on('session_start', (_event, ctx) => {
+  pi.on('session_start', () => pi.sendUserMessage('Inspect the effective system prompt.'));
+  pi.on('agent_start', (_event, ctx) => {
     fs.appendFileSync(require('path').join(process.cwd(), 'prompts.jsonl'),
       JSON.stringify({pid: process.pid, prompt: ctx.getSystemPrompt(),
         agentDir: process.env.PI_CODING_AGENT_DIR,
         commands: pi.getCommands()}) + '\\n');
+    ctx.abort();
   });
 };
 """
@@ -75,10 +77,10 @@ def _wait_for_catalog(client: httpx.Client, session_id: str, selection: str) -> 
 @pytest.mark.parametrize(
     ("context_files", "prompt_mode", "terminal_args", "provider_managed"),
     [
-        (None, None, [], False),
-        (False, "replace", ["--append-system-prompt", _USER_ADDITION], False),
+        (None, None, ["--approve"], False),
+        (False, "replace", ["--approve", "--append-system-prompt", _USER_ADDITION], False),
         (None, None, ["--no-approve"], False),
-        (None, "replace", ["--append-system-prompt", _USER_ADDITION], True),
+        (None, "replace", ["--approve", "--append-system-prompt", _USER_ADDITION], True),
     ],
     ids=["default", "replace-no-context", "untrusted-project", "managed-relative-root"],
 )
@@ -209,7 +211,12 @@ os_env:
             terminal = http_client.get(f"{terminal_url}/terminal_pi_main", timeout=30)
             terminal.raise_for_status()
             prompts = workspace / "prompts.jsonl"
-            poll_until(lambda: prompts.exists(), timeout_s=30, interval_s=0.2)
+            # Pi creates the file just before it writes the first line.
+            poll_until(
+                lambda: prompts.exists() and prompts.read_text().endswith("\n"),
+                timeout_s=30,
+                interval_s=0.2,
+            )
             first_prompt = json.loads(prompts.read_text().splitlines()[0])
             bridge = host.home / ".omnigent/pi-native" / bridge_dir_for_session_id(session_id).name
             if provider_managed:

@@ -152,6 +152,34 @@ def test_remap_refuses_a_user_with_spaces_and_leaves_them_reachable(db_uri: str,
     ]
 
 
+def test_remap_refuses_a_user_whose_only_shelf_entry_is_a_hidden_space(
+    db_uri: str, tmp_path
+) -> None:
+    """A space someone shares, shown beside a session and then hidden, is still the user's
+    shelf history: the user is refused, not stranded."""
+    from omnigent.stores.space_store.local import LocalSpaceStore
+
+    store = LocalSpaceStore(str(tmp_path / "spaces"))
+    accounts = SqlAlchemyAccountStore(db_uri)
+    permissions = SpaceGrantStore(db_uri)
+    accounts.create_user_with_password("alice", hash_password("password123"))
+    accounts.create_user_with_password("bob", hash_password("password123"))
+    board = _space_service(db_uri, store, "bob").create("Synthetic board")
+    permissions.grant_for_space("alice", board["id"], 1)
+    alice = _space_service(db_uri, store, "alice")
+    alice.link_session(board["id"], "a" * 32, {"linked": True})
+    alice.link_session(board["id"], "a" * 32, {"linked": False})
+
+    report = remap_identities(
+        get_or_create_engine(db_uri),
+        {"alice": "alice@example.com"},
+        dry_run=False,
+        space_store=store,
+    )
+
+    assert report.refused_spaces == ["alice -> alice@example.com"]
+
+
 @pytest.mark.parametrize("left", ["pinned", "shown_beside_a_session"])
 def test_remap_goes_ahead_once_a_user_deleted_a_space_still_on_their_shelf(
     db_uri: str, tmp_path, left: str
@@ -211,7 +239,7 @@ def test_remap_goes_ahead_once_a_user_deleted_their_spaces_and_cleared_the_shelf
     assert accounts.get_user("alice@example.com") is not None
 
 
-@pytest.mark.parametrize("sessions", [49, 50, 51])
+@pytest.mark.parametrize("sessions", [49, 50, 51, 201, 260])
 def test_remap_goes_ahead_after_spaces_were_shown_and_hidden_beside_many_sessions(
     db_uri: str, tmp_path, sessions: int
 ) -> None:
@@ -228,14 +256,30 @@ def test_remap_goes_ahead_after_spaces_were_shown_and_hidden_beside_many_session
         alice.link_session(board["id"], session_id, {"linked": False})
     alice.delete(board["id"])
 
-    report = remap_identities(
-        get_or_create_engine(db_uri),
-        {"alice": "alice@example.com"},
-        dry_run=False,
-        space_store=store,
-    )
+    def remap(dry_run: bool) -> list[str]:
+        report = remap_identities(
+            get_or_create_engine(db_uri),
+            {"alice": "alice@example.com"},
+            dry_run=dry_run,
+            space_store=store,
+        )
+        return report.refused_spaces
 
-    assert report.refused_spaces == []
+    def session_documents() -> int:
+        total, cursor = 0, None
+        while True:
+            page = alice._shelf.list("sessions", limit=50, cursor=cursor)
+            total += len(page.items)
+            cursor = page.next_cursor
+            if cursor is None:
+                return total
+
+    # A dry run predicts the real run, and writes nothing: the documents are still there after it.
+    assert session_documents() == sessions
+    assert remap(dry_run=True) == []
+    assert session_documents() == sessions
+    assert remap(dry_run=False) == []
+    assert session_documents() == 0
     assert accounts.get_user("alice@example.com") is not None
 
 
@@ -452,6 +496,27 @@ def test_grant_collision_merges_to_higher_level(db_uri: str) -> None:
     merged = perm_store.get("alice@example.com", conv_id)
     assert merged is not None and merged.level == 3  # max(3, 1)
     assert perm_store.get("alice", conv_id) is None
+
+
+def test_grant_collision_keeps_owner_over_comment(db_uri: str) -> None:
+    """COMMENT (5) is numerically above OWNER (4) but ranks below it."""
+    account_store = SqlAlchemyAccountStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    account_store.create_user_with_password("alice", hash_password("password123"))
+    account_store.create_user_with_password("alice@example.com", hash_password("password123"))
+    conv_id = _conversation(db_uri)
+    perm_store.grant("alice", conv_id, level=5)  # old has comment
+    perm_store.grant("alice@example.com", conv_id, level=4)  # new owns it
+
+    remap_identities(
+        get_or_create_engine(db_uri),
+        {"alice": "alice@example.com"},
+        dry_run=False,
+        force=True,
+    )
+
+    merged = perm_store.get("alice@example.com", conv_id)
+    assert merged is not None and merged.level == 4
 
 
 def test_refuses_existing_new_without_force(db_uri: str) -> None:

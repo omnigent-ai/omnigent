@@ -106,14 +106,14 @@ def test_session_header_action_visibility(
     expect(page.get_by_role("button", name="Exit selection mode")).to_be_visible()
     expect(filter_sessions).to_be_visible()
     filter_sessions.click()
-    expect(page.get_by_test_id("session-filter-all")).to_be_visible()
+    expect(page.get_by_test_id("session-display-menu")).to_be_visible()
 
 
 def test_filter_tooltip_stays_hidden_after_choosing_an_option(
     page: Page,
     seeded_session: tuple[str, str],
 ) -> None:
-    """Choosing a filter option closes the menu without the icon's tooltip appearing."""
+    """Closing Owner after toggling a checkbox keeps the icon's tooltip hidden."""
     base_url, session_id = seeded_session
     title = f"e2e-filter-tooltip-{uuid.uuid4().hex[:8]}"
     # The Sessions-header filter button exists only with sidebar_grouping_ui off.
@@ -127,10 +127,15 @@ def test_filter_tooltip_stays_hidden_after_choosing_an_option(
     filter_sessions = page.get_by_role("button", name="Filter sessions")
     tooltip = page.get_by_role("tooltip")
     filter_sessions.click()
-    all_option = page.get_by_test_id("session-filter-all")
-    expect(all_option).to_be_visible()
-    all_option.click()
-    expect(all_option).to_have_count(0)
+    page.get_by_test_id("session-display-menu").click()
+    me = page.get_by_test_id("session-owner-mine")
+    expect(me).to_be_visible()
+    me.click()
+    # Restore the original scope before dismissing the checkbox menu.
+    me.click()
+    page.keyboard.press("Escape")
+    page.keyboard.press("Escape")
+    expect(me).to_have_count(0)
     # Park the pointer on the transcript body, which has no tooltip triggers.
     page.mouse.move(800, 400)
     page.wait_for_timeout(TOOLTIP_SETTLE_MS)

@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import socket
+import subprocess
+import sys
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
-from tests._helpers.mock_llm import captured_tool_result, mock_llm_answers, tool_result_text
+from tests._helpers.live_server import reserve_port, terminate_process
+from tests._helpers.mock_llm import (
+    captured_tool_result,
+    mock_llm_answers,
+    mock_llm_url,
+    tool_result_text,
+)
+from tests._helpers.polling import poll_until
 
 
 def _messages_result(content: object, call_id: str = "call-1", is_error: object = None) -> dict:
@@ -149,3 +159,32 @@ def test_mock_llm_answers_not_yet_when_nothing_listens() -> None:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
         assert mock_llm_answers(f"http://127.0.0.1:{port}") is False
+
+
+@pytest.mark.parametrize("announcement", ["", "MOCK_LLM_PORT=12", "MOCK_LLM_PORT="])
+def test_mock_llm_url_waits_for_a_complete_announcement(tmp_path: Path, announcement: str) -> None:
+    log_path = tmp_path / "mock.log"
+    log_path.write_text(announcement)
+    assert mock_llm_url(log_path) is None
+
+
+def test_mock_llm_server_avoids_a_port_claimed_before_startup(tmp_path: Path) -> None:
+    server_script = Path(__file__).resolve().parents[1] / "server/integration/mock_llm_server.py"
+    log_path = tmp_path / "mock.log"
+    # Another process has taken the port selected before the child starts.
+    with reserve_port() as competitor, log_path.open("w") as log:
+        competitor.listen()
+        claimed_port = competitor.getsockname()[1]
+        proc = subprocess.Popen(
+            [sys.executable, str(server_script), "0"],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            poll_until(lambda: mock_llm_url(log_path), timeout_s=10, interval_s=0.1)
+            base_url = mock_llm_url(log_path)
+            assert base_url is not None, log_path.read_text()
+            assert base_url != f"http://127.0.0.1:{claimed_port}"
+            assert mock_llm_answers(base_url)
+        finally:
+            terminate_process(proc)

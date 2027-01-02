@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import io
-import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -26,7 +25,11 @@ _PAGE = """<html><body style="margin:0;background:#1d4ed8;color:#fff;font:32px m
 <script>let n=0;
 setInterval(()=>{document.getElementById('tick').textContent=String(++n)},50)</script>
 </body></html>"""
+# Chromium refuses to screenshot a page it hasn't drawn yet.
+_DRAWN = "() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))"
 _CLIP = {"x": 40, "y": 40, "width": 160, "height": 48}
+# Enough back-to-back clipped screenshots to overlap many screencast frames.
+_PROBES = 25
 _PAGE_BLUE = (0x1D, 0x4E, 0xD8)
 # Playwright pads screencast frames smaller than the video onto this grey.
 _PAD_GREY = (128, 128, 128)
@@ -54,17 +57,11 @@ def test_clip_probes_keep_the_recording_intact(browser: Browser, tmp_path: Path)
 
     # Poll the probe back-to-back, the way a renderer-corruption test watches a
     # region of the terminal for the whole flood.
-    probes = 0
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
+    for _ in range(_PROBES):
         shot = Image.open(io.BytesIO(page.screenshot(clip=_CLIP)))
         assert shot.size == (_CLIP["width"], _CLIP["height"])
-        probes += 1
     page.wait_for_timeout(500)
     context.close()
-    assert probes > 20, (
-        f"only {probes} probes in 3s; the probe loop is not exercising the recorder"
-    )
 
     video = next(record_dir.glob("*.webm"))
     frames = extract_frames(video, tmp_path / "frames")
@@ -87,6 +84,7 @@ def test_recorded_clip_matches_native_clip(
     plain = browser.new_context(device_scale_factor=device_scale_factor, record_video_dir=None)
     page = plain.new_page()
     page.set_content(_PAGE)
+    page.evaluate(_DRAWN)
     native = page.screenshot(clip=_CLIP)
     plain.close()
 
@@ -95,6 +93,7 @@ def test_recorded_clip_matches_native_clip(
     )
     page = recorded.new_page()
     page.set_content(_PAGE)
+    page.evaluate(_DRAWN)
     saved = tmp_path / "out" / "probe.png"
     cropped = page.screenshot(clip=_CLIP, path=str(saved))
     recorded.close()
@@ -112,11 +111,13 @@ def test_async_recorded_clip_matches_native_clip(tmp_path: Path) -> None:
             try:
                 page = await browser.new_page(record_video_dir=None)
                 await page.set_content(_PAGE)
+                await page.evaluate(_DRAWN)
                 shots["native"] = await page.screenshot(clip=_CLIP)
                 await page.context.close()
 
                 page = await browser.new_page(record_video_dir=str(tmp_path / "video"))
                 await page.set_content(_PAGE)
+                await page.evaluate(_DRAWN)
                 shots["cropped"] = await page.screenshot(clip=_CLIP)
                 await page.context.close()
             finally:
@@ -143,6 +144,7 @@ def test_recorded_clip_scale_and_viewport(
         )
         page = context.new_page()
         page.set_content(_PAGE)
+        page.evaluate(_DRAWN)
         shots.append(page.screenshot(clip=_CLIP, scale=scale))
         context.close()
     _assert_same_pixels(*shots, scale=2 if scale == "device" and not no_viewport else 1)
@@ -157,6 +159,7 @@ def test_recorded_jpeg_clip_preserves_quality_and_path(
     context = browser.new_context(record_video_dir=str(tmp_path / "video"))
     page = context.new_page()
     page.set_content(_PAGE)
+    page.evaluate(_DRAWN)
     path = tmp_path / "out" / f"clip.{extension}"
     options = {} if quality is None else {"quality": quality}
     data = page.screenshot(clip=_CLIP, path=path, **options)
@@ -223,6 +226,7 @@ def test_invalid_screenshot_options_match_native(
                     try:
                         page = await context.new_page()
                         await page.set_content(_PAGE)
+                        await page.evaluate(_DRAWN)
                         with pytest.raises(Error) as error:
                             await page.screenshot(**kwargs)
                         errors.append(str(error.value).split("\nCall log:")[0])
@@ -242,6 +246,7 @@ def test_invalid_screenshot_options_match_native(
             try:
                 page = context.new_page()
                 page.set_content(_PAGE)
+                page.evaluate(_DRAWN)
                 with pytest.raises(Error) as error:
                     page.screenshot(**kwargs)
                 errors.append(str(error.value).split("\nCall log:")[0])
@@ -278,6 +283,7 @@ def test_recorded_clip_bounds_match_native(
         )
         page = context.new_page()
         page.set_content(_PAGE)
+        page.evaluate(_DRAWN)
         shots.append(Image.open(io.BytesIO(page.screenshot(clip=clip))).convert("RGB"))
         context.close()
     assert shots[0].size == shots[1].size

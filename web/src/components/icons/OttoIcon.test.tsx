@@ -10,14 +10,13 @@ describe("OttoIcon", () => {
     // The blink keyframes target `.otto-working .otto-eye` in index.css; CSS
     // selectors fail silently, so renaming/flattening these groups would
     // freeze the eyes with no other signal.
-    const eyes = container.querySelectorAll("svg > g.otto-eye");
+    const eyes = container.querySelectorAll("svg g.otto-eye");
     // 4 = Otto's two eyes + the buddy starfish's two; dropping the buddy's
     // groups would leave it staring unblinking next to a blinking Otto.
     expect(eyes).toHaveLength(4);
-    // 3 paths per eye = sclera + pupil + highlight; losing one shifts the
-    // group's fill-box bounds and the blink no longer collapses on center.
+    // Keep the white, dark pupil, and single highlight together for blinking.
     for (const eye of eyes) {
-      expect(eye.querySelectorAll("path")).toHaveLength(3);
+      expect(eye.querySelectorAll("path, circle")).toHaveLength(3);
     }
   });
 
@@ -29,10 +28,12 @@ describe("OttoIcon", () => {
     // other signal. 2 = Otto's eyes only — the buddy stays still.
     const pupils = container.querySelectorAll("svg g.otto-eye > g.otto-pupil");
     expect(pupils).toHaveLength(2);
-    // 2 paths per group = black disc + glint. The sclera must stay outside
+    // Dark disc + one glint. The sclera stays outside
     // the group, or it would slide along with the pupil instead of framing it.
     for (const pupil of pupils) {
-      expect(pupil.querySelectorAll("path")).toHaveLength(2);
+      expect(pupil.querySelectorAll("path, circle")).toHaveLength(2);
+      expect(pupil.querySelector('circle[fill="#030710"]')).toHaveAttribute("r", "55.8");
+      expect(pupil.querySelector('circle[fill="white"]')).toHaveAttribute("r", "17.8");
     }
   });
 

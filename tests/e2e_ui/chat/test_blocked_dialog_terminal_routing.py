@@ -13,7 +13,6 @@ Journey modeled:
 2. A slash command opens an interactive dialog in the terminal TUI.
 3. Chat parks on a muted blocked-on-a-dialog working indicator.
 4. The dialog waits for input in the terminal view only.
-5. A page reload keeps the blocked indicator.
 
 The regression contract: while the session is blocked on a terminal dialog,
 the chat surface must route the user to where the input is needed — either
@@ -45,6 +44,7 @@ _BOTTOM_ELICITATION = '[data-testid="bottom-elicitation"]'
 # working messages never mention a dialog, so matching this proves the chat is
 # parked on the dialog-open block reason without pinning one label shape.
 _BLOCKED_ON_DIALOG = re.compile(r"dialog", re.IGNORECASE)
+_AWAITING_TERMINAL_APPROVAL = "Waiting for your approval in the agent's terminal"
 
 
 def _publish_status(
@@ -121,7 +121,27 @@ def test_chat_blocked_on_terminal_dialog_routes_user_to_terminal(
         "way to know the session is waiting for them and will conclude it hung."
     )
 
-    # Step 5 — the parking edge is not replayed after a reload, so the
-    # snapshot must carry it or chat falls back to the rotating working verbs.
+
+def test_chat_keeps_terminal_permission_wait_after_reload(
+    page: Page,
+    seeded_session: tuple[str, str],
+) -> None:
+    """A reload while parked on a terminal permission prompt must keep the approval wording."""
+    base_url, session_id = seeded_session
+
+    _publish_status(base_url, session_id, "running")
+    page.goto(f"{base_url}/c/{session_id}")
+    working = page.locator(_WORKING)
+    expect(working).to_be_visible(timeout=15_000)
+
+    _publish_status(base_url, session_id, "running", blocked_on="permission prompt")
+    expect(working).to_contain_text(_AWAITING_TERMINAL_APPROVAL, timeout=15_000)
+
+    snapshot = httpx.get(f"{base_url}/v1/sessions/{session_id}", timeout=10.0)
+    snapshot.raise_for_status()
+    assert snapshot.json()["blocked_on"] == "permission prompt"
+
     page.reload()
-    expect(working).to_contain_text(_BLOCKED_ON_DIALOG, timeout=15_000)
+    expect(page.get_by_label("Message the agent")).to_be_visible(timeout=15_000)
+    expect(working).to_be_visible(timeout=15_000)
+    expect(working).to_contain_text(_AWAITING_TERMINAL_APPROVAL, timeout=10_000)

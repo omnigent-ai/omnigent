@@ -1,8 +1,7 @@
-// Go to File: a file by name or path, a line by its text, or a session; every tab searches the
-// same typed text, and the footer says when an answer isn't the whole story.
+// Go to File: a file by name or path, or a line by its text; both tabs search the same typed
+// text, and the footer says when an answer isn't the whole story.
 
 import { useMemo, useRef, useState } from "react";
-import { useNavigate } from "@/lib/routing";
 
 import { CompactShortcutKeys } from "@/components/ui/kbd";
 import { type QuickPickItem, QuickPickDialog } from "@/components/ui/quick-pick";
@@ -20,10 +19,8 @@ import { shortcutKeys } from "@/lib/shortcuts/registry";
 
 import type { OpenFileOptions } from "../FileViewerContext";
 import { goToFileSearchState } from "../goToFileSearchStatus";
-import { useShowMoreParking } from "../paletteSessionItems";
 import { GO_TO_FILE_LABEL } from "./goToFileCommands";
 import type { GoToFileTarget } from "./goToFileItems";
-import { SessionSearchPreview } from "./SessionSearchPreview";
 import { GoToFilePreview } from "./GoToFilePreview";
 import { goToFileView } from "./goToFileView";
 import {
@@ -34,24 +31,18 @@ import {
 } from "./TextSearchControls";
 import { textSearchView } from "./textSearchView";
 import { useGoToFileTextSearch } from "./useGoToFileTextSearch";
-import {
-  SESSION_SEARCH_COPY,
-  type SessionsFinderTarget,
-  useSessionsFinderView,
-} from "./useSessionsFinderView";
 
 const INPUT_TEST_ID = "go-to-file-input";
 
 /** How long typing pauses before the workspace is searched. */
 const SEARCH_DEBOUNCE_MS = 150;
 
-/** Finds a file by name or path, a line by its text, or a session by its name or messages. */
-export type GoToFileMode = "files" | "text" | "sessions";
+/** Finds a file by name or path, or a line by its text. */
+export type GoToFileMode = "files" | "text";
 
 const MODES: Record<GoToFileMode, { tab: string; shortcut?: "palette.files" | "palette.text" }> = {
   files: { tab: "Files", shortcut: "palette.files" },
   text: { tab: "Text", shortcut: "palette.text" },
-  sessions: { tab: SESSION_SEARCH_COPY.tab },
 };
 
 /** Each mode's dialog title, field label and placeholder. */
@@ -62,29 +53,20 @@ const MODE_COPY: Record<GoToFileMode, { title: string; label: string; placeholde
     placeholder: "Go to a file in this session…",
   },
   text: {
-    title: "Search Text in Workspace",
+    title: "Search text in workspace",
     label: "Search text in files",
     placeholder: "Search text in this session's files…",
   },
-  sessions: SESSION_SEARCH_COPY,
 };
 
-/** What a finder row opens: a file, at a line for a text match, or a session. */
-export type FinderTarget = GoToFileTarget | SessionsFinderTarget;
-
-function isFileTarget(target: FinderTarget): target is GoToFileTarget {
-  return !("kind" in target);
-}
-
-/** The tabs a finder shows: Files and Text only with an open session whose files it searches. */
-export function finderModes(hasSession: boolean, textSearch: boolean): GoToFileMode[] {
-  if (!hasSession) return ["sessions"];
-  return textSearch ? ["files", "text", "sessions"] : ["files", "sessions"];
+/** The tabs a finder shows: Text only where the session's files can be searched for text. */
+export function finderModes(textSearch: boolean): GoToFileMode[] {
+  return textSearch ? ["files", "text"] : ["files"];
 }
 
 export interface GoToFileDialogProps {
-  /** The session whose files are searched; null offers Sessions alone. */
-  sessionId: string | null;
+  /** The session whose files are searched. */
+  sessionId: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   mode: GoToFileMode;
@@ -122,7 +104,7 @@ function ModeTabs({
         if (found) onModeChange(found);
       }}
     >
-      <TabsList aria-label="Find files, text or sessions">
+      <TabsList aria-label="Find files or text">
         {modes.map((id) => (
           <TabsTrigger
             key={id}
@@ -157,19 +139,19 @@ function OpenGoToFileDialog({
 }: GoToFileDialogProps) {
   const [query, setQuery] = useState(initialQuery);
   const isMobile = useIsMobileViewport();
-  const navigate = useNavigate();
-  const modes = finderModes(sessionId !== null, textSearch);
+  const modes = finderModes(textSearch);
   const text = mode === "text";
-  const sessions = mode === "sessions";
   const files = mode === "files";
-  const workspaceSessionId = sessionId ?? undefined;
 
   // Files: the workspace's path search, and the recent files before a query.
   const searchedQuery = useDebouncedValue(files ? query : "", SEARCH_DEBOUNCE_MS);
-  const serveable = useWorkspaceServeable(workspaceSessionId);
-  const search = useWorkspaceFileSearch(workspaceSessionId, searchedQuery);
+  const serveable = useWorkspaceServeable(sessionId);
+  // Each keystroke answers from Git's index alone, never waiting on walking the disk.
+  const search = useWorkspaceFileSearch(sessionId, searchedQuery, undefined, undefined, {
+    indexedOnly: true,
+  });
   // Read once per opening: what was opened while it shows is this dialog's own doing.
-  const [recentPaths] = useState(() => (sessionId ? readRecentWorkspaceFiles(sessionId) : []));
+  const [recentPaths] = useState(() => readRecentWorkspaceFiles(sessionId));
   const filesView = useMemo(
     () =>
       goToFileView(
@@ -203,7 +185,7 @@ function OpenGoToFileDialog({
   const [options, setOptions] = useState<Omit<ContentSearchInput, "query">>(EMPTY_CONTENT_SEARCH);
   const [filtering, setFiltering] = useState(false);
   const input = useMemo(() => ({ ...options, query }), [options, query]);
-  const textSearchRun = useGoToFileTextSearch(sessionId ?? "", input, text && sessionId !== null);
+  const textSearchRun = useGoToFileTextSearch(sessionId, input, text);
   const textView = useMemo(
     () => textSearchView(textSearchRun.state, input),
     [textSearchRun.state, input],
@@ -224,23 +206,17 @@ function OpenGoToFileDialog({
   const togglesRef = useRef<HTMLSpanElement>(null);
   useTextSearchOptionKeys(() => togglesRef.current?.closest("[role=dialog]") ?? null, controls);
 
-  // Sessions: ⌘K's session search, over the sessions the user can see.
-  const sessionsView = useSessionsFinderView(sessions, query);
-
   const views: Record<
     GoToFileMode,
-    { items: QuickPickItem<FinderTarget>[]; emptyMessage: string | null; status: string | null }
+    { items: QuickPickItem<GoToFileTarget>[]; emptyMessage: string | null; status: string | null }
   > = {
     files: filesView,
     text: textView,
-    sessions: { items: sessionsView.items, emptyMessage: sessionsView.emptyMessage, status: null },
   };
   const view = views[mode];
   const copy = MODE_COPY[mode];
-  // Show more keeps the keyboard's place, as in ⌘K.
-  const showMore = useShowMoreParking(view.items, { query, open });
   return (
-    <QuickPickDialog<FinderTarget>
+    <QuickPickDialog<GoToFileTarget>
       open={open}
       onOpenChange={onOpenChange}
       title={copy.title}
@@ -250,23 +226,16 @@ function OpenGoToFileDialog({
       heading={
         modes.length > 1
           ? {
-              label: sessionId ? "Find in Workspace" : "Find",
+              label: "Find in Workspace",
               end: <ModeTabs modes={modes} mode={mode} onModeChange={onModeChange} />,
             }
           : undefined
       }
       query={query}
       onQueryChange={setQuery}
-      activeId={showMore.activeId}
-      onActiveIdChange={showMore.clear}
       // The rows come ranked: recent files first, then the best matches, or lines as found.
       segments={[{ sourceId: `go-to-file:${mode}`, ranking: "provider", items: view.items }]}
       emptyMessage={view.emptyMessage}
-      status={
-        sessions && sessionsView.failure ? (
-          <SessionsSearchFailure {...sessionsView.failure} />
-        ) : undefined
-      }
       summary={() => view.status}
       inputEnd={
         text ? (
@@ -290,60 +259,23 @@ function OpenGoToFileDialog({
       renderPreview={
         isMobile
           ? undefined
-          : ({ value }) => {
-              if (isFileTarget(value)) {
-                return sessionId ? (
-                  <GoToFilePreview
-                    sessionId={sessionId}
-                    path={value.path}
-                    line={value.line}
-                    column={value.column}
-                    endColumn={value.endColumn}
-                  />
-                ) : null;
-              }
-              const session = value.kind === "session" ? sessionsView.sessionFor(value.id) : null;
-              return session ? <SessionSearchPreview session={session} query={query} /> : null;
-            }
+          : ({ value }) => (
+              <GoToFilePreview
+                sessionId={sessionId}
+                path={value.path}
+                line={value.line}
+                column={value.column}
+                endColumn={value.endColumn}
+              />
+            )
       }
       inputTestId={INPUT_TEST_ID}
-      onAccept={(item) => {
-        const { value } = item;
-        if (!isFileTarget(value)) {
-          if (value.kind === "more") {
-            showMore.accept({ ...item, value });
-            return "keepOpen";
-          }
-          sessionsView.rememberRow(value.id);
-          return { afterClose: () => navigate(`/c/${value.id}`) };
-        }
-        return {
-          afterClose: () =>
-            value.line === undefined
-              ? openFile(value.path)
-              : openFile(value.path, { line: value.line, column: value.column }),
-        };
-      }}
+      onAccept={({ value }) => ({
+        afterClose: () =>
+          value.line === undefined
+            ? openFile(value.path)
+            : openFile(value.path, { line: value.line, column: value.column }),
+      })}
     />
-  );
-}
-
-/** A failed session search or page above the rows it left, with Retry, as in ⌘K's palette. */
-function SessionsSearchFailure({
-  message,
-  retrying,
-  retry,
-}: {
-  message: string;
-  retrying: boolean;
-  retry: () => void;
-}) {
-  return (
-    <p className="px-3 py-2 text-xs text-muted-foreground">
-      <span role="status">{message}</span>
-      <button type="button" className="ml-2 underline" disabled={retrying} onClick={retry}>
-        Retry
-      </button>
-    </p>
   );
 }
