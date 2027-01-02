@@ -53,6 +53,9 @@ describe("detectLang", () => {
     ["query.sql", "sql"],
     ["page.html", "html"],
     ["styles.css", "css"],
+    ["main.tf", "terraform"],
+    ["prod.auto.tfvars", "terraform"],
+    [".terraform.lock.hcl", "hcl"],
   ])("maps %s to %s", (path, expected) => {
     expect(detectLang(path)).toBe(expected);
   });
