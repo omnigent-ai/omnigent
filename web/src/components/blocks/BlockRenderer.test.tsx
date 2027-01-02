@@ -1254,56 +1254,101 @@ describe("BlockRenderer dispatch", () => {
       },
     );
 
-    it("opens the run an answer points back to in place, with only its latest output", () => {
-      const work: RenderItem[] = [
-        {
+    it.each(["final_answer", undefined] as const)(
+      "opens the run an answer points back to in place, with only its latest output (answer phase %s)",
+      (answerPhase) => {
+        const work: RenderItem[] = [
+          {
+            kind: "text",
+            itemId: "m0",
+            text: "Running the suite.",
+            final: true,
+            phase: "commentary",
+          },
+          tool(1, "Bash", "warming cache"),
+          tool(2, "Bash", "tests: 42 passed, 0 failed"),
+        ];
+        const answer: RenderItem = {
           kind: "text",
-          itemId: "m0",
-          text: "Running the suite.",
+          itemId: "m1",
+          text: "The output is above.",
           final: true,
-          phase: "commentary",
-        },
-        tool(1, "Bash", "warming cache"),
-        tool(2, "Bash", "tests: 42 passed, 0 failed"),
-      ];
-      const answer: RenderItem = {
-        kind: "text",
-        itemId: "m1",
-        text: "The output is above.",
-        final: true,
-        phase: "final_answer",
-      };
-      const view = (items: RenderItem[], status: "running" | "idle") => (
-        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
-          <BlockRenderer items={items} sessionStatus={status} workedForS={3} />
-        </FileViewerContext.Provider>
-      );
-      const { rerender } = render(view(work, "running"), { wrapper: TooltipProvider });
-      rerender(view([...work, answer], "idle"));
+          phase: answerPhase,
+        };
+        const view = (items: RenderItem[], status: "running" | "idle") => (
+          <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+            <BlockRenderer items={items} sessionStatus={status} workedForS={3} />
+          </FileViewerContext.Provider>
+        );
+        vi.useFakeTimers();
+        try {
+          const { rerender } = render(view(work, "running"), { wrapper: TooltipProvider });
+          rerender(view([...work, answer], "idle"));
+          // Without an answer phase the fold waits for the settle debounce.
+          act(() => vi.advanceTimersByTime(1_000));
+        } finally {
+          vi.useRealTimers();
+        }
 
-      expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
-      const worked = screen.getByRole("button", { name: "Worked for 3s" });
-      expect(worked).toHaveAttribute("aria-expanded", "true");
-      expect(screen.getAllByText("Running the suite.")).toHaveLength(1);
-      expect(screen.getByRole("button", { name: "Ran 2 shell commands" })).toHaveAttribute(
-        "aria-expanded",
-        "true",
-      );
-      expect(screen.getAllByText(/tests: 42 passed/)).toHaveLength(1);
-      expect(screen.queryByText(/warming cache/)).toBeNull();
+        expect(screen.getAllByTestId("turn-worked-fold")).toHaveLength(1);
+        const worked = screen.getByRole("button", { name: "Worked for 3s" });
+        expect(worked).toHaveAttribute("aria-expanded", "true");
+        expect(screen.getAllByText("Running the suite.")).toHaveLength(1);
+        expect(screen.getByRole("button", { name: "Ran 2 shell commands" })).toHaveAttribute(
+          "aria-expanded",
+          "true",
+        );
+        expect(screen.getAllByText(/tests: 42 passed/)).toHaveLength(1);
+        expect(screen.queryByText(/warming cache/)).toBeNull();
 
-      fireEvent.click(worked);
-      expect(worked).toHaveAttribute("aria-expanded", "false");
-      expect(screen.queryByText(/tests: 42 passed/)).toBeNull();
-      expect(screen.getByText("The output is above.")).toBeDefined();
-    });
+        fireEvent.click(worked);
+        expect(worked).toHaveAttribute("aria-expanded", "false");
+        expect(screen.queryByText(/tests: 42 passed/)).toBeNull();
+        expect(screen.getByText("The output is above.")).toBeDefined();
+      },
+    );
+
+    it.each([
+      ["the fold", ["Worked for 3s"]],
+      ["the fold and its run", ["Worked for 3s", "Ran 2 shell commands"]],
+    ])(
+      "opens the latest output when the answer settles after the reader opened %s",
+      (_opened, headings) => {
+        const work = [tool(1, "Bash", "warming cache"), tool(2, "Bash", "tests: 42 passed")];
+        const view = (final: boolean) => (
+          <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+            <BlockRenderer
+              items={[...work, { kind: "text", itemId: "m1", text: "The output is above.", final }]}
+              sessionStatus="idle"
+              workedForS={3}
+            />
+          </FileViewerContext.Provider>
+        );
+        const { rerender } = render(view(false), { wrapper: TooltipProvider });
+        for (const name of headings) fireEvent.click(screen.getByRole("button", { name }));
+        expect(screen.queryByText(/tests: 42 passed/)).toBeNull();
+
+        rerender(view(true));
+        expect(screen.getByRole("button", { name: "Ran 2 shell commands" })).toHaveAttribute(
+          "aria-expanded",
+          "true",
+        );
+        expect(screen.getAllByText(/tests: 42 passed/)).toHaveLength(1);
+        expect(screen.queryByText(/warming cache/)).toBeNull();
+      },
+    );
 
     it("keeps the run folded when the answer only compares with above", () => {
       const items: RenderItem[] = [
         tool(1, "Bash"),
         { kind: "text", itemId: "m1", text: "CPU stayed above 90% during the run.", final: true },
       ];
-      render(<BlockRenderer items={items} sessionStatus="idle" workedForS={2} />);
+      render(
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer items={items} sessionStatus="idle" workedForS={2} />
+        </FileViewerContext.Provider>,
+        { wrapper: TooltipProvider },
+      );
       expect(screen.getByRole("button", { name: "Worked for 2s" })).toHaveAttribute(
         "aria-expanded",
         "false",

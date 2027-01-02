@@ -65,14 +65,15 @@ export function foldNoticeRuns(segments: TurnSegment[]): TurnSegment[] {
 
 const BACKWARD_REFERENCE = new RegExp(
   [
-    // "above" ending a clause: "See above.", "in my update above."
-    String.raw`\babove(?=\s*(?:[.,;:!?)]|$))`,
-    String.raw`\b(?:shown|printed|displayed|listed|posted|noted|mentioned|described|see)\s+above\b`,
+    // "above" ending a clause: "See above.", "in my update above.", but not "stayed well above."
+    String.raw`\b(?!(?:was|were|stayed|stays|remained|remains|rose|rises|went|goes|well|just|slightly|far|still|or|and)\s)\w+\s+above(?=\s*(?:[.,;:!)]|$))`,
+    String.raw`\b(?:shown|printed|displayed|listed|posted|noted|mentioned|described|see)\s+above\b(?!\s*[\d$%€£]|\s+(?:the\s+)?(?:threshold|baseline|limit|average|target|sla|budget|expected|normal)\b)`,
     // A noun then a verb, so comparisons like "results above the baseline" don't match.
     String.raw`\b(?:output|report|results?|logs?|summary|update|message)\s+above\s+(?:shows?|has|have|lists?|contains?|confirms?|is|are|was|were)\b`,
     // `[^\S\n]` keeps long blank runs linear; `\s` would rescan them from each newline.
     String.raw`(?:^|[.!?]\s+|\n[^\S\n]*)above(?:\s+(?:is|are)\b|\s*:)`,
-    String.raw`\bscroll(?:ing)?\s+up\b`,
+    // Directions to scroll, not a description of scrolling ("fixed scrolling up in the chat").
+    String.raw`\bscroll(?:ing)?\s+up\b(?=\s*(?:to\b|for\b|[.,;:!)]|$))`,
   ].join("|"),
   "i",
 );
@@ -86,10 +87,10 @@ export function pointsBackward(text: string): boolean {
 export function backReferencedWork(segments: TurnSegment[]): Set<TurnSegment> {
   const referenced = new Set<TurnSegment>();
   segments.forEach((segment, index) => {
-    const pointsBack =
-      segment.kind === "text" &&
-      segment.items.some((item) => item.kind === "text" && item.final && pointsBackward(item.text));
-    if (!pointsBack) return;
+    if (segment.kind !== "text") return;
+    // A later message in the same run points past the first one, not to the work.
+    const first = segment.items.find((item) => item.kind === "text" && item.text.trim());
+    if (first?.kind !== "text" || !first.final || !pointsBackward(first.text)) return;
     const target = segments
       .slice(0, index)
       .findLast((earlier) => earlier.kind === "work" || earlier.kind === "text");

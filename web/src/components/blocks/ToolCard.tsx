@@ -116,13 +116,14 @@ export function formatToolDuration(seconds: number): string {
   return `${hours}h ${remainingMinutes}m`;
 }
 
-// Skip Radix's hidden content and style reads until first open; keep it mounted
-// afterward. Radix suppresses the enter animation of a body that mounts open, so
-// the owner's layout effect (after Radix's) clears that suppression before paint.
-// A body that starts open keeps the suppression, like any open content on mount.
+// Skip Radix's hidden content and style reads until first open; keep it mounted afterward.
+// Radix suppresses the enter animation of a body that mounts open; the owner's layout effect
+// (after Radix's) clears that before paint unless the body started open.
 function useMountOnFirstOpen(defaultOpen = false) {
+  const [open, setOpen] = useState(defaultOpen);
   const [bodyMounted, setBodyMounted] = useState(defaultOpen);
   const startedOpenRef = useRef(defaultOpen);
+  const userChangedOpenRef = useRef(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (!bodyMounted || startedOpenRef.current) return;
@@ -132,7 +133,18 @@ function useMountOnFirstOpen(defaultOpen = false) {
       node.style.transitionDuration = "";
     }
   }, [bodyMounted]);
-  return [bodyMounted, (next: boolean) => next && setBodyMounted(true), bodyRef] as const;
+  useLayoutEffect(() => {
+    // A default that turns on after mount opens it too, unless the reader has toggled it.
+    if (!defaultOpen || userChangedOpenRef.current) return;
+    setOpen(true);
+    setBodyMounted(true);
+  }, [defaultOpen]);
+  const handleOpenChange = (next: boolean) => {
+    userChangedOpenRef.current = true;
+    setOpen(next);
+    if (next) setBodyMounted(true);
+  };
+  return [open, bodyMounted, handleOpenChange, bodyRef] as const;
 }
 
 interface ToolCardProps {
@@ -196,11 +208,11 @@ export function ToolCard({
       : (resolveChatFilePath(title.filePath, root, home)?.path ?? null);
   const onBodyClick = openFile && linkPath ? () => openFile(linkPath) : undefined;
 
-  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen(defaultOpen);
+  const [open, bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen(defaultOpen);
   const outputPathMenu = useOutputFilePathMenu();
   return (
     <Collapsible
-      defaultOpen={defaultOpen}
+      open={open}
       onOpenChange={handleOpenChange}
       className="group not-prose w-full"
       onContextMenu={outputPathMenu.onContextMenu}
@@ -530,11 +542,13 @@ export function ToolGroupSummary({
   const label = outcomes
     ? outcomes.charAt(0).toUpperCase() + outcomes.slice(1)
     : formatToolRunLabel(tools.map(toolRunCall), "running");
-  const [bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen(openTool !== undefined);
+  const [open, bodyMounted, handleOpenChange, bodyRef] = useMountOnFirstOpen(
+    openTool !== undefined,
+  );
   return (
     // The named group rotates only the summary chevron when the history opens.
     <Collapsible
-      defaultOpen={openTool !== undefined}
+      open={open}
       onOpenChange={handleOpenChange}
       className="group/tool-summary not-prose w-full"
     >

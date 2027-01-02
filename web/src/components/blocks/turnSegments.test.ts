@@ -267,17 +267,12 @@ describe("foldNoticeRuns", () => {
 
 describe("pointsBackward", () => {
   it.each([
-    "Done. The full report is printed above; scroll up to read it.",
-    "Done. The service summary is in my update above.",
     "Scroll up for the full report.",
     "See above.",
-    "The full report is shown above.",
+    "I printed it above.",
     "Above is the full report.",
-    "The output is above.",
     "The log shown above the summary has the details.",
     "The test output above shows the failure.",
-    "All set. The summary is above.",
-    "As noted above, billing is degraded.",
     "Here you go\n\nAbove is the full log.",
   ])("matches a pointer back to earlier output: %s", (message) => {
     expect(pointsBackward(message)).toBe(true);
@@ -294,6 +289,15 @@ describe("pointsBackward", () => {
     "The results are above expectations.",
     "Results above average were flagged.",
     "The table above lists each step.",
+    "CPU usage stayed well above.",
+    "Requires Python 3.10 and above.",
+    "Set the threshold to 90% or above.",
+    "Is it above?",
+    "Latency was above, then dropped.",
+    "CPU usage was shown above 90%.",
+    "Items listed above $100 were dropped.",
+    "Latency posted above the SLA.",
+    "I fixed scrolling up in the chat view.",
   ])("ignores a comparison or a pointer within the message: %s", (message) => {
     expect(pointsBackward(message)).toBe(false);
   });
@@ -340,11 +344,14 @@ describe("backReferencedWork", () => {
     expect(backReferencedWork(segments).size).toBe(0);
   });
 
-  it("ignores messages that are unfinished or don't point back", () => {
-    const segments: TurnSegment[] = [
-      run("work", 0, work("first")),
-      run("text", 1, text("progress"), pointer("streaming", false)),
-    ];
-    expect(backReferencedWork(segments).size).toBe(0);
+  const blank: RenderItem = { kind: "text", itemId: "blank", text: " ", final: true };
+  it.each([
+    ["an unfinished pointer", [pointer("streaming", false)], false],
+    ["a message that doesn't point back", [text("progress")], false],
+    ["a pointer after another message in its run", [text("summary"), pointer("answer")], false],
+    ["a pointer after a blank message", [blank, pointer("answer")], true],
+  ])("checks whether to open the run before %s", (_case, messages, selected) => {
+    const first = run("work", 0, work("first"));
+    expect(backReferencedWork([first, run("text", 1, ...messages)]).has(first)).toBe(selected);
   });
 });

@@ -15,7 +15,6 @@
 //    routing cards, messages to other sessions, task markers, the newest
 //    notices and assistant messages stay visible; opt-in `foldNarration`
 //    folds narration too (Codex commentary, else all but the last message).
-//    A message that points back to earlier output opens the run before it.
 
 import type { ReactNode, RefObject } from "react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -365,6 +364,7 @@ export function BlockRenderer({
   if (showFold) {
     const rendered: ReactNode[] = [];
     const durations = workRunDurations(partition.segments, workedForS);
+    // A finished message that points back ("printed above") opens the run before it.
     const referenced = backReferencedWork(partition.segments);
     for (const segment of partition.segments) {
       if (segment.kind === "text") {
