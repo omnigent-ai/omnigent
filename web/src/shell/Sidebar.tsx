@@ -2673,7 +2673,6 @@ function ProjectFolder({
       settings?.enabled === true ||
       !!roster?.data.length ||
       mergedRows.some(isFactoryRoleSession));
-  const showHarness = useContext(SidebarShowContext).includes("harness");
   const enclosingFolder = useMemo(
     () => ({
       id: projectId,
@@ -2851,7 +2850,7 @@ function ProjectFolder({
               </span>
             )
           }
-          indentRows={!factoryFolder || showHarness}
+          indentRows
           headerAction={
             placeholder ? undefined : (
               <ProjectFolderActions

@@ -1650,8 +1650,9 @@ project. Expanding a shared folder loads only the role roster, showing pinned ro
 (the Lead by default) plus roles that need a response or whose session failed without fetching
 session pages. An unpinned Lead follows the same response/failure rule as other roles.
 Role and ordinary session rows inside Factory folders share the same leading position,
-with no extra label row. With Harness icons hidden, ordinary sessions move left to the Lead's
-avatar position without extra folder indentation. Shared role rows carry their identity from the already loaded roster, including
+with no extra label row. Factory folders indent their rows like other project folders,
+whether or not Harness icons are shown. Shared role rows carry their identity from the
+already loaded roster, including
 rows supplied by session pages, without an extra settings or session read.
 Role rows always show a small role avatar
 in the normal icon slot; with Harness icons shown it replaces the session icon and preserves
