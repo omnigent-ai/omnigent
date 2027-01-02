@@ -1169,15 +1169,42 @@ def test_pending_payload_and_options_use_item_encoding_hooks(db_uri):
     assert restarted.list_items(session.id).data == [receipt]
 
 
-def test_pending_input_pages_continue_in_submission_order(db_uri):
-    store = SqlAlchemyConversationStore(db_uri)
+@pytest.mark.parametrize("conversation_db_uri", ["shared", "separate"], indirect=True)
+def test_pending_input_pages_continue_in_submission_order(db_uri, conversation_db_uri):
+    store = SqlAlchemyConversationStore(db_uri, conversation_db_uri)
     session = store.create_conversation()
     saved = store.append(session.id, [_input() for _ in range(5)])
-    first, cursor = store.list_pending_inputs_page(session.id, limit=2)
-    second, cursor = store.list_pending_inputs_page(session.id, after=cursor, limit=2)
-    third, end = store.list_pending_inputs_page(session.id, after=cursor, limit=2)
+    reads = []
+
+    def record(_conn, _cursor, statement, parameters, *_args):
+        if statement.lstrip().upper().startswith("SELECT"):
+            reads.append((statement, parameters))
+
+    event.listen(store._conv_engine, "before_cursor_execute", record)
+    try:
+        first, cursor = store.list_pending_inputs_page(session.id, limit=2)
+        second, cursor = store.list_pending_inputs_page(session.id, after=cursor, limit=2)
+        third, end = store.list_pending_inputs_page(session.id, after=cursor, limit=2)
+    finally:
+        event.remove(store._conv_engine, "before_cursor_execute", record)
     assert end is None
-    assert [item.id for item in first + second + third] == [item.id for item in saved]
+    assert [len(first), len(second), len(third)] == [2, 2, 1]
+    assert first + second + third == saved
+    assert len(reads) == 3
+    if store._conv_engine.dialect.name == "sqlite":
+        # ORDER BY can make SQLite walk the whole transcript instead of the pending rows.
+        with store._conv_engine.connect() as conn:
+            for sql, params in reads:
+                plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+                assert any(
+                    index in plan
+                    for index in (
+                        "ix_conversation_items_response_id",
+                        "ix_conversation_items_pending_status_position",
+                    )
+                ), plan
+                assert "ix_conversation_items_conversation_id_position" not in plan, plan
+    assert all("search_text" not in sql for sql, _ in reads)
     exact, end = store.list_pending_inputs_page(session.id, limit=5)
     assert len(exact) == 5 and end is None
     assert [item.id for item in store.list_pending_inputs(session.id)] == [
