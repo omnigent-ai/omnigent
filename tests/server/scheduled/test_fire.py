@@ -1596,7 +1596,11 @@ async def test_fresh_factory_run_permission_mode(
     deps = _claude_agent_deps(store, conv_store, harness="claude-native")
     deps.project_store = FakeProjectStore({(project_id, RESERVED_USER_LOCAL)})
     project = SimpleNamespace(
-        id=project_id, user_id=RESERVED_USER_LOCAL, config={"factory": {"enabled": True}}
+        id=project_id,
+        user_id=RESERVED_USER_LOCAL,
+        owner_team=None,
+        team_read=True,
+        config={"factory": {"enabled": True}},
     )
     factory = SimpleNamespace(
         may_be_enabled=lambda: True,
@@ -1608,9 +1612,12 @@ async def test_fresh_factory_run_permission_mode(
         slack_manager_preflight=lambda *args, **kwargs: None,
         slack_manager_clear_checkpoint=None,
         slack_manager_first_start=None,
+        # A personal project's preflight asks no team hook.
+        factory_team=Mock(side_effect=RuntimeError("asked the team hook")),
     )
     deps.app_state = SimpleNamespace(factory=factory)
     assert len(await _fire_once(deps)) == 1
+    factory.factory_team.assert_not_called()
     assert factory.project_active.call_count == int(mode is None and kind != "off")
     if kind == "manager":
         factory.project.assert_called_once_with(project_id, refresh_gate=False)
