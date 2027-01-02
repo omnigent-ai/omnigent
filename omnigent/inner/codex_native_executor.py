@@ -131,6 +131,9 @@ _COMPACTION_WAIT_TIMEOUT_SECONDS = 240.0
 _DELIVERY_RPC_TIMEOUT_SECONDS = 30.0
 _GOAL_RPC_TIMEOUT_SECONDS = 30.0
 _DELIVERY_RECEIPT_TIMEOUT_SECONDS = 2.0
+# A draining app-server finishes its active turn, then exits for the runner to
+# replace. Refused input waits this long after the exit for a ready replacement.
+_CODEX_DRAIN_REPLACEMENT_WAIT_SECONDS = 60.0
 _MAX_CODEX_TEXT_INPUT_CHARS = 1 << 20
 _CODEX_COMPACTING_FAILURE = CodexStartupFailure(
     message="Codex is still compacting, so this message was not delivered.",
@@ -209,6 +212,30 @@ class _CodexNativeInputUndelivered(RuntimeError):
 
 class _CodexSteerInterrupted(_CodexNativeInputUndelivered):
     """Codex interrupted the steered turn before reading the input."""
+
+
+class _CodexAppServerDraining(_CodexNativeInputUndelivered):
+    """Codex refused the input because its app-server is draining to restart."""
+
+    def __init__(self) -> None:
+        super().__init__(CODEX_APP_SERVER_STOPPED)
+
+
+class _DrainRefusal:
+    """Absorb a drain refusal so the turn can wait for a replacement outside the lock."""
+
+    def __init__(self) -> None:
+        self.refused = False
+        self.replacement_expired = False
+
+    async def __aenter__(self) -> None:
+        self.refused = False
+
+    async def __aexit__(
+        self, exc_type: object, exc: BaseException | None, traceback: object
+    ) -> bool:
+        self.refused = isinstance(exc, _CodexAppServerDraining)
+        return self.refused
 
 
 class _CodexNativeSettingsUpdateFailed(RuntimeError):
@@ -305,15 +332,84 @@ async def _wait_out_codex_startup(
     )
 
 
-def _bridge_state_wait_seconds(bridge_dir: Path) -> float:
-    """Return the legacy wait or the advertised configured-command budget."""
+async def _hold_through_codex_drain(
+    bridge_dir: Path,
+    drained: CodexNativeBridgeState,
+    refusal: _DrainRefusal,
+    *,
+    session_id: str | None,
+) -> AsyncIterator[ExecutorEvent]:
+    """
+    Hold input Codex refused while draining, until a replacement app-server can take it.
+
+    A draining app-server refuses new input until its active turn finishes and
+    it exits; the runner then relaunches it while this turn holds. The hold ends
+    when a replacement publishes its bridge state or records a startup failure.
+    It sets ``refusal.replacement_expired`` instead once the app-server has been
+    gone for :data:`_CODEX_DRAIN_REPLACEMENT_WAIT_SECONDS`, or the relaunch's
+    longer advertised startup budget, without a ready replacement.
+
+    :param bridge_dir: Native Codex bridge directory.
+    :param drained: Bridge state of the app-server that refused the input.
+    :param refusal: Refusal whose ``replacement_expired`` records the outcome.
+    :param session_id: Omnigent session the message belongs to, for logging.
+    :returns: Async iterator yielding :class:`ExecutorWait` after each check.
+    """
+    loop = asyncio.get_running_loop()
+    held_at = loop.time()
+    gone_at: float | None = None
+    outcome = "replaced"
+    _logger.info(
+        "Codex app-server is draining; holding the message for its replacement",
+        extra=with_input_attributes(
+            debug_event("codex_input_held", session_id=session_id, stage="app_server_draining")
+        ),
+    )
+    while True:
+        current = read_bridge_state(bridge_dir)
+        failure = read_bridge_startup_failure(bridge_dir)
+        if current is not None and not _codex_binding_matches(current, drained):
+            break
+        if current is None and failure is not None and failure.code != CODEX_STARTUP_PENDING_CODE:
+            outcome = "startup_failed"
+            break
+        # A cleared state is the relaunch starting, still within the stopped server's deadline.
+        if current is None or (
+            failure is not None and failure.code == CODEX_APP_SERVER_STOPPED.code
+        ):
+            now = loop.time()
+            gone_at = now if gone_at is None else gone_at
+            allowance = _bridge_state_wait_seconds(
+                bridge_dir, minimum=_CODEX_DRAIN_REPLACEMENT_WAIT_SECONDS
+            )
+            if now - gone_at >= allowance:
+                refusal.replacement_expired = True
+                outcome = "not_replaced"
+                break
+        yield ExecutorWait()
+        await asyncio.sleep(_BRIDGE_STATE_SLOW_POLL_SECONDS)
+    _logger.info(
+        "Codex drain hold ended",
+        extra=with_input_attributes(
+            debug_event(
+                "codex_input_hold_ended",
+                session_id=session_id,
+                stage="app_server_draining",
+                held_ms=round((loop.time() - held_at) * 1000),
+                outcome=outcome,
+            )
+        ),
+    )
+
+
+def _bridge_state_wait_seconds(
+    bridge_dir: Path, *, minimum: float = _LEGACY_BRIDGE_STATE_WAIT_SECONDS
+) -> float:
+    """Return *minimum* or the advertised configured-command budget, whichever is longer."""
     configured_timeout = read_bridge_startup_timeout(bridge_dir)
     if configured_timeout is None:
-        return _LEGACY_BRIDGE_STATE_WAIT_SECONDS
-    return max(
-        _LEGACY_BRIDGE_STATE_WAIT_SECONDS,
-        configured_timeout + CODEX_NATIVE_STARTUP_PUBLICATION_GRACE_SECONDS,
-    )
+        return minimum
+    return max(minimum, configured_timeout + CODEX_NATIVE_STARTUP_PUBLICATION_GRACE_SECONDS)
 
 
 # Bridge-state fields that identify one native session binding.
@@ -353,6 +449,7 @@ async def _connect_to_app_server(state: CodexNativeBridgeState) -> CodexAppServe
 
     :param state: Bridge state naming the app-server transport.
     :returns: A connected client, or ``None`` when the connection was refused or lost.
+    :raises _CodexAppServerDraining: If Codex refused initialization while draining.
     """
     client = client_for_transport(
         state.socket_path,
@@ -375,11 +472,11 @@ async def _connect_to_app_server(state: CodexNativeBridgeState) -> CodexAppServe
                     thread_id=state.thread_id,
                     rpc_error_code=exc.code,
                     stage="initialize",
-                    outcome="undelivered",
+                    outcome="refused",
                 )
             ),
         )
-        return None
+        raise _CodexAppServerDraining() from exc
     except (OSError, WebSocketException):
         _logger.exception(
             "Codex native app-server unreachable: socket=%s",
@@ -438,13 +535,20 @@ async def _native_delivery_request(
         except Exception as exc:
             # The rejected request cannot have delivered input, and reconnecting
             # does not send any. Keep the sender's copy if this step fails.
+            if isinstance(exc, CodexAppServerResponseError) and is_server_draining_error(exc):
+                raise _CodexAppServerDraining() from exc
             raise _CodexNativeInputUndelivered(CODEX_APP_SERVER_STOPPED) from exc
         _require_codex_binding(bridge_dir, state)
         # A second refusal still proves non-delivery. Transport failure after
         # this submission remains ambiguous and cannot authorize another retry.
-        return await _native_delivery_request_once(
-            client, method, params, state, bridge_dir=bridge_dir
-        )
+        try:
+            return await _native_delivery_request_once(
+                client, method, params, state, bridge_dir=bridge_dir
+            )
+        except CodexAppServerResponseError as second_error:
+            if is_server_draining_error(second_error):
+                raise _CodexAppServerDraining() from second_error
+            raise
 
 
 async def _read_native_delivery_receipt(
@@ -682,6 +786,8 @@ async def _start_codex_turn(
                     },
                 )
         except (CodexAppServerResponseError, OSError, WebSocketException) as exc:
+            if isinstance(exc, CodexAppServerResponseError) and is_server_draining_error(exc):
+                raise _CodexAppServerDraining() from exc
             raise _CodexNativeSettingsUpdateFailed(exc) from exc
         _require_codex_binding(bridge_dir, state)
         # The forwarder and a fresh forwarder state (thread resume / reconnect)
@@ -999,7 +1105,7 @@ async def _set_codex_goal(client: CodexAppServerClient, *, thread_id: str, objec
     except Exception as exc:
         if isinstance(exc, CodexAppServerResponseError):
             if is_server_draining_error(exc):
-                raise
+                raise _CodexAppServerDraining() from exc
             failure = CodexStartupFailure(message=f"Codex goal request failed: {exc}")
         else:
             detail = "request timed out" if isinstance(exc, TimeoutError) else str(exc)
@@ -1225,7 +1331,11 @@ class CodexNativeExecutor(Executor):
             if state.active_turn_id is None:
                 _logger.info("Codex native injection skipped: no active turn")
                 return False
-            client = await _connect_to_app_server(state)
+            try:
+                client = await _connect_to_app_server(state)
+            except _CodexAppServerDraining:
+                # The runner re-delivers a refused message as a turn, which waits out the drain.
+                return False
             if client is None:
                 return False
             try:
@@ -1373,7 +1483,10 @@ class CodexNativeExecutor(Executor):
             by this bridge.
         :returns: Async iterator yielding one terminal event. While the runner
             records Codex as still starting, it first yields a wait notice and
-            keep-alives (see :func:`_wait_out_codex_startup`); after any wait for
+            keep-alives (see :func:`_wait_out_codex_startup`). Input refused by a
+            draining app-server is held the same way and resent once to its
+            replacement (see :func:`_hold_through_codex_drain`); a second
+            refusal reports the app-server as stopped. After any wait for
             Codex, one more :class:`ExecutorWait` precedes the submission so the
             adapter can honor a Stop that arrived meanwhile.
         """
@@ -1442,6 +1555,8 @@ class CodexNativeExecutor(Executor):
         framework_context_injected = False
         startup_wait_announced = False
         waited_for_codex = False
+        drain_refusal = _DrainRefusal()
+        drain_held = False
         while True:
             if state is None:
                 waited_for_codex = True
@@ -1484,7 +1599,7 @@ class CodexNativeExecutor(Executor):
             # turn/start-vs-turn/steer decision, the RPC, and the
             # active_turn_id write must be atomic with respect to mid-turn
             # steering. The terminal event is yielded after the lock releases.
-            async with self._inject_lock:
+            async with self._inject_lock, drain_refusal:
                 state_read = read_bridge_state_result(self._bridge_dir)
                 state = state_read.state
                 if state is None:
@@ -1581,8 +1696,11 @@ class CodexNativeExecutor(Executor):
                                 await _set_codex_goal(
                                     client, thread_id=state.thread_id, objective=goal_objective
                                 )
-                            framework_context_injected = await _inject_framework_context(
-                                client, state, latest_user_content
+                            framework_context_injected = (
+                                framework_context_injected
+                                or await _inject_framework_context(
+                                    client, state, latest_user_content
+                                )
                             )
                             native_acceptance = await _inject_codex_turn(
                                 client,
@@ -1591,6 +1709,8 @@ class CodexNativeExecutor(Executor):
                                 input_items=input_items,
                                 settings_overrides=settings_overrides,
                             )
+                    except _CodexAppServerDraining:
+                        raise
                     except Exception as exc:
                         settings_update_failed = isinstance(exc, _CodexNativeSettingsUpdateFailed)
                         if isinstance(exc, _CodexNativeSettingsUpdateFailed):
@@ -1672,6 +1792,21 @@ class CodexNativeExecutor(Executor):
                             error_msg = f"{error_msg} ({waiting})"
                     finally:
                         await client.close()
+            if drain_refusal.refused:
+                if not drain_held and state is not None:
+                    drain_held = True
+                    async for wait_event in _hold_through_codex_drain(
+                        self._bridge_dir, state, drain_refusal, session_id=self._request_session_id
+                    ):
+                        yield wait_event
+                    if not drain_refusal.replacement_expired:
+                        # The replacement's bridge state, or its startup failure, is recorded.
+                        state = None
+                        continue
+                # Nothing took over the refused input, so keep the sender's copy.
+                startup_failure = CODEX_APP_SERVER_STOPPED
+                error_msg = startup_failure.message
+                undelivered = True
             break
         if error_msg is not None:
             yield ExecutorError(

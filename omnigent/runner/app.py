@@ -9663,6 +9663,12 @@ def create_runner_app(
                                 yield raw_sse_bytes
                                 continue
                             if (
+                                harness_name == _CODEX_NATIVE_HARNESS
+                                and event.get("type") == "response.heartbeat"
+                                and event.get("input_held") is True
+                            ):
+                                _replace_stopped_codex_for_held_input(conv_id)
+                            if (
                                 event.get("type") in _INPUT_LIFECYCLE_EVENT_TYPES
                                 or (
                                     event.get("type") == "response.heartbeat"
@@ -11430,6 +11436,40 @@ def create_runner_app(
     )
     register_chrome_browser_routes(app)
     _ensure_native_terminal_for_turn = _resource_routes.ensure_native_terminal_for_turn
+    _codex_replacements_in_flight: set[str] = set()
+
+    def _replace_stopped_codex_for_held_input(conv_id: str) -> None:
+        """Relaunch a Codex app-server that stopped while a turn holds input for it."""
+        if conv_id in _codex_replacements_in_flight:
+            return
+        _codex_replacements_in_flight.add(conv_id)
+
+        async def _replace() -> None:
+            from omnigent.harnesses.codex_native.bridge import (
+                CODEX_APP_SERVER_STOPPED,
+                read_bridge_startup_failure,
+            )
+
+            try:
+                failure = await asyncio.to_thread(
+                    read_bridge_startup_failure, _native_runtime.codex_native_bridge_dir(conv_id)
+                )
+                if failure is not None and failure.code == CODEX_APP_SERVER_STOPPED.code:
+                    await _ensure_native_terminal_for_turn(conv_id, _CODEX_NATIVE_HARNESS)
+            except Exception:
+                _logger.warning(
+                    "Failed to replace the stopped Codex app-server for %s",
+                    conv_id,
+                    exc_info=True,
+                    extra={"session_id": conv_id},
+                )
+            finally:
+                _codex_replacements_in_flight.discard(conv_id)
+
+        task = asyncio.create_task(_replace(), name=f"codex-app-server-replacement:{conv_id}")
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
     _require_os_env = _resource_routes.require_os_env
     _resolve_conversation_id = _resource_routes.resolve_conversation_id
 

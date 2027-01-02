@@ -32,6 +32,7 @@ from omnigent.terminals.registry import TerminalRegistry
 from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 from tests.runner.conftest import (
+    _BlockingHarnessClient,
     _build_app_for_spec,
     _FakeProcessManager,
     _runner_client,
@@ -199,6 +200,7 @@ class _NativeSession:
     codex: _LoopbackCodex
     events: list[dict[str, Any]]
     runner_replies: list[httpx.Response]
+    runner_app: Any
 
     async def reap(self, *, clear_bridge: bool) -> None:
         assert self.terminals.get(self.session_id, "codex", "main") is not None
@@ -361,6 +363,7 @@ async def native_session(
                 codex,
                 events,
                 runner_replies,
+                runner_app,
             )
             await session.reopen_terminal()
             assert codex.launches == 1
@@ -671,17 +674,80 @@ async def test_new_turn_recovers_stopped_backend_behind_live_codex_pane(
     if backend in {"running", "unowned"}:
         assert session.terminals.get(session.session_id, "codex", "main") is pane
     else:
-        assert session.terminals.get(session.session_id, "codex", "main") is not pane
-        assert bridge.read_bridge_startup_error(session.codex.bridge_dir) is None
-        state = bridge.read_bridge_state(session.codex.bridge_dir)
-        assert state is not None
-        client = app_server.client_for_transport(state.socket_path, client_name="recovery-test")
-        try:
-            await client.connect()
-            loaded = await client.request("thread/list/loaded", {})
-            assert loaded["result"]["data"] == [session.codex.thread_id]
-        finally:
-            await client.close()
+        await _assert_backend_replaced(session, pane)
+
+
+async def _assert_backend_replaced(session: _NativeSession, pane: object) -> None:
+    assert session.terminals.get(session.session_id, "codex", "main") is not pane
+    assert bridge.read_bridge_startup_error(session.codex.bridge_dir) is None
+    state = bridge.read_bridge_state(session.codex.bridge_dir)
+    assert state is not None
+    client = app_server.client_for_transport(state.socket_path, client_name="recovery-test")
+    try:
+        await client.connect()
+        loaded = await client.request("thread/list/loaded", {})
+        assert loaded["result"]["data"] == [session.codex.thread_id]
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("backend", ["stopped", "draining", "stopped-unheld"])
+async def test_held_input_replaces_a_codex_backend_that_stops_mid_turn(
+    native_session: _NativeSession, backend: str
+) -> None:
+    session = native_session
+    pane = session.terminals.get(session.session_id, "codex", "main")
+    assert pane is not None and await pane.is_alive()
+    heartbeat: dict[str, Any] = {"type": "response.heartbeat"}
+    if backend != "stopped-unheld":
+        heartbeat["input_held"] = True
+    backend_changed = asyncio.Event()
+    harness = _BlockingHarnessClient(
+        [
+            _sse({"type": "response.created", "response": {"id": "resp_held"}}),
+            _sse(heartbeat),
+            _sse({"type": "response.completed", "response": {"id": "resp_held"}}),
+        ],
+        backend_changed,
+    )
+    session.process_manager._client = harness
+
+    response = await session.runner.post(
+        f"/v1/sessions/{session.session_id}/events",
+        json={
+            "type": "message",
+            "role": "user",
+            "agent_id": session.store.get_conversation(session.session_id).agent_id,
+            "content": [{"type": "input_text", "text": "Also check the lint output"}],
+        },
+    )
+    assert response.status_code == 202, response.text
+    await asyncio.wait_for(harness.post_seen.wait(), timeout=budget(5))
+    if backend != "draining":
+        # It exits after the turn's own ensure, as a drained app-server does mid-turn.
+        await session.codex.close()
+        native_runtime._AUTO_CODEX_APP_SERVERS.pop(session.session_id)
+        bridge.record_app_server_stopped(session.codex.bridge_dir)
+    backend_changed.set()
+
+    if backend == "stopped":
+        await poll_until_async(lambda: session.codex.launches == 2, timeout_s=budget(5))
+        await _assert_backend_replaced(session, pane)
+    else:
+        await poll_until_async(
+            lambda: not session.runner_app.state.active_turns, timeout_s=budget(5)
+        )
+        await poll_until_async(
+            lambda: (
+                not any(
+                    task.get_name().startswith("codex-app-server-replacement:")
+                    for task in asyncio.all_tasks()
+                )
+            ),
+            timeout_s=budget(5),
+        )
+        assert session.codex.launches == 1
+        assert session.terminals.get(session.session_id, "codex", "main") is pane
 
 
 @pytest.mark.parametrize("selection", ["model", "model-and-effort", "model-options"])
