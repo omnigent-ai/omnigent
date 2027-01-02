@@ -998,8 +998,8 @@ export function looksLikeWorkspaceFilePath(text: string): boolean {
   if (text.startsWith("/")) return false; // absolute forms go through resolveChatFilePath
   if (text.includes("://")) return false; // URLs (http://, file://, …)
   if (text.includes("?") || text.includes("#")) return false; // query/fragment → not a plain path
-  // Scores, counts and dates (`10/10`, `70/89 (79%)`, `2027/01/02`) are numbers, not paths.
-  if (/^\d+(?:\/\d+)+(?:\s|$)/.test(text)) return false;
+  // Scores, counts and dates (`10/10`, `(70/89)`, `10/10%`, `2027/01/02`) are numbers, not paths.
+  if (/^\(?\d+(?:\/\d+)+[.,;:!?%)\]]*(?:\s|$)/.test(text)) return false;
   const slash = text.indexOf("/");
   if (slash <= 0) return false; // need a parent segment before the first slash
   // Whitespace before the first slash means a command, not a path.
