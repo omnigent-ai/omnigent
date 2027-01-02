@@ -14,6 +14,7 @@ from omnigent.factory.session_overlay import with_project_defaults
 from omnigent.host.frames import HostLaunchRunnerFrame, decode_host_frame
 from omnigent.inference_config import inference_config_scope
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER
+from omnigent.server.launch_resolver import AUTO_HARNESS_SENTINEL
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -31,6 +32,7 @@ client_for = sessions.client_for
 async def test_placement_preserves_owner_permission_mode(
     client_for: Any, db_uri: str, tmp_path: Path, replacement_harness: str
 ) -> None:
+    """Placement changes preserve only the owner's applicable permission mode."""
     client = client_for("factory")
     app = client._transport.app
     project_id, identity_id = await sessions._project_with_identity(
@@ -114,6 +116,80 @@ async def test_placement_preserves_owner_permission_mode(
             )["permission_mode"]
             == "read-only"
         )
+
+
+@pytest.mark.parametrize(
+    ("own_agent", "overrides", "project_harness", "project_mode", "expected_overrides"),
+    [
+        pytest.param(True, {}, "claude-native", "acceptEdits", {}, id="own-agent"),
+        pytest.param(
+            False,
+            {"harness": "claude-native"},
+            "codex-native",
+            "read-only",
+            {"harness": "claude-native"},
+            id="harness-override",
+        ),
+        pytest.param(False, {}, AUTO_HARNESS_SENTINEL, "read-only", {}, id="auto-harness"),
+        pytest.param(False, {}, None, "read-only", {}, id="unset-harness"),
+    ],
+)
+async def test_placement_leaves_inapplicable_project_mode_alone(
+    client_for: Any,
+    db_uri: str,
+    own_agent: bool,
+    overrides: dict[str, Any],
+    project_harness: str | None,
+    project_mode: str,
+    expected_overrides: dict[str, Any],
+) -> None:
+    """A Manager changing agents cannot introduce an inapplicable project mode."""
+    client = client_for("factory")
+    app = client._transport.app
+    project_id, identity_id = await sessions._project_with_identity(
+        client, db_uri, factory_on=True
+    )
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    host_id = uuid.uuid4().hex
+    app.state.host_store.upsert_on_connect(host_id, "Computer", ALICE)
+    config = {
+        "host_id": host_id,
+        "workspace": "/project",
+        "agent_id": sessions.PROJECT_AGENT_ID,
+        "permission_mode": project_mode,
+        **({"harness": project_harness} if project_harness is not None else {}),
+    }
+    SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, config=config)
+    identities = SqlAlchemyProjectIdentityStore(db_uri)
+    identities.update_identity(
+        project_id,
+        identity_id,
+        actor_user_id=ALICE,
+        agent_id=sessions.NATIVE_AGENT_ID if own_agent else None,
+        session_overrides=overrides,
+    )
+    url = f"/v1/projects/{project_id}/factory/identities/{identity_id}/placement"
+    expected = (await client.get(url, headers=AS_BOB)).json()["expected"]
+    changed = await client.put(
+        url,
+        headers=AS_BOB,
+        json={
+            "agent": {"from": "server", "agent_id": sessions.NATIVE_PARENT_AGENT_ID},
+            "expected": expected,
+        },
+    )
+    assert changed.status_code == 200, changed.text
+    stored = identities.get_identity(project_id, identity_id)
+    assert stored is not None and stored.agent_id == sessions.NATIVE_PARENT_AGENT_ID
+    assert stored.session_overrides == expected_overrides
+    overlay = with_project_defaults(
+        stored.session_overrides, config, has_own_agent=True, agent_harness="claude-native"
+    )
+    assert overlay == {
+        key: value
+        for key, value in {**config, **expected_overrides}.items()
+        if key != "permission_mode"
+    }
 
 
 # Guard the owner-authority boundary and unrelated overrides across the resource grid.

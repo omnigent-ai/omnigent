@@ -502,7 +502,7 @@ class PlacementChoices:
         )
         mode = overrides.get("permission_mode")
         if preserve_mode and mode is None:
-            mode = self.project.config.get("permission_mode")
+            mode = self.effective(self.identity.session_overrides).get("permission_mode")
         if (agent_changed or preserve_mode) and mode is not None:
             harness = None
             if agent is not None:
@@ -520,7 +520,7 @@ class PlacementChoices:
                             "agent; the owner must choose a mode first."
                         ),
                     ) from exc
-            if preserve_mode:
+            if preserve_mode and "permission_mode" not in self.identity.session_overrides:
                 changes["permission_mode"] = mode
         return changes
 
