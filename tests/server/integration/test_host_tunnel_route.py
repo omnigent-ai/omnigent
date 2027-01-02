@@ -16,7 +16,7 @@ from typing import Any
 import anyio
 import pytest
 from asgiref.testing import ApplicationCommunicator
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
@@ -1577,17 +1577,29 @@ async def test_host_tunnel_rejects_duplicate_name_without_retry(
     assert store.get_host(_HOST_ID).name == "laptop"
 
 
+@pytest.mark.parametrize("failing_step", ["register", "record_gateway_inference"])
 async def test_registry_failure_marks_persisted_host_offline(
     host_app: tuple[FastAPI, HostRegistry, HostStore],
     monkeypatch: pytest.MonkeyPatch,
+    failing_step: str,
 ) -> None:
-    """A failure after the upsert must not leave a ghost-online host row."""
+    """A failure after the upsert clears its ghost-online row before the host hears of it."""
     app, registry, store = host_app
 
-    def _fail_register(*args: object, **kwargs: object) -> None:
+    def _fail_registry_step(*args: object, **kwargs: object) -> None:
         raise RuntimeError("registry unavailable")
 
-    monkeypatch.setattr(registry, "register", _fail_register)
+    monkeypatch.setattr(registry, failing_step, _fail_registry_step)
+    # The host reconnects on the error frame, so the row must already be offline.
+    statuses_at_send: list[str | None] = []
+    send_text = WebSocket.send_text
+
+    async def _record_status_at_send(self: WebSocket, data: str) -> None:
+        host = store.get_host(_HOST_ID)
+        statuses_at_send.append(host.status if host else None)
+        await send_text(self, data)
+
+    monkeypatch.setattr(WebSocket, "send_text", _record_status_at_send)
     # Wait until the route accepts the socket before queueing the hello frame.
     comm = await _connect_route(app, _TUNNEL_PATH)
     await comm.send_input({"type": "websocket.receive", "text": _make_hello()})
@@ -1601,9 +1613,132 @@ async def test_registry_failure_marks_persisted_host_offline(
         error="registry unavailable",
         retryable=True,
     )
+    assert statuses_at_send == ["offline"]
+    assert registry.get(_HOST_ID) is None
     host = store.get_host(_HOST_ID)
     assert host is not None
     assert host.status == "offline"
+
+
+async def test_stalled_failed_connect_cleanup_cannot_retire_reconnect(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A stalled offline write still lets the host retry, and cannot land after it reconnects."""
+    from omnigent.server.routes import host_tunnel
+
+    caplog.set_level(logging.WARNING, logger="omnigent.server.routes.host_tunnel")
+    app, registry, store = host_app
+    register = registry.register
+    failed_sockets: list[object] = []
+
+    def _fail_first_register(host_id: str, ws: object, *args: Any, **kwargs: Any) -> Any:
+        if not failed_sockets:
+            failed_sockets.append(ws)
+            raise RuntimeError("registry unavailable")
+        return register(host_id, ws, *args, **kwargs)
+
+    monkeypatch.setattr(registry, "register", _fail_first_register)
+    offline_release = threading.Event()
+    offline_finished = threading.Event()
+    offline_errors: list[Exception] = []
+    set_offline = store.set_offline
+
+    def _stalled_set_offline(host_id: str, **kwargs: Any) -> None:
+        try:
+            assert offline_release.wait(timeout=budget(5.0))
+            set_offline(host_id, **kwargs)
+        except Exception as exc:
+            offline_errors.append(exc)
+            raise
+        finally:
+            offline_finished.set()
+
+    monkeypatch.setattr(store, "set_offline", _stalled_set_offline)
+    monkeypatch.setattr(host_tunnel, "_DISCONNECT_CLEANUP_TIMEOUT_S", budget(0.5))
+    failed = await _connect_route(app, _TUNNEL_PATH)
+    await failed.send_input({"type": "websocket.receive", "text": _make_hello()})
+    reconnected: ApplicationCommunicator | None = None
+    try:
+        sent = await failed.receive_output(timeout=budget(5.0))
+        assert decode_host_frame(sent["text"]) == HostConnectionErrorFrame(
+            stage="registry",
+            error="registry unavailable",
+            retryable=True,
+        )
+        reconnected = await _connect_route(app, _TUNNEL_PATH)
+        await _send_hello_and_wait(reconnected, registry)
+        offline_release.set()
+        assert await asyncio.to_thread(offline_finished.wait, budget(2.0))
+        assert not offline_errors, f"Offline worker failed: {offline_errors}"
+        await failed.wait(timeout=budget(5.0))
+        host = store.get_host(_HOST_ID)
+        assert host is not None
+        assert host.status == "online", "A timed-out write must not retire the reconnect"
+        assert f"Timed out marking host {_HOST_ID} offline after failed connect" in caplog.text
+    finally:
+        offline_release.set()
+        if reconnected is not None:
+            await reconnected.send_input({"type": "websocket.disconnect", "code": 1000})
+            await asyncio.wait_for(_wait_deregistered(registry, _HOST_ID), timeout=budget(2.0))
+
+
+@pytest.mark.parametrize("successor_replica", ["same", "other"])
+async def test_failed_connect_cleanup_keeps_reconnected_host_online(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    successor_replica: str,
+) -> None:
+    """A failed connect's late cleanup must not mark the host's newer connection offline."""
+    app, registry, store = host_app
+    successor_app, successor_registry = app, registry
+    if successor_replica == "other":
+        successor_registry = HostRegistry()
+        successor_app = FastAPI()
+        successor_app.include_router(
+            create_host_tunnel_router(successor_registry, HostStore(db_uri)), prefix="/v1"
+        )
+    register = registry.register
+    failed_sockets: list[object] = []
+
+    def _fail_first_register(host_id: str, ws: object, *args: Any, **kwargs: Any) -> Any:
+        if not failed_sockets:
+            failed_sockets.append(ws)
+            raise RuntimeError("registry unavailable")
+        return register(host_id, ws, *args, **kwargs)
+
+    monkeypatch.setattr(registry, "register", _fail_first_register)
+    close_reached = asyncio.Event()
+    release_close = asyncio.Event()
+    close = WebSocket.close
+
+    async def _hold_failed_close(self: WebSocket, *args: Any, **kwargs: Any) -> None:
+        if failed_sockets and self is failed_sockets[0]:
+            close_reached.set()
+            await release_close.wait()
+        await close(self, *args, **kwargs)
+
+    monkeypatch.setattr(WebSocket, "close", _hold_failed_close)
+    failed = await _connect_route(app, _TUNNEL_PATH)
+    await failed.send_input({"type": "websocket.receive", "text": _make_hello()})
+    await asyncio.wait_for(close_reached.wait(), timeout=budget(5.0))
+
+    reconnected = await _connect_route(successor_app, _TUNNEL_PATH)
+    await _send_hello_and_wait(reconnected, successor_registry)
+    try:
+        release_close.set()
+        await failed.wait(timeout=budget(5.0))
+        assert successor_registry.get(_HOST_ID) is not None
+        host = store.get_host(_HOST_ID)
+        assert host is not None
+        assert host.status == "online"
+    finally:
+        await reconnected.send_input({"type": "websocket.disconnect", "code": 1000})
+        await asyncio.wait_for(
+            _wait_deregistered(successor_registry, _HOST_ID), timeout=budget(2.0)
+        )
 
 
 async def test_host_tunnel_refreshes_harness_readiness_without_reconnect(

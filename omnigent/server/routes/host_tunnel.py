@@ -778,26 +778,11 @@ def create_host_tunnel_router(
                                     return_exceptions=True,
                                 )
                         finally:
-                            with anyio.move_on_after(
-                                _DISCONNECT_CLEANUP_TIMEOUT_S, shield=True
-                            ) as offline_scope:
-                                # A replaced connection must not mark its successor offline.
-                                if host_registry.deregister(host_id, conn=conn):
-                                    offline_cancelled = threading.Event()
-                                    try:
-                                        await asyncio.to_thread(
-                                            host_store.set_offline,
-                                            host_id,
-                                            cancelled=offline_cancelled.is_set,
-                                        )
-                                    except Exception:
-                                        _logger.exception(
-                                            "Failed to mark host %s offline after disconnect",
-                                            host_id,
-                                        )
-                                    finally:
-                                        offline_cancelled.set()
-                        if cleanup_scope.cancel_called or offline_scope.cancel_called:
+                            offline_timed_out = False
+                            # A replaced connection must not mark its successor offline.
+                            if host_registry.deregister(host_id, conn=conn):
+                                offline_timed_out = await _mark_host_offline(host_store, host_id)
+                        if cleanup_scope.cancel_called or offline_timed_out:
                             # The row ages out via its liveness TTL if persistence stalls.
                             _logger.warning("Timed out cleaning up host %s", host_id)
                     finally:
@@ -871,22 +856,26 @@ def create_host_tunnel_router(
             retryable = not name_conflict and stage in {"registration", "registry", "connected"}
             close_code = 4009 if name_conflict else 4005
             close_reason = "duplicate host name" if name_conflict else "host connection failed"
+            # The host reconnects once it sees the error or close, so this connection's
+            # offline write must commit (or be fenced) first or it can overwrite the reconnect.
+            offline_timed_out = False
+            if conn is not None:
+                conn.close_requested_code = close_code
+                conn.close_requested_reason = close_reason
+                if host_registry.deregister(host_id, conn=conn):
+                    offline_timed_out = await _mark_host_offline(host_store, host_id)
+            elif host_persisted:
+                offline_timed_out = await _mark_host_offline(host_store, host_id)
+            if offline_timed_out:
+                _logger.warning("Timed out marking host %s offline after failed connect", host_id)
             await _send_connection_error(
                 ws,
                 stage=stage,
                 error=str(exc),
                 retryable=retryable,
             )
-            if conn is not None:
-                conn.close_requested_code = close_code
-                conn.close_requested_reason = close_reason
             with contextlib.suppress(Exception):
                 await ws.close(code=close_code, reason=close_reason)
-            if conn is not None:
-                if host_registry.deregister(host_id, conn=conn):
-                    await asyncio.to_thread(host_store.set_offline, host_id)
-            elif host_persisted:
-                await asyncio.to_thread(host_store.set_offline, host_id)
         finally:
             if conn is not None or disconnect_error is not None:
                 log = _logger.info
@@ -947,6 +936,26 @@ async def _send_connection_error(
                 )
             )
         )
+
+
+async def _mark_host_offline(host_store: HostStore, host_id: str) -> bool:
+    """Mark a host offline, shielded from cancellation and bounded by the cleanup timeout.
+
+    :returns: ``True`` on timeout; the worker then skips unless it already holds the row lock.
+    """
+    offline_cancelled = threading.Event()
+    with anyio.move_on_after(_DISCONNECT_CLEANUP_TIMEOUT_S, shield=True) as offline_scope:
+        try:
+            await asyncio.to_thread(
+                host_store.set_offline,
+                host_id,
+                cancelled=offline_cancelled.is_set,
+            )
+        except Exception:
+            _logger.exception("Failed to mark host %s offline", host_id)
+        finally:
+            offline_cancelled.set()
+    return offline_scope.cancel_called
 
 
 async def _refuse_upgrade(ws: WebSocket, *, status: int, reason: str) -> None:
