@@ -38,6 +38,7 @@ DAEMON_POLL_INTERVAL_S = 0.5
 # off to the steady cadence for the long tail.
 DAEMON_POLL_INITIAL_INTERVAL_S = 0.1
 DAEMON_POLL_BACKOFF_FACTOR = 1.5
+_RUNNER_STATUS_WAIT_S = 5.0
 
 
 def daemon_poll_intervals() -> Iterator[float]:
@@ -259,7 +260,15 @@ async def wait_for_runner_online(
     last_error: httpx.TransportError | None = None
     while asyncio.get_event_loop().time() < deadline:
         try:
-            resp = await client.get(f"/v1/runners/{url_component(runner_id)}/status")
+            resp = await client.get(
+                f"/v1/runners/{url_component(runner_id)}/status",
+                params={
+                    "wait": max(
+                        0.0,
+                        min(_RUNNER_STATUS_WAIT_S, deadline - asyncio.get_event_loop().time()),
+                    )
+                },
+            )
         except httpx.TransportError as exc:
             last_error = exc
         else:

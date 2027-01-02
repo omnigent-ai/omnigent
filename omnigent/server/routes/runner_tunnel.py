@@ -25,7 +25,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from ipaddress import ip_address
 from typing import cast
 
-from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Query, Request, WebSocket, WebSocketDisconnect
 from starlette.websockets import WebSocketState
 
 from omnigent.debug_logging import add_audit_attrs, debug_event, set_current_user_id
@@ -78,6 +78,8 @@ _CLEAN_CLOSE_CODES = frozenset({1000, 1001})
 # via its token factory, so a compromised sandbox's credential is usable
 # only briefly, while a live session refreshes indefinitely with no cap.
 _MANAGED_RUNNER_TOKEN_TTL_S = 1800
+_RUNNER_STATUS_MAX_WAIT_S = 10.0
+_RUNNER_STATUS_EXIT_CHECK_S = 0.5
 
 
 class _TunnelConnectionAttrs(TunnelDiagnosticAttrs):
@@ -336,7 +338,11 @@ def create_runner_tunnel_router(
         return {"data": data}
 
     @router.get("/runners/{runner_id}/status")
-    async def runner_status(request: Request, runner_id: str) -> dict[str, str | bool]:
+    async def runner_status(
+        request: Request,
+        runner_id: str,
+        wait: float = Query(default=0.0, ge=0.0, le=_RUNNER_STATUS_MAX_WAIT_S),
+    ) -> dict[str, str | bool]:
         """Return whether a runner currently has an open tunnel.
 
         When auth is active, a runner owned by a different user
@@ -345,15 +351,36 @@ def create_runner_tunnel_router(
         :param request: The incoming FastAPI request (for auth).
         :param runner_id: Stable runner id, e.g.
             ``"runner_0123456789abcdef"``.
+        :param wait: Seconds to hold the answer while the runner is offline
+            and has not exited, e.g. ``5.0``; ``0`` answers at once.
         :returns: A JSON object with ``runner_id`` and ``online``.
         """
         user_id = _get_user_id_from_request(request)
         session = registry.get(runner_id)
-        online = session is not None
-        # Hide runners owned by other users, or registered in another workspace.
-        owner = registry.visible_owner(session, user_id) if session is not None else None
-        if session is not None and user_id is not None and owner is not None and owner != user_id:
-            online = False
+        deadline = time.monotonic() + wait
+
+        def visible(candidate: RunnerSession | None) -> bool:
+            """Whether *candidate* is connected and not hidden from the caller."""
+            if candidate is None:
+                return False
+            # Hide runners owned by other users, or registered in another workspace.
+            owner = registry.visible_owner(candidate, user_id)
+            return user_id is None or owner is None or owner == user_id
+
+        while not visible(session) and (
+            runner_exit_reports is None
+            or runner_exit_reports.get_visible(runner_id, user_id) is None
+        ):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if session is not None:
+                await asyncio.sleep(remaining)
+                break
+            session = await registry.wait_for_runner(
+                runner_id, timeout_s=min(remaining, _RUNNER_STATUS_EXIT_CHECK_S)
+            )
+        online = visible(session)
         add_audit_attrs(runner_id=runner_id, runner_online=online)
         result: dict[str, str | bool] = {"runner_id": runner_id, "online": online}
         if not online and runner_exit_reports is not None:
