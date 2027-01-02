@@ -26,7 +26,6 @@ from typing import BinaryIO, cast
 
 from . import git_ssh_wire
 from .datamodel import GitSshBinding
-from .egress.proxy import _CLOUD_TRAP_NETWORKS
 from .git_ssh_wire import (
     MAX_FRAME as _MAX_FRAME,
 )
@@ -45,6 +44,7 @@ from .git_ssh_wire import (
 from .git_ssh_wire import (
     write_frame as _write_frame,
 )
+from .tcp_egress_policy import _CLOUD_TRAP_NETWORKS
 
 logger = logging.getLogger(__name__)
 
