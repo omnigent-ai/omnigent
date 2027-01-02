@@ -15,6 +15,12 @@ import {
   CONNECTIONS_READ_ONLY,
 } from "./ConnectionRow";
 import { ReplySettingsSection } from "./ReplySettingsFields";
+import {
+  useWatcherWrites,
+  WatcherActionErrors,
+  WatcherActions,
+  WatcherDetails,
+} from "./WatcherActions";
 import { useFactoryFeature } from "./useFactoryProject";
 import {
   factoryIntakePreset,
@@ -55,6 +61,7 @@ interface ConnectionsProps {
   projectName: string;
   initialStage?: { id: string; name: string };
   owner: boolean;
+  creatorControls: boolean;
   slackAvailable?: boolean;
   compact?: boolean;
   panel?: {
@@ -114,6 +121,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   };
   const pageAvailable = (candidate: ConnectionPage) =>
     factoryOn && (candidate === "slack" ? props.slackAvailable : !props.owner || sourcesAvailable);
+  const pageReadOnly = !props.creatorControls;
   const openPage = (nextPage: ConnectionPage) => {
     setOpen(false);
     setPage(nextPage);
@@ -186,7 +194,7 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
               pending={connections.isPending}
               error={connections.isError}
               retry={() => void connections.refetch()}
-              owner={props.owner}
+              readOnly={pageReadOnly}
               pageAvailable={pageAvailable}
               onOpenPage={openPage}
             />
@@ -212,13 +220,14 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             <DialogHeader>
               <DialogTitle>{`Connections · ${triggerServiceName(page)}`}</DialogTitle>
             </DialogHeader>
-            {!props.owner && (
+            {pageReadOnly && (
               <p className="text-sm text-muted-foreground">{CONNECTIONS_READ_ONLY}</p>
             )}
             {page === "slack" ? (
               <FactorySlackLinksSettings
                 projectId={props.projectId}
-                canManage={props.owner}
+                owner={props.owner}
+                canManage={props.creatorControls}
                 selectedId={selectedId}
               />
             ) : (
@@ -278,7 +287,7 @@ function ConnectionsList({
   pending,
   error,
   retry,
-  owner,
+  readOnly,
   pageAvailable,
   onOpenPage,
 }: {
@@ -286,7 +295,7 @@ function ConnectionsList({
   pending: boolean;
   error: boolean;
   retry: () => void;
-  owner: boolean;
+  readOnly: boolean;
   pageAvailable: (page: ConnectionPage) => boolean | undefined;
   onOpenPage: (page: ConnectionPage) => void;
 }) {
@@ -320,7 +329,7 @@ function ConnectionsList({
       {connections && !connections.source_scan_complete && (
         <p className="text-xs text-muted-foreground">More source connections may exist.</p>
       )}
-      {!owner && (
+      {readOnly && (
         <p className="border-t pt-2 text-xs text-muted-foreground">{CONNECTIONS_READ_ONLY}</p>
       )}
     </div>
@@ -397,9 +406,10 @@ function RuleReadView({
   provider: ConnectionRuleProvider;
   selectedId?: string;
 }) {
+  const rulesKey = factoryKeys.connectionRules(projectId, provider);
   const rules = useInfiniteQuery({
     ...APP_QUERY_DEFAULTS,
-    queryKey: factoryKeys.connectionRules(projectId, provider),
+    queryKey: rulesKey,
     queryFn: ({ pageParam, signal }) => listConnectionRules(projectId, provider, pageParam, signal),
     initialPageParam: null as string | null,
     getNextPageParam: (page) => page.next_cursor ?? undefined,
@@ -407,6 +417,7 @@ function RuleReadView({
     refetchInterval: false,
     refetchOnReconnect: false,
   });
+  const { writes } = useWatcherWrites(projectId, "/connections/rules", rulesKey);
   return (
     <div className="space-y-2" aria-label={`${triggerServiceName(provider)} connection rules`}>
       <ConnectionList
@@ -421,14 +432,26 @@ function RuleReadView({
                 label={rule.source_label}
                 state={rule.desired_state}
                 health={rule.health.state}
-                action={rule.health.action === "repair_watcher" ? undefined : rule.health.action}
+                action={rule.health.action}
+                actions={
+                  rule.can_manage && (
+                    <WatcherActions
+                      id={rule.id}
+                      label={rule.source_label}
+                      desiredState={rule.desired_state}
+                      action={rule.health.action}
+                      writes={writes}
+                    />
+                  )
+                }
               >
                 <p>Events: {rule.events.map(humanizeKey).join(", ") || "Unavailable"}</p>
+                {rule.can_manage && <WatcherDetails canManage reason={rule.health.reason} />}
                 <ReplySettingsSection
                   row={rule}
                   editable={rule.can_manage}
                   label={rule.source_label}
-                  queryKey={factoryKeys.connectionRules(projectId, provider)}
+                  queryKey={rulesKey}
                   save={(settings) => saveConnectionRuleReplySettings(projectId, rule.id, settings)}
                 />
               </ConnectionRow>
@@ -439,6 +462,7 @@ function RuleReadView({
           rules.error.status === 404 && <p>{CONNECTIONS_UNAVAILABLE}</p>
         }
       />
+      <WatcherActionErrors writes={writes} />
     </div>
   );
 }

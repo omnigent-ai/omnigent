@@ -9724,6 +9724,7 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
             "agent_name": "researcher",
             "title": "auth",
             "status": "running",
+            "turn_state": "running",
             "runner_id": "r1",
             "runner_online": True,
             "parent_session_id": None,
@@ -9735,6 +9736,7 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
             "agent_name": "researcher",
             "title": "payments",
             "status": "idle",
+            "turn_state": "idle",
             "runner_id": "r1",
             "runner_online": True,
             "parent_session_id": None,
@@ -11421,6 +11423,46 @@ def test_session_lifecycle_turn_state(
 
     pending: list[object] = [{"id": "el_1"}] * prompts
     assert _session_lifecycle_projection(snapshot, pending, True)["turn_state"] == expected
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        ({"status": "running"}, {"turn_state": "running"}),
+        ({"status": "idle", "pending_elicitations_count": 1}, {"turn_state": "waiting_on_input"}),
+        (
+            {"status": "running", "blocked_on": "permission prompt"},
+            {"turn_state": "waiting_on_input", "blocked_on": "permission prompt"},
+        ),
+        # The web shows this prompt too, so ``waiting_for`` says what it asks.
+        (
+            {
+                "status": "running",
+                "blocked_on": "permission prompt",
+                "pending_elicitations_count": 1,
+            },
+            {"turn_state": "waiting_on_input"},
+        ),
+        # A provider retry sets blocked_on too, but its turn works on.
+        (
+            {"status": "running", "blocked_on": "Retrying (attempt 2): 429 slow down"},
+            {"turn_state": "running", "blocked_on": "Retrying (attempt 2): 429 slow down"},
+        ),
+        ({"status": "idle", "blocked_on": "permission prompt"}, {"turn_state": "idle"}),
+        (
+            {"status": "idle", "background_work_running": True},
+            {"turn_state": "idle", "background_work_running": True},
+        ),
+        ({"pending_elicitations_count": None}, {"turn_state": "unknown"}),
+    ],
+)
+def test_session_list_row_says_what_the_session_waits_for(
+    row: dict[str, object], expected: dict[str, object]
+) -> None:
+    """A listed row uses get_info's turn states and adds the other signals only when set."""
+    from omnigent.runner.tool_dispatch import _session_row_signals
+
+    assert _session_row_signals(row) == expected
 
 
 @pytest.mark.parametrize(
