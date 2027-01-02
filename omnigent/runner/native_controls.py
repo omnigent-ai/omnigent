@@ -1016,7 +1016,12 @@ def build_native_controls(
                     if not await _close_unreachable_owned_codex(
                         conv_id, state, bridge_dir, failed_backend
                     ):
-                        raise
+                        # The state file outlived its app-server (a reaped pane, or a
+                        # launch by an earlier runner). Nothing listens until the next
+                        # launch, so this is the not-ready answer, not a failure.
+                        raise _CodexNativeModelOptionsNotReady(
+                            "Codex-native model options are not ready yet."
+                        ) from None
                     if await _ready_codex_bridge_for_settings(conv_id) is None:
                         raise _CodexNativeModelOptionsNotReady(
                             "Codex-native model options are not ready yet."
