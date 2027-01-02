@@ -69,6 +69,7 @@ class Feature(StrEnum):
     AUTOMATION_RUN_HISTORY_CHART = "automation_run_history_chart"
     AUTOMATION_RANDOM_MINUTE = "automation_random_minute"
     AUTOMATION_FAILURE_BACKOFF = "automation_failure_backoff"
+    UNATTENDED_PROMPT_TIMEOUT = "unattended_prompt_timeout"
     SESSION_TIMERS = "session_timers"
     TIMER_WAKE_FAILURE_PAUSE = "timer_wake_failure_pause"
     TIMER_IDENTITY_RETRIES = "timer_identity_retries"
@@ -346,6 +347,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "a row fail to start, and pause it after five over at least an hour when only a "
             "person can clear the cause, such as an archived session or a missing host. Off, "
             "every run keeps its usual time"
+        ),
+        owner="server",
+        review_by_release="0.34.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.UNATTENDED_PROMPT_TIMEOUT,
+        description=(
+            "Deny a Claude native question or approval that nobody answers within 10 minutes "
+            "when an agent or automation started the work, so Claude can carry on without it"
         ),
         owner="server",
         review_by_release="0.34.0",
@@ -1261,6 +1272,11 @@ def child_questions_to_parent_stamp() -> bool | None:
     if _serving_feature_flags is None:
         return None
     return _serving_feature_enabled(Feature.CHILD_QUESTIONS_TO_PARENT)
+
+
+def unattended_prompt_timeout_enabled() -> bool:
+    """Whether a Claude native prompt in agent-started work has a deadline, right now."""
+    return _serving_feature_enabled(Feature.UNATTENDED_PROMPT_TIMEOUT)
 
 
 def kms_envelope_writes_enabled() -> bool:
