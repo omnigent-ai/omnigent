@@ -75,7 +75,9 @@ def _create_table(name: str, *elements: sa.Column[Any] | sa.Constraint) -> None:
                     "WHERE table_schema = current_schema() AND table_name = :table"
                 ),
                 {"table": name},
-            ).tuples()
+            )
+            .tuples()
+            .all()
         )
     for column in columns:
         target = expected.c[column["name"]]

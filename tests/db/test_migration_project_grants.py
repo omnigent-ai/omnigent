@@ -276,17 +276,80 @@ def test_replay_preserves_rows_on_configured_backend(db_uri: str, engine: sa.Eng
     """The isolated db_uri fixture exercises actual backend reflection on replay."""
     tables = [sa.Table(name, sa.MetaData(), autoload_with=engine) for name in _ROWS]
     with engine.begin() as connection:
+        original_revision = connection.scalar(sa.text("SELECT version_num FROM alembic_version"))
         for table in tables:
             connection.execute(table.insert(), _ROWS[table.name])
         connection.execute(
             sa.text("UPDATE alembic_version SET version_num = :revision"),
             {"revision": _PREVIOUS},
         )
-    _migrate_on_one_connection(engine, "head")
-    with engine.connect() as connection:
-        for table in tables:
-            assert connection.execute(sa.select(table)).mappings().one() == _ROWS[table.name]
-        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == _REVISION
+    try:
+        _migrate_on_one_connection(engine, "head")
+        with engine.connect() as connection:
+            for table in tables:
+                assert connection.execute(sa.select(table)).mappings().one() == _ROWS[table.name]
+            assert (
+                connection.scalar(sa.text("SELECT version_num FROM alembic_version"))
+                == original_revision
+            )
+    finally:
+        # Only the stamp was rewound; keep the shared fixture usable after a failure.
+        with engine.begin() as connection:
+            connection.execute(
+                sa.text("UPDATE alembic_version SET version_num = :revision"),
+                {"revision": original_revision},
+            )
+
+
+def test_cockroach_catalog_consumes_rows_and_checks_integer_widths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Use a real SQLAlchemy result for the simulated CockroachDB type catalog."""
+    migration = importlib.import_module(
+        "omnigent.db.migrations.versions.7f6a93c2d810_add_project_grant_tables"
+    )
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'catalog.db'}")
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql(
+                "CREATE TABLE project_grants "
+                "(workspace_id BIGINT PRIMARY KEY NOT NULL, grant_kind SMALLINT NOT NULL)"
+            )
+            connection.exec_driver_sql("INSERT INTO project_grants VALUES (1, 1)")
+            connection.commit()
+            context = MigrationContext.configure(connection)
+            execute = connection.execute
+            grant_kind_type = "smallint"
+
+            def execute_catalog(statement, parameters):
+                assert "FROM information_schema.columns" in str(statement)
+                assert parameters == {"table": "project_grants"}
+                return execute(
+                    sa.text(
+                        "SELECT 'workspace_id' AS column_name, 'bigint' AS data_type "
+                        "UNION ALL SELECT 'grant_kind', :kind"
+                    ),
+                    {"kind": grant_kind_type},
+                )
+
+            def replay() -> None:
+                with Operations.context(context):
+                    migration._create_table(
+                        "project_grants",
+                        sa.Column("workspace_id", sa.BigInteger(), primary_key=True),
+                        sa.Column("grant_kind", sa.SmallInteger(), nullable=False),
+                    )
+
+            with monkeypatch.context() as patch:
+                patch.setattr(engine.dialect, "name", "cockroachdb")
+                patch.setattr(connection, "execute", execute_catalog)
+                replay()
+                grant_kind_type = "bigint"
+                with pytest.raises(RuntimeError, match=r"project_grants.grant_kind.*conflicting"):
+                    replay()
+            assert connection.execute(sa.text("SELECT * FROM project_grants")).all() == [(1, 1)]
+    finally:
+        engine.dispose()
 
 
 def test_offline_downgrade_requires_live_connection() -> None:
