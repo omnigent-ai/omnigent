@@ -66,6 +66,17 @@ class _OutageServerClient(NullServerClient):
         return httpx.Response(200, request=request, json={})
 
 
+async def _complete_child(client: httpx.AsyncClient, child_id: str) -> None:
+    resp = await client.post(
+        f"/v1/sessions/{child_id}/events",
+        json={
+            "type": "external_session_status",
+            "data": {"status": "idle", "output": "CHILD_DONE"},
+        },
+    )
+    assert resp.status_code == 204, resp.text
+
+
 async def _strand_a_completion(
     client: Any,
     server_client: _OutageServerClient,
@@ -79,14 +90,7 @@ async def _strand_a_completion(
     :param parent_id: Parent session id being watched.
     :param child_id: Child session id to report terminal.
     """
-    resp = await client.post(
-        f"/v1/sessions/{child_id}/events",
-        json={
-            "type": "external_session_status",
-            "data": {"status": "idle", "output": "CHILD_DONE"},
-        },
-    )
-    assert resp.status_code == 204, resp.text
+    await _complete_child(client, child_id)
     await asyncio.wait_for(server_client.failure_seen.wait(), timeout=5.0)
     # Let the wake task burn through its bounded retries and give up.
     deadline = asyncio.get_running_loop().time() + 5.0
@@ -166,8 +170,11 @@ async def test_reconnect_redelivers_wake_stranded_by_server_outage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("drain_during_backoff", [False, True])
 async def test_reconnect_skips_stranded_wake_for_drained_inbox(
     _no_wake_backoff: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    drain_during_backoff: bool,
 ) -> None:
     """A stranded wake whose inbox has since drained must NOT be re-posted.
 
@@ -178,6 +185,7 @@ async def test_reconnect_skips_stranded_wake_for_drained_inbox(
 
     parent_id = "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
     child_id = "6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c"
+    later_child_id = f"{child_id}-later"
     session_inbox: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
     server_client = _OutageServerClient(parent_id)
     pm = _FakeProcessManager(_ScriptedHarnessClient([]))
@@ -193,14 +201,38 @@ async def test_reconnect_skips_stranded_wake_for_drained_inbox(
         agent="researcher",
         title="wake-loss",
     )
+    backoff_started = asyncio.Event()
+    resume_retry = asyncio.Event()
+    wake_task: asyncio.Task[Any] | None = None
+
+    async def hold_backoff(seconds: float) -> None:
+        nonlocal wake_task
+        _no_wake_backoff.append(seconds)
+        wake_task = asyncio.current_task()
+        backoff_started.set()
+        await resume_retry.wait()
+
+    if drain_during_backoff:
+        monkeypatch.setattr(subagent_work, "_wake_retry_sleep", hold_backoff)
     try:
         async with _runner_client(app) as client:
-            await _strand_a_completion(client, server_client, parent_id, child_id)
+            if drain_during_backoff:
+                await _complete_child(client, child_id)
+                await asyncio.wait_for(backoff_started.wait(), timeout=5.0)
+            else:
+                await _strand_a_completion(client, server_client, parent_id, child_id)
 
             # The user bumped the parent; the inbox drained before reconnect.
             session_inbox.get_nowait()
 
             server_client.down = False
+            if drain_during_backoff:
+                assert wake_task is not None
+                resume_retry.set()
+                await asyncio.wait_for(wake_task, timeout=5.0)
+                assert len(server_client.failed_posts) == 1
+                assert len(_no_wake_backoff) == 1
+                assert not server_client.delivered_posts
             await app.state.catch_up_scan()
             # Generous yields so a (wrongly) scheduled wake would land.
             for _ in range(20):
@@ -209,8 +241,25 @@ async def test_reconnect_skips_stranded_wake_for_drained_inbox(
                 f"A wake was re-delivered for an already-drained inbox: "
                 f"{server_client.delivered_posts}."
             )
+
+            subagent_work.register_subagent_work(
+                parent_session_id=parent_id,
+                child_session_id=later_child_id,
+                agent="researcher",
+                title="later-completion",
+            )
+            await _complete_child(client, later_child_id)
+            await asyncio.wait_for(server_client.delivered_seen.wait(), timeout=5.0)
+            assert len(server_client.delivered_posts) == 1
+            assert session_inbox.qsize() == 1
+            assert (
+                server_client.delivered_posts[0]["data"]["stable_id"]
+                != server_client.failed_posts[0]["data"]["stable_id"]
+            )
     finally:
+        resume_retry.set()
         subagent_work.unregister_subagent_work(child_id)
+        subagent_work.unregister_subagent_work(later_child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
 
 

@@ -6837,6 +6837,11 @@ def create_runner_app(
                 notice,
                 created_by=created_by,
                 stable_id=delivery.stable_id,
+                eligible=lambda: (
+                    _stranded_wake_kinds.get(parent_id) is delivery
+                    and (inbox := _session_inboxes.get(parent_id)) is not None
+                    and not inbox.empty()
+                ),
             )
         else:
             outcome = await _post_subagent_wake(
