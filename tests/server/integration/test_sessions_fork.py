@@ -517,15 +517,16 @@ async def test_fork_does_not_copy_comments(
     assert len(await _list_comments(client, session["id"])) == 2
 
 
+@pytest.mark.parametrize("harness", ["claude-native", "claude-sdk"])
 async def test_owner_fork_keeps_the_remembered_claude_launch_mode(
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient, harness: str
 ) -> None:
     """The owner's own fork keeps the owner's remembered Claude mode, as a continuation does."""
     from omnigent.harnesses.claude_native.bridge import _safe_stored_permission_args
 
     launch_memory_label = "omnigent.claude_native.launch_permission_mode"
     agent = await create_test_agent(
-        client, executor={"type": "omnigent", "config": {"harness": "claude-native"}}
+        client, executor={"type": "omnigent", "config": {"harness": harness}}
     )
     session = await _create_session(
         client, agent["id"], terminal_launch_args=["--permission-mode", "bypassPermissions"]

@@ -17795,7 +17795,7 @@ async def _create_session_from_existing_agent(
 
     # Only owner-controlled settings establish launch-mode memory. Pane
     # observations and ordinary inherited args never establish provenance.
-    if selected_harness == _CLAUDE_NATIVE_HARNESS:
+    if selected_harness in {_CLAUDE_NATIVE_HARNESS, "claude-sdk"}:
         owner_launch_mode = _claude_native_owner_mode_from_args(validated_launch_args)
         trusted_launch_choice = bool(owner_launch_mode) and (
             trusted_spec_launch
