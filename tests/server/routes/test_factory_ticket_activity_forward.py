@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,7 +27,7 @@ from omnigent.planes.http_client import HttpTicketActivity
 from omnigent.planes.listeners import serve, wire_ticket_activity_peer
 from omnigent.planes.supervisor import ChildTransport
 from omnigent.runner._zygote import ZYGOTE_HARNESS_FD_ENV_VAR
-from omnigent.server import shutdown_state
+from omnigent.server import session_live_state, shutdown_state
 from omnigent.server.auth import LEVEL_READ
 from tests._helpers.polling import poll_until
 from tests.server.routes.test_factory_ticket_updates_ws import _next_ticket, _watching
@@ -38,6 +39,13 @@ from tests.server.routes.test_session_updates_ws import fast_rescan as fast_resc
 from tests.server.test_factory_access import AS_ALICE, _app, _shares
 
 PLANE_TOKEN = "test-plane-token"
+
+
+@pytest.fixture(autouse=True)
+def _clear_live_state_store() -> Iterator[None]:
+    """Forget the project plane's read-only store, which building its app sets process-wide."""
+    yield
+    session_live_state.configure(None)
 
 
 @pytest.fixture(autouse=True)

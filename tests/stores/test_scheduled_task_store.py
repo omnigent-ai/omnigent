@@ -173,6 +173,39 @@ def test_create_minimal_defaults(store: SqlAlchemyScheduledTaskStore) -> None:
     assert task.delegation_ref is None
     assert task.state == "active"
     assert task.kind == "automation"
+    # A create that names no team, as every one before the field did, reads as personal.
+    assert task.owner_team is None
+
+
+@pytest.mark.parametrize(
+    "owner_team",
+    [None, "platform", "t" * 128, "😀" * 128],
+    ids=["personal", "team", "longest", "longest_unicode"],
+)
+def test_owner_team_is_written_at_create_and_kept_on_every_read(
+    store: SqlAlchemyScheduledTaskStore, owner_team: str | None
+) -> None:
+    """A task keeps the team it was created for, beside its creator; no update can change it."""
+    created = store.create(
+        scheduled_task_id=_uid("st_team"),
+        name="team watcher",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="alice@example.com",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+        owner_team=owner_team,
+    )
+    assert (created.owner_team, created.user_id) == (owner_team, "alice@example.com")
+    assert store.get(created.id).owner_team == owner_team
+    assert store.get_many([created.id])[created.id].owner_team == owner_team
+    assert [task.owner_team for task in store.list()] == [owner_team]
+    # An update of other fields, like one from a server without the field, leaves it.
+    updated = store.update(created.id, name="renamed", state="paused")
+    assert updated is not None and updated.owner_team == owner_team
+    with pytest.raises(TypeError):
+        store.update(created.id, owner_team="another-team")  # type: ignore[call-arg]
+    assert store.get(created.id).owner_team == owner_team
 
 
 _REMINDER_RULE = "FREQ=YEARLY;BYMONTH=11;BYMONTHDAY=14;BYHOUR=15;BYMINUTE=0;BYSECOND=0;COUNT=1"
@@ -576,10 +609,22 @@ def test_task_lists_exclude_deleted(store: SqlAlchemyScheduledTaskStore) -> None
             timezone="UTC",
             state=other_state,
         )
+    # A team's task is no person's, its creator's included.
+    store.create(
+        scheduled_task_id=_uid("st_team"),
+        name="team",
+        prompt="p",
+        rrule="FREQ=MINUTELY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+        state="paused",
+        owner_team="team",
+    )
     active_ids = [r.id for r in store.list_active_all_workspaces()]
     assert active_ids == [_uid("st_active")]
     expected_ids = {_uid("st_active"), _uid("st_paused")}
-    assert {task.id for task in store.list()} == expected_ids
+    assert {task.id for task in store.list()} == expected_ids | {_uid("st_team")}
     assert {task.id for task in store.list(owner_user_id="u")} == expected_ids
     assert store.list(owner_user_id="another-user") == []
     assert store.get(_uid("st_deleted")).state == "deleted"
@@ -588,8 +633,9 @@ def test_task_lists_exclude_deleted(store: SqlAlchemyScheduledTaskStore) -> None
 def test_owner_task_pages_are_bounded_and_keep_null_owners(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
-    """Connection summaries can page one owner without reading another owner's tasks."""
-    for index, owner in enumerate((None, None, "other", None, None)):
+    """Connection summaries can page one owner without reading another owner's tasks. A
+    team's task is no person's, so it is charged to the scan budget like a deleted one."""
+    for index, owner in enumerate((None, None, "other", None, None, None, "other")):
         store.create(
             scheduled_task_id=_uid(f"owner_page_{index}"),
             name=f"task {index}",
@@ -600,6 +646,7 @@ def test_owner_task_pages_are_bounded_and_keep_null_owners(
             timezone="UTC",
             schedule_anchor=index + 1,
             state="deleted" if index < 2 else "active",
+            owner_team="team" if index > 4 else None,
         )
     with _task_selects(store) as null_owner_reads:
         first, cursor, examined = store.list_owner_page(None, limit=2, kinds=("automation",))
@@ -613,11 +660,11 @@ def test_owner_task_pages_are_bounded_and_keep_null_owners(
         last, cursor, examined = store.list_owner_page(
             None, after=cursor, limit=2, kinds=("automation",)
         )
-    assert last == [] and cursor is None and examined == 0
+    assert last == [] and cursor is None and examined == 1
     # Each page seeks the owner's index range in order, however many rows other owners have.
     _assert_sqlite_seeks(store, null_owner_reads, "ix_scheduled_tasks_kind_scope")
     with _task_selects(store) as every_kind_reads:
-        other, cursor, _ = store.list_owner_page("other", limit=2)
+        other, cursor, _ = store.list_owner_page("other", limit=3)
     assert [task.name for task in other] == ["task 2"] and cursor is None
     _assert_sqlite_seeks(store, every_kind_reads, "ix_scheduled_tasks_user_scope")
 
@@ -4875,6 +4922,12 @@ def test_inbox_failures_pages_examined_tasks_and_scopes_owner_workspace_generati
     assert [item.task_id for item in local] == [ordered[3].id]
     with workspace_scope(99):
         assert store.list_inbox_failures(owner_user_id=tasks[0].user_id) == ([], None)
+    # A team's task is no person's: neither its creator's nor the local user's.
+    with store._session("test_team_inbox_scope") as session:
+        for task in ordered:
+            session.get(SqlScheduledTask, (0, task.id)).owner_team = "team"
+    assert store.list_inbox_failures(owner_user_id=tasks[0].user_id) == ([], None)
+    assert store.list_inbox_failures(owner_user_id=None) == ([], None)
 
 
 @pytest.mark.parametrize("task_count", [1, 10, 100])
