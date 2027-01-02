@@ -3459,3 +3459,229 @@ async def test_deleted_automation_session_retains_reusable_sandbox(
     tasks.delete(task.id)
     retained_host = host_store.get_host(host_id, include_deleted=True)
     assert retained_host is not None and retained_host.deleted_at is not None
+
+
+def test_rotate_host_id_d1_bounds_every_raw_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count wire parameters, including values bound outside the primary-key list."""
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, select
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    bind_counts = []
+    unbind, rebind = [], []
+
+    def handle_raw(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        sql, params = payload["sql"], payload.get("params", [])
+        bind_counts.append((sql, len(params)))
+        if sql.startswith("UPDATE omnigent_conversation_metadata"):
+            keys = re.search(r"\.id IN \(([^)]+)\)", sql)
+            assert keys, sql
+            clearing = "SET host_id=NULL" in sql or params[0] is None
+            (unbind if clearing else rebind).append(keys[1].count("?"))
+        if sql.split()[0].upper() in _TXN_KEYWORDS:
+            return httpx.Response(200, json=_d1_response([], []))
+        cursor = backing.execute(sql, params)
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    old_id, new_id = "a" * 32, "b" * 32
+    ids = [f"{i:032x}" for i in range(105)]
+    with (
+        closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as mock,
+    ):
+        mock.post(f"{_D1_BASE}/raw").mock(side_effect=handle_raw)
+        uri = "cloudflare_d1://acct:token@db"
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            for model in (SqlUser, SqlHost, SqlConversationMetadata):
+                model.__table__.create(engine)
+            # The in-memory endpoint only needs the three tables touched by registration.
+            monkeypatch.setattr(
+                "omnigent.stores.host_store.get_or_create_engine", lambda _: engine
+            )
+            store = HostStore(uri)
+            store.upsert_on_connect(old_id, "laptop", "alice")
+            with engine.begin() as conn:
+                conn.execute(
+                    insert(SqlConversationMetadata),
+                    [{"id": sid, "host_id": old_id, "workspace": "/repo"} for sid in ids],
+                )
+            with serving_features({Feature.BOUNDED_STORE_READS_P1}):
+                assert store.upsert_on_connect(new_id, "laptop", "alice").host_id == new_id
+            with engine.connect() as conn:
+                bindings = conn.execute(
+                    select(SqlConversationMetadata.id, SqlConversationMetadata.host_id)
+                )
+                assert dict(bindings.all()) == dict.fromkeys(ids, new_id)
+        finally:
+            engine.dispose()
+
+    assert unbind == [98, 7]
+    assert rebind == [98, 7]
+    for sql, count in bind_counts:
+        assert count <= 100, sql
+
+
+@pytest.mark.parametrize("count", [0, 1, 199, 200, 201, 500, 501, 1050])
+def test_rotate_host_id_bounded_parity(
+    host_store: HostStore, monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    """Rotate identical rows with both flag values, including colliding IDs across tenants."""
+    from sqlalchemy import select
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.db.db_models import SqlConversationMetadata
+    from tests._helpers.statements import recorded_statements
+
+    engine = host_store._engine
+    metadata = SqlConversationMetadata.__tablename__
+    ws = current_workspace_id()
+    old_id, new_id, other_id = "a" * 32, "b" * 32, "c" * 32
+    owner = "alice@example.test"
+    created, rotated = 1_700_000_000, 1_800_000_000
+    now = created
+    monkeypatch.setattr("omnigent.stores.host_store.now_epoch", lambda: now)
+    original = host_store.upsert_on_connect(old_id, "laptop", owner)
+    host_store.upsert_on_connect(other_id, "desktop", owner)
+    with workspace_scope(ws + 1):
+        host_store.upsert_on_connect(old_id, "laptop", owner)
+
+    ids = [f"{2 * i + 1:032x}" for i in range(count)]
+    bindings = [
+        *((ws, sid, old_id) for sid in reversed(ids)),
+        (ws, f"{2:032x}", other_id),
+        (ws, f"{4:032x}", None),
+        (ws + 1, f"{1:032x}", old_id),
+        (ws + 1, f"{2:032x}", old_id),
+    ]
+    with engine.begin() as conn:
+        conn.execute(
+            insert(SqlConversationMetadata),
+            [
+                {
+                    "workspace_id": tenant,
+                    "id": sid,
+                    "host_id": host,
+                    "workspace": "/work",
+                    "runner_id": f"runner-{index}",
+                }
+                for index, (tenant, sid, host) in enumerate(bindings)
+            ],
+        )
+
+    def snapshot():
+        with engine.connect() as conn:
+            hosts = conn.execute(select(SqlHost.__table__)).mappings()
+            sessions = conn.execute(select(SqlConversationMetadata.__table__)).mappings()
+            return (
+                {(row.workspace_id, row.host_id): dict(row) for row in hosts},
+                {(row.workspace_id, row.id): dict(row) for row in sessions},
+            )
+
+    def rotate(enabled: bool):
+        queries = []
+
+        def capture(conn, cursor, sql, params, context, many):
+            if metadata in sql:
+                # Compile the actual ORM statements for MySQL even on SQLite-only workers.
+                mysql_sql = sql
+                if engine.dialect.name != "mysql":
+                    mysql_sql = str(context.compiled.statement.compile(dialect=mysql.dialect()))
+                queries.append((sql, context.compiled_parameters[0], mysql_sql))
+
+        event.listen(engine, "before_cursor_execute", capture)
+        try:
+            flags = {Feature.BOUNDED_STORE_READS_P1} if enabled else set()
+            with serving_features(flags), recorded_statements(engines=[engine]) as statements:
+                result = host_store.upsert_on_connect(new_id, "laptop", owner)
+        finally:
+            event.remove(engine, "before_cursor_execute", capture)
+        return (result, snapshot()), statements, queries
+
+    initial = snapshot()
+    now = rotated
+    legacy, statements, off = rotate(False)
+    # Restore through the legacy path and verify the full starting state before flipping.
+    now = created
+    with serving_features(set()):
+        host_store.upsert_on_connect(old_id, "laptop", owner)
+    assert snapshot() == initial
+    now = rotated
+    bounded, _, on = rotate(True)
+    assert bounded == legacy
+
+    expected_hosts, expected_sessions = initial
+    outgoing = expected_hosts.pop((ws, old_id))
+    expected_hosts[ws, new_id] = {**outgoing, "host_id": new_id, "updated_at": rotated}
+    for sid in ids:
+        expected_sessions[ws, sid]["host_id"] = new_id
+    assert bounded == (
+        replace(original, host_id=new_id, updated_at=rotated),
+        (expected_hosts, expected_sessions),
+    )
+
+    # Budget the entire legacy call, including the account lock and both host lookups.
+    operations = [
+        "SELECT users",
+        "SELECT hosts",
+        "SELECT hosts",
+        f"SELECT {metadata}",
+    ]
+    if count:
+        operations.append(f"UPDATE {metadata}")
+    operations.extend(["DELETE hosts", "INSERT hosts"])
+    if count:
+        operations.append(f"UPDATE {metadata}")
+    if engine.dialect.name == "sqlite":
+        assert statements[:3] == [
+            "PRAGMA foreign_keys = ON",
+            "PRAGMA busy_timeout = 20000",
+            "BEGIN IMMEDIATE",
+        ]
+        statements = statements[3:]
+    actual = []
+    for sql in statements:
+        match = re.match(
+            r"(SELECT .*?FROM|UPDATE|DELETE FROM|INSERT INTO) (\w+)", " ".join(sql.split())
+        )
+        assert match, sql
+        actual.append(f"{match[1].split()[0]} {match[2]}")
+    assert actual == operations
+    assert all("FORCE INDEX" not in sql + compiled for sql, _, compiled in off)
+    assert "LIMIT" not in off[0][0] and "ORDER BY" not in off[0][0]
+    if count:
+        assert ".host_id =" in off[1][0] and " IN (" not in off[1][0]
+        assert ".id IN (" in off[2][0] and len(off[2][1]) == count + 2
+
+    pages = count // 500 + 1
+    chunks = [ids[start : start + 200] for start in range(0, count, 200)]
+    assert len(on) == pages + 2 * len(chunks)
+    for index, (sql, params, compiled) in enumerate(on[:pages]):
+        assert sql.startswith("SELECT") and f"ORDER BY {metadata}.id ASC" in sql
+        assert "LIMIT" in sql and 500 in params.values()
+        if engine.dialect.name == "sqlite":
+            assert sql.endswith("LIMIT ? OFFSET ?") and list(params.values())[-2:] == [500, 0]
+        if index:
+            assert re.search(r"\.id\)? > ", sql) and ids[index * 500 - 1] in params.values()
+        assert "FORCE INDEX (ix_conversation_metadata_host_id)" in compiled
+    for (sql, params, compiled), chunk in zip(on[pages:], chunks * 2, strict=True):
+        assert sql.startswith("UPDATE") and ".id IN (" in sql
+        assert "FORCE INDEX (PRIMARY)" in compiled
+        assert [value for key, value in params.items() if key.startswith("id_")] == chunk
+    for sql, params, _ in on[pages : pages + len(chunks)]:
+        assert ".host_id =" in sql and old_id in params.values()
+        assert "SET host_id=NULL" in sql or params["host_id"] is None
+    for _, params, _ in on[pages + len(chunks) :]:
+        assert params["host_id"] == new_id

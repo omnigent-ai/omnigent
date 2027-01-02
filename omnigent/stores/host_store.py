@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from itertools import batched
 from typing import cast
 
-from sqlalchemy import Engine, bindparam, case, func, or_, select, true, update
+from sqlalchemy import Engine, bindparam, case, func, null, or_, select, true, update
 from sqlalchemy import delete as sql_delete
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -50,6 +50,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
 from omnigent.server.feature_flags import (
     bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
     managed_resume_single_flight_enabled,
     rotation_moves_scheduled_tasks_enabled,
 )
@@ -694,29 +695,83 @@ class HostStore:
         sandbox_id = row.sandbox_id
         terminating_sandbox_id = row.terminating_sandbox_id
 
-        bound_ids = list(
-            session.execute(
-                select(SqlConversationMetadata.id).where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.host_id == old_host_id,
+        workspace_id = current_workspace_id()
+        # Resolve the live flag once per rotation so disabling mid-operation cannot switch
+        # reattachment to an unbounded statement (e.g. >100 binds on D1).
+        bounded_p1 = bounded_store_reads_p1_enabled()
+        if bounded_p1:
+            dialect_name = session.bind.dialect.name if session.bind is not None else ""
+            # D1 caps binds at 100 (host_id/new_host_id + workspace_id + <=98 IDs).
+            update_chunk = 98 if dialect_name == "cloudflare_d1" else 200
+            max_bindings = 10_000
+            bound_ids: list[str] = []
+            after_id: str | None = None
+            while True:
+                page_limit = min(500, max_bindings - len(bound_ids) + 1)
+                page_stmt = (
+                    select(SqlConversationMetadata.id)
+                    .with_hint(
+                        SqlConversationMetadata,
+                        "FORCE INDEX (ix_conversation_metadata_host_id)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.host_id == old_host_id,
+                    )
                 )
-            ).scalars()
-        )
-        if bound_ids:
-            session.execute(
-                update(SqlConversationMetadata)
-                .where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.host_id == old_host_id,
-                )
-                .values(host_id=None)
+                if after_id is not None:
+                    page_stmt = page_stmt.where(
+                        keyset_after(dialect_name, (SqlConversationMetadata.id,), (after_id,))
+                    )
+                page_stmt = page_stmt.order_by(SqlConversationMetadata.id.asc()).limit(page_limit)
+                page = list(session.scalars(page_stmt).all())
+                bound_ids.extend(page)
+                if len(bound_ids) > max_bindings:
+                    raise OmnigentError(
+                        "Too many sessions bound to host for rotation",
+                        code=ErrorCode.CONFLICT,
+                    )
+                if len(page) < page_limit:
+                    break
+                after_id = page[-1]
+            if bound_ids:
+                for chunk in batched(sorted(bound_ids), update_chunk):
+                    session.execute(
+                        update(SqlConversationMetadata)
+                        .where(
+                            SqlConversationMetadata.workspace_id == workspace_id,
+                            SqlConversationMetadata.id.in_(chunk),
+                            SqlConversationMetadata.host_id == old_host_id,
+                        )
+                        .values(host_id=null())
+                        .with_hint("FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    )
+                session.flush()
+        else:
+            bound_ids = list(
+                session.execute(
+                    select(SqlConversationMetadata.id).where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.host_id == old_host_id,
+                    )
+                ).scalars()
             )
-            session.flush()
+            if bound_ids:
+                session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.host_id == old_host_id,
+                    )
+                    .values(host_id=None)
+                )
+                session.flush()
 
         # Delete the old PK row and insert a new one with the rotated host_id.
         session.execute(
             sql_delete(SqlHost).where(
-                SqlHost.workspace_id == current_workspace_id(),
+                SqlHost.workspace_id == workspace_id,
                 SqlHost.host_id == old_host_id,
             )
         )
@@ -724,7 +779,7 @@ class HostStore:
 
         new_row = SqlHost(
             account_generation=generation,
-            workspace_id=current_workspace_id(),
+            workspace_id=workspace_id,
             host_id=new_host_id,
             user_id=user_id,
             name=name,
@@ -742,14 +797,28 @@ class HostStore:
         session.flush()
 
         if bound_ids:
-            session.execute(
-                update(SqlConversationMetadata)
-                .where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
-                    SqlConversationMetadata.id.in_(bound_ids),
+            if bounded_p1:
+                dialect_name = session.bind.dialect.name if session.bind is not None else ""
+                update_chunk = 98 if dialect_name == "cloudflare_d1" else 200
+                for chunk in batched(sorted(bound_ids), update_chunk):
+                    session.execute(
+                        update(SqlConversationMetadata)
+                        .where(
+                            SqlConversationMetadata.workspace_id == workspace_id,
+                            SqlConversationMetadata.id.in_(chunk),
+                        )
+                        .values(host_id=new_host_id)
+                        .with_hint("FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    )
+            else:
+                session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.id.in_(bound_ids),
+                    )
+                    .values(host_id=new_host_id)
                 )
-                .values(host_id=new_host_id)
-            )
             session.flush()
 
         if rotation_moves_scheduled_tasks_enabled():
