@@ -11,7 +11,7 @@ The server is real and nothing is slowed. The bundle is an agent with three
 sub-agents, each with a prompt of about 200 KB. Eight clients create a session
 from it at once while a separate process probes ``/health`` every 25 ms. Every
 create must succeed, and every probe call that overlaps the burst must answer
-within the limit.
+within the limit. Failures correlate probe stages with server loop lag and GC pauses.
 
 Run:
     uv run --no-sync pytest \\
@@ -32,8 +32,10 @@ import yaml
 
 from omnigent.runner.identity import OMNIGENT_INTERNAL_WS_ORIGIN
 from tests._helpers.loop_responsiveness import (
+    SERVER_LOOP_TIMINGS_BOOTSTRAP,
     ProbeWindow,
     assert_responsive,
+    format_stall_diagnostics,
     out_of_process_probe,
 )
 from tests._helpers.server_runner import server_runner
@@ -83,8 +85,14 @@ def test_a_burst_of_large_spec_session_creates_keeps_other_requests_fast(
     tmp_path: Path,
 ) -> None:
     bundle = _large_bundle()
+    server_timings = tmp_path / "server-timings.json"
     with (
-        server_runner(tmp_path / "stack", server_cwd=_REPO) as stack,
+        server_runner(
+            tmp_path / "stack",
+            server_cwd=_REPO,
+            server_bootstrap=SERVER_LOOP_TIMINGS_BOOTSTRAP,
+            server_env={"E2E_SERVER_TIMINGS": str(server_timings)},
+        ) as stack,
         httpx.Client(base_url=stack.base_url, trust_env=False, timeout=120.0) as client,
     ):
         # One create first, so the burst measures parsing rather than first-use imports.
@@ -144,4 +152,14 @@ def test_a_burst_of_large_spec_session_creates_keeps_other_requests_fast(
         assert_responsive(window, max_latency_s=_MAX_PROBE_LATENCY_S, min_samples=_MIN_PROBE_CALLS)
     except AssertionError as stalled:
         problems.append(str(stalled))
+    if problems:
+        timings = json.loads(server_timings.read_text()) if server_timings.exists() else None
+        problems.append(
+            format_stall_diagnostics(
+                window,
+                independent_samples,
+                started_wall=started_wall,
+                server_events=timings["events"] if timings is not None else None,
+            )
+        )
     assert not problems, "\n\n".join(problems)

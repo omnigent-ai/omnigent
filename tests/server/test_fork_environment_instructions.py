@@ -193,6 +193,7 @@ async def test_the_server_sends_the_guidance_to_a_fork_s_native_launch(
 
     monkeypatch.setattr("omnigent.runner.native.orchestration.memory_startup_guidance", no_memory)
     monkeypatch.setattr(runner_instructions, "_latest", {})
+    monkeypatch.setattr(runner_instructions, "_latest_update", {})
     # The initializer needs the agent and runner a bound session has.
     moved, in_place = (
         dataclasses.replace(

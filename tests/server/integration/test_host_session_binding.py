@@ -4565,8 +4565,8 @@ async def test_resumable_managed_wake_ignores_stale_db_liveness(
 
 @pytest.mark.parametrize(
     ("tunnel_found", "single_flight"),
-    [(True, True), (False, True), (True, False)],
-    ids=["tunnel-found", "no-tunnel", "tunnel-found-legacy"],
+    [(True, True), (False, True), (True, False), (False, False)],
+    ids=["tunnel-found", "no-tunnel", "tunnel-found-legacy", "no-tunnel-legacy"],
 )
 async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_paused(
     db_uri: str,
@@ -4579,6 +4579,7 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
     to the host, whose heartbeats can keep the row online.
     """
     from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions.common import _managed_launch_tasks
 
     host_store = HostStore(db_uri)
     conv_store = SqlAlchemyConversationStore(db_uri)
@@ -4604,6 +4605,7 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
     conv_store.set_runner_id(conv.id, "runner_stale_tunnel")
     conv = conv_store.get_conversation(conv.id)
     assert conv is not None
+    assert conv.host_id is not None
     assert host_store.is_online("055e31f38d07908f171ebad4ff5cbe9c") is True
 
     def connect(start: HostStartInvocation) -> None:
@@ -4614,7 +4616,7 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
             managed_token=start.token,
         )
 
-    # The first status poll triggers teardown; later running polls expose skip_if_running.
+    # The first poll triggers teardown; the exhausted iterator then reports running.
     status_results = iter([False])
 
     class WakeProvider(FakeSandboxLauncher):
@@ -4665,9 +4667,14 @@ async def test_resumable_managed_wake_drops_fresh_local_tunnels_when_provider_pa
                 conversation_store=conv_store,
             )
         assert exc.value.code == ErrorCode.WRONG_REPLICA
-        assert fake.resumed == (["sb-stale-tunnel-islo"] if tunnel_found else [])
-        assert len(fake.host_starts) == (1 if tunnel_found else 0)
-    assert host_registry.get(conv.host_id) is None
+        await asyncio.gather(*list(_managed_launch_tasks))
+        should_resume = tunnel_found or not single_flight
+        assert fake.resumed == (["sb-stale-tunnel-islo"] if should_resume else [])
+        assert len(fake.host_starts) == int(should_resume)
+        original_token = host_store.resolve_launch_token(conv.host_id, "tok-stale-tunnel-islo")
+        assert (original_token is None) is should_resume
+    if tunnel_found:
+        assert host_registry.get(conv.host_id) is None
     assert tunnel_registry.get("runner_stale_tunnel") is None
     assert retired == []
 

@@ -1306,3 +1306,38 @@ def test_a_same_workspace_read_of_opened_settings_makes_no_key_call(
     finally:
         set_envelope_cipher(None, domain=FACTORY_ENVELOPE_DOMAIN)
         clear_opened_settings_cache()
+
+
+def test_a_creator_answer_opens_owner_only_keys_and_approval_edits_to_a_manager(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    """The creator answer, read before the transaction, lets a verified team's Manager change
+    the owner's keys and approval rules; without it the Manager gets today's refusals."""
+    from omnigent.factory.project_settings import factory_settings
+    from omnigent.factory.work_rules import software_template, work_rules_fingerprint
+    from omnigent.server.auth import LEVEL_MANAGE
+
+    project_id = projects.create(uuid.uuid4().hex, "Team", OWNER).id
+    enabled = settings.update(project_id, actor_user_id=OWNER, changes={"enabled": True})
+    assert enabled is not None
+    fingerprint = f'"{work_rules_fingerprint(factory_settings(enabled.config))}"'
+    for changes, refusal, etag in (
+        ({"board_readers": []}, "Only the project owner can change board_readers", None),
+        (
+            {"work_rules": software_template().document()},
+            "Only the project owner can edit approvals",
+            fingerprint,
+        ),
+    ):
+        manager = {"actor_user_id": "manager@example.com", "actor_level": LEVEL_MANAGE}
+        with pytest.raises(OmnigentError, match=refusal):
+            settings.update(project_id, changes=changes, expected_config=etag, **manager)
+        saved = settings.update(
+            project_id, changes=changes, expected_config=etag, creator_controls=True, **manager
+        )
+        assert saved is not None
+    # ``landing`` acts as the owner, so the creator answer leaves it the owner's.
+    with pytest.raises(OmnigentError, match="Only the project owner can change landing"):
+        settings.update(project_id, changes={"landing": {}}, creator_controls=True, **manager)
+    assert "landing" not in factory_settings(projects.get(project_id, user_id=OWNER).config)
+    assert settings.update(project_id, actor_user_id=OWNER, changes={"landing": {}}) is not None

@@ -920,9 +920,9 @@ class ToolGroupsConfig:
         statuses and notes.
     :param projects: ``sys_project_list``, ``sys_project_update`` and
         ``sys_session_update``.
-    :param user_inbox: ``sys_user_inbox_post`` and ``sys_user_inbox_list``,
-        which write to and read the owner's Inbox. The runner also drops them
-        unless the server offers the Inbox to the session's owner.
+    :param user_inbox: ``sys_user_inbox_post``, ``sys_user_inbox_list`` and
+        ``sys_user_inbox_withdraw``. The runner drops these tools unless the server
+        offers the Inbox to the session's owner.
     :param memory: The ``memory_*`` long-term memory tools (5).
     :param files: ``sys_files_upload``, ``sys_files_list`` and ``sys_files_download``,
         which share workspace files through the session's file store. Off by
