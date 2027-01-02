@@ -8111,6 +8111,90 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     }
   });
 
+  it.each([
+    { shown: 0, waiting: 1 },
+    { shown: 1, waiting: 2 },
+    { shown: 0, waiting: 0 },
+    { shown: 0, waiting: 1, duringRead: "answered" },
+    { shown: 0, waiting: 1, duringRead: "answered and reopened" },
+  ])(
+    "shows a prompt raised before the first stream open, reading again only if one is missing ($shown of $waiting shown, during the read: $duringRead)",
+    async ({ shown, waiting, duringRead }) => {
+      const id = "conv_prompt_gap";
+      seedSession(id, []);
+      const prompt = (elicitation_id: string) => ({
+        type: "response.elicitation_request",
+        elicitation_id,
+        params: { mode: "form", message: "Run it?", requestedSchema: {}, phase: "tool_call" },
+      });
+      const early = shown ? [prompt("elic_early")] : [];
+      seedPendingElicitations(id, early);
+      const sinks = [pushableStream()];
+      const sink = sinks[0]!;
+      let openStream!: () => void;
+      const streamOpen = new Promise<void>((resolve) => {
+        openStream = resolve;
+      });
+      let sessionReads = 0;
+      let streamOpened = false;
+      let reopened = false;
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = String(input).split("?")[0];
+        if (path === `/v1/sessions/${id}/stream`) {
+          await streamOpen;
+          if (reopened) sinks.push(pushableStream());
+          return mockResponse(null, { bodyStream: sinks.at(-1)!.stream });
+        }
+        if (path === `/v1/sessions/${id}` && !init?.method) {
+          sessionReads += 1;
+          if (streamOpened) {
+            // Live events while the read is on its way.
+            sink.push(sse("response.output_text.delta", { delta: "still working" }));
+            if (duringRead === "answered")
+              sink.push(sse("response.elicitation_resolved", { elicitation_id: "elic_gap" }));
+            const answer = await defaultFetchHandler(input, init);
+            await new Promise((resolve) => {
+              setTimeout(resolve, 50);
+            });
+            return answer;
+          }
+        }
+        return defaultFetchHandler(input, init);
+      });
+      const bind = useChatStore.getState().switchTo(id);
+      await vi.advanceTimersByTimeAsync(50);
+      await bind;
+      const bindReads = sessionReads;
+
+      seedPendingElicitations(id, [...early, prompt("elic_gap")]);
+      client.setQueryData(["conversations"], {
+        pages: [{ data: [{ id, status: "idle", pending_elicitations_count: waiting }] }],
+        pageParams: [undefined],
+      });
+      streamOpened = true;
+      openStream();
+      await vi.advanceTimersByTimeAsync(3_020);
+      if (duringRead === "answered and reopened") {
+        await useChatStore.getState().switchTo(null);
+        conversationRegistry.release(id);
+        seedPendingElicitations(id, []);
+        client.setQueryData(["conversations"], undefined);
+        streamOpened = false;
+        reopened = true;
+        await useChatStore.getState().switchTo(id);
+      }
+      await vi.advanceTimersByTimeAsync(80);
+      sinks.forEach((opened) => opened.close());
+
+      const pending = useChatStore
+        .getState()
+        .blocks.filter((b) => b.type === "elicitation" && b.status === "pending");
+      expect(pending).toHaveLength(duringRead ? 0 : waiting);
+      if (duringRead !== "answered and reopened")
+        expect(sessionReads - bindReads).toBe(waiting - shown);
+    },
+  );
+
   it("clears a stale 'running' via the reconnect catch-up burst, before the 60s reconcile", async () => {
     // Reproduces the mid-turn server-restart bug: the reconnect's immediate
     // reconcile reads a still-"running" snapshot (the restarted server hasn't
