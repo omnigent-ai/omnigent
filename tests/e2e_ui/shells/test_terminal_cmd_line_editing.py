@@ -399,4 +399,3 @@ def _capture_shell_both_schemes(page: Page, name: str) -> None:
         page.wait_for_timeout(300)
         shell.screenshot(path=str(Path(target, f"{name}-{scheme}.png")))
     page.emulate_media(color_scheme="light")
-
