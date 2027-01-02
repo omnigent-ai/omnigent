@@ -11,7 +11,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { MaximizeIcon, PanelsTopLeftIcon, XIcon } from "lucide-react";
+import { MaximizeIcon, MessageSquareIcon, PanelsTopLeftIcon, XIcon } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
@@ -1164,15 +1164,39 @@ function SpaceMobileBody({ state }: { state: SpaceRailTabState }) {
   );
 }
 
-/** On a phone, the requested space over the session; Close shows the session again. */
+/** A space opened on a phone, for the session it was opened beside. */
+interface OpenedMobileSpace {
+  sessionId: string | null;
+  key: string;
+}
+
+function isSameMobileSpace(opened: OpenedMobileSpace, target: OpenedMobileSpace | null): boolean {
+  return target !== null && opened.key === target.key && opened.sessionId === target.sessionId;
+}
+
+/**
+ * On a phone, the requested space over the session; "Show chat" returns to the session. Once
+ * opened, the space stays mounted while the drawer is closed, so its page keeps its place. A
+ * session or tab switch drops it.
+ */
 export function SpaceMobileDrawer({ state }: { state: SpaceRailTabState }) {
   const label = state.tabs.find((tab) => tab.key === state.selected)?.label ?? "Space";
+  const target: OpenedMobileSpace | null =
+    state.selected === null ? null : { sessionId: state.sessionId ?? null, key: state.selected };
+  const [opened, setOpened] = useState<OpenedMobileSpace | null>(null);
+  // Adjusted during render, as the panel does for its session: the kept space follows the target.
+  if (opened !== null && !isSameMobileSpace(opened, target)) setOpened(null);
+  else if (opened === null && target !== null && state.mobileOpen) setOpened(target);
+  const kept = opened !== null && isSameMobileSpace(opened, target);
   return (
     <MobilePanelDrawer
       open={state.mobileOpen}
       title={label}
       onClose={state.closeMobile}
       testId="space-panel-drawer"
+      keepMounted={kept}
+      closeLabel="Show chat"
+      closeIcon={MessageSquareIcon}
     >
       <SpaceMobileBody state={state} />
     </MobilePanelDrawer>
