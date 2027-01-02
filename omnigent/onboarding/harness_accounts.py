@@ -45,6 +45,8 @@ class _StdioJsonRpc:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
             **_proc.spawn_kwargs(),
         )
@@ -189,6 +191,8 @@ def _run_json_command(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             **_proc.spawn_kwargs(),
         )
         _proc.remember_process_group(process)

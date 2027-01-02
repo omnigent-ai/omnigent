@@ -12,6 +12,7 @@ a run / setup readout falls back rather than crashing. Mirrors
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -235,6 +236,28 @@ def test_gh_cli_github_token_soft_none(monkeypatch: pytest.MonkeyPatch, outcome:
 
     monkeypatch.setattr(copilot_auth.subprocess, "run", _fake_run)
     assert copilot_auth.gh_cli_github_token() is None
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub")
+def test_gh_cli_github_token_replaces_invalid_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-UTF-8 bytes in gh stderr/stdout must not raise UnicodeDecodeError."""
+    import stat
+    import sys
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stderr.buffer.write(b'warn: \\x81\\n')\n"
+        "sys.stdout.buffer.write(b'gho_valid_token\\n')\n"
+    )
+    gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", str(bin_dir))
+    assert copilot_auth.gh_cli_github_token() == "gho_valid_token"
 
 
 # ---------------------------------------------------------------------------

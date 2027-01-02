@@ -503,3 +503,41 @@ def test_opencode_probe_includes_env_and_config_sources(
         ],
     }
     assert "must-not-leak" not in json.dumps(account)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable stub")
+def test_account_probes_replace_invalid_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-UTF-8 bytes in app-server or JSON-command stdout must not raise UnicodeDecodeError."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    _executable(
+        bin_dir / "codex",
+        """import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get('method') == 'initialize':
+        sys.stdout.buffer.write(
+            b'{"id": ' + str(message['id']).encode() + b', "result": {"note": "\\x81"}}\\n'
+        )
+        sys.stdout.buffer.flush()
+    elif message.get('method') == 'account/read':
+        payload = {'id': message['id'], 'result': {'account': {
+            'type': 'chatgpt', 'email': 'person@example.test', 'planType': 'pro'
+        }}}
+        sys.stdout.buffer.write((json.dumps(payload) + '\\n').encode())
+        sys.stdout.buffer.flush()
+""",
+    )
+    _executable(
+        bin_dir / "claude",
+        """import sys
+sys.stderr.buffer.write(b'\\x81\\n')
+sys.stdout.buffer.write(b'{"loggedIn": true, "email": "person@example.test"}\\n')
+""",
+    )
+    monkeypatch.setenv("PATH", str(bin_dir))
+    accounts = harness_accounts.harness_account_map()
+    assert accounts["codex"]["email"] == "person@example.test"
+    assert accounts["claude"]["email"] == "person@example.test"

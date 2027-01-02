@@ -268,6 +268,8 @@ def test_keyring_login_uses_bounded_cli_probe(
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         cwd=None,
     )
 

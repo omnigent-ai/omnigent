@@ -1292,6 +1292,8 @@ def _harness_cli_version_string(
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             cwd=probe_cwd,
         )
@@ -1654,6 +1656,8 @@ def harness_cli_logged_in(
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 cwd=probe_cwd,
             )
     except (OSError, subprocess.TimeoutExpired):

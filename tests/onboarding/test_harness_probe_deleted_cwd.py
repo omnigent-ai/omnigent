@@ -103,6 +103,30 @@ def test_login_probe_survives_deleted_daemon_cwd(
         assert hi.harness_cli_logged_in(ANTHROPIC_FAMILY) is True
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX executable stub")
+def test_version_and_login_probes_replace_invalid_utf8(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Non-UTF-8 bytes from CLI version and login probes must not raise UnicodeDecodeError."""
+    import stat
+    import sys
+
+    fake_cli = tmp_path / "claude"
+    fake_cli.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "if '--version' in sys.argv:\n"
+        "    sys.stdout.buffer.write(b'2.1.0 (Claude Code)\\n\\x81\\n')\n"
+        "else:\n"
+        "    sys.stderr.buffer.write(b'warn \\x81\\n')\n"
+        "    sys.stdout.buffer.write(b'{\"loggedIn\": true}\\n')\n"
+    )
+    fake_cli.chmod(fake_cli.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(hi.shutil, "which", lambda name: str(fake_cli))
+    assert hi._harness_cli_version_string(ANTHROPIC_FAMILY, str(fake_cli)) == "2.1.0"
+    assert hi.harness_cli_logged_in(ANTHROPIC_FAMILY) is True
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX deleted-cwd semantics")
 def test_cli_probe_cwd_only_overrides_when_the_cwd_is_gone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
