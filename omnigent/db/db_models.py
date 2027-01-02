@@ -1063,6 +1063,87 @@ SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES = 8_191
 SCHEDULED_TASK_POLICIES_MAX_SERIALIZED_BYTES = 32_768
 
 
+class SqlProjectGrant(OmnigentBase):
+    """Current grant state; project-plane writers compare the typed state atomically.
+
+    The bounded payload retains the full record, including original grant,
+    operation and request IDs, approval, intent, and acknowledgement state.
+    Digest lookups must check the original IDs.
+    """
+
+    __tablename__ = "project_grants"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    grant_id_digest: Mapped[bytes] = mapped_column(_CKSUM32, primary_key=True)
+    grant_kind: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    generation: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    # SHA-256 of the pending operation ID; NULL means no operation is pending.
+    pending_operation_id_digest: Mapped[bytes | None] = mapped_column(_CKSUM32, nullable=True)
+    payload: Mapped[bytes] = mapped_column(BoundedBinary(MAX_STORED_VALUE_BYTES), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("length(grant_id_digest) = 32", name="ck_project_grants_grant_id_digest"),
+        CheckConstraint(
+            "pending_operation_id_digest IS NULL OR length(pending_operation_id_digest) = 32",
+            name="ck_project_grants_pending_operation_id_digest",
+        ),
+        *sqlite_value_checks(
+            "project_grants",
+            binary_bytes={"payload": MAX_STORED_VALUE_BYTES},
+            uuids=("project_id",),
+            integers=("workspace_id", "grant_kind", "revision", "status", "generation"),
+        ),
+    )
+
+
+class SqlProjectGrantEvent(OmnigentBase):
+    """One grant command, receipt and audit payload, keyed by operation ID digest.
+
+    Sequence is the new current-record revision. The payload retains the original
+    grant and operation IDs; future writers must compare them after digest lookups.
+    """
+
+    __tablename__ = "project_grant_events"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, nullable=False, default=current_workspace_id
+    )
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    grant_id_digest: Mapped[bytes] = mapped_column(_CKSUM32, primary_key=True)
+    operation_id_digest: Mapped[bytes] = mapped_column(_CKSUM32, primary_key=True)
+    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    payload: Mapped[bytes] = mapped_column(BoundedBinary(MAX_STORED_VALUE_BYTES), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "length(grant_id_digest) = 32", name="ck_project_grant_events_grant_id_digest"
+        ),
+        CheckConstraint(
+            "length(operation_id_digest) = 32", name="ck_project_grant_events_operation_id_digest"
+        ),
+        *sqlite_value_checks(
+            "project_grant_events",
+            binary_bytes={"payload": MAX_STORED_VALUE_BYTES},
+            uuids=("project_id",),
+            integers=("workspace_id", "sequence"),
+        ),
+        # A grant's revision-ordered history, one event per committed revision.
+        Index(
+            "uq_project_grant_events_sequence",
+            "workspace_id",
+            "project_id",
+            "grant_id_digest",
+            "sequence",
+            unique=True,
+        ),
+    )
+
+
 class SqlProjectTicket(OmnigentBase):
     """
     SQLAlchemy model for the ``project_tickets`` table.
