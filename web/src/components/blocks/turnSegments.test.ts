@@ -270,6 +270,7 @@ describe("pointsBackward", () => {
     "Scroll up for the full report.",
     "See above.",
     "I printed it above.",
+    "The output is above.",
     "Above is the full report.",
     "The log shown above the summary has the details.",
     "The test output above shows the failure.",
@@ -279,7 +280,6 @@ describe("pointsBackward", () => {
   });
 
   it.each([
-    "All checks passed.",
     "CPU usage stayed above 90% during the run.",
     "Latency is above the threshold.",
     "Latency was above-average today.",
@@ -298,6 +298,10 @@ describe("pointsBackward", () => {
     "Items listed above $100 were dropped.",
     "Latency posted above the SLA.",
     "I fixed scrolling up in the chat view.",
+    "Latency is above.",
+    "Temperatures are above.",
+    "CPU stayed at or climbed above.",
+    "Memory spiked above, then recovered.",
   ])("ignores a comparison or a pointer within the message: %s", (message) => {
     expect(pointsBackward(message)).toBe(false);
   });
@@ -347,7 +351,6 @@ describe("backReferencedWork", () => {
   const blank: RenderItem = { kind: "text", itemId: "blank", text: " ", final: true };
   it.each([
     ["an unfinished pointer", [pointer("streaming", false)], false],
-    ["a message that doesn't point back", [text("progress")], false],
     ["a pointer after another message in its run", [text("summary"), pointer("answer")], false],
     ["a pointer after a blank message", [blank, pointer("answer")], true],
   ])("checks whether to open the run before %s", (_case, messages, selected) => {

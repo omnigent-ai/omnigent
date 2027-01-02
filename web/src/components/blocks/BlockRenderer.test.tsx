@@ -1309,11 +1309,16 @@ describe("BlockRenderer dispatch", () => {
     );
 
     it.each([
-      ["the fold", ["Worked for 3s"]],
-      ["the fold and its run", ["Worked for 3s", "Ran 2 shell commands"]],
+      ["opened the fold", ["Worked for 3s"], true],
+      ["opened the fold and its run", ["Worked for 3s", "Ran 2 shell commands"], true],
+      [
+        "closed the run again",
+        ["Worked for 3s", "Ran 2 shell commands", "Ran 2 shell commands"],
+        false,
+      ],
     ])(
-      "opens the latest output when the answer settles after the reader opened %s",
-      (_opened, headings) => {
+      "shows the latest output only if the reader left it open when the answer settles: %s",
+      (_opened, headings, opens) => {
         const work = [tool(1, "Bash", "warming cache"), tool(2, "Bash", "tests: 42 passed")];
         const view = (final: boolean) => (
           <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
@@ -1331,12 +1336,31 @@ describe("BlockRenderer dispatch", () => {
         rerender(view(true));
         expect(screen.getByRole("button", { name: "Ran 2 shell commands" })).toHaveAttribute(
           "aria-expanded",
-          "true",
+          String(opens),
         );
-        expect(screen.getAllByText(/tests: 42 passed/)).toHaveLength(1);
+        expect(screen.queryAllByText(/tests: 42 passed/)).toHaveLength(opens ? 1 : 0);
         expect(screen.queryByText(/warming cache/)).toBeNull();
       },
     );
+
+    it("opens the shell run an answer points back to past a dispatch card", () => {
+      const items: RenderItem[] = [
+        tool(1, "Bash", "tests: 42 passed"),
+        tool(2, "sys_session_send", "sent"),
+        { kind: "text", itemId: "m1", text: "The output is above.", final: true },
+      ];
+      render(
+        <FileViewerContext.Provider value={FILE_VIEWER_NOOP}>
+          <BlockRenderer items={items} sessionStatus="idle" workedForS={2} />
+        </FileViewerContext.Provider>,
+        { wrapper: TooltipProvider },
+      );
+      expect(screen.getByRole("button", { name: "Ran 1 shell command" })).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      );
+      expect(screen.getAllByText(/tests: 42 passed/)).toHaveLength(1);
+    });
 
     it("keeps the run folded when the answer only compares with above", () => {
       const items: RenderItem[] = [
