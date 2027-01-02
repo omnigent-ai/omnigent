@@ -46,6 +46,7 @@ from omnigent.server.managed_hosts import (
     launch_managed_host,
     resume_managed_host,
 )
+from omnigent.server.routes._sessions.common import _managed_launch_tasks
 from omnigent.server.routes._sessions.orchestration import (
     _maybe_wake_stale_resumable_managed_sandbox,
     _publish_sandbox_status,
@@ -158,6 +159,19 @@ def resume_features() -> Iterator[None]:
         yield
     finally:
         feature_flags._serving_feature_flags = previous
+
+
+def _record_host_reads(hosts: HostStore, monkeypatch: pytest.MonkeyPatch) -> list[Host | None]:
+    """Record each finished host read, so a test can tell when its wakes wait on a flight."""
+    read_host = hosts.get_host
+    reads: list[Host | None] = []
+
+    def record_read(host_id: str) -> Host | None:
+        reads.append(read_host(host_id))
+        return reads[-1]
+
+    monkeypatch.setattr(hosts, "get_host", record_read)
+    return reads
 
 
 async def _launch(
@@ -300,13 +314,29 @@ def _install_wake_sdk(monkeypatch: pytest.MonkeyPatch, api: _WakeSandboxApi) -> 
 
 
 @pytest.mark.parametrize(
-    ("initial_host", "reconnect_host", "reconnect_runner"),
-    [(True, True, False), (False, True, False), (True, False, True), (True, False, False)],
-    ids=["host-replaced", "host-first-connect", "runner-replaced", "unchanged"],
+    ("initial_host", "initial_runner", "reconnect_host", "reconnect_runner"),
+    [
+        (True, True, True, False),
+        (False, True, True, False),
+        (True, True, False, True),
+        (True, False, False, True),
+        (True, True, False, False),
+    ],
+    ids=[
+        "host-replaced",
+        "host-first-connect",
+        "runner-replaced",
+        "runner-first-connect",
+        "unchanged",
+    ],
 )
 @pytest.mark.usefixtures("resume_features")
 async def test_stale_wake_teardown_preserves_reconnections(
-    db_uri: str, initial_host: bool, reconnect_host: bool, reconnect_runner: bool
+    db_uri: str,
+    initial_host: bool,
+    initial_runner: bool,
+    reconnect_host: bool,
+    reconnect_runner: bool,
 ) -> None:
     """A host or runner reconnecting while stale-wake teardown awaits keeps its new tunnel."""
     hosts, provider, deployment, launch = await _launch(db_uri, running=False)
@@ -324,8 +354,9 @@ async def test_stale_wake_teardown_preserves_reconnections(
             launch.host_id, FakeRunnerWebSocket(), host_hello, owner="owner@example.com"
         )
         stale_host.last_frame_at = 0
-    stale_runner = tunnel_registry.register("runner_wake", FakeRunnerWebSocket(), runner_hello)
-    stale_runner.last_frame_monotonic = 0
+    if initial_runner:
+        stale_runner = tunnel_registry.register("runner_wake", FakeRunnerWebSocket(), runner_hello)
+        stale_runner.last_frame_monotonic = 0
     state = SimpleNamespace(
         host_store=hosts,
         sandbox_config=deployment,
@@ -367,11 +398,13 @@ async def test_stale_wake_teardown_preserves_reconnections(
             assert await wake is False
 
     try:
+        await asyncio.gather(*list(_managed_launch_tasks))
         assert host_registry.get(launch.host_id) is replacement_host
         assert tunnel_registry.get("runner_wake") is replacement_runner
         if pending is not None:
             assert not pending.head_future.done()
             assert replacement_runner is not None
+            assert pending.session is replacement_runner
             assert replacement_runner.in_flight["request_during_wake"] is pending
         assert provider.resumed == ([] if reconnect_host else [launch.sandbox_id])
         assert provider.start_count == (1 if reconnect_host else 2)
@@ -570,14 +603,7 @@ async def test_explicit_repair_waits_for_a_deferring_automatic_flight(
     tasks = [automatic]
     try:
         assert await asyncio.to_thread(provider.status_entered.wait, 10)
-        read_host = hosts.get_host
-        repair_reads: list[Host | None] = []
-
-        def record_read(host_id: str) -> Host | None:
-            repair_reads.append(read_host(host_id))
-            return repair_reads[-1]
-
-        monkeypatch.setattr(hosts, "get_host", record_read)
+        repair_reads = _record_host_reads(hosts, monkeypatch)
         tasks.extend(
             asyncio.create_task(
                 resume_managed_host(
@@ -672,6 +698,7 @@ async def test_incompatible_session_work_is_delivered_after_the_active_resume(
     db_uri: str,
     tmp_path: Path,
     difference: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Different sessions or repositories must retain their own setup and progress."""
     hosts, provider, deployment, launch = await _launch(
@@ -716,6 +743,7 @@ async def test_incompatible_session_work_is_delivered_after_the_active_resume(
     own_stage = difference == "session-and-repos"
     try:
         assert await asyncio.to_thread(provider.resume_entered.wait, 10)
+        reads = _record_host_reads(hosts, monkeypatch)
         tasks.extend(
             asyncio.create_task(
                 resume_managed_host(
@@ -730,7 +758,8 @@ async def test_incompatible_session_work_is_delivered_after_the_active_resume(
             )
             for _ in range(2)
         )
-        await asyncio.sleep(0)
+        # A wake still reading the host when the others end would start a third resume.
+        await poll_until_async(lambda: len(reads) == 2)
     finally:
         provider.resume_gate.set()
         await asyncio.gather(*tasks)

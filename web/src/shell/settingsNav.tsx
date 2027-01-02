@@ -36,6 +36,7 @@ import {
   adminGeneralSettingsAvailable,
   customAgentsSettingsEnabled,
   isSingleUserMode,
+  sharingSettingsAvailable,
   userDirectoryAvailable,
 } from "@/lib/capabilities";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
@@ -112,9 +113,10 @@ interface SettingsNavGroup {
  * absent only in header single-user mode. The Admin group (Members / Policies)
  * appears for admins in ANY multi-user mode since both accounts and OIDC share
  * the `users.is_admin` flag and the server enforces admin on every route;
- * a `userDirectory` of false (no user directory to list) also hides Members. The
- * Desktop group (Local CLI) appears only in the Electron shell. Harnesses is
- * left out when the deployment curated out every harness.
+ * a `userDirectory` of false (no user directory to list) also hides Members, and
+ * a `sharingSettings` of false (no sharing setting an admin can change) hides
+ * Sharing. The Desktop group (Local CLI) appears only in the Electron shell.
+ * Harnesses is left out when the deployment curated out every harness.
  */
 export function settingsNavGroups(
   hasAuthSession: boolean,
@@ -129,6 +131,7 @@ export function settingsNavGroups(
   isMacDesktop = false,
   memoryEnabled = false,
   userDirectory = true,
+  sharingSettings = true,
 ): SettingsNavGroup[] {
   const harnesses: SettingsNavItem = {
     id: "harnesses",
@@ -195,12 +198,15 @@ export function settingsNavGroups(
     // users) have no meaning in single-user mode — there are no other users —
     // so drop both from the nav there. Members also lists the server's user
     // directory, which header mode and a custom auth provider don't mount.
+    // Sharing also needs a setting the deployment leaves to its admins.
     // Policies stays: global policies apply to a solo user's own sessions too.
     if (!isSingleUser && userDirectory) {
       adminItems.push({ id: "members", label: "Members", icon: UsersIcon });
     }
     adminItems.push({ id: "policies", label: "Policies", icon: ShieldCheckIcon });
-    if (!isSingleUser) adminItems.push({ id: "sharing", label: "Sharing", icon: Share2Icon });
+    if (!isSingleUser && sharingSettings) {
+      adminItems.push({ id: "sharing", label: "Sharing", icon: Share2Icon });
+    }
   }
   if (adminItems.length > 0) groups.push({ title: "Admin", items: adminItems });
   groups.push({
@@ -260,12 +266,14 @@ export function useSettingsRoute(): {
   // pages self-gate + the server 403s, so no accounts-mode carve-out here.
   // Members and Sharing are the exception: single-user mode has no other
   // users, so a direct hit to either falls back to the default section.
-  // Members falls back too where the server reports no user directory to list.
+  // Members falls back too where the server reports no user directory to list,
+  // and Sharing where it reports no sharing setting an admin can change.
   const singleUser = isSingleUserMode(info);
   const isValidSection =
     (SECTION_IDS as readonly string[]).includes(next) &&
     !(singleUser && (next === "members" || next === "sharing")) &&
     !(next === "members" && !userDirectoryAvailable(info)) &&
+    !(next === "sharing" && !sharingSettingsAvailable(info)) &&
     !(next === "admin" && !adminGeneralSettingsAvailable(info)) &&
     !(next === "custom-agents" && !customAgentsSettingsEnabled(info)) &&
     !(next === "managed-memory" && (info === "loading" || info.memory !== true));
@@ -337,6 +345,9 @@ export function useSettingsNavGroups(harnessesOffered = true): SettingsNavGroup[
     // without one. A direct /settings/members link still keeps the Members
     // section while the probe loads (see useSettingsRoute).
     info !== "loading" && !isBootFallbackInfo(info) && userDirectoryAvailable(info),
+    // Sharing waits for the answer too, so it doesn't drop out again where the
+    // deployment sets every sharing setting itself.
+    info !== "loading" && !isBootFallbackInfo(info) && sharingSettingsAvailable(info),
   );
 }
 

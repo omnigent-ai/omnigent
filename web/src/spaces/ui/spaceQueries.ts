@@ -135,9 +135,14 @@ export function useSharedSpaces(enabled = true) {
 
 /**
  * One space. An open one checks again on focus and every so often, so a change to the viewer's
- * access (or the space's deletion) reaches the view.
+ * access (or the space's deletion) reaches the view. With `withOrigin`, a cached copy that
+ * leaves out where the space was made from (a list's or a rename's answer) is read again; once
+ * the origin is known it is never read again for it, since a space's origin doesn't change.
  */
-export function useSpace(spaceId: string | null, { watch = false }: { watch?: boolean } = {}) {
+export function useSpace(
+  spaceId: string | null,
+  { watch = false, withOrigin = false }: { watch?: boolean; withOrigin?: boolean } = {},
+) {
   return useQuery({
     queryKey: spaceKey(spaceId ?? ""),
     queryFn: ({ signal }) => getSpace(spaceId!, signal),
@@ -145,6 +150,11 @@ export function useSpace(spaceId: string | null, { watch = false }: { watch?: bo
     retry: retrySpaceQuery,
     refetchOnWindowFocus: watch,
     refetchInterval: watch ? SPACE_POLL_MS : false,
+    // Only when asked: an explicit staleTime would replace the app's default for every reader.
+    ...(withOrigin && {
+      staleTime: (query: { state: { data?: Space } }) =>
+        query.state.data?.origin === undefined ? 0 : Infinity,
+    }),
   });
 }
 
@@ -279,7 +289,12 @@ function refreshSpaceSession(queryClient: QueryClient, spaceId: string, sessionI
 export function updateCachedSpace(queryClient: QueryClient, space: Space): void {
   const replace = (items: Space[] | undefined) =>
     items?.map((item) => (item.id === space.id ? { ...item, ...space } : item));
-  queryClient.setQueryData(spaceKey(space.id), space);
+  // A space's origin never changes, and a rename's answer leaves it out: keep the one known.
+  queryClient.setQueryData<Space>(spaceKey(space.id), (cached) =>
+    space.origin === undefined && cached?.origin !== undefined
+      ? { ...space, origin: cached.origin }
+      : space,
+  );
   queryClient.setQueryData<Space[]>(SPACE_LIST_KEY, replace);
   queryClient.setQueriesData<Space[]>({ queryKey: [...SPACES_KEY, "session"] }, replace);
   queryClient.setQueryData<SpaceShelf>(SPACE_SHELF_KEY, (shelf) =>
