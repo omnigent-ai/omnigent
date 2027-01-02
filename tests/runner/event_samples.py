@@ -20,6 +20,52 @@ def credential_neighbor_output(
     return token, output, {**output, "model": "[REDACTED]"}
 
 
+def sse_redaction_output(case: str, token: str) -> tuple[bytes, bytes, str]:
+    if case == "no-space":
+        clean = json.dumps({"text": "[REDACTED]"})
+        return (
+            ("data:" + json.dumps({"text": token}) + "\n\n").encode(),
+            ("data: " + clean + "\n\n").encode(),
+            clean,
+        )
+    if case == "private-key":
+        body = (
+            "event: output\r\ndata: prefix kept\r"
+            + "data:"
+            + pem_marker("BEGIN", "RSA PRIVATE KEY")
+            + "\n"
+            + "id: frame-1\r\ndata: first body line\rdata:second body line\n"
+            + "data:"
+            + pem_marker("END", "RSA PRIVATE KEY")
+            + "\r\n"
+            + "data: suffix kept\n\n"
+        )
+        clean = "prefix kept\n[REDACTED]\nsuffix kept"
+        return (
+            body.encode(),
+            b"event: output\ndata: prefix kept\ndata: [REDACTED]\n"
+            b"data: suffix kept\nid: frame-1\n\n",
+            clean,
+        )
+    if case == "mixed-data":
+        clean = json.dumps({"text": "[REDACTED]", "kept": "ordinary"})
+        return (
+            (
+                'event: output\r\ndata:{\r\ndata:  "text": "'
+                + token
+                + '",\r\ndata:"kept": "ordinary"}\r\nretry: 50\r\n\r\n'
+            ).encode(),
+            ("event: output\ndata: " + clean + "\nretry: 50\n\n").encode(),
+            clean,
+        )
+    assert case == "benign"
+    body = (
+        b"event: output\rid: frame-1\nretry: 50\r\n: comment\n"
+        b"x-extra: kept\r\ndata: ordinary\rdata:  output\r\r"
+    )
+    return body, body, "ordinary\n output"
+
+
 def credential_output(token: str) -> tuple[dict[str, Any], dict[str, Any]]:
     labels = (
         "PRIVATE KEY",

@@ -19,6 +19,8 @@ _PRIVATE_KEY_BEGIN = re.compile(
 )
 _PEM_BEGIN = "-----BEGIN "
 _EVENT_PATH = re.compile(r"/v1/sessions/[^/]+/events$")
+_SSE_LINE_END = re.compile(rb"\r\n|\r|\n")
+_SSE_FRAME_END = re.compile(rb"(?:\r\n|\r(?!\n)|\n){2}")
 _THREAD_THRESHOLD = 64 * 1024
 _Value = TypeVar("_Value")
 
@@ -196,35 +198,58 @@ class RunnerEventRedactionMiddleware:
                     }
             elif message["type"] == "http.response.body" and is_sse:
                 pending += message.get("body", b"")
-                frames = pending.split(b"\n\n")
-                pending = frames.pop()
-                final_tail = not message.get("more_body", False) and bool(pending)
-                if final_tail:
-                    frames.append(pending)
-                    pending = b""
+                # A trailing CR may be the first byte of a split CRLF.
+                limit = len(pending) - int(
+                    message.get("more_body", False) and pending.endswith(b"\r")
+                )
                 output = []
-                for frame_index, frame in enumerate(frames):
-                    lines = frame.split(b"\n")
-                    for index, line in enumerate(lines):
-                        if not line.startswith(b"data: ") or line == b"data: [DONE]":
-                            continue
-                        payload = line[6:]
-                        try:
-                            event = json.loads(payload)
-                        except ValueError:
-                            text = payload.decode("utf-8", errors="surrogateescape")
-                            clean_text = await self.redactor.redact_event(text)
-                            if clean_text is not text:
-                                lines[index] = b"data: " + clean_text.encode(
-                                    "utf-8", errors="surrogateescape"
-                                )
-                            continue
-                        clean = await self.redactor.redact_event(event)
-                        if clean is not event:
-                            lines[index] = b"data: " + json.dumps(clean).encode("utf-8")
-                    separator = b"" if final_tail and frame_index == len(frames) - 1 else b"\n\n"
-                    output.append(b"\n".join(lines) + separator)
+                start = 0
+                for boundary in _SSE_FRAME_END.finditer(pending, 0, limit):
+                    frame = pending[start : boundary.start()]
+                    clean = await self._redact_frame(frame)
+                    separator = boundary.group() if clean is frame else b"\n\n"
+                    output.append(clean + separator)
+                    start = boundary.end()
+                pending = pending[start:]
+                if not message.get("more_body", False) and pending:
+                    output.append(await self._redact_frame(pending))
+                    pending = b""
                 message = {**message, "body": b"".join(output)}
             await send(message)
 
         await self.app(scope, receive, send_redacted)
+
+    async def _redact_frame(self, frame: bytes) -> bytes:
+        lines = _SSE_LINE_END.split(frame)
+        data_indices = []
+        values = []
+        for index, line in enumerate(lines):
+            name, _, value = line.partition(b":")
+            if name == b"data":
+                data_indices.append(index)
+                values.append(value.removeprefix(b" "))
+        if not data_indices:
+            return frame
+        payload = b"\n".join(values).decode("utf-8", errors="surrogateescape")
+        if payload == "[DONE]":
+            return frame
+        try:
+            event = json.loads(payload)
+        except ValueError:
+            clean_text = await self.redactor.redact_event(payload)
+            if clean_text is payload:
+                return frame
+        else:
+            clean = await self.redactor.redact_event(event)
+            if clean is event:
+                return frame
+            clean_text = json.dumps(clean)
+        # Consolidate data at its first position, retaining the other fields' order.
+        first = data_indices[0]
+        remaining = set(data_indices[1:])
+        lines = [line for index, line in enumerate(lines) if index not in remaining]
+        lines[first : first + 1] = [
+            b"data: " + line.encode("utf-8", errors="surrogateescape")
+            for line in clean_text.split("\n")
+        ]
+        return b"\n".join(lines)

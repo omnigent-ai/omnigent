@@ -3441,3 +3441,39 @@ async def test_runner_sse_redaction_drops_content_length(media_type: str) -> Non
         assert response.status_code == 200
         assert "content-length" not in response.headers
         assert response.content == expected.encode()
+
+
+@pytest.mark.parametrize("case", ["no-space", "private-key", "mixed-data", "benign"])
+async def test_runner_redacts_joined_sse_data(case: str) -> None:
+    from fastapi.responses import StreamingResponse
+
+    from tests.runner.event_samples import sse_redaction_output
+
+    token = "frame-runner-credential"
+    body, expected, expected_payload = sse_redaction_output(case, token)
+    async with httpx.AsyncClient(base_url="http://server.test") as server:
+        app = create_runner_app(server_client=server, auth_token=token)
+
+        @app.get("/redaction-frame-output")
+        async def output() -> StreamingResponse:
+            return StreamingResponse(
+                iter(body[index : index + 1] for index in range(len(body))),
+                media_type="text/event-stream",
+            )
+
+        async with _runner_client(app) as client:
+            response = await client.get(
+                "/redaction-frame-output", headers={"authorization": f"Bearer {token}"}
+            )
+        assert response.status_code == 200
+        assert response.content == expected
+        data = []
+        for line in response.text.splitlines():
+            name, _, value = line.partition(":")
+            if name == "data":
+                data.append(value.removeprefix(" "))
+        assert "\n".join(data) == expected_payload
+        if case in {"no-space", "mixed-data"}:
+            # The direct-turn consumer decodes only the first data line as JSON.
+            first = next(line for line in response.text.split("\n") if line.startswith("data:"))
+            assert json.loads(first[5:].strip()) == json.loads(expected_payload)
