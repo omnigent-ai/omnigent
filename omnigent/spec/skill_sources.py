@@ -308,6 +308,7 @@ _FRAMEWORK_SKILL_GROUPS: dict[str, str | None] = {
     "space": "spaces",
     "orchestrator": "scheduled_tasks",
     "setup-project": None,
+    "delegate": "agent_discovery",
 }
 # These also need their server feature enabled; the others follow their tool group alone
 # (the runner turns ``spaces`` off for a server without spaces).
@@ -315,6 +316,9 @@ WORKFLOW_FRAMEWORK_SKILLS = frozenset({"workflow", "save-workflow"})
 SESSION_TRIGGER_FRAMEWORK_SKILLS = frozenset({"orchestrator"})
 # Offered only to a session whose session-init names them, e.g. a Factory project's Lead.
 SESSION_FRAMEWORK_SKILLS = frozenset({"setup-project"})
+# These also need the tools that create a child and collect its result: ``spawn: true``
+# registers ``sys_session_create`` and ``async`` (on by default) ``sys_read_inbox``.
+DELEGATION_FRAMEWORK_SKILLS = frozenset({"delegate"})
 
 
 def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
@@ -326,7 +330,11 @@ def framework_skill_names(spec: AgentSpec | None = None) -> list[str]:
     return [
         name
         for name, group in _FRAMEWORK_SKILL_GROUPS.items()
-        if spec is None or group is None or getattr(spec.tool_groups, group)
+        if spec is None
+        or (
+            (group is None or getattr(spec.tool_groups, group))
+            and (name not in DELEGATION_FRAMEWORK_SKILLS or (spec.spawn and spec.async_enabled))
+        )
     ]
 
 
@@ -340,7 +348,8 @@ def framework_skills(
     """The skills Omnigent ships for the agent's tool groups, e.g. ``workflow``.
 
     Like bundled skills, they ignore ``skills_filter``; an agent drops one by
-    turning its tool group off, e.g. ``tool_groups.journal: false``. A memory
+    turning its tool group off, e.g. ``tool_groups.journal: false``. The
+    ``delegate`` skill also needs ``spawn: true`` and ``async``. A memory
     skill follows the memory group alone, so a caller whose server has no memory
     must turn that group off first (``omnigent.memory_availability``).
 
