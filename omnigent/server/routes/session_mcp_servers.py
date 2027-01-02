@@ -36,7 +36,11 @@ from omnigent.server.auth import (
     AuthProvider,
     local_single_user_enabled,
 )
-from omnigent.server.bundles import bundle_location, validate_agent_bundle
+from omnigent.server.bundles import (
+    bundle_location,
+    credential_proxies_unchanged,
+    validate_agent_bundle,
+)
 from omnigent.server.routes._auth_helpers import (
     can_mutate_session_agent,
     get_user_id,
@@ -55,6 +59,7 @@ from omnigent.server.schemas import (
     mcp_server_summary,
 )
 from omnigent.spec import AgentSpec, extract_safe
+from omnigent.spec.parser import _ConfigYamlLoader
 from omnigent.spec.types import MCPServerConfig
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
@@ -558,9 +563,11 @@ def create_session_mcp_servers_router(
             root = Path(tmpdir) / "agent"
             extract_safe(bundle_bytes, root)
 
+            # The stored bundle may predate the credential-proxy refusal; reading it runs nothing.
             current_spec = validate_agent_bundle(
                 bundle_bytes,
                 enforce_handler_allowlist=True,
+                allow_credential_proxy=True,
             )
             current_names = {server.name for server in current_spec.mcp_servers} | {
                 server.name for server in selected_mcp_spec(current_spec, conv.labels).mcp_servers
@@ -596,6 +603,7 @@ def create_session_mcp_servers_router(
             new_spec = validate_agent_bundle(
                 new_bundle,
                 enforce_handler_allowlist=True,
+                allow_credential_proxy=credential_proxies_unchanged(bundle_bytes, new_bundle),
             )
             if new_spec.name != agent.name:
                 raise OmnigentError(
@@ -904,7 +912,7 @@ def _find_mcp_location(root: Path, name: str) -> _McpLocation | None:
     mcp_dir = root / "tools" / "mcp"
     if mcp_dir.is_dir():
         for path in sorted(mcp_dir.glob("*.yaml")):
-            raw = _read_yaml_mapping(path)
+            raw = _read_yaml_mapping(path, sidecar=True)
             if str(raw.get("name")) == name:
                 return _McpLocation(source="file", path=path, raw=raw)
 
@@ -1039,9 +1047,16 @@ def _preserve_keys(
             result[key] = existing[key]
 
 
-def _read_yaml_mapping(path: Path) -> dict[str, Any]:
-    """Read a YAML mapping from disk."""
-    raw = yaml.safe_load(path.read_text())
+def _read_yaml_mapping(path: Path, *, sidecar: bool = False) -> dict[str, Any]:
+    """Read a YAML mapping from disk, as the spec parser reads that kind of file."""
+    if sidecar:
+        # ``tools/mcp`` sidecars are discovered with safe_load, so an edit must match the
+        # names and values that discovery advertised.
+        raw = yaml.safe_load(path.read_text())
+    else:
+        # Agent configs use the spec parser's loader, so a rewrite keeps keys such as a
+        # terminal named ``on`` as strings and a stored proxy stays where it was.
+        raw = yaml.load(path.read_text(), Loader=_ConfigYamlLoader)
     if not isinstance(raw, dict):
         raise OmnigentError(
             f"YAML file must be a mapping: {path.name}",

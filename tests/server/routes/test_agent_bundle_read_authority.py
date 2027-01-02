@@ -256,7 +256,8 @@ def test_session_agent_credential_proxy_adoption(
     user = owner if level == LEVEL_OWNER else "collaborator@example.com"
     agent = agents.create_user_agent("d" * 32, "stored-agent", "agents/stored.tar.gz", owner)
     bundle = _source_bundle(agent.name, "fixture", proxy_environment=proxy_environment)
-    assert validate_agent_bundle(bundle).name == agent.name
+    # A stored proxy bundle predates the upload refusal, so it is read as stored.
+    assert validate_agent_bundle(bundle, allow_credential_proxy=True).name == agent.name
     artifacts.put(agent.bundle_location, bundle)
     source = conversations.create_conversation(agent_id=agent.id)
     permissions.grant(user, source.id, level)
