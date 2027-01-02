@@ -37,7 +37,7 @@ from tests._helpers.server_runner import server_runner
 from tests._helpers.session import bundle_files, post_session_bundle, send_user_text
 from tests.e2e.conftest import set_fallback_mock_llm
 
-pytestmark = [pytest.mark.timeout(300), pytest.mark.min_runner_version("0.26.0")]
+pytestmark = [pytest.mark.timeout(300), pytest.mark.min_runner_version("0.27.0")]
 
 _REPO = Path(__file__).resolve().parents[2]
 _MODEL = "mock-stop-held-close"
@@ -158,7 +158,6 @@ def test_stop_does_not_wait_for_a_held_tunnel_close(
                 door.url,
                 env=env,
                 base_env=base_env,
-                cwd=_REPO,
                 ready=lambda started: started.wait_online(client, timeout=90),
             )
         )
