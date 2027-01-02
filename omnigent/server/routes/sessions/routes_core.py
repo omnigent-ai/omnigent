@@ -2883,11 +2883,15 @@ def register_core_routes(
             if enabled(request.app, user_id):
                 # This request's ownership recheck loaded full rows with all labels.
                 source_reads = getattr(request.state, "orchestration_source_reads", None)
+                cap_rows = {
+                    **getattr(request.state, "_creation_cap_ancestry", {}),
+                    **(source_reads[0] if source_reads is not None else {}),
+                }
                 source_level_cap = await asyncio.to_thread(
                     request.app.state.agent_session_scope.inherited_level_cap,
                     source.id,
                     loaded=source,
-                    cache=source_reads[0] if source_reads is not None else None,
+                    cache=cap_rows,
                 )
             else:
                 source_level_cap = effective_level_cap(source.labels, forwarded=False)

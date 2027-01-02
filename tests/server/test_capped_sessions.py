@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from typing import Any
 
 import httpx
@@ -35,6 +36,15 @@ from tests.server.test_factory_tools import (
 )
 
 pytestmark = pytest.mark.asyncio
+
+
+def _record_conversation_ids(bound_ids, _conn, _cursor, sql, parameters, *_args):
+    if "FROM conversations" in sql:
+        values = parameters.values() if isinstance(parameters, dict) else parameters
+        bound_ids.extend(
+            bytes(value).hex() if isinstance(value, (bytes, bytearray, memoryview)) else str(value)
+            for value in values
+        )
 
 
 async def test_factory_routes_act_at_a_capped_sessions_level(
@@ -626,15 +636,7 @@ async def test_parent_access_precedes_cap_ancestry_reads(
     permissions.grant("other@example.test", parent.id, LEVEL_OWNER)
     bound_ids: list[str] = []
 
-    def record_ids(_conn, _cursor, sql, parameters, *_args):
-        if "FROM conversations" in sql:
-            values = parameters.values() if isinstance(parameters, dict) else parameters
-            bound_ids.extend(
-                bytes(value).hex()
-                if isinstance(value, (bytes, bytearray, memoryview))
-                else str(value)
-                for value in values
-            )
+    record_ids = partial(_record_conversation_ids, bound_ids)
 
     engine = get_or_create_engine(db_uri)
     sa.event.listen(engine, "before_cursor_execute", record_ids)
@@ -957,7 +959,7 @@ async def _orchestration_create_from(client, db_uri, source_id):
 
 
 async def test_cap_fallback_preserves_full_source_rows(client_for: Any, db_uri: str):  # noqa: F811
-    """The cap walk leaves the request's full-row cache unchanged."""
+    """The cap walk reuses the rail ancestor and preserves full ownership rows."""
     from omnigent.chrome_browser_desktop_binding import PROVENANCE_TRACKED_LABEL_KEY
     from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
 
@@ -993,8 +995,16 @@ async def test_cap_fallback_preserves_full_source_rows(client_for: Any, db_uri: 
         labels={PROVENANCE_TRACKED_LABEL_KEY: "1", "example.extra": "source"},
     )
     app.state.permission_store.grant(ALICE, source.id, LEVEL_OWNER)
-    created = await _orchestration_create_from(client, db_uri, source.id)
+    bound_ids: list[str] = []
+    record_ids = partial(_record_conversation_ids, bound_ids)
+    engine = get_or_create_engine(db_uri)
+    sa.event.listen(engine, "before_cursor_execute", record_ids)
+    try:
+        created = await _orchestration_create_from(client, db_uri, source.id)
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", record_ids)
     assert created.status_code == 201, created.text
+    assert bound_ids.count(ancestor.id) == 1, bound_ids
     assert store.get_conversation(created.json()["id"]).labels[TURN_LEVEL_CAP_LABEL] == str(
         LEVEL_READ
     )

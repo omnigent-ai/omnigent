@@ -378,10 +378,13 @@ class AgentSessionScope:
         self, connection: HTTPConnection, cache: dict[str, Any], *, fresh: bool = False
     ) -> AgentSource:
         sessions = self._calling_sessions(connection, cache, fresh=fresh)
+        label_keys = SESSION_SCOPE_LABEL_KEYS
+        if getattr(connection.state, "_creation_cap_ancestry", None) is cache:
+            label_keys = (*label_keys, FORWARDED_INPUT_CAP_LABEL)
         filed: list[tuple[str, str | None]] = []
         for session in sessions:
             cache.setdefault(session.id, session)
-            lineage = self._lineage(session, cache)
+            lineage = self._lineage(session, cache, label_keys=label_keys)
             if lineage is None:
                 return AgentSource((), unresolved=True)
             filed.append(
@@ -963,6 +966,13 @@ class AgentSessionScope:
                 ):
                     return project_id
         else:
+            from omnigent.server.factory_turn_cap import enabled
+
+            if ORCHESTRATION_SOURCE_HEADER in connection.headers and enabled(
+                connection.app, self._owner(connection)
+            ):
+                # Keep cap-ready ancestors for the later creation check.
+                connection.state._creation_cap_ancestry = cache
             source = self.source(connection, cache)
             if source is None:
                 return project_id
