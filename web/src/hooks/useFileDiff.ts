@@ -24,11 +24,12 @@ import {
 // The primary workspace environment is always "default".
 const DEFAULT_ENVIRONMENT_ID = "default";
 
-// The 502 details the server's runner proxy (`_proxy_get_to_runner`) sends when it couldn't
-// reach or read the runner; another attempt may clear them.
+// The 502 details the server's runner proxy (`_proxy_get_to_runner`) sends for no runner, no
+// answer, or an answer without a reason; another attempt may clear them.
 const RUNNER_TRANSPORT_FAILURES = new Set([
   "no runner available for resource access",
   "runner resource endpoint unavailable",
+  "runner resource endpoint failed",
   "runner resource endpoint returned invalid JSON",
   "runner resource endpoint returned non-object JSON",
 ]);
@@ -95,13 +96,14 @@ export function useFileDiff(
   const queryClient = useQueryClient();
   const previousUpdate = useRef(changedFiles.dataUpdatedAt);
   useEffect(() => {
-    const refreshed =
-      previousUpdate.current > 0 && previousUpdate.current !== changedFiles.dataUpdatedAt;
+    const previous = previousUpdate.current;
     previousUpdate.current = changedFiles.dataUpdatedAt;
-    if (refreshed && changedFiles.isSuccess && path) {
+    if (previous !== changedFiles.dataUpdatedAt && changedFiles.isSuccess && path) {
       void queryClient.invalidateQueries({
         queryKey: fileDiffQueryKey(conversationId, path),
         exact: true,
+        // The list's first load reloads only a diff that failed while it was loading.
+        predicate: (query) => previous > 0 || query.state.status === "error",
       });
     }
   }, [changedFiles.dataUpdatedAt, changedFiles.isSuccess, conversationId, path, queryClient]);
