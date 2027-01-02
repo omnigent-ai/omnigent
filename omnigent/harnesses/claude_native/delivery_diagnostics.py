@@ -76,11 +76,37 @@ def record_details(**attributes: object) -> None:
 
 
 @_best_effort
-def record_readiness(**attributes: object) -> None:
-    """Retain readiness-wait counters, which precede the first attempt."""
+def record_readiness(
+    *,
+    pane: str | None = None,
+    prompt_glyph: str | None = None,
+    box_reader: Callable[[str], tuple[list[str], bool] | None] | None = None,
+    **attributes: object,
+) -> None:
+    """Retain content-free readiness evidence before or during an attempt."""
     trace = _prompt_delivery_trace.get()
-    if trace is not None:
-        trace.readiness.update(attributes)
+    if trace is None:
+        return
+    trace.readiness.update(attributes)
+    if pane is None or prompt_glyph is None:
+        return
+    observation = _draft_observation(pane, "", prompt_glyph=prompt_glyph)
+    for key, value in observation.items():
+        if key in {
+            "capture_empty",
+            "prompt_glyph_visible",
+            "prompt_row_framed",
+            "pane_rows",
+            "pane_max_columns",
+        }:
+            trace.readiness[f"prompt_readiness_{key}"] = value
+    if box_reader is not None:
+        box = box_reader(pane)
+        trace.readiness.update(
+            prompt_readiness_box_found=box is not None,
+            prompt_readiness_box_framed=box is not None and box[1],
+            prompt_readiness_box_rows=0 if box is None else len(box[0]),
+        )
 
 
 @_best_effort
