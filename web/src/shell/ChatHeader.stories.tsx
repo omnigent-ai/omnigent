@@ -129,3 +129,33 @@ export const ChildSessionShareDisabled: Story = {
     rightPanelOpen: true,
   },
 };
+
+export const ArchivedSession: Story = {
+  decorators: [
+    (Story) => {
+      useChatStore.setState({ viewers: [] });
+      return <Story />;
+    },
+  ],
+  args: {
+    sidebarOpen: false,
+    isChildSession: false,
+    conversationId: "conversation-archived",
+    conversationTitle: "Fix flaky login retries",
+    projectName: "Payments",
+    archived: true,
+    actionConversation: {
+      id: "conversation-archived",
+      object: "conversation",
+      title: "Fix flaky login retries",
+      created_at: 1_700_000_000,
+      updated_at: 1_700_000_000,
+      archived: true,
+      permission_level: 4,
+      labels: {},
+    },
+    canShare: true,
+    hasRailContent: true,
+    showFilesPanel: true,
+  },
+};

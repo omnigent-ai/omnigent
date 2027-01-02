@@ -615,7 +615,11 @@ export function HeaderConversationMenu({
           )}
         >
           {isMobile && !projectPickerOpen && (
-            <SessionMenuHeader title={label} workingDirectory={workingDirectory} />
+            <SessionMenuHeader
+              title={label}
+              workingDirectory={workingDirectory}
+              archived={isArchived}
+            />
           )}
           {projectPickerOpen && canMoveProject ? (
             <>
