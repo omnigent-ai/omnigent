@@ -69,6 +69,21 @@ describe("ChatTasksPreview", () => {
     expect(screen.getByTestId("tasks-preview").textContent).toBe("Tasks2/2·Finished, 1 failed");
   });
 
+  it("previews an explicit no-work finish truthfully", () => {
+    const plan = journalPlan(0, ["intake"], ["build", ["intake"]]);
+    const noWork = journalEntry(1, {
+      kind: "status",
+      step: "intake",
+      content: { status: "no_work", text: "No eligible records" },
+    });
+    const progress = stepProgress(planSteps(plan), [noWork], false);
+    const tasks = view([], { plan, progress, native: false, sessionWorking: false });
+    render(<ChatTasksPreview conversationId="c" tasks={tasks} />);
+    expect(screen.getByTestId("tasks-preview").textContent).toBe(
+      "Tasks2/2·No work: No eligible records",
+    );
+  });
+
   it("leads with a task waiting for you, in pink", () => {
     const plan = journalPlan(0, ["build"], ["approve", ["build"]]);
     const statuses = [

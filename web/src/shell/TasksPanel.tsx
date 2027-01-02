@@ -58,6 +58,7 @@ import {
   failedUpstream,
   finishedTaskCount,
   isPlanComplete,
+  isNoWorkTerminal,
   isRestart,
   planGraphRevision,
   planName,
@@ -102,6 +103,8 @@ export const STATE_LABELS: Record<StepState, string> = {
   needs_input: WAITING_FOR_YOU,
   done: "Done",
   failed: "Failed",
+  no_work: "No work",
+  skipped: "Skipped",
 };
 
 /** What a task that hasn't started says when a task it waits on failed. */
@@ -115,6 +118,8 @@ export const SEGMENT_COLORS: Record<StepState, string> = {
   needs_input: "bg-brand-accent",
   done: "bg-success",
   failed: "bg-destructive",
+  no_work: "bg-status-gray",
+  skipped: "bg-status-gray",
 };
 
 function clock(seconds: number): string {
@@ -167,6 +172,13 @@ export function StepGlyph({ state, number }: { state: StepState; number?: number
       return (
         <span role="img" aria-label={label} className={cn(shape, "bg-success/15 text-success")}>
           <CheckIcon className="size-3" strokeWidth={3} />
+        </span>
+      );
+    case "no_work":
+    case "skipped":
+      return (
+        <span role="img" aria-label={label} className={cn(shape, "bg-muted text-muted-foreground")}>
+          <span className="size-1.5 rounded-full bg-current" />
         </span>
       );
     case "failed":
@@ -226,7 +238,23 @@ function goalPreview(step: JournalPlanStep): string | null {
 /** @param failedNames - The failed tasks it waits on, by name, when that's why it can't start. */
 function stepDetail(item: StepProgress, failedNames: readonly string[] = []): ReactNode {
   const text = item.status ? textOf(item.status) : null;
+  const partsDone = item.status?.content.parts_done;
+  const partsTotal = item.status?.content.parts_total;
+  const waitingOn = item.status?.content.waiting_on;
+  const progress =
+    typeof partsDone === "number" && typeof partsTotal === "number"
+      ? `${partsDone} of ${partsTotal} parts`
+      : null;
+  const ongoing = [progress, typeof waitingOn === "string" ? `Waiting on ${waitingOn}` : null, text]
+    .filter(Boolean)
+    .join(" · ");
   switch (item.state) {
+    case "skipped":
+      return "Skipped after no eligible work";
+    case "no_work":
+      return text;
+    case "running":
+      return ongoing || item.activeForm;
     case "waiting":
       if (failedNames.length === 0) return goalPreview(item.step);
       return <CantStart failedNames={failedNames} />;
@@ -249,7 +277,7 @@ function stepDetail(item: StepProgress, failedNames: readonly string[] = []): Re
       );
     case "stopped":
       if (!item.status) return item.activeForm;
-      return [stepStatusLabel("started", item.startedAt ?? item.status.created_at, false), text]
+      return [stepStatusLabel("started", item.startedAt ?? item.status.created_at, false), ongoing]
         .filter(Boolean)
         .join(" · ");
     default:
@@ -297,6 +325,7 @@ const ENTRY_LABELS: Record<StepStatus, string> = {
   done: "Done",
   needs_input: WAITING_FOR_YOU,
   failed: "Failed",
+  no_work: "No work",
 };
 
 const ENTRY_DOT_COLORS: Record<StepStatus, string> = {
@@ -304,6 +333,7 @@ const ENTRY_DOT_COLORS: Record<StepStatus, string> = {
   done: "bg-success",
   needs_input: "bg-brand-accent",
   failed: "bg-destructive",
+  no_work: "bg-status-gray",
 };
 
 /** "A", "A and B", "A, B and C". */
@@ -349,6 +379,16 @@ function StepHistory({
         <ol className="flex flex-col gap-1" aria-label={`${step.name} history`}>
           {history.map(({ entry, status }, index) => {
             const text = textOf(entry);
+            const parts =
+              typeof entry.content.parts_done === "number" &&
+              typeof entry.content.parts_total === "number"
+                ? `${entry.content.parts_done} of ${entry.content.parts_total} parts`
+                : null;
+            const waiting =
+              typeof entry.content.waiting_on === "string"
+                ? `Waiting on ${entry.content.waiting_on}`
+                : null;
+            const summary = [parts, waiting, text].filter(Boolean).join(" · ");
             return (
               <Fragment key={entry.id}>
                 {isRestart(entry, recorded.slice(0, index)) && (
@@ -371,7 +411,7 @@ function StepHistory({
                   />
                   <span className="min-w-0 flex-1 break-words text-muted-foreground">
                     <span className="text-foreground">{ENTRY_LABELS[status]}</span>
-                    {text && ` · ${text}`}
+                    {summary && ` · ${summary}`}
                   </span>
                   <time
                     className="shrink-0 tabular-nums text-muted-foreground"
@@ -635,6 +675,8 @@ const STATUS_LINE_COLORS: Partial<Record<StepState, string>> = {
   ready: "text-session-active",
   running: "text-session-active",
   failed: "text-destructive",
+  no_work: "text-muted-foreground",
+  skipped: "text-muted-foreground",
 };
 
 /**
@@ -655,6 +697,13 @@ function statusLine(
     case "ready":
       return "Ready to start";
     case "running":
+      if (typeof status?.content.waiting_on === "string")
+        return `Waiting on ${status.content.waiting_on}${typeof status.content.parts_done === "number" && typeof status.content.parts_total === "number" ? ` · ${status.content.parts_done} of ${status.content.parts_total} parts` : ""}`;
+      if (
+        typeof status?.content.parts_done === "number" &&
+        typeof status.content.parts_total === "number"
+      )
+        return `Running · ${status.content.parts_done} of ${status.content.parts_total} parts`;
       return startedAt === null ? (
         "Running"
       ) : (
@@ -663,6 +712,8 @@ function statusLine(
         </>
       );
     case "stopped":
+      if (typeof status?.content.waiting_on === "string")
+        return `Waiting on ${status.content.waiting_on}${typeof status.content.parts_done === "number" && typeof status.content.parts_total === "number" ? ` · ${status.content.parts_done} of ${status.content.parts_total} parts` : ""}`;
       return status
         ? `Stopped · ${stepStatusLabel("started", startedAt ?? status.created_at, false).toLowerCase()}`
         : "Stopped";
@@ -672,6 +723,10 @@ function statusLine(
       return ended ? `Failed · ${ended}` : "Failed";
     case "needs_input":
       return WAITING_FOR_YOU;
+    case "no_work":
+      return "No work";
+    case "skipped":
+      return "Skipped";
   }
 }
 
@@ -704,7 +759,9 @@ export function TaskCardDetails({
 }) {
   const text = item.status ? textOf(item.status) : null;
   const detail =
-    item.state === "waiting" || item.state === "ready" ? item.step.goal : (text ?? item.step.goal);
+    item.state === "waiting" || item.state === "ready"
+      ? item.step.goal
+      : (stepDetail(item) ?? text ?? item.step.goal);
   const detailIsGoal = detail === item.step.goal;
   // A cut card shows the start of its goal as plain text, if any text remains.
   const shownDetail = detailIsGoal && !full ? goalPreview(item.step) : detail;
@@ -725,7 +782,7 @@ export function TaskCardDetails({
         </span>
       </span>
       {shownDetail &&
-        (full && detailIsGoal ? (
+        (full && detailIsGoal && typeof shownDetail === "string" ? (
           <StepDescription text={shownDetail} />
         ) : (
           <span className={cn("text-muted-foreground", !full && "line-clamp-3")}>
@@ -971,6 +1028,7 @@ function WorkflowChip({ workflowId }: { workflowId: string }) {
  */
 function TasksHeader({
   plan,
+  planRevision,
   workflowId,
   progress,
   paused,
@@ -984,6 +1042,7 @@ function TasksHeader({
   onOpenGraph,
 }: {
   plan: JournalEntry | null;
+  planRevision?: string | number;
   /** The saved workflow the plan came from, or null. */
   workflowId: string | null;
   progress: readonly StepProgress[];
@@ -1126,11 +1185,13 @@ function TasksHeader({
         {!name && <h3 className="sr-only">Tasks</h3>}
         <p className="flex flex-wrap items-baseline gap-x-1.5 text-ui leading-6">
           <span className="font-medium" data-testid="tasks-summary">
-            {allDone
-              ? `All ${progress.length} tasks done`
-              : finished === progress.length
-                ? `All ${progress.length} tasks finished`
-                : `${finished} of ${progress.length} finished`}
+            {isNoWorkTerminal(progress, planRevision)
+              ? `No work · ${tally.skipped} skipped`
+              : allDone
+                ? `All ${progress.length} tasks done`
+                : finished === progress.length
+                  ? `All ${progress.length} tasks finished`
+                  : `${finished} of ${progress.length} finished`}
           </span>
           {extras.map((extra) => (
             <span key={extra.state} className="text-sm text-muted-foreground">
@@ -1390,6 +1451,7 @@ export function TasksPanel({
           <>
             <TasksHeader
               plan={plan}
+              planRevision={planGraphRevision(entries)}
               workflowId={workflowId}
               progress={progress}
               paused={tasks.paused}

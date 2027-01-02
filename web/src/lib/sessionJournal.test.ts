@@ -236,6 +236,8 @@ describe("stepProgress", () => {
       needs_input: 0,
       done: 2,
       failed: 0,
+      no_work: 0,
+      skipped: 0,
     });
   });
 
@@ -310,6 +312,89 @@ describe("stepProgress", () => {
 describe("isPlanComplete", () => {
   // Deliberately out of order: the dependency graph identifies the final step.
   const steps = planSteps(plan(0, ["report", ["work"]], ["explore"], ["work", ["explore"]]));
+
+  it("settles an explicit no-work run without marking dependent work done", () => {
+    const chain = planSteps(
+      plan(
+        0,
+        ...Array.from({ length: 14 }, (_, index): [string, string[]?] =>
+          index === 0 ? ["step0"] : [`step${index}`, [`step${index - 1}`]],
+        ),
+      ),
+    );
+    const progress = stepProgress(
+      chain,
+      [status(1, "step0", "done"), status(2, "step1", "no_work")],
+      false,
+    );
+    expect(progress.map((item) => item.state)).toEqual([
+      "done",
+      "no_work",
+      ...Array(12).fill("skipped"),
+    ]);
+    expect(isPlanComplete(progress)).toBe(true);
+    expect(taskPreviewText(progress)).toBe("No work: step1 no_work");
+  });
+
+  it.each(["started", "needs_input", "failed"])(
+    "does not skip untouched work while a sibling is %s",
+    (otherStatus) => {
+      const branches = planSteps(
+        plan(
+          0,
+          ["intake"],
+          ["work", ["intake"]],
+          ["other", ["intake"]],
+          ["finish", ["work", "other"]],
+        ),
+      );
+      const progress = stepProgress(
+        branches,
+        [
+          status(1, "intake", "done"),
+          status(2, "other", otherStatus),
+          status(3, "work", "no_work"),
+        ],
+        false,
+      );
+      expect(progress.map((item) => item.state)).toEqual([
+        "done",
+        "no_work",
+        otherStatus === "started" ? "stopped" : otherStatus,
+        "waiting",
+      ]);
+      expect(isPlanComplete(progress)).toBe(false);
+      expect(finishedTaskCount(progress)).toBe(otherStatus === "failed" ? 3 : 2);
+    },
+  );
+
+  it("does not carry no-work skips into a changed legacy plan", () => {
+    const first = plan(0, ["intake"], ["work", ["intake"]], ["finish", ["work"]]);
+    const revised = plan(
+      3,
+      ["intake"],
+      ["work", ["intake"]],
+      ["review", ["work"]],
+      ["finish", ["review"]],
+    );
+    const entries = [first, status(1, "intake", "done"), status(2, "work", "no_work"), revised];
+    const progress = sessionTaskList(entries, [], false).progress;
+    expect(progress.map((item) => item.state)).toEqual(["done", "no_work", "waiting", "waiting"]);
+    expect(isPlanComplete(progress, planGraphRevision(entries))).toBe(false);
+  });
+
+  it("keeps multipart progress and waiting on the same attempt", () => {
+    const entries = [
+      status(1, "work", "started", {
+        content: { status: "started", parts_done: 0, parts_total: 4 },
+      }),
+      status(2, "work", "started", {
+        content: { status: "started", parts_done: 2, parts_total: 4, waiting_on: "CI" },
+      }),
+    ];
+    expect(stepProgress(steps, entries, true)[2].startedAt).toBe(entries[0].created_at);
+    expect(isRestart(entries[1], entries.slice(0, 1))).toBe(false);
+  });
 
   it.each([undefined, "started", "needs_input", "failed", "done"])(
     "uses the final step's newest status (%s), regardless of earlier statuses",

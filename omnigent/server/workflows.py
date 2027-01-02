@@ -202,12 +202,31 @@ def _not_found() -> OmnigentError:
     return OmnigentError("Workflow not found", code=ErrorCode.NOT_FOUND)
 
 
-def _progress(plan: JournalEntry, statuses: dict[str, JournalEntry]) -> WorkflowRunProgress:
+def _progress(
+    plan: JournalEntry, statuses: dict[str, JournalEntry], revision: str | int | None = None
+) -> WorkflowRunProgress:
     """Count the run's latest steps by their current status."""
     steps = plan.content.get("steps", [])
+    reported = [statuses[step["id"]] for step in steps if step["id"] in statuses]
     counts = Counter(
         statuses[step["id"]].content.get("status") if step["id"] in statuses else None
         for step in steps
+    )
+    newest = max(reported, key=lambda entry: entry.position, default=None)
+    current_revision = revision if revision is not None else plan.content.get("graph_revision")
+    if current_revision is None:
+        current_revision = plan.position
+    skipped = (
+        counts[None]
+        if newest
+        and newest.content.get("status") == "no_work"
+        and (
+            current_revision <= newest.position
+            if isinstance(current_revision, int)
+            else current_revision == newest.content.get("graph_revision")
+        )
+        and all(entry.content.get("status") in ("done", "no_work") for entry in reported)
+        else 0
     )
     return WorkflowRunProgress(
         total=len(steps),
@@ -215,6 +234,8 @@ def _progress(plan: JournalEntry, statuses: dict[str, JournalEntry]) -> Workflow
         done=counts["done"],
         needs_input=counts["needs_input"],
         failed=counts["failed"],
+        no_work=counts["no_work"],
+        skipped=skipped,
     )
 
 
@@ -672,7 +693,7 @@ def create_workflows_router(
                     background_work_running=is_current and session.background_work_running is True,
                     sandbox_launching=is_current and _sandbox_launching(session),
                     archived=session.archived,
-                    progress=_progress(latest_plan, step_statuses),
+                    progress=_progress(latest_plan, step_statuses, revision),
                     steps=[WorkflowStep(**step) for step in latest_plan.content.get("steps", [])],
                     statuses=[entry_to_response(entry) for entry in step_statuses.values()],
                 )

@@ -2,7 +2,12 @@ import { describe, expect, it } from "vitest";
 import { journalEntry, journalPlan } from "@/test/journalFixtures";
 import { planSteps } from "./sessionJournal";
 
-import { describeWorkflowRun, isWorkflowRunWorking, type WorkflowRun } from "./workflowRuns";
+import {
+  describeWorkflowRun,
+  isWorkflowRunWorking,
+  runStepProgress,
+  type WorkflowRun,
+} from "./workflowRuns";
 
 function run(
   progress: Partial<WorkflowRun["progress"]>,
@@ -24,6 +29,21 @@ function run(
 }
 
 describe("describeWorkflowRun", () => {
+  it("labels an explicit no-work run as finished with skipped steps", () => {
+    const example = run({ total: 3, done: 1, noWork: 1, skipped: 1 });
+    example.steps = planSteps(
+      journalPlan(0, ["intake"], ["build", ["intake"]], ["review", ["build"]]),
+    );
+    example.statuses = [
+      journalEntry(1, { kind: "status", step: "intake", content: { status: "done" } }),
+      journalEntry(2, {
+        kind: "status",
+        step: "build",
+        content: { status: "no_work", text: "No eligible records", graph_revision: "graph-0" },
+      }),
+    ];
+    expect(describeWorkflowRun(example)).toEqual({ kind: "done", label: "No eligible work" });
+  });
   it("puts a question for the user first", () => {
     expect(describeWorkflowRun(run({ done: 2, needsInput: 1 }, "running"))).toEqual({
       kind: "waiting",
@@ -73,6 +93,18 @@ describe("describeWorkflowRun", () => {
     expect(
       describeWorkflowRun({ ...run({ done: 5 }, "running"), planGraphRevision: undefined }),
     ).toEqual({ kind: "running", label: "5 of 5 done" });
+    const older = run({ total: 2, noWork: 1, skipped: 1 }, "running");
+    older.planGraphRevision = undefined;
+    older.steps = planSteps(journalPlan(0, ["intake"], ["work", ["intake"]]));
+    older.statuses = [
+      journalEntry(1, {
+        kind: "status",
+        step: "intake",
+        content: { status: "no_work", text: "No records" },
+      }),
+    ];
+    expect(describeWorkflowRun(older)).toEqual({ kind: "running", label: "0 of 2 done" });
+    expect(runStepProgress(older).map((item) => item.state)).toEqual(["no_work", "waiting"]);
   });
 
   it("counts background work while keeping completed and input states", () => {

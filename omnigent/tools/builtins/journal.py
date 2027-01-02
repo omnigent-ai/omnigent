@@ -235,7 +235,13 @@ class SysJournalWriteStatusTool(Tool):
         """:returns: Human-readable description of the tool."""
         return (
             "Record where a plan step stands; the newest status is the step's current one. "
-            "'started' when you begin a step yourself, or resume it; 'done' when it achieved "
+            "'started' when you begin a step yourself, resume it, or report multipart progress. "
+            "For multipart work, send parts_done and parts_total; use waiting_on for an external "
+            "check or review while the step remains started. Keep text concise and technical "
+            "details in a note. 'no_work' with a reason only when discovery proves the run has "
+            "no eligible work and no other step is running, waiting or failed: it settles the "
+            "run and shows untouched steps as skipped, without "
+            "completing dependencies. 'done' when it achieved "
             "its goal (only done lets later steps start); 'needs_input' only for required data "
             "or access unavailable after relevant lookups, a choice between unresolved "
             "irreversible external effects, or an explicit human gate still unsatisfied. "
@@ -273,6 +279,12 @@ class SysJournalWriteStatusTool(Tool):
                         "Why, e.g. 'p95 430 ms', 'Waiting for CI to finish' or "
                         "'AGENTS.md requires owner approval before deploy'."
                     ),
+                },
+                "parts_done": {"type": "integer", "minimum": 0},
+                "parts_total": {"type": "integer", "minimum": 1},
+                "waiting_on": {
+                    "type": "string",
+                    "description": "External result being awaited, e.g. CI or review.",
                 },
             },
             ["status"],

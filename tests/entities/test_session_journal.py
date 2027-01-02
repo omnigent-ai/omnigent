@@ -48,9 +48,38 @@ def test_status_text_is_required_except_for_started() -> None:
         "status": "needs_input",
         "text": "Approve the deploy to prod?",
     }
-    for status in ("done", "needs_input", "failed"):
+    for status in ("done", "needs_input", "failed", "no_work"):
         with pytest.raises(InvalidJournalEntryError, match=f"text is required for a {status}"):
             normalize_status(status)
+
+
+def test_no_work_and_structured_started_progress() -> None:
+    assert normalize_status("no_work", text="No eligible records") == {
+        "status": "no_work",
+        "text": "No eligible records",
+    }
+    assert normalize_content(
+        "status",
+        {
+            "status": "started",
+            "text": "Implementing",
+            "parts_done": 2,
+            "parts_total": 4,
+            "waiting_on": "CI",
+        },
+    ) == {
+        "status": "started",
+        "text": "Implementing",
+        "parts_done": 2,
+        "parts_total": 4,
+        "waiting_on": "CI",
+    }
+    for content in (
+        {"status": "started", "parts_done": 5, "parts_total": 4},
+        {"status": "done", "text": "Done", "waiting_on": "CI"},
+    ):
+        with pytest.raises(InvalidJournalEntryError):
+            normalize_content("status", content)
 
 
 def test_status_rejects_unknown_values_and_extra_fields() -> None:

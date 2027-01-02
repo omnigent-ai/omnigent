@@ -193,6 +193,9 @@ def test_a_step_takes_a_status_only_after_its_dependencies_are_done(
         status("k1b", "video", "needs_input", "Which region should the video show?")
     with pytest.raises(StepNotReadyError, match="video waits on verify"):
         status("k2", "video", "failed", "The swap never came up")
+    status("no-work", "deploy", "no_work", "No eligible work")
+    with pytest.raises(StepNotReadyError, match="verify waits on deploy"):
+        status("after-no-work", "verify", "started")
     status("k3", "deploy", "started")
     status("k4", "deploy", "failed", "Build broke")
     with pytest.raises(StepNotReadyError):

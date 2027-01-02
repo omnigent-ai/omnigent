@@ -19,7 +19,12 @@ import { type SessionJournalView, useSessionJournal } from "@/hooks/useSessionJo
 import { useOptionalLoadedConversations } from "@/hooks/useSidebarData";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { absoluteTime, formatMessageTimestamp } from "@/lib/relativeTime";
-import type { JournalEntry, StepProgress } from "@/lib/sessionJournal";
+import {
+  planSteps,
+  stepProgress,
+  type JournalEntry,
+  type StepProgress,
+} from "@/lib/sessionJournal";
 import type { ConversationState } from "@/store/chatStore";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { type MessageReceipt, trackPlanStop, usePlanStops } from "@/store/planStops";
@@ -34,7 +39,7 @@ import {
 } from "@/store/sessionTasksActions";
 import { journalEntry, journalPlan } from "@/test/journalFixtures";
 import { conversation, conversationPage } from "@/test/sidebarMockHelpers";
-import { TasksPanel, type TaskMenuAction } from "./TasksPanel";
+import { TaskCardDetails, TasksPanel, type TaskMenuAction } from "./TasksPanel";
 
 // The graph has its own tests (React Flow runs out of memory in jsdom); here the
 // full-screen view lists the steps it draws, where each task stands, and its ⋯ action.
@@ -1410,6 +1415,87 @@ describe("TasksPanel", () => {
       "Restarted",
       expect.stringMatching(/^Started · Redeploying/),
     ]);
+  });
+
+  it("shows a no-work run with untouched dependent tasks skipped", () => {
+    showJournal([
+      journalPlan(0, ["intake"], ["build", ["intake"]], ["review", ["build"]]),
+      status(1, "intake", "no_work", "No eligible records"),
+    ]);
+    renderPanel();
+    expect(screen.getAllByTestId("tasks-row").map((row) => row.dataset.state)).toEqual([
+      "no_work",
+      "skipped",
+      "skipped",
+    ]);
+    expect(screen.getByText("No work · 2 skipped")).toBeInTheDocument();
+    expect(screen.queryByText("3 of 3 done")).toBeNull();
+  });
+
+  it("does not call a mixed failed and no-work plan finished", () => {
+    showJournal([
+      journalPlan(
+        0,
+        ["intake"],
+        ["work", ["intake"]],
+        ["other", ["intake"]],
+        ["finish", ["work", "other"]],
+      ),
+      status(1, "intake", "done", "Found work"),
+      status(2, "other", "failed", "Build failed"),
+      status(3, "work", "no_work", "No eligible records"),
+    ]);
+    renderPanel();
+    expect(screen.getAllByTestId("tasks-row").map((row) => row.dataset.state)).toEqual([
+      "done",
+      "no_work",
+      "failed",
+      "waiting",
+    ]);
+    expect(screen.getByTestId("tasks-summary").textContent).toContain("3 of 4 finished");
+  });
+
+  it("shows multipart progress and external waiting without a restart", () => {
+    showJournal([
+      journalPlan(0, ["build"]),
+      status(1, "build", "started", "Implementing"),
+      {
+        ...status(2, "build", "started", "Parts landed"),
+        content: {
+          status: "started",
+          text: "Parts landed",
+          parts_done: 2,
+          parts_total: 4,
+          waiting_on: "CI",
+        },
+      },
+    ]);
+    setSession({ sessionStatus: "running" });
+    renderPanel();
+    const row = screen.getByTestId("tasks-row");
+    expect(row.textContent).toContain("2 of 4 parts · Waiting on CI");
+    fireEvent.click(within(row).getByTestId("tasks-row-history"));
+    expect(screen.queryByTestId("tasks-history-restart")).toBeNull();
+    expect(screen.getByRole("list", { name: "build history" }).textContent).toContain(
+      "2 of 4 parts · Waiting on CI · Parts landed",
+    );
+  });
+
+  it("keeps part counts visible on a stopped external wait", () => {
+    const plan = journalPlan(0, ["build"]);
+    const waiting = {
+      ...status(1, "build", "started", "Parts landed"),
+      content: {
+        status: "started",
+        text: "Parts landed",
+        parts_done: 2,
+        parts_total: 4,
+        waiting_on: "CI",
+      },
+    };
+    const item = stepProgress(planSteps(plan), [waiting], false)[0];
+    render(<TaskCardDetails item={item} number={1} total={1} pending={[]} failedNames={[]} />);
+    expect(screen.getByText("Waiting on CI · 2 of 4 parts")).toBeInTheDocument();
   });
 
   it("opens a task's history: what it waits on, then its entries, oldest first", () => {
