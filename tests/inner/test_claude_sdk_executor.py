@@ -2413,15 +2413,17 @@ class TestResolveGatewayEnv(unittest.TestCase):
             "x-databricks-use-coding-agent-mode: true",
         )
 
-    def test_generic_provider_gateway_omits_databricks_header(self):
-        """Non-Databricks gateways must not receive the Databricks mode header."""
+    def test_generic_provider_gateway_sends_no_inherited_or_databricks_headers(self):
+        """A configured gateway gets neither the Databricks header nor ambient ones."""
         from omnigent.inner.claude_sdk_executor import _resolve_gateway_env
 
-        env = _resolve_gateway_env(
-            base_url_override="https://mock-llm.example/v1",
-            auth_command_override="printf sk-test",
-        )
-        self.assertNotIn("ANTHROPIC_CUSTOM_HEADERS", env)
+        with patch.dict("os.environ", {"ANTHROPIC_CUSTOM_HEADERS": "x-ambient-key: secret"}):
+            env = _resolve_gateway_env(
+                base_url_override="https://mock-llm.example/v1",
+                auth_command_override="printf sk-test",
+            )
+        # An empty value overrides the inherited one, and Claude Code then sends none.
+        self.assertEqual(env["ANTHROPIC_CUSTOM_HEADERS"], "")
 
     def test_generic_provider_on_unity_gateway_gets_attribution(self):
         from omnigent.inner.claude_sdk_executor import _resolve_gateway_env

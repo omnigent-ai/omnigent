@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import json
 import os
 import sys
 import textwrap
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import psutil
 import pytest
 
@@ -309,6 +312,22 @@ def test_stored_catalog_does_not_validate_launch_credentials(
         claude_native._claude_model_probe_invocation(config)
 
 
+_AMBIENT_ANTHROPIC_ENV = (
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_CUSTOM_HEADERS",
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ambient_anthropic_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A developer's own gateway env or Claude user settings must not reach no-config probes."""
+    for name in _AMBIENT_ANTHROPIC_ENV:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+
+
 def _stub_picker(
     monkeypatch: pytest.MonkeyPatch,
     models: list[dict[str, Any]] | None,
@@ -591,3 +610,397 @@ async def test_catalog_keeps_enabled_fable_and_future_picker_models(
         },
         {"id": "future", "model": "vendor-future", "displayName": "Future model"},
     ]
+
+
+_PASSTHROUGH_PICKER: list[dict[str, Any]] = [
+    {"value": "default", "resolvedModel": "claude-opus-5-5[1m]", "displayName": "Default"},
+    {"value": "opus[1m]", "resolvedModel": "claude-opus-5-5[1m]", "displayName": "Opus"},
+    {"value": "sonnet", "resolvedModel": "claude-sonnet-5", "displayName": "Sonnet"},
+    {"value": "haiku", "resolvedModel": "claude-haiku-4-5-20251001", "displayName": "Haiku"},
+]
+_PASSTHROUGH_ROWS = ["opus[1m]", "sonnet", "haiku"]
+_LITELLM_URL = "http://litellm.gateway.example"
+_DATABRICKS_GATEWAY_URL = "https://workspace.ai-gateway.example.test/anthropic"
+_LITELLM_CREDENTIAL = {
+    "ANTHROPIC_AUTH_TOKEN": "sk-ant-oat01-subscription",
+    "ANTHROPIC_CUSTOM_HEADERS": "x-litellm-api-key: sk-litellm-virtual",
+}
+_BEARER_ONLY = {"ANTHROPIC_AUTH_TOKEN": "sk-ant-oat01-subscription"}
+
+
+def _ambient_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+    respond: Callable[[httpx.Request], httpx.Response],
+    *,
+    url: str = _LITELLM_URL,
+    env: Mapping[str, str] | None = None,
+) -> list[httpx.Request]:
+    """No providers entry; the ambient env points Claude Code at a gateway.
+
+    *respond* answers (or fails) the gateway's model listing. Returns the
+    requests the gateway received.
+    """
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return respond(request)
+
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", url)
+    for name, value in (_LITELLM_CREDENTIAL if env is None else env).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(
+        claude_native,
+        "_ambient_gateway_serves_canonical_ids",
+        functools.partial(
+            claude_native._ambient_gateway_serves_canonical_ids,
+            transport=httpx.MockTransport(handler),
+        ),
+    )
+    return requests
+
+
+def _litellm_listing(request: httpx.Request) -> httpx.Response:
+    """LiteLLM hides a ``claude-*`` passthrough route unless wildcard routes are asked for."""
+    wildcard = request.url.params.get("return_wildcard_routes") == "true"
+    data = [{"id": "claude-*", "object": "model"}] if wildcard else []
+    return httpx.Response(200, json={"object": "list", "data": data})
+
+
+def _lists(*ids: str) -> Callable[[httpx.Request], httpx.Response]:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"object": "list", "data": [{"id": mid} for mid in ids]})
+
+    return respond
+
+
+def _rejects(status: int) -> Callable[[httpx.Request], httpx.Response]:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"error": {"message": "listing refused"}})
+
+    return respond
+
+
+def _unreachable(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection refused", request=request)
+
+
+def _answers(**response: Any) -> Callable[[httpx.Request], httpx.Response]:
+    """A 200 with an arbitrary body, for listings that do not parse as a model list."""
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, **response)
+
+    return respond
+
+
+@pytest.mark.parametrize(
+    ("respond", "url", "env", "kept", "asked"),
+    [
+        pytest.param(
+            _litellm_listing, _LITELLM_URL, None, True, True, id="litellm-wildcard-route"
+        ),
+        pytest.param(
+            _lists("claude-sonnet-5", "gpt-5"),
+            _LITELLM_URL,
+            None,
+            True,
+            True,
+            id="concrete-claude-id",
+        ),
+        pytest.param(
+            _lists("anthropic/claude-sonnet-5"),
+            _LITELLM_URL,
+            None,
+            False,
+            True,
+            id="namespaced-only",
+        ),
+        pytest.param(_unreachable, _LITELLM_URL, None, True, True, id="unreachable"),
+        pytest.param(_rejects(401), _LITELLM_URL, None, True, True, id="rejected-401"),
+        pytest.param(_lists(), _LITELLM_URL, None, True, True, id="empty-listing"),
+        pytest.param(
+            _answers(content=b"not json"), _LITELLM_URL, None, True, True, id="invalid-json"
+        ),
+        pytest.param(
+            _answers(json=["claude-*"]), _LITELLM_URL, None, True, True, id="non-object-json"
+        ),
+        pytest.param(
+            _answers(json={"data": {"id": "claude-*"}}),
+            _LITELLM_URL,
+            None,
+            True,
+            True,
+            id="data-not-a-list",
+        ),
+        pytest.param(_lists("claude-*"), _LITELLM_URL, {}, True, False, id="no-credential"),
+        pytest.param(
+            _lists("claude-*"), f"{_LITELLM_URL}:bad", None, True, False, id="malformed-base-url"
+        ),
+        pytest.param(
+            _lists("claude-*"),
+            _LITELLM_URL,
+            {"ANTHROPIC_CUSTOM_HEADERS": "x-user: José"},
+            True,
+            False,
+            id="non-ascii-custom-header",
+        ),
+        pytest.param(
+            _lists("claude-*"),
+            _LITELLM_URL,
+            {"ANTHROPIC_AUTH_TOKEN": "sk-ant-ünïcode"},
+            True,
+            False,
+            id="non-ascii-token",
+        ),
+        pytest.param(
+            _unreachable,
+            _DATABRICKS_GATEWAY_URL,
+            _BEARER_ONLY,
+            False,
+            True,
+            id="databricks-gateway-unreachable",
+        ),
+        pytest.param(
+            _lists("claude-*"),
+            _DATABRICKS_GATEWAY_URL,
+            {},
+            False,
+            False,
+            id="databricks-gateway-no-credential",
+        ),
+    ],
+)
+async def test_catalog_lets_the_ambient_gateway_decide_the_clis_bare_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    respond: Callable[[httpx.Request], httpx.Response],
+    url: str,
+    env: Mapping[str, str] | None,
+    kept: bool,
+    asked: bool,
+) -> None:
+    """No providers entry; ANTHROPIC_BASE_URL names a gateway.
+
+    The CLI enumerates its picker with bare Anthropic ids either way; whether
+    the catalog offers them is the gateway's own call. A bare id or wildcard in
+    its listing keeps them, a namespaced-only listing drops them, and an
+    unreadable listing keeps them (Claude Code's own picker beats an empty one)
+    except on a Databricks Unity Gateway, which routes only its own ids.
+    """
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    requests = _ambient_gateway(monkeypatch, respond, url=url, env=env)
+    _stub_picker(monkeypatch, _PASSTHROUGH_PICKER, default="claude-opus-5-5[1m]")
+
+    rows = await claude_native.claude_model_catalog(None)
+
+    assert rows is not None
+    assert [row["id"] for row in rows] == (_PASSTHROUGH_ROWS if kept else [])
+    assert [row["id"] for row in rows if row.get("isDefault") is True] == (
+        ["opus[1m]"] if kept else []
+    )
+    assert bool(requests) is asked
+
+
+async def test_catalog_asks_the_ambient_gateway_the_way_claude_code_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The listing request carries Claude Code's own credential and custom headers."""
+    requests = _ambient_gateway(monkeypatch, _litellm_listing)
+    _stub_picker(monkeypatch, _PASSTHROUGH_PICKER, default="claude-opus-5-5[1m]")
+
+    await claude_native.claude_model_catalog(None)
+
+    (request,) = requests
+    assert request.url.host == "litellm.gateway.example"
+    assert request.url.path == "/v1/models"
+    assert request.url.params["return_wildcard_routes"] == "true"
+    assert request.headers["authorization"] == "Bearer sk-ant-oat01-subscription"
+    assert request.headers["x-litellm-api-key"] == "sk-litellm-virtual"
+    assert request.headers["anthropic-version"]
+
+
+async def test_catalog_lets_custom_headers_override_the_derived_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit custom header wins over the env-derived one, whatever its case."""
+    requests = _ambient_gateway(
+        monkeypatch,
+        _litellm_listing,
+        env={
+            "ANTHROPIC_AUTH_TOKEN": "sk-ant-env",
+            "ANTHROPIC_CUSTOM_HEADERS": (
+                "authorization: Bearer custom\nANTHROPIC-VERSION: 2024-01-01"
+            ),
+        },
+    )
+    _stub_picker(monkeypatch, _PASSTHROUGH_PICKER, default="claude-opus-5-5[1m]")
+
+    await claude_native.claude_model_catalog(None)
+
+    (request,) = requests
+    assert request.headers.get_list("authorization") == ["Bearer custom"]
+    assert request.headers.get_list("anthropic-version") == ["2024-01-01"]
+
+
+async def test_launch_catalog_reprobes_when_the_ambient_credential_changes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A different key for the same gateway URL must not reuse a persisted empty answer."""
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    _stub_picker(monkeypatch, _PASSTHROUGH_PICKER, default="claude-opus-5-5[1m]")
+    _ambient_gateway(
+        monkeypatch,
+        _lists("anthropic/claude-sonnet-5"),
+        env={"ANTHROPIC_AUTH_TOKEN": "sk-key-scoped-to-namespaced-routes"},
+    )
+    assert await claude_native.claude_launch_catalog(None) == []
+
+    _ambient_gateway(
+        monkeypatch, _litellm_listing, env={"ANTHROPIC_AUTH_TOKEN": "sk-key-scoped-to-claude"}
+    )
+    rows = await claude_native.claude_launch_catalog(None)
+
+    assert rows is not None
+    assert [row["id"] for row in rows] == _PASSTHROUGH_ROWS
+
+
+_MANAGED_GATEWAY_ENV = {
+    "ANTHROPIC_BASE_URL": "http://managed.gateway.example",
+    "ANTHROPIC_AUTH_TOKEN": "sk-managed",
+}
+_USER_GATEWAY_ENV = {
+    "ANTHROPIC_BASE_URL": "http://user.gateway.example",
+    "ANTHROPIC_AUTH_TOKEN": "sk-user",
+}
+_CLEARED_CREDENTIAL = {
+    "ANTHROPIC_AUTH_TOKEN": "",
+    "ANTHROPIC_API_KEY": "",
+    "ANTHROPIC_CUSTOM_HEADERS": "",
+}
+_LISTING_CREDENTIAL_HEADERS = ("authorization", "x-api-key", "x-shell-key")
+
+
+@pytest.mark.parametrize(
+    ("managed_env", "user_env", "asked"),
+    [
+        pytest.param(
+            _MANAGED_GATEWAY_ENV,
+            {},
+            (
+                "managed.gateway.example",
+                {"authorization": "Bearer sk-managed", "x-shell-key": "shell-secret"},
+            ),
+            id="managed-over-shell",
+        ),
+        pytest.param(
+            {},
+            _USER_GATEWAY_ENV,
+            (
+                "user.gateway.example",
+                {"authorization": "Bearer sk-user", "x-shell-key": "shell-secret"},
+            ),
+            id="user-over-shell",
+        ),
+        pytest.param(
+            _MANAGED_GATEWAY_ENV,
+            _USER_GATEWAY_ENV,
+            (
+                "managed.gateway.example",
+                {"authorization": "Bearer sk-managed", "x-shell-key": "shell-secret"},
+            ),
+            id="managed-over-user",
+        ),
+        pytest.param(
+            {},
+            {**_USER_GATEWAY_ENV, **_CLEARED_CREDENTIAL},
+            None,
+            id="user-empty-override",
+        ),
+        pytest.param(
+            {**_MANAGED_GATEWAY_ENV, **_CLEARED_CREDENTIAL},
+            _USER_GATEWAY_ENV,
+            None,
+            id="managed-empty-override",
+        ),
+        pytest.param(
+            {},
+            {**_USER_GATEWAY_ENV, "ANTHROPIC_AUTH_TOKEN": "", "ANTHROPIC_API_KEY": "sk-user-api"},
+            ("user.gateway.example", {"x-api-key": "sk-user-api", "x-shell-key": "shell-secret"}),
+            id="user-clears-only-the-bearer",
+        ),
+        pytest.param(
+            {
+                "ANTHROPIC_BASE_URL": "http://managed.gateway.example",
+                "ANTHROPIC_CUSTOM_HEADERS": "",
+            },
+            _USER_GATEWAY_ENV,
+            ("managed.gateway.example", {"authorization": "Bearer sk-user"}),
+            id="managed-clears-only-the-headers",
+        ),
+    ],
+)
+async def test_catalog_asks_the_settings_gateway_over_the_shell_env(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    managed_env: dict[str, str],
+    user_env: dict[str, str],
+    asked: tuple[str, dict[str, str]] | None,
+) -> None:
+    """Discovery asks the gateway Claude Code launches against, with the credential it sends.
+
+    Each variable comes from managed settings, else user settings, else the
+    shell; a settings value of ``""`` clears it. With no credential left,
+    nothing is asked and the CLI's rows stay.
+    """
+    managed = tmp_path / "managed-settings.json"
+    managed.write_text(json.dumps({"env": managed_env}))
+    user_config = tmp_path / "user-claude-config"
+    user_config.mkdir()
+    (user_config / "settings.json").write_text(json.dumps({"env": user_env}))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(user_config))
+    requests = _ambient_gateway(
+        monkeypatch,
+        _lists("anthropic/claude-sonnet-5"),
+        url="http://shell.gateway.example",
+        env={
+            "ANTHROPIC_AUTH_TOKEN": "sk-shell",
+            "ANTHROPIC_CUSTOM_HEADERS": "x-shell-key: shell-secret",
+        },
+    )
+    monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
+    _stub_picker(monkeypatch, _PASSTHROUGH_PICKER, default="claude-opus-5-5[1m]")
+
+    rows = await claude_native.claude_model_catalog(None)
+
+    assert rows is not None
+    assert [row["id"] for row in rows] == ([] if asked else _PASSTHROUGH_ROWS)
+    sent = [
+        (
+            request.url.host,
+            {
+                name: request.headers[name]
+                for name in _LISTING_CREDENTIAL_HEADERS
+                if name in request.headers
+            },
+        )
+        for request in requests
+    ]
+    assert sent == ([asked] if asked else [])
+
+
+async def test_catalog_sends_an_api_key_only_credential_as_x_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An ``ANTHROPIC_API_KEY`` alone authenticates the listing the way Claude Code does."""
+    requests = _ambient_gateway(monkeypatch, _litellm_listing, env={"ANTHROPIC_API_KEY": "sk-api"})
+    _stub_picker(monkeypatch, _PASSTHROUGH_PICKER, default="claude-opus-5-5[1m]")
+
+    rows = await claude_native.claude_model_catalog(None)
+
+    assert rows is not None
+    assert [row["id"] for row in rows] == _PASSTHROUGH_ROWS
+    (request,) = requests
+    assert request.headers["x-api-key"] == "sk-api"
+    assert "authorization" not in request.headers

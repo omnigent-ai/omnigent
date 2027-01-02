@@ -679,22 +679,44 @@ def test_ci_detection_stays_on_the_local_server(
     assert "OMNIGENT_DISABLE_TELEMETRY" not in runner_env
 
 
-def test_gemini_gateway_survives_local_daemon_and_runner(monkeypatch, tmp_path) -> None:
+@pytest.mark.parametrize(
+    "gateway_env",
+    [
+        pytest.param(
+            {
+                "GEMINI_API_KEY": "fake-gateway-key",
+                "GOOGLE_GEMINI_BASE_URL": "https://gateway.example/gemini",
+            },
+            id="gemini",
+        ),
+        pytest.param(
+            {
+                "ANTHROPIC_AUTH_TOKEN": "fake-gateway-token",
+                "ANTHROPIC_BASE_URL": "https://gateway.example/anthropic",
+                "ANTHROPIC_CUSTOM_HEADERS": "x-litellm-api-key: fake-virtual-key",
+            },
+            id="claude-custom-headers",
+        ),
+    ],
+)
+def test_gateway_credentials_survive_local_daemon_and_runner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, gateway_env: dict[str, str]
+) -> None:
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
-    monkeypatch.setenv("GEMINI_API_KEY", "fake-gateway-key")
-    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://gateway.example/gemini")
+    monkeypatch.delenv(RUNNER_ENV_PASSTHROUGH_ENV_VAR, raising=False)
+    for name, value in gateway_env.items():
+        monkeypatch.setenv(name, value)
     daemon = _build_host_daemon_env(server_url=None)
     runner = _build_runner_env(
         daemon,
         server_url="http://localhost:6767",
-        runner_id="test-gemini",
+        runner_id="test-gateway",
         binding_token="fake-binding",
         workspace=str(tmp_path),
         parent_pid=os.getpid(),
     )
     for env in (daemon, runner):
-        assert env["GEMINI_API_KEY"] == "fake-gateway-key"
-        assert env["GOOGLE_GEMINI_BASE_URL"] == "https://gateway.example/gemini"
+        assert {name: env.get(name) for name in gateway_env} == gateway_env
 
 
 def test_remote_daemon_and_runners_are_pinned_to_the_selected_workspace(

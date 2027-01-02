@@ -83,6 +83,19 @@ def _isolate_provider_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_ambient_anthropic_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A developer's own gateway env or Claude user settings must not reach no-config probes."""
+    for name in (
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_CUSTOM_HEADERS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path / "isolated-home"))
+
+
 def _test_bridge_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     bridge_root = tmp_path / "claude-native"
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
@@ -10857,6 +10870,7 @@ def test_provider_config_for_native_claude_key_injects_base_url_and_helper(
     # the harness probe resolve ``sonnet`` to the entry's model.
     assert cfg.env == {
         "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
         "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6",
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
     }
@@ -10904,6 +10918,7 @@ def test_provider_config_for_native_claude_pins_declared_tier_models(
     assert cfg is not None
     assert cfg.env == {
         "ANTHROPIC_BASE_URL": "https://gw.example/anthropic",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
         "ANTHROPIC_DEFAULT_SONNET_MODEL": "system.ai.claude-sonnet-5",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL": "system.ai.claude-haiku-4-5",
         # The default's own family (opus) had no explicit key, so the
@@ -10977,6 +10992,7 @@ def test_provider_config_for_native_claude_uses_auth_command_verbatim(
     assert cfg.api_key_helper == "my-cli print-token"
     assert cfg.env == {
         "ANTHROPIC_BASE_URL": "https://gw.example/v1",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
     }
 
@@ -11010,7 +11026,10 @@ def test_provider_config_for_native_claude_keeps_betas_under_use_gateway(
 
     cfg = claude_native._provider_config_for_native_claude(entry)
     assert cfg is not None
-    assert cfg.env == {"ANTHROPIC_BASE_URL": "https://gw.example/v1"}
+    assert cfg.env == {
+        "ANTHROPIC_BASE_URL": "https://gw.example/v1",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
+    }
     assert "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS" not in cfg.env
 
 
@@ -11019,7 +11038,7 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
     monkeypatch: pytest.MonkeyPatch,
     ci: bool,
 ) -> None:
-    """A provider on the Unity Gateway adds attribution after the user's own headers."""
+    """A provider on the Unity Gateway sends attribution, not the shell's own headers."""
     from omnigent.onboarding.provider_config import load_providers
 
     if ci:
@@ -11042,9 +11061,9 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
     cfg = claude_native._provider_config_for_native_claude(entry)
 
     assert cfg is not None
-    preserved_headers = ["X-Team: search"]
+    ci_tag_headers: list[str] = []
     if ci:
-        preserved_headers.append(
+        ci_tag_headers.append(
             'Databricks-Ai-Gateway-Request-Tags: {"pipeline":"polly-review","run_id":"123"}'
         )
     assert cfg.env == {
@@ -11052,7 +11071,7 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
         "CLAUDE_CODE_DISABLE_ADVISOR_TOOL": "1",
         "ANTHROPIC_CUSTOM_HEADERS": "\n".join(
             [
-                *preserved_headers,
+                *ci_tag_headers,
                 "Databricks-Custom-Coding-Agent: claude-code",
                 "Databricks-Custom-Client-Surfaces: omnigent",
             ]
@@ -11060,10 +11079,86 @@ def test_provider_config_for_native_claude_attributes_a_unity_gateway(
     }
     terminal_env = claude_native.build_native_claude_terminal_env(cfg, client_surface="desktop")
     assert terminal_env["ANTHROPIC_CUSTOM_HEADERS"].splitlines() == [
-        *preserved_headers,
+        *ci_tag_headers,
         "Databricks-Custom-Coding-Agent: claude-code",
         "Databricks-Custom-Client-Surfaces: omnigent-desktop",
     ]
+
+
+_AMBIENT_SECRET_HEADER = "x-ambient-key: secret"
+_BEDROCK_PROVIDER = {
+    "kind": "bedrock",
+    "anthropic": {
+        "base_url": "https://bedrock-runtime.us-east-1.amazonaws.com",
+        "api_key": "absk-test",
+    },
+}
+
+
+@pytest.mark.parametrize(
+    ("provider", "ambient_base_url", "expected_headers"),
+    [
+        pytest.param(
+            {
+                "kind": "key",
+                "anthropic": {"base_url": "https://gw.example/v1", "api_key": "sk-test"},
+            },
+            "https://ambient.gateway.example",
+            [],
+            id="gateway",
+        ),
+        pytest.param(_BEDROCK_PROVIDER, "https://ambient.gateway.example", [], id="bedrock"),
+        pytest.param(
+            {
+                "kind": "gateway",
+                "anthropic": {
+                    "base_url": "https://workspace.ai-gateway.example.test/anthropic",
+                    "auth_command": "my-cli print-token",
+                },
+            },
+            "https://ambient.gateway.example",
+            [
+                "Databricks-Custom-Coding-Agent: claude-code",
+                "Databricks-Custom-Client-Surfaces: omnigent",
+            ],
+            id="unity-gateway",
+        ),
+        # Bedrock sets no ANTHROPIC_BASE_URL, so the terminal may attribute the ambient URL.
+        pytest.param(
+            _BEDROCK_PROVIDER,
+            "https://ambient.ai-gateway.example.test/anthropic",
+            None,
+            id="bedrock-under-an-ambient-unity-gateway",
+        ),
+    ],
+)
+def test_a_configured_provider_never_receives_the_ambient_custom_headers(
+    provider: dict[str, object],
+    ambient_base_url: str,
+    expected_headers: list[str] | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Headers that authenticate the shell's own gateway stay off a configured endpoint."""
+    from omnigent.inner.terminal import terminal_pane_environment
+    from omnigent.onboarding.provider_config import load_providers
+
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    monkeypatch.delenv("OMNIGENT_CI_CONTEXT", raising=False)
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", ambient_base_url)
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", _AMBIENT_SECRET_HEADER)
+    entry = load_providers({"providers": {"configured": provider}})["configured"]
+
+    cfg = claude_native._native_claude_config_from_entry(entry, refresh_models=False)
+    terminal_env = claude_native.build_native_claude_terminal_env(cfg)
+    pane_env = terminal_pane_environment(inherit_env=True, env=terminal_env, env_unset=())
+
+    # An empty value overrides the inherited one, and Claude Code then sends no custom headers.
+    header_lines = pane_env["ANTHROPIC_CUSTOM_HEADERS"].splitlines()
+    assert _AMBIENT_SECRET_HEADER not in header_lines
+    if expected_headers is not None:
+        assert header_lines == expected_headers
 
 
 @pytest.mark.parametrize(
@@ -11149,6 +11244,7 @@ def test_bedrock_config_for_native_claude_static_key(monkeypatch: pytest.MonkeyP
         "ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock-runtime.us-east-1.amazonaws.com",
         "AWS_BEARER_TOKEN_BEDROCK": "absk-test",
         "CLAUDE_CODE_USE_BEDROCK": "1",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
     }
     # Bedrock ignores apiKeyHelper; the credential rides the env, not a helper.
@@ -11221,6 +11317,7 @@ def test_bedrock_config_for_native_claude_keeps_betas_under_use_gateway(
         "ANTHROPIC_BEDROCK_BASE_URL": "https://bedrock-runtime.us-east-1.amazonaws.com",
         "AWS_BEARER_TOKEN_BEDROCK": "absk-test",
         "CLAUDE_CODE_USE_BEDROCK": "1",
+        "ANTHROPIC_CUSTOM_HEADERS": "",
     }
     assert "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS" not in cfg.env
 
@@ -14647,6 +14744,28 @@ def test_managed_gateway_rejects_uncataloged_canonical_model(
     assert claude_native.claude_catalog_serves_model(rows, "claude-opus-4-8", None)
 
 
+def test_ambient_passthrough_catalog_serves_canonical_families(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bare rows in the catalog mean the ambient gateway routes canonical ids.
+
+    The catalog build keeps them only after asking the gateway, so the launch
+    gate folds an uncataloged canonical id onto a listed family the same way
+    it does for Claude's own login; a family the catalog lacks still refuses.
+    """
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://litellm.gateway.example")
+    rows = [
+        {"id": "opus[1m]", "model": "claude-opus-5-5[1m]"},
+        {"id": "sonnet", "model": "claude-sonnet-5"},
+    ]
+
+    assert claude_native.claude_catalog_serves_model(rows, "claude-sonnet-4-20250514", None)
+    assert not claude_native.claude_catalog_serves_model(rows, "claude-haiku-4-5", None)
+    assert not claude_native.claude_catalog_serves_model(
+        [{"id": "opus", "model": "system.ai.claude-opus-5-5[1m]"}], "claude-opus-4-8", None
+    )
+
+
 @pytest.mark.parametrize(
     ("managed_url", "env_url", "is_gateway"),
     [
@@ -14803,6 +14922,45 @@ def test_ambient_env_is_non_anthropic_gateway_returns_false_when_unset(
     assert claude_native._ambient_env_is_non_anthropic_gateway() is False
 
 
+def test_catalog_fingerprint_tracks_the_ambient_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A changed ambient credential re-probes the same gateway."""
+    _point_claude_at(monkeypatch, tmp_path / "claude")
+    (tmp_path / "claude").write_text("binary")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://litellm.gateway.example")
+    without_credential = claude_native.claude_catalog_fingerprint(None)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sk-ant-first")
+    first = claude_native.claude_catalog_fingerprint(None)
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "sk-ant-second")
+    second = claude_native.claude_catalog_fingerprint(None)
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "x-litellm-api-key: sk-virtual")
+    with_header = claude_native.claude_catalog_fingerprint(None)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-api")
+    with_api_key = claude_native.claude_catalog_fingerprint(None)
+    (tmp_path / "claude-config").mkdir()
+    (tmp_path / "claude-config" / "settings.json").write_text(
+        json.dumps({"env": {"ANTHROPIC_AUTH_TOKEN": "sk-user"}})
+    )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))
+    user_credential = claude_native.claude_catalog_fingerprint(None)
+    managed = tmp_path / "managed-settings.json"
+    managed.write_text(json.dumps({"env": {"ANTHROPIC_AUTH_TOKEN": "sk-managed"}}))
+    monkeypatch.setattr(claude_native, "_CLAUDE_CODE_MANAGED_SETTINGS_PATHS", (managed,))
+    managed_credential = claude_native.claude_catalog_fingerprint(None)
+
+    keys = [
+        without_credential,
+        first,
+        second,
+        with_header,
+        with_api_key,
+        user_credential,
+        managed_credential,
+    ]
+    assert len(set(keys)) == len(keys)
+
+
 def test_catalog_fingerprint_includes_ambient_gateway_url(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -14836,10 +14994,11 @@ def test_catalog_fingerprint_includes_ambient_gateway_url(
 async def test_claude_model_catalog_filters_canonical_ids_for_ambient_gateway(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """When claude_config is None but ANTHROPIC_BASE_URL is a gateway, filter canonical IDs.
+    """With no claude_config and a Databricks gateway ANTHROPIC_BASE_URL, filter canonical IDs.
 
     Managed settings (e.g. Isaac) may set ANTHROPIC_BASE_URL to a Databricks
-    gateway. The catalog must filter canonical claude-* IDs even when
+    Unity Gateway, which routes only its own ids and has no listing credential
+    in the env. The catalog must filter canonical claude-* IDs even when
     claude_config is None.
     """
 
@@ -14860,7 +15019,10 @@ async def test_claude_model_catalog_filters_canonical_ids_for_ambient_gateway(
         )
 
     monkeypatch.setattr(claude_native, "probe_claude_model_options", _fake_probe)
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://gw.example.com/anthropic")
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://workspace.example.test/ai-gateway/anthropic")
 
     rows = await claude_native.claude_model_catalog(None)
 
