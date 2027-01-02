@@ -1755,6 +1755,9 @@ const sessionUsageRevisions = new WeakMap<ConversationEntry, { cost: number; mod
 // native preview messages have finalized, including warm session revisits.
 const nativePreviewTombstonesByController = new WeakMap<AbortController, Set<string>>();
 
+// The session as a bind first read it, until its first stream open has been checked for a gap.
+const bindSessionReads = new WeakMap<AbortController, Session>();
+
 /**
  * Evict a conversation from the live registry.
  *
@@ -7099,6 +7102,7 @@ async function bindStream(
       withDeadline: (read, attempt) => withReadTimeout(read, snapshotLoadDeadlineMs(attempt)),
     });
     if (isConversationDisposed(id)) return;
+    bindSessionReads.set(controller, session);
     const items = page.items;
     const snapshotNativeMessageIds = nativeCompletedMessageIds(items);
     snapshotNativeMessageIds.forEach((messageId) => ignoredNativeMessageIds.add(messageId));
@@ -7748,10 +7752,52 @@ interface MissedEventRecovery {
   revealedPendingIds: Set<string>;
   /** Ended turns already recycled for; a later tick settles them from the snapshot. */
   recycledTurnKeys: Set<string>;
-  /** The latest reconnect backfill failed a read, so status reconciles retry it. */
-  backfillOwed: boolean;
-  /** Run the reconnect backfill, with or without its status patch, recording `backfillOwed`. */
-  backfill: (settleStatus: boolean) => Promise<void>;
+  /** Sends pending at the first stream open; later ones are acknowledged live. Null until then. */
+  pendingAtFirstOpen: PendingUserMessage[] | null;
+  /**
+   * Set while the latest reconnect backfill failed a read, so status reconciles retry it: the
+   * sends it could settle, which newer ones must not join.
+   */
+  backfillOwed: PendingUserMessage[] | null;
+  /**
+   * Run the reconnect backfill, with or without its status patch, recording `backfillOwed`.
+   * Recovered items can settle only `pendingBefore`, by default the sends pending as it starts.
+   */
+  backfill: (settleStatus: boolean, pendingBefore?: PendingUserMessage[]) => Promise<void>;
+}
+
+/**
+ * Recover items saved between the bind's history read and the first stream open, which are in
+ * neither. Checked once, when the turn is over: history is re-read only if it ends without a
+ * reply and the session changed since the bind read it.
+ */
+async function recoverItemsMissedByFirstOpen(
+  id: string,
+  controller: AbortController,
+  get: Getter,
+  recovery: MissedEventRecovery,
+  readSession: () => Promise<Session>,
+): Promise<void> {
+  const bound = bindSessionReads.get(controller);
+  const { pendingAtFirstOpen } = recovery;
+  const state = get();
+  if (bound === undefined || pendingAtFirstOpen === null || !endsTurn(state.sessionStatus)) return;
+  const last = state.blocks.at(-1);
+  const endsWithoutReply =
+    last !== undefined &&
+    last.type !== "text_done" &&
+    last.ctx.itemId !== null &&
+    state.loadedItemIds.includes(last.ctx.itemId);
+  let changed = endsWithoutReply;
+  if (endsWithoutReply && endsTurn(bound.status)) {
+    const session = await readSession().catch(() => null);
+    // A failed read leaves the check to a later tick.
+    if (session === null) return;
+    changed = session.updatedAt !== bound.updatedAt;
+  }
+  bindSessionReads.delete(controller);
+  if (!changed || controller.signal.aborted || isConversationDisposed(id)) return;
+  await recovery.backfill(true, pendingAtFirstOpen);
 }
 
 /**
@@ -7859,7 +7905,7 @@ async function reconcileActiveSessionStatus(
   });
   if (session.usageIncluded === false) void hydrateSessionUsage(id);
   if (
-    recovery.backfillOwed ||
+    recovery.backfillOwed !== null ||
     get().blocks.some(
       (block) =>
         isLiveProvisionalBlock(block) && block.type === "text_done" && block.previewInterrupted,
@@ -7867,7 +7913,9 @@ async function reconcileActiveSessionStatus(
   ) {
     // Retry a failed or missed final-item backfill on the existing status-reconcile
     // cadence. This guarded snapshot settled status; the retry's later read must not.
-    await recovery.backfill(false);
+    await recovery.backfill(false, recovery.backfillOwed ?? undefined);
+  } else {
+    await recoverItemsMissedByFirstOpen(id, controller, get, recovery, async () => session);
   }
 }
 
@@ -8256,6 +8304,7 @@ async function reconcileOnReconnect(
   get: Getter,
   ignoredNativeMessageIds: Set<string> = new Set<string>(),
   settleStatus = true,
+  pendingBefore: PendingUserMessage[] = get().pendingUserMessages,
 ): Promise<ReconnectBackfill> {
   if (queryClient === null) return "skipped";
   const stateBeforeFetch = get();
@@ -8398,10 +8447,14 @@ async function reconcileOnReconnect(
     // the durable equivalent of its FIFO acknowledgement. A message no human
     // typed (a /loop run) settles its own replayed entry, never the FIFO head.
     let pending = shellSettlement.pendingUserMessages;
+    const settleablePendingIds = new Set(pendingBefore.map((p) => p.tempId));
     for (const block of unseen) {
       if (block.type !== "user_message" || isSystemUserContent(block.content)) continue;
       if (block.origin === undefined) {
-        const humanIndex = pending.findIndex((p) => p.origin === undefined);
+        // A send made during these reads isn't what an older recovered item answers.
+        const humanIndex = pending.findIndex(
+          (p) => p.origin === undefined && settleablePendingIds.has(p.tempId),
+        );
         if (humanIndex !== -1) {
           pending = pending.filter((_, index) => index !== humanIndex);
         }
@@ -8584,8 +8637,9 @@ export async function startStreamPump(
     },
     revealedPendingIds: new Set<string>(),
     recycledTurnKeys: new Set<string>(),
-    backfillOwed: false,
-    backfill: async (settleStatus) => {
+    pendingAtFirstOpen: null,
+    backfillOwed: null,
+    backfill: async (settleStatus, pendingBefore = get().pendingUserMessages) => {
       backfillRuns += 1;
       const run = backfillRuns;
       const outcome = await reconcileOnReconnect(
@@ -8594,26 +8648,35 @@ export async function startStreamPump(
         get,
         ignoredNativeMessageIds,
         settleStatus,
+        pendingBefore,
       );
       // A slower earlier run must not overwrite the latest run's outcome.
-      if (run === backfillRuns) missedEventRecovery.backfillOwed = outcome === "failed";
+      if (run === backfillRuns) {
+        missedEventRecovery.backfillOwed = outcome === "failed" ? pendingBefore : null;
+      }
     },
   };
   // Shared by the periodic reconcile and the post-reconnect catch-up burst so
   // reconciliations stay serialized: a catch-up tick that straddles a slow
   // snapshot fetch (or the periodic tick) is skipped rather than issuing a
   // duplicate concurrent backfill.
-  const runGuardedStatusReconcile = (): void => {
+  const runGuarded = (read: () => Promise<void>): void => {
     if (
       statusReconcileInFlight ||
       (reducedUiPollingEnabled() && document.visibilityState === "hidden")
     )
       return;
     statusReconcileInFlight = true;
-    void reconcileActiveSessionStatus(id, controller, set, get, missedEventRecovery).finally(() => {
+    void read().finally(() => {
       statusReconcileInFlight = false;
     });
   };
+  const runGuardedStatusReconcile = (): void =>
+    runGuarded(() => reconcileActiveSessionStatus(id, controller, set, get, missedEventRecovery));
+  const checkFirstOpen = (): Promise<void> =>
+    recoverItemsMissedByFirstOpen(id, controller, get, missedEventRecovery, () =>
+      withReadTimeout((signal) => getSessionSlim(id, { signal })),
+    );
   // The catch-up when a paused tab is shown again is a focus refresh, not a tick.
   const stopStatusReconcile = startVisibleInterval(
     withHostBackgroundTask("poll", runGuardedStatusReconcile),
@@ -8638,6 +8701,7 @@ export async function startStreamPump(
       window.setTimeout(() => {
         if (controller.signal.aborted || isConversationDisposed(id)) return;
         if (withStatus) runGuardedStatusReconcile();
+        else runGuarded(checkFirstOpen);
         const launch = get().sandboxStatus;
         if (launch !== null && launch.stage !== "failed") void reconcileLaunchStatus(id, set, get);
       }, delayMs),
@@ -8867,6 +8931,7 @@ export async function startStreamPump(
           ignoredNativeMessageIds,
         );
         if (reconnecting) {
+          bindSessionReads.delete(controller);
           await missedEventRecovery.backfill(true);
           // reconcileOnReconnect can read a stale "running" when the server
           // just restarted and hasn't reprocessed the turn's completion yet,
@@ -8879,6 +8944,8 @@ export async function startStreamPump(
         } else {
           // A launch's `ready` sent before this first open subscribed is in no snapshot
           // read yet, so re-read its stage over the next ~20 s while it still shows.
+          // Items saved in that same gap are looked for then too.
+          missedEventRecovery.pendingAtFirstOpen = get().pendingUserMessages;
           scheduleStatusCatchup(false);
         }
         let reason = await pumpPromise;

@@ -8111,6 +8111,85 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     }
   });
 
+  it.each([
+    { bound: "idle", saved: true, withinMs: 3_000 },
+    { bound: "idle", saved: true, withinMs: 60_000, failedRead: "items" },
+    { bound: "idle", saved: true, withinMs: 60_000, failedRead: "session" },
+    { bound: "running", saved: true, withinMs: 60_000 },
+    { bound: "idle", saved: false, withinMs: 3_000 },
+  ])(
+    "re-reads history only for a reply saved before the first stream open ($bound, saved: $saved, failed read: $failedRead)",
+    async ({ bound, saved, withinMs, failedRead }) => {
+      const id = "conv_first_open_gap";
+      const prompt = userMessage("resp_1", "do the plan");
+      seedSession(id, [prompt]);
+      let status = bound;
+      let updatedAt = 1;
+      let itemReads = 0;
+      let sessionReadsAfterSave = 0;
+      const otherTab = userMessage("resp_1b", "from another tab");
+      const sentDuringCheck: PendingUserMessage = {
+        tempId: "pend_newer",
+        content: [{ type: "input_text", text: "sent just now" }],
+      };
+      const sink = pushableStream();
+      let openStream!: () => void;
+      const streamOpen = new Promise<void>((resolve) => {
+        openStream = resolve;
+      });
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const path = url.split("?")[0];
+        if (path === `/v1/sessions/${id}/stream`) {
+          await streamOpen;
+          return mockResponse(null, { bodyStream: sink.stream });
+        }
+        if (path === `/v1/sessions/${id}/items`) {
+          itemReads += 1;
+          if (failedRead === "items" && itemReads === 2) throw new Error("temporary item outage");
+        }
+        if (path === `/v1/sessions/${id}` && !init?.method) {
+          if (updatedAt === 2) {
+            sessionReadsAfterSave += 1;
+            if (sessionReadsAfterSave === 1)
+              useChatStore.setState({ pendingUserMessages: [sentDuringCheck] });
+            if (failedRead === "session" && sessionReadsAfterSave === 1)
+              throw new Error("temporary session outage");
+          }
+          return mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            status,
+            created_at: 0,
+            updated_at: updatedAt,
+          });
+        }
+        return defaultFetchHandler(input, init);
+      });
+      const bind = useChatStore.getState().switchTo(id);
+      await vi.advanceTimersByTimeAsync(50);
+      await bind;
+      if (saved) {
+        seedSession(id, [prompt, otherTab, assistantMessage("resp_1b", "Done")]);
+        updatedAt = 2;
+      }
+      status = "idle";
+      openStream();
+      const heartbeat = sse("session.heartbeat", { type: "session.heartbeat" });
+      await vi.advanceTimersByTimeAsync(withinMs / 2);
+      sink.push(heartbeat);
+      await vi.advanceTimersByTimeAsync(withinMs / 2);
+      sink.push(heartbeat);
+      expect(useChatStore.getState().blocks.at(-1)).toMatchObject(
+        saved ? { type: "text_done", fullText: "Done" } : { type: "user_message" },
+      );
+      expect(useChatStore.getState().sessionStatus).toBe("idle");
+      if (saved) expect(useChatStore.getState().pendingUserMessages).toEqual([sentDuringCheck]);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(itemReads).toBe(1 + Number(saved) + Number(failedRead === "items"));
+    },
+  );
+
   it("clears a stale 'running' via the reconnect catch-up burst, before the 60s reconcile", async () => {
     // Reproduces the mid-turn server-restart bug: the reconnect's immediate
     // reconcile reads a still-"running" snapshot (the restarted server hasn't
@@ -12106,6 +12185,46 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       const state = useChatStore.getState();
       expect(state.pendingUserMessages).toEqual([]);
       expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([before.id, committed.id, reply.id]);
+
+      await teardown(controller, loop);
+      setSessionHost(id, null);
+    });
+
+    it("keeps a message sent while a gap's older messages are being read", async () => {
+      workspaceMode();
+      const id = "conv_gap_newer_send";
+      const before = userMessage("gap_pre", "before the gap");
+      seedSession(id, [before]);
+      const extras = new Map<string, Record<string, unknown>>([[id, { host_id: null }]]);
+      routeKeyedStreamOpens({ snapshotExtras: extras });
+      const answer = fetchMock.getMockImplementation()!;
+      let sendDuringRead = (): void => {};
+      fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const response = await answer(input, init);
+        if (String(input).startsWith(`/v1/sessions/${id}/items`)) sendDuringRead();
+        return response;
+      });
+      const controller = new AbortController();
+      useChatStore.setState({
+        conversationId: id,
+        abortController: controller,
+        blocks: itemsToBlocks([before]),
+        pendingUserMessages: [],
+      });
+      const loop = startStreamPump(id, controller, setState, getState);
+      await drainAsync();
+
+      const committed = userMessage("gap_other", "from another tab");
+      seedSessionItems(id, [before, committed]);
+      const newer = postedBubble("pend_newer", "sent just now");
+      sendDuringRead = () => useChatStore.setState({ pendingUserMessages: [newer] });
+      extras.set(id, { host_id: "host_b" });
+      setSessionHost(id, "host_b");
+      await drainAsync(50);
+
+      const state = useChatStore.getState();
+      expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([before.id, committed.id]);
+      expect(state.pendingUserMessages).toEqual([newer]);
 
       await teardown(controller, loop);
       setSessionHost(id, null);
