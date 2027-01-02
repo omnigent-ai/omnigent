@@ -24,6 +24,7 @@ let package = Package(
   dependencies: [
     // NSEvent translation and IME composition, shared with the remote browser.
     .package(path: "../OmnigentInput"),
+    .package(path: "../OmnigentViewTesting"),
   ],
   targets: [
     // The wire schema and Mach transport, shared with the host in WebHost, which
@@ -40,10 +41,6 @@ let package = Package(
       swiftSettings: mainActorSwiftSettings,
       linkerSettings: [.linkedLibrary("bsm")]
     ),
-    .target(name: "OmnigentViewTestingBootstrap", path: "Tests/OmnigentViewTestingBootstrap"),
-    .target(
-      name: "OmnigentViewTesting", dependencies: ["OmnigentViewTestingBootstrap"],
-      path: "Tests/OmnigentViewTesting", swiftSettings: strictSwiftSettings),
     // C callers of the protocol's inline rules: Swift's own copy of an imported inline function
     // carries no coverage counters, so the tests run those rules through compiled C.
     .target(
@@ -51,7 +48,7 @@ let package = Package(
     .testTarget(
       name: "OmnigentWebLayerTests",
       dependencies: [
-        "OmnigentViewTesting", "OmnigentWebLayer",
+        .product(name: "OmnigentViewTesting", package: "OmnigentViewTesting"), "OmnigentWebLayer",
         "OWLProtocol", "OWLProtocolCallers",
         .product(name: "OmnigentInput", package: "OmnigentInput"),
       ],
