@@ -60,6 +60,7 @@ class Feature(StrEnum):
     AUTOMATIONS = "automations"
     AUTOMATIONS_V2 = "automations_v2"
     SESSION_TRIGGERS = "session_triggers"
+    WEBHOOK_TRIGGERS = "webhook_triggers"
     ONE_TIME_AUTOMATIONS = "one_time_automations"
     AUTOMATION_RETRIES = "automation_retries"
     AUTOMATION_DEFERRED_STARTS = "automation_deferred_starts"
@@ -469,6 +470,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         # On by default; remove the flag and its off path in 0.34.0.
         review_by_release="0.34.0",
         default_enabled=True,
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.WEBHOOK_TRIGGERS,
+        description="Authenticated webhooks for automations that continue their original session",
+        owner="server",
+        review_by_release="0.34.0",
         frontend_visible=False,
     ),
     FeatureDefinition(

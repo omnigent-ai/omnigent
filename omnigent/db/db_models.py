@@ -2230,6 +2230,9 @@ class SqlScheduledTask(OmnigentBase):
     """
 
     __tablename__ = "scheduled_tasks"
+    webhook_id: Mapped[str | None] = mapped_column(
+        Uuid16().evaluates_none(), nullable=True, deferred=True, deferred_raiseload=True
+    )
     account_generation: Mapped[str | None] = mapped_column(String(32), nullable=True)
     next_run_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     project_id: Mapped[str | None] = mapped_column(Uuid16, nullable=True)
@@ -2350,9 +2353,11 @@ class SqlScheduledTask(OmnigentBase):
         ).ddl_if(callable_=_on_sqlite_family),
         *sqlite_value_checks(
             "scheduled_tasks",
+            uuids=("webhook_id",),
             text_chars={"owner_team": 128},
             binary_bytes={"policies": SCHEDULED_TASK_POLICIES_MAX_STORED_BYTES},
         ),
+        Index("uq_scheduled_tasks_webhook", "workspace_id", "webhook_id", unique=True),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
         Index(
@@ -2420,6 +2425,12 @@ class SqlScheduledTaskRun(OmnigentBase):
     """
 
     __tablename__ = "scheduled_task_runs"
+    event_payload: Mapped[dict[str, Any] | None] = mapped_column(
+        EnvelopedJSON(8_191, max_decoded_bytes=6_144).evaluates_none(),
+        nullable=True,
+        deferred=True,
+        deferred_raiseload=True,
+    )
     # Canonical occurrence key, without trailing whitespace.
     trigger_key: Mapped[str | None] = mapped_column(
         String(256).with_variant(
@@ -2466,6 +2477,7 @@ class SqlScheduledTaskRun(OmnigentBase):
             "status IN (1, 2, 3, 4, 5, 6)",
             name="ck_scheduled_task_runs_dispatch_status",
         ),
+        *sqlite_value_checks("scheduled_task_runs", binary_bytes={"event_payload": 8_191}),
         CheckConstraint("trigger_kind IN (1, 2, 3)", name="ck_scheduled_task_runs_trigger_kind"),
         CheckConstraint(
             "prompt_dispatch IN (1, 2)", name="ck_scheduled_task_runs_prompt_dispatch"
