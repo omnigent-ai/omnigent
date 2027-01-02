@@ -63,6 +63,7 @@ _CACHE_DIR = Path.home() / ".omnigent"
 _CACHE_FILE = _CACHE_DIR / ".update_check.json"
 _STALENESS_SECONDS = 4 * 60 * 60  # 4 hours
 _GIT_TIMEOUT_SECONDS = 5
+_UV_VERSION_TIMEOUT_SECONDS = 5
 _DIST_NAME = "omnigent"
 # "Is a newer release out?" is answered against the *configured* package
 # index via the Simple Repository API (PEP 503/691) — the universal
@@ -172,6 +173,8 @@ class _InstalledWheelInfo:
     :param extras: Optional extras recorded by the installer, e.g.
         ``["all"]``. Empty when the installer does not preserve them
         (e.g. ``pip``) or when none were requested.
+    :param uv_exact_pin: The version a uv tool receipt pins omnigent to
+        with ``==``, e.g. ``"0.2.0"`` after ``uv tool install omnigent==0.2.0``.
     """
 
     install_time_epoch: float
@@ -182,6 +185,7 @@ class _InstalledWheelInfo:
     package_version: str
     detected_installer: str | None
     extras: tuple[str, ...] = ()
+    uv_exact_pin: str | None = None
 
 
 def maybe_show_update_notice() -> None:
@@ -1196,10 +1200,12 @@ def _read_installed_wheel_info() -> _InstalledWheelInfo | None:
 
     # Read requested extras from installer-specific receipts when available.
     extras: list[str] = []
+    uv_exact_pin: str | None = None
     if detected_installer == "uv":
-        uv_extras = _read_uv_tool_extras()
-        if uv_extras is not None:
-            extras = uv_extras
+        uv_requirements = _read_uv_tool_requirements()
+        if uv_requirements is not None:
+            extras = _requirement_extras(uv_requirements)
+            uv_exact_pin = _requirement_exact_pin(uv_requirements)
     elif detected_installer == "pipx":
         pipx_extras = _read_pipx_extras()
         if pipx_extras is not None:
@@ -1214,6 +1220,7 @@ def _read_installed_wheel_info() -> _InstalledWheelInfo | None:
         package_version=dist.version,
         detected_installer=detected_installer,
         extras=tuple(extras),
+        uv_exact_pin=uv_exact_pin,
     )
 
 
@@ -1325,16 +1332,12 @@ def _uv_tool_receipt_path() -> Path | None:
     return None
 
 
-def _read_uv_tool_extras() -> list[str] | None:
-    """Read requested extras from the uv tool receipt.
+def _read_uv_tool_requirements() -> list[dict[str, object]] | None:
+    """Read the ``omnigent`` requirement entries from the uv tool receipt.
 
-    ``uv tool install --with "omnigent[x]" omnigent`` records two ``omnigent``
-    requirements, so extras are collected across every entry for the package.
-
-    :returns: A list of extras when a receipt for ``omnigent`` is found.
-        An empty list means the receipt exists but no extras were
-        requested. ``None`` means no receipt was found or it could not
-        be parsed.
+    :returns: The receipt's ``omnigent`` entries, e.g.
+        ``[{"name": "omnigent", "specifier": "==0.2.0"}]``. ``None`` means no
+        receipt was found or it could not be parsed.
     """
     receipt_path = _uv_tool_receipt_path()
     if receipt_path is None:
@@ -1351,10 +1354,32 @@ def _read_uv_tool_extras() -> list[str] | None:
     requirements = tool.get("requirements")
     if not isinstance(requirements, list):
         return None
+    return [req for req in requirements if isinstance(req, dict) and req.get("name") == _DIST_NAME]
+
+
+def _read_uv_tool_extras() -> list[str] | None:
+    """Read requested extras from the uv tool receipt.
+
+    :returns: A list of extras when a receipt for ``omnigent`` is found.
+        An empty list means the receipt exists but no extras were
+        requested. ``None`` means no receipt was found or it could not
+        be parsed.
+    """
+    requirements = _read_uv_tool_requirements()
+    return None if requirements is None else _requirement_extras(requirements)
+
+
+def _requirement_extras(requirements: list[dict[str, object]]) -> list[str]:
+    """Collect extras across a uv receipt's ``omnigent`` entries.
+
+    ``uv tool install --with "omnigent[x]" omnigent`` records two ``omnigent``
+    requirements, so extras are collected across every entry for the package.
+
+    :param requirements: The receipt's ``omnigent`` entries.
+    :returns: The requested extras, in receipt order.
+    """
     extras: list[str] = []
     for req in requirements:
-        if not isinstance(req, dict) or req.get("name") != _DIST_NAME:
-            continue
         raw_extras = req.get("extras")
         if not isinstance(raw_extras, list):
             continue
@@ -1362,6 +1387,27 @@ def _read_uv_tool_extras() -> list[str] | None:
             if isinstance(extra, str) and extra.strip() and extra.strip() not in extras:
                 extras.append(extra.strip())
     return extras
+
+
+def _requirement_exact_pin(requirements: list[dict[str, object]]) -> str | None:
+    """Return the version a uv receipt pins with a single ``==`` clause, if any.
+
+    :param requirements: The receipt's ``omnigent`` entries.
+    :returns: e.g. ``"0.2.0"`` for ``==0.2.0``; ``None`` for ranges and wildcards.
+    """
+    from packaging.specifiers import InvalidSpecifier, SpecifierSet
+
+    for req in requirements:
+        specifier = req.get("specifier")
+        if not isinstance(specifier, str):
+            continue
+        try:
+            clauses = list(SpecifierSet(specifier))
+        except InvalidSpecifier:
+            continue
+        if len(clauses) == 1 and clauses[0].operator == "==" and "*" not in clauses[0].version:
+            return clauses[0].version
+    return None
 
 
 def _pipx_metadata_path() -> Path | None:
@@ -1454,10 +1500,13 @@ class _UpgradeSuggestion:
         fallbacks (``"reinstall X from ..."``) which exist to be
         read, not run; the interactive "run this now?" prompt is
         suppressed in that case.
+    :param failure_hint: Extra guidance appended when ``command`` fails
+        and the install survives, e.g. how to move off a uv version pin.
     """
 
     command: str
     runnable: bool
+    failure_hint: str = ""
 
 
 # Per-installer flag that allows pre-releases (``omni upgrade --pre``).
@@ -1525,19 +1574,58 @@ def _pip_hint_invocation() -> str:
     return "pip" if IS_WINDOWS else _pip_invocation()
 
 
-def _package_spec(*, version: str | None = None, extras: Collection[str] = ()) -> str:
+def _package_spec(*, specifier: str = "", extras: Collection[str] = ()) -> str:
     """Build a PEP 508 package spec for ``omnigent``.
 
-    :param version: Optional pinned version, e.g. ``"0.2.0"``.
-    :param extras: Optional extras to append.
-    :returns: ``"omnigent"``, ``"omnigent[all]"``, ``"omnigent==0.2.0[all]"``,
+    :param specifier: Optional version specifier, e.g. ``"==0.2.0"``.
+    :param extras: Optional extras to include.
+    :returns: ``"omnigent"``, ``"omnigent[all]"``, ``"omnigent[all]==0.2.0"``,
         etc., depending on which arguments were provided.
     """
-    spec = _DIST_NAME
-    if version:
-        spec += f"=={version}"
-    spec += _extras_str(extras)
-    return spec
+    return f"{_DIST_NAME}{_extras_str(extras)}{specifier}"
+
+
+def _newer_than_specifier(installed_version: str | None, *, allow_prerelease: bool) -> str:
+    """Return a specifier that only admits releases newer than the install.
+
+    :param installed_version: The installed omnigent version, if known.
+    :param allow_prerelease: Whether the upgrade may land on a pre-release.
+    :returns: e.g. ``">=0.5.1,!=0.5.1"``, or ``""`` when the version is unknown
+        or a pre-release, whose specifier would also admit newer pre-releases.
+    """
+    from packaging.version import InvalidVersion, Version
+
+    if not installed_version:
+        return ""
+    try:
+        version = Version(installed_version)
+    except InvalidVersion:
+        return ""
+    if version.is_prerelease and not allow_prerelease:
+        return ""
+    # ``>V`` would also exclude V's post-releases.
+    return f">={version.public},!={version.public}"
+
+
+def _uv_tool_upgrade_accepts_a_version() -> bool:
+    """Return whether the ``uv`` on ``PATH`` accepts a version in ``uv tool upgrade``.
+
+    uv older than 0.5.5 rejects ``uv tool upgrade 'omnigent>=V'`` and takes only a bare
+    tool name. An unreadable version counts as older, which keeps the bare name.
+    """
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        result = subprocess.run(
+            ["uv", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=_UV_VERSION_TIMEOUT_SECONDS,
+            check=True,
+        )
+        return Version(result.stdout.split()[1]) >= Version("0.5.5")
+    except (subprocess.SubprocessError, OSError, IndexError, InvalidVersion):
+        return False
 
 
 def _build_upgrade_suggestion(
@@ -1547,6 +1635,7 @@ def _build_upgrade_suggestion(
     extra_overrides: tuple[str, ...] = (),
     target_version: str | None = None,
     target_vcs_url: str | None = None,
+    newer_than: str | None = None,
 ) -> _UpgradeSuggestion:
     """Build the right upgrade command for the user's install shape.
 
@@ -1567,12 +1656,18 @@ def _build_upgrade_suggestion(
         recorded at install time, so a registry install can be moved onto a
         git source (how ``--nightly`` hops onto a tag). Takes precedence
         over ``info.vcs_url``.
+    :param newer_than: The installed version. Without a ``target_version``,
+        uv and pip registry upgrades must move past it, so an index that
+        cannot satisfy a newer release's dependencies makes the installer
+        fail with its resolver explanation instead of exiting 0 unchanged.
     :returns: A :class:`_UpgradeSuggestion` whose ``command`` is the
         line printed in the nag panel and whose ``runnable`` flag
         tells the caller whether the line is an actual invocation
         (so the interactive prompt is offered) or a prose fallback
         (so the prompt is suppressed).
     """
+    import shlex
+
     installer = info.detected_installer or info.installer
     pre = _PRERELEASE_FLAG.get(installer or "", "") if allow_prerelease else ""
     extras = sorted(set(info.extras) | set(extra_overrides))
@@ -1627,7 +1722,12 @@ def _build_upgrade_suggestion(
         )
 
     # Registry install — no VCS URL recorded.
-    registry_spec = _package_spec(version=target_version, extras=extras)
+    pinned = f"=={target_version}" if target_version else ""
+    # uv and pip keep the install when they cannot resolve the floor; pipx
+    # ``install --force`` removes the tool first, so it never gets one.
+    floor = pinned or _newer_than_specifier(newer_than, allow_prerelease=allow_prerelease)
+    registry_spec = shlex.quote(_package_spec(specifier=pinned, extras=extras))
+    floored_spec = shlex.quote(_package_spec(specifier=floor, extras=extras))
     if installer == "uv":
         if target_version or extras:
             # ``uv tool upgrade`` accepts only a tool name (and optional
@@ -1636,14 +1736,27 @@ def _build_upgrade_suggestion(
             return _UpgradeSuggestion(
                 command=(
                     f"uv tool install --reinstall --link-mode copy{_uv_python_pin()} "
-                    f"{registry_spec}{pre}"
+                    f"{floored_spec}{pre}"
                 ),
                 runnable=True,
             )
+        if floor and not _uv_tool_upgrade_accepts_a_version():
+            floor = ""
         # Existing uv tools can retain cache hard links across a plain upgrade.
+        # ``uv tool upgrade`` keeps the receipt's ``==`` pin, so the floor conflicts.
+        pin_hint = (
+            f"omnigent is pinned to v{info.uv_exact_pin} (installed with an exact version "
+            "pin); run `uv tool install omnigent@latest` to upgrade past it."
+            if floor and info.uv_exact_pin
+            else ""
+        )
         return _UpgradeSuggestion(
-            command=f"uv tool upgrade --reinstall --link-mode copy {_DIST_NAME}{pre}",
+            command=(
+                "uv tool upgrade --reinstall --link-mode copy "
+                f"{shlex.quote(_package_spec(specifier=floor))}{pre}"
+            ),
             runnable=True,
+            failure_hint=pin_hint,
         )
     if installer == "pipx":
         if target_version or extras:
@@ -1656,7 +1769,7 @@ def _build_upgrade_suggestion(
         return _UpgradeSuggestion(command=f"pipx upgrade {_DIST_NAME}{pre}", runnable=True)
     if installer == "pip":
         return _UpgradeSuggestion(
-            command=f"{_pip_invocation()} install -U {registry_spec}{pre}",
+            command=f"{_pip_invocation()} install -U {floored_spec}{pre}",
             runnable=True,
         )
     if installer == "poetry":
@@ -1871,7 +1984,7 @@ def _probe_installed_distribution() -> tuple[str | None, str | None]:
     return version, commit
 
 
-def _upgrade_failure_message(code: int, extras: Collection[str] = ()) -> str:
+def _upgrade_failure_message(code: int, extras: Collection[str] = (), hint: str = "") -> str:
     """Describe a failed upgrade, after checking whether the install survived.
 
     uv and pipx replace the tool environment before the replacement is built,
@@ -1883,11 +1996,17 @@ def _upgrade_failure_message(code: int, extras: Collection[str] = ()) -> str:
     :param code: The installer's exit status.
     :param extras: Extras this install had, so the recovery line reinstalls
         the same shape.
+    :param hint: Guidance appended when the install survived, e.g.
+        :attr:`_UpgradeSuggestion.failure_hint`.
     :returns: The message body for the raised ``ClickException``.
     """
     version, _ = _probe_installed_distribution()
     if version is not None:
-        return f"Upgrade command exited with status {code}; your previous install is intact."
+        return (
+            f"Upgrade command exited with status {code}; your previous install is intact. "
+            "The installer output above gives the reason, such as a version pin or a "
+            "dependency version your package index doesn't serve." + (f" {hint}" if hint else "")
+        )
     extra_flags = "".join(f" --extra {extra}" for extra in sorted(extras))
     return (
         f"Upgrade command exited with status {code}, and omnigent is no longer "

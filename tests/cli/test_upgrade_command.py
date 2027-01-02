@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib.metadata
 import os
+import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -87,6 +91,7 @@ def _wheel_install(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "omnigent.update_check._uv_tool_receipt_path", lambda: Path("/dev/null/uv-receipt.toml")
     )
+    monkeypatch.setattr("omnigent.update_check._uv_tool_upgrade_accepts_a_version", lambda: True)
     # Neutralize the process side effects unless a test opts in to assert them.
     monkeypatch.setattr(
         "omnigent.cli.local_server_status",
@@ -175,7 +180,7 @@ def test_upgrade_runs_installer_and_drains_first(
     # Drain happened before the stop, before the install ran; the restart came last.
     assert events == ["drained", "stop(force=False)", "install", "restart"]
     assert restarted == [_STOPPED_SERVER_AND_DAEMON]
-    assert ran == ["uv tool upgrade --reinstall --link-mode copy omnigent"]
+    assert ran == ["uv tool upgrade --reinstall --link-mode copy 'omnigent>=0.1.0,!=0.1.0'"]
     assert "Upgraded to v0.2.0" in result.output
     assert "Re-run your command" not in result.output
 
@@ -897,7 +902,9 @@ def test_upgrade_pre_passes_prerelease_flag_to_installer(
     result = CliRunner().invoke(cli, ["upgrade", "--pre"])
 
     assert result.exit_code == 0, result.output
-    assert ran == ["uv tool upgrade --reinstall --link-mode copy omnigent --prerelease allow"]
+    assert ran == [
+        "uv tool upgrade --reinstall --link-mode copy 'omnigent>=0.1.0,!=0.1.0' --prerelease allow"
+    ]
 
 
 # ── ``omni update`` alias ────────────────────────────────────────────
@@ -989,8 +996,134 @@ def test_upgrade_noop_install_reports_failure_not_success(
 
     assert result.exit_code != 0, result.output
     assert "still v0.1.0" in result.output
+    assert "upgrade --target-version 0.2.0`" in result.output
     assert "✓ Upgraded" not in result.output
     assert restarted == [_STOPPED_SERVER_ONLY]
+
+
+def _write_wheel(directory: Path, name: str, version: str, requires: tuple[str, ...] = ()) -> None:
+    """Write a minimal pure-Python wheel with a console script named after it."""
+    dist_info = f"{name}-{version}.dist-info"
+    metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n" + "".join(
+        f"Requires-Dist: {requirement}\n" for requirement in requires
+    )
+    files = {
+        f"{name}/__init__.py": b"def main():\n    pass\n",
+        f"{dist_info}/METADATA": metadata.encode(),
+        f"{dist_info}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        f"{dist_info}/entry_points.txt": f"[console_scripts]\n{name} = {name}:main\n".encode(),
+    }
+    record = []
+    for path, data in files.items():
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()
+        record.append(f"{path},sha256={digest},{len(data)}")
+    files[f"{dist_info}/RECORD"] = ("\n".join([*record, f"{dist_info}/RECORD,,"]) + "\n").encode()
+    with zipfile.ZipFile(directory / f"{name}-{version}-py3-none-any.whl", "w") as wheel:
+        for path, data in files.items():
+            wheel.writestr(path, data)
+
+
+def _tool_version(tools: Path) -> str:
+    """The omnigent version installed in the uv tool directory ``tools``."""
+    dist_info = next(tools.rglob("omnigent-*.dist-info"))
+    return dist_info.name.removeprefix("omnigent-").removesuffix(".dist-info")
+
+
+def _isolate_uv_tools(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Path, Path]:
+    """Point uv at an offline local wheel directory and probe its tool install.
+
+    :returns: The wheel directory uv resolves from and the uv tool directory.
+    """
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    empty_index = tmp_path / "simple"
+    empty_index.mkdir()
+    for name in [key for key in os.environ if key.startswith("UV_")]:
+        monkeypatch.delenv(name)
+    tools = tmp_path / "tools"
+    for name, value in {
+        "UV_TOOL_DIR": str(tools),
+        "UV_TOOL_BIN_DIR": str(tmp_path / "bin"),
+        "UV_CACHE_DIR": str(tmp_path / "cache"),
+        "UV_FIND_LINKS": str(wheels),
+        # ``uv tool`` ignores UV_NO_INDEX; an empty local index keeps this offline.
+        "UV_DEFAULT_INDEX": empty_index.as_uri(),
+        "UV_NO_CONFIG": "1",
+        "UV_PYTHON": sys.executable,
+    }.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr("omnigent.update_check.fetch_latest_version", lambda *_a, **_k: "0.2.0")
+    monkeypatch.setattr(
+        "omnigent.update_check._probe_installed_distribution", lambda: (_tool_version(tools), None)
+    )
+    return wheels, tools
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="requires the uv CLI on PATH")
+def test_upgrade_reports_a_release_the_index_cannot_resolve(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    _wheel_install: None,
+) -> None:
+    """uv explains an unresolvable release instead of exiting 0 unchanged.
+
+    The index serves only dependency versions the newest release excludes,
+    as when a mirror serves only newer ``openai`` releases than a pin allows.
+    """
+    wheels, tools = _isolate_uv_tools(monkeypatch, tmp_path)
+    _write_wheel(wheels, "omnigent", "0.1.0")
+    _write_wheel(wheels, "omnigent", "0.2.0", requires=("depx<2",))
+    _write_wheel(wheels, "depx", "2.0")
+    # Unpinned, as the installer records it; the resolver falls back to 0.1.0.
+    subprocess.run(["uv", "tool", "install", "omnigent"], check=True, capture_output=True)
+
+    result = CliRunner().invoke(cli, ["upgrade"])
+
+    assert result.exit_code != 0, result.output
+    # uv wraps its explanation to the terminal width.
+    assert "depends on depx<2" in " ".join(capfd.readouterr().err.split())
+    assert "your previous install is intact" in result.output
+    assert "still v0.1.0" not in result.output
+    assert _tool_version(tools) == "0.1.0"
+
+    _write_wheel(wheels, "depx", "1.0")
+    result = CliRunner().invoke(cli, ["upgrade"])
+
+    assert result.exit_code == 0, result.output
+    assert "Upgraded to v0.2.0" in result.output
+
+
+@pytest.mark.skipif(shutil.which("uv") is None, reason="requires the uv CLI on PATH")
+def test_upgrade_of_an_exact_uv_pin_names_the_reinstall_command(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    _wheel_install: None,
+) -> None:
+    """The floor conflicts with a ``==`` pin, so uv no longer prints its own reinstall hint."""
+    wheels, tools = _isolate_uv_tools(monkeypatch, tmp_path)
+    _write_wheel(wheels, "omnigent", "0.1.0")
+    _write_wheel(wheels, "omnigent", "0.2.0")
+    subprocess.run(["uv", "tool", "install", "omnigent==0.1.0"], check=True, capture_output=True)
+    receipt = tools / "omnigent" / "uv-receipt.toml"
+    monkeypatch.setattr("omnigent.update_check._uv_tool_receipt_path", lambda: receipt)
+    dist = next(importlib.metadata.distributions(path=[str(next(tools.rglob("site-packages")))]))
+    monkeypatch.setattr("omnigent.update_check._get_distribution", lambda: dist)
+    # Read the install shape, including the pin, from uv's own receipt.
+    monkeypatch.setattr(
+        "omnigent.update_check._read_installed_wheel_info", _read_installed_wheel_info
+    )
+
+    result = CliRunner().invoke(cli, ["upgrade"])
+
+    assert result.exit_code != 0, result.output
+    assert "you require omnigent==0.1.0" in " ".join(capfd.readouterr().err.split())
+    assert "your previous install is intact" in result.output
+    assert "run `uv tool install omnigent@latest`" in " ".join(result.output.split())
+
+    subprocess.run(["uv", "tool", "install", "omnigent@latest"], check=True, capture_output=True)
+    assert _tool_version(tools) == "0.2.0"
 
 
 def test_upgrade_unconfirmed_version_is_honest(
@@ -1447,7 +1580,10 @@ def test_upgrade_failure_message_confirms_a_surviving_install(
 
     message = _upgrade_failure_message(1)
 
-    assert message == "Upgrade command exited with status 1; your previous install is intact."
+    assert message.startswith(
+        "Upgrade command exited with status 1; your previous install is intact. "
+        "The installer output above gives the reason"
+    )
 
 
 def test_upgrade_nightly_failure_surfaces_recovery_when_install_is_gone(

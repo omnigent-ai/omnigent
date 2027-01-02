@@ -1498,6 +1498,7 @@ async def _serve_tunnel_once(
                     # Pre-connected through the mandatory egress proxy (None dials
                     # direct); TLS for wss:// is layered on top by connect().
                     sock=proxy_sock,
+                    proxy=None,
                     # Keepalive aligned to the server's 90 s app-level budget (the 20 s
                     # library default drops a busy-but-healthy tunnel). Application
                     # silence below also detects proxies answering PINGs.

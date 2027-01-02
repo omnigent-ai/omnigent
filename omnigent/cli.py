@@ -7086,6 +7086,7 @@ def upgrade(
         allow_prerelease=pre,
         extra_overrides=extra_overrides,
         target_version=target_version,
+        newer_than=current,
     )
     if not suggestion.runnable:
         raise click.ClickException(
@@ -7106,12 +7107,14 @@ def upgrade(
         code = _run_upgrade_command(suggestion.command, console)
         if code != 0:
             raise click.ClickException(
-                _upgrade_failure_message(code, set(info.extras) | set(extra_overrides))
+                _upgrade_failure_message(
+                    code, set(info.extras) | set(extra_overrides), suggestion.failure_hint
+                )
             )
 
         # Trust the installed version, not the exit code: re-read it in a fresh
-        # subprocess, since a no-op upgrade (pinned spec, cooldown/exclude-newer,
-        # stale index cache) exits 0 without moving.
+        # subprocess, since a no-op upgrade (pinned spec, unresolvable dependencies,
+        # cooldown/exclude-newer, stale index cache) exits 0 without moving.
         new_version, _ = _probe_installed_distribution()
         if new_version is None:
             click.echo(
@@ -7123,12 +7126,18 @@ def upgrade(
         if _is_newer(new_version, current):
             click.echo(f"✓ Upgraded to v{new_version}.")
             return
+        explicit_hint = (
+            ""
+            if target_version
+            else " Request the release explicitly to see the installer's reason: "
+            f"`{cli_invocation(name='omni')} upgrade --target-version {expected_version}`."
+        )
         raise click.ClickException(
             f"The upgrade command ran but omnigent is still v{new_version} (expected "
-            f"v{expected_version}). The install is likely version-pinned, a cooldown / "
-            "exclude-newer is excluding the new release, or the index cache is stale. "
-            "Reinstall it explicitly — e.g. `uv tool upgrade --reinstall omnigent` or "
-            f"`pip install --force-reinstall 'omnigent=={expected_version}'`."
+            f"v{expected_version}). The install is likely version-pinned, the new release "
+            "needs a dependency version your package index doesn't serve, a cooldown / "
+            "exclude-newer is excluding the new release, or the index cache is stale."
+            + explicit_hint
         )
 
 

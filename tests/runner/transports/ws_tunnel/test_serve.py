@@ -1358,6 +1358,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
         ping_interval: float
         ping_timeout: float
         sock: socket.socket | None
+        proxy: None
 
     captured: dict[str, str | _ConnectKwargs] = {}
 
@@ -1494,6 +1495,7 @@ async def test_serve_tunnel_once_sends_bearer_header(
         "ping_interval": serve_module.TUNNEL_KEEPALIVE_PING_INTERVAL_S,
         "ping_timeout": serve_module.TUNNEL_KEEPALIVE_PING_TIMEOUT_S,
         "sock": None,
+        "proxy": None,
     }
     assert isinstance(captured["sent"], str)
     from omnigent.inner.native_attachments import CAP_FILESYSTEM_ATTACHMENTS
@@ -3135,16 +3137,38 @@ async def test_serve_tunnel_dials_direct_when_proxy_fails(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A proxy that cannot open the tunnel leaves the runner on its old direct route."""
-    monkeypatch.setenv("http_proxy", "http://proxyuser:proxysecret@127.0.0.1:3128")
+    import websockets
+    from websockets.asyncio.server import ServerConnection
+
+    # Port 9: nothing listens, so a library retry through the environment proxy fails.
+    proxy_url = "http://proxyuser:proxysecret@127.0.0.1:9"
+    monkeypatch.setenv("http_proxy", proxy_url)
+    # Loopback targets are exempt from the proxy, so select it explicitly.
+    monkeypatch.setattr(serve_module, "ws_env_proxy_url", lambda _url: proxy_url)
     monkeypatch.setattr(
         serve_module,
         "open_proxy_connect_socket",
         AsyncMock(side_effect=OSError("proxy refused CONNECT with status 403")),
     )
-    captured = await _capture_connect_kwargs(
-        monkeypatch, "ws://server.sandbox.test:8000/v1/runners/runner_test/tunnel"
-    )
-    assert captured["kwargs"]["sock"] is None
+    monkeypatch.setattr("omnigent.cli_auth.load_databricks_org_id", lambda _url: None)
+    hellos: list[dict[str, Any]] = []
+
+    async def peer(ws: ServerConnection) -> None:
+        hellos.append(json.loads(await ws.recv()))
+        await ws.close()
+
+    async with websockets.serve(peer, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        async with asyncio.timeout(budget(10)):
+            await _serve_tunnel_once(
+                _noop_app,
+                tunnel_url=f"ws://127.0.0.1:{port}/v1/runners/runner_test/tunnel",
+                server_url=f"http://127.0.0.1:{port}",
+                runner_id="runner_test",
+                runner_version="0.1.0",
+            )
+
+    assert [hello["runner_version"] for hello in hellos] == ["0.1.0"]
     assert "status 403" in caplog.text
     assert "proxysecret" not in caplog.text
 

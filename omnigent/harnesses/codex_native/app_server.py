@@ -1410,6 +1410,8 @@ class CodexAppServerClient:
                 max_size=_MAX_WEBSOCKET_MESSAGE_SIZE_BYTES,
                 compression=None,
                 ping_interval=_APP_SERVER_PING_INTERVAL_SECONDS,
+                # The app-server listens on loopback; a system proxy must not capture it.
+                proxy=None,
             )
         else:
             self._ws = await websockets.unix_connect(

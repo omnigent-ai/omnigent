@@ -14147,6 +14147,49 @@ async def test_connect_and_serve_dials_direct_when_proxy_fails(
     assert "proxysecret" not in caplog.text
 
 
+async def test_connect_and_serve_reaches_the_server_directly_when_proxy_fails(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """After a failed CONNECT, the host tunnel opens directly instead of retrying the proxy."""
+    from websockets.asyncio.server import ServerConnection, serve
+
+    from omnigent.host import connect as connect_mod
+
+    # Port 9: nothing listens, so a library retry through the environment proxy fails.
+    proxy_url = "http://127.0.0.1:9"
+    monkeypatch.setenv("http_proxy", proxy_url)
+    # Loopback targets are exempt from the proxy, so select it explicitly.
+    monkeypatch.setattr(connect_mod, "ws_env_proxy_url", lambda _url: proxy_url)
+    monkeypatch.setattr(
+        connect_mod,
+        "open_proxy_connect_socket",
+        AsyncMock(side_effect=OSError("proxy refused CONNECT with status 403")),
+    )
+    received: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    async def _handler(ws: ServerConnection) -> None:
+        received.set_result(str(await ws.recv()))
+        await ws.wait_closed()
+
+    async with serve(_handler, "127.0.0.1", 0) as server:
+        host = _host(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+        host._configured_harnesses = {}
+        monkeypatch.setattr(host, "_build_connect_headers", dict)
+        monkeypatch.setattr(host, "_initialize_capabilities", AsyncMock())
+        monkeypatch.setattr(host, "_ensure_owner_user_id", AsyncMock())
+        connect_task = asyncio.create_task(host._connect_and_serve())
+        try:
+            hello = json.loads(await asyncio.wait_for(received, timeout=budget(5.0)))
+        finally:
+            connect_task.cancel()
+            with contextlib.suppress(BaseException):
+                await connect_task
+            _cleanup_host(host)
+
+    assert hello["name"] == "test-laptop"
+    assert "status 403" in caplog.text
+
+
 async def test_connect_and_serve_builds_ssl_context_before_dialing_proxy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

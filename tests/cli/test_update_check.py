@@ -498,9 +498,12 @@ def test_check_failure_caches_zero(
 import importlib.metadata  # noqa: E402
 import sys  # noqa: E402
 
+from packaging.specifiers import SpecifierSet  # noqa: E402
+
 from omnigent.update_check import (  # noqa: E402
     _build_upgrade_suggestion,
     _InstalledWheelInfo,
+    _newer_than_specifier,
     _parse_extras_from_spec,
     _pip_invocation,
     _read_build_info,
@@ -510,6 +513,7 @@ from omnigent.update_check import (  # noqa: E402
     _run_installed_wheel_check,
     _unredact_ssh_userinfo,
     _uv_python_pin,
+    _uv_tool_upgrade_accepts_a_version,
 )
 
 # uv upgrade commands pin the interpreter omnigent is running under, so
@@ -1547,6 +1551,7 @@ def _make_info(
     *,
     extras: tuple[str, ...] = (),
     vcs_url: str | None = None,
+    uv_exact_pin: str | None = None,
 ) -> _InstalledWheelInfo:
     return _InstalledWheelInfo(
         install_time_epoch=0.0,
@@ -1557,6 +1562,7 @@ def _make_info(
         package_version="0.1.0",
         detected_installer=installer,
         extras=extras,
+        uv_exact_pin=uv_exact_pin,
     )
 
 
@@ -1569,11 +1575,11 @@ def test_build_upgrade_suggestion_preserves_uv_tool_extras() -> None:
     # With extras → reinstall with the PEP 508 spec.
     assert (
         _build_upgrade_suggestion(_make_info("uv", extras=("all",))).command
-        == f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent[all]"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} 'omnigent[all]'"
     )
     assert (
         _build_upgrade_suggestion(_make_info("uv", extras=("server", "all"))).command
-        == f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent[all,server]"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} 'omnigent[all,server]'"
     )
 
 
@@ -1587,7 +1593,7 @@ def test_build_upgrade_suggestion_uv_target_version() -> None:
         _build_upgrade_suggestion(
             _make_info("uv", extras=("all",)), target_version="0.2.0"
         ).command
-        == f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent==0.2.0[all]"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} 'omnigent[all]==0.2.0'"
     )
 
 
@@ -1597,11 +1603,11 @@ def test_build_upgrade_suggestion_extra_overrides_win() -> None:
         _build_upgrade_suggestion(
             _make_info("uv", extras=("all",)), extra_overrides=("server",)
         ).command
-        == f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent[all,server]"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} 'omnigent[all,server]'"
     )
     assert (
         _build_upgrade_suggestion(_make_info("uv"), extra_overrides=("all",)).command
-        == f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent[all]"
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} 'omnigent[all]'"
     )
 
 
@@ -1610,7 +1616,7 @@ def test_build_upgrade_suggestion_preserves_pipx_extras() -> None:
     assert _build_upgrade_suggestion(_make_info("pipx")).command == "pipx upgrade omnigent"
     assert (
         _build_upgrade_suggestion(_make_info("pipx", extras=("all",))).command
-        == "pipx install --force omnigent[all]"
+        == "pipx install --force 'omnigent[all]'"
     )
 
 
@@ -1627,11 +1633,133 @@ def test_build_upgrade_suggestion_vcs_preserves_extras() -> None:
     )
 
 
+def test_build_upgrade_suggestion_requires_a_newer_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """uv and pip get a floor above the install so an unresolvable release fails loudly."""
+    monkeypatch.setattr("omnigent.update_check._uv_tool_upgrade_accepts_a_version", lambda: True)
+    assert _build_upgrade_suggestion(_make_info("uv"), newer_than="0.1.0").command == (
+        "uv tool upgrade --reinstall --link-mode copy 'omnigent>=0.1.0,!=0.1.0'"
+    )
+    assert (
+        _build_upgrade_suggestion(_make_info("uv", extras=("all",)), newer_than="0.1.0").command
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} 'omnigent[all]>=0.1.0,!=0.1.0'"
+    )
+    assert (
+        _build_upgrade_suggestion(_make_info("pip", extras=("all",)), newer_than="0.1.0").command
+        == f"{_pip_invocation()} install -U 'omnigent[all]>=0.1.0,!=0.1.0'"
+    )
+    # A pinned target replaces the floor.
+    assert (
+        _build_upgrade_suggestion(
+            _make_info("uv"), target_version="0.2.0", newer_than="0.1.0"
+        ).command
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent==0.2.0"
+    )
+    # pipx ``install --force`` removes the tool before resolving, so no floor.
+    assert (
+        _build_upgrade_suggestion(_make_info("pipx", extras=("all",)), newer_than="0.1.0").command
+        == "pipx install --force 'omnigent[all]'"
+    )
+    assert (
+        _build_upgrade_suggestion(_make_info("poetry"), newer_than="0.1.0").command
+        == "poetry update omnigent"
+    )
+    # A pre-release floor would admit newer pre-releases, so only ``--pre`` keeps it.
+    assert _build_upgrade_suggestion(_make_info("uv"), newer_than="0.2.0rc1").command == (
+        "uv tool upgrade --reinstall --link-mode copy omnigent"
+    )
+    assert (
+        _build_upgrade_suggestion(
+            _make_info("uv"), newer_than="0.2.0rc1", allow_prerelease=True
+        ).command
+        == "uv tool upgrade --reinstall --link-mode copy 'omnigent>=0.2.0rc1,!=0.2.0rc1'"
+        " --prerelease allow"
+    )
+    # Unlike ``>0.1.0``, the floor admits a post-release hotfix of the install.
+    floor = SpecifierSet(_newer_than_specifier("0.1.0", allow_prerelease=False))
+    assert floor.contains("0.1.0.post1")
+    assert floor.contains("0.1.1")
+    assert not floor.contains("0.1.0")
+    assert not floor.contains("0.1.0+local")
+
+
+def test_build_upgrade_suggestion_explains_an_exact_uv_pin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``uv tool upgrade`` keeps a receipt's ``==`` pin, which the floor then conflicts with."""
+    monkeypatch.setattr("omnigent.update_check._uv_tool_upgrade_accepts_a_version", lambda: True)
+    pinned = _make_info("uv", uv_exact_pin="0.1.0")
+
+    hint = _build_upgrade_suggestion(pinned, newer_than="0.1.0").failure_hint
+
+    assert "pinned to v0.1.0" in hint
+    assert "`uv tool install omnigent@latest`" in hint
+    # ``uv tool install`` replaces the pinned requirement, and the nag has no floor.
+    assert (
+        _build_upgrade_suggestion(
+            _make_info("uv", extras=("all",), uv_exact_pin="0.1.0"), newer_than="0.1.0"
+        ).failure_hint
+        == ""
+    )
+    assert (
+        _build_upgrade_suggestion(pinned, target_version="0.2.0", newer_than="0.1.0").failure_hint
+        == ""
+    )
+    assert _build_upgrade_suggestion(pinned).failure_hint == ""
+    assert _build_upgrade_suggestion(_make_info("uv"), newer_than="0.1.0").failure_hint == ""
+
+
+def test_build_upgrade_suggestion_gives_old_uv_the_bare_tool_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """uv older than 0.5.5 rejects a version in ``uv tool upgrade``, so it gets none."""
+    monkeypatch.setattr("omnigent.update_check._uv_tool_upgrade_accepts_a_version", lambda: False)
+
+    suggestion = _build_upgrade_suggestion(
+        _make_info("uv", uv_exact_pin="0.1.0"), newer_than="0.1.0"
+    )
+
+    assert suggestion.command == "uv tool upgrade --reinstall --link-mode copy omnigent"
+    assert suggestion.failure_hint == ""
+    # ``uv tool install`` accepts a version on every uv release.
+    assert (
+        _build_upgrade_suggestion(_make_info("uv", extras=("all",)), newer_than="0.1.0").command
+        == f"uv tool install --reinstall --link-mode copy{_UV_PY} 'omnigent[all]>=0.1.0,!=0.1.0'"
+    )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "accepts"),
+    [
+        ("uv 0.5.4\n", False),
+        ("uv 0.5.5\n", True),
+        ("uv 0.14.0 (e5e8b7a 2026-11-05)\n", True),
+        ("", False),
+        (FileNotFoundError("uv"), False),
+        (subprocess.TimeoutExpired("uv", 5), False),
+    ],
+    ids=["0.5.4", "0.5.5", "0.14.0-with-build", "no-output", "missing", "timeout"],
+)
+def test_uv_tool_upgrade_accepts_a_version_from_uv_0_5_5(
+    outcome: str | Exception, accepts: bool
+) -> None:
+    """Reads ``uv --version``; anything unreadable counts as a uv that needs the bare name."""
+    if isinstance(outcome, Exception):
+        fake_run = patch("omnigent.update_check.subprocess.run", side_effect=outcome)
+    else:
+        completed = subprocess.CompletedProcess(["uv", "--version"], 0, stdout=outcome)
+        fake_run = patch("omnigent.update_check.subprocess.run", return_value=completed)
+
+    with fake_run:
+        assert _uv_tool_upgrade_accepts_a_version() is accepts
+
+
 def test_build_upgrade_suggestion_pip_still_forms_command() -> None:
     """pip commands are still generated; ``omni upgrade`` refuses to run them."""
     assert (
         _build_upgrade_suggestion(_make_info("pip", extras=("all",))).command
-        == f"{_pip_invocation()} install -U omnigent[all]"
+        == f"{_pip_invocation()} install -U 'omnigent[all]'"
     )
 
 
@@ -1712,6 +1840,38 @@ def test_read_installed_wheel_info_uses_uv_tool_receipt(
     info = _read_installed_wheel_info()
     assert info is not None
     assert info.extras == ("all",)
+
+
+@pytest.mark.parametrize(
+    ("requirements", "expected_pin"),
+    [
+        ('[{ name = "omnigent", specifier = "==0.2.0" }]', "0.2.0"),
+        ('[{ name = "omnigent", extras = ["all"], specifier = "==0.2.0" }]', "0.2.0"),
+        ('[{ name = "omnigent", specifier = "==0.2.*" }]', None),
+        ('[{ name = "omnigent", specifier = "~=0.2.0" }]', None),
+        ('[{ name = "omnigent", specifier = "!=0.2.0,>=0.2.0" }]', None),
+        ('[{ name = "omnigent" }, { name = "black", specifier = "==24.1.0" }]', None),
+    ],
+)
+def test_read_installed_wheel_info_records_an_exact_uv_pin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    requirements: str,
+    expected_pin: str | None,
+) -> None:
+    """Only a single ``==`` clause on omnigent counts as the exact pin uv reports."""
+    dist = _write_fake_dist_info(tmp_path, installer="uv")
+    monkeypatch.setattr("omnigent.update_check._get_distribution", lambda: dist)
+    tool_dir = tmp_path / "omnigent"
+    bin_dir = tool_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    (tool_dir / "uv-receipt.toml").write_text(f"[tool]\nrequirements = {requirements}\n")
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+
+    info = _read_installed_wheel_info()
+
+    assert info is not None
+    assert info.uv_exact_pin == expected_pin
 
 
 def test_read_installed_wheel_info_uv_pip_no_receipt_no_extras(
@@ -2555,13 +2715,17 @@ def test_cli_upgrade_dry_run_uv_tool_with_extras(
         "omnigent.update_check._uv_tool_receipt_path",
         lambda: Path("/fake/uv-receipt.toml"),
     )
+    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "0.1.0")
     monkeypatch.setattr("omnigent.update_check.fetch_latest_version", lambda **_: "0.2.0")
     monkeypatch.setattr("omnigent.update_check._is_newer", lambda latest, current: True)
 
     runner = CliRunner()
     result = runner.invoke(cli, ["upgrade", "--dry-run"])
     assert result.exit_code == 0
-    assert f"uv tool install --reinstall --link-mode copy{_UV_PY} omnigent[all]" in result.output
+    assert (
+        f"uv tool install --reinstall --link-mode copy{_UV_PY} 'omnigent[all]>=0.1.0,!=0.1.0'"
+        in result.output
+    )
     assert "Would run:" in result.output
 
 

@@ -147,7 +147,7 @@ def _sdk_usage(
     return Usage(
         requests=1,
         input_tokens=input_tokens,
-        input_tokens_details=InputTokensDetails(cached_tokens=cached_tokens),
+        input_tokens_details=InputTokensDetails(cached_tokens=cached_tokens, cache_write_tokens=0),
         output_tokens=output_tokens,
         total_tokens=total_tokens,
     )
@@ -3823,7 +3823,7 @@ def _completed_event(cost: object, event_type: str = "response.completed") -> _F
     usage = ResponseUsage.model_validate(
         {
             "input_tokens": 10,
-            "input_tokens_details": {"cached_tokens": 0},
+            "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
             "output_tokens": 5,
             "output_tokens_details": {"reasoning_tokens": 0},
             "total_tokens": 15,
