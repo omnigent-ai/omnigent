@@ -603,9 +603,13 @@ def _register_extra_agent(base_url: str, name: str, prompt: str) -> str | None:
     return _register_agent_yaml(base_url, yaml_text)
 
 
+# The system can offer a port again before the server it was meant for binds it.
+_returned_ports: set[int] = set()
+
+
 def _find_free_port() -> int:
     """
-    Find a free TCP port by binding to port 0.
+    Find a free TCP port by binding to port 0, never the same one twice.
 
     :returns: An available port number.
     """
@@ -614,7 +618,8 @@ def _find_free_port() -> int:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
-        if port not in DEV_PORTS:
+        if port not in DEV_PORTS | _returned_ports:
+            _returned_ports.add(port)
             return port
     raise RuntimeError(
         f"Could not find a free e2e UI port outside dev ports "

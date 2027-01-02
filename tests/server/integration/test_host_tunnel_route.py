@@ -3052,14 +3052,14 @@ async def test_host_requests_recovery_without_blocking_tunnel(
 
 
 async def test_host_tunnel_session_stop_status_round_trip(host_app) -> None:
+    """Guard correlation when stale replies arrive during a second real query."""
     app, registry, _store = host_app
     comm = await _connect_route(app, _TUNNEL_PATH)
     await _send_hello_and_wait(comm, registry)
     connection = registry.get(_HOST_ID)
     assert connection is not None
     connection.hello.capabilities.append(CAP_SESSION_STOP_STATUS)
-    other = asyncio.get_running_loop().create_future()
-    connection.pending_session_stop_status["other"] = other
+    second = None
     task = asyncio.create_task(
         query_session_stop_status(registry, _HOST_ID, "session", "generation")
     )
@@ -3074,20 +3074,38 @@ async def test_host_tunnel_session_stop_status_round_trip(host_app) -> None:
             runner_id=frame.runner_id,
             status="stopped",
         )
+        second = asyncio.create_task(
+            query_session_stop_status(registry, _HOST_ID, "second-session", "second-generation")
+        )
+        outbound = await comm.receive_output(timeout=budget(2.0))
+        next_frame = decode_host_frame(outbound["text"])
+        assert isinstance(next_frame, HostSessionStopStatusFrame)
         await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(reply)})
         assert await asyncio.wait_for(task, timeout=budget(2.0)) == "stopped"
-        assert list(connection.pending_session_stop_status) == ["other"]
-        assert not other.done()
-        other.cancel()
-        connection.pending_session_stop_status.clear()
-        # Duplicate and unsolicited results must not leave pending state behind.
+        assert list(connection.pending_session_stop_status) == [next_frame.request_id]
+        assert not second.done()
+        # Duplicate and unsolicited results cannot complete another pending query.
         await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(reply)})
         reply.request_id = "unknown"
         await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(reply)})
+        assert list(connection.pending_session_stop_status) == [next_frame.request_id]
+        assert not second.done()
+        valid = HostSessionStopStatusResultFrame(
+            request_id=next_frame.request_id,
+            session_id=next_frame.session_id,
+            runner_id=next_frame.runner_id,
+            status="stopped",
+        )
+        await comm.send_input({"type": "websocket.receive", "text": encode_host_frame(valid)})
+        assert await asyncio.wait_for(second, timeout=budget(2.0)) == "stopped"
+        assert not connection.pending_session_stop_status
     finally:
         task.cancel()
-        other.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        if second is not None:
+            second.cancel()
+        await asyncio.gather(
+            task, *([second] if second is not None else []), return_exceptions=True
+        )
         await comm.send_input({"type": "websocket.disconnect", "code": 1000})
         await comm.wait(timeout=budget(2.0))
     assert not connection.pending_session_stop_status
