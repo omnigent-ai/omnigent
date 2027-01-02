@@ -203,6 +203,23 @@ def test_explicit_reevaluation_can_revoke_unlabelled_green(
     assert outputs == {"run": "true", "post_red": post_red}
 
 
+def test_evaluate_skips_events_that_cannot_change_merge_ready() -> None:
+    events = WORKFLOW["on" if "on" in WORKFLOW else True]
+    assert events["pull_request_target"]["types"] == ["labeled", "unlabeled"]
+    assert events["check_run"]["types"] == ["completed"]
+    evaluate_if = WORKFLOW["jobs"]["evaluate"]["if"]
+    resolve_if = WORKFLOW["jobs"]["resolve-head"]["if"]
+    assert "github.event.pull_request.draft != true" in evaluate_if
+    assert "github.event.check_run.name == 'DCO'" in evaluate_if
+    assert "github.event.check_run.app.slug == 'dco'" in evaluate_if
+    assert "github.event.workflow_run.pull_requests[0].draft" not in evaluate_if
+    assert "github.event.check_run.pull_requests[0].draft" not in evaluate_if
+    assert "github.event.check_run.conclusion" not in evaluate_if
+    assert "github.event.issue.state == 'open'" in evaluate_if
+    assert "github.event.issue.state == 'open'" in resolve_if
+    assert WORKFLOW["jobs"]["evaluate"]["concurrency"]["cancel-in-progress"] is False
+
+
 def test_all_status_writers_share_the_head_lock_even_when_resolution_is_skipped() -> None:
     evaluate = WORKFLOW["jobs"]["evaluate"]
     assert evaluate["needs"] == ["resolve-head", "request-automerge"]
