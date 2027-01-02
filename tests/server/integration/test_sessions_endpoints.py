@@ -16,6 +16,7 @@ import asyncio
 import json
 import math
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
@@ -57,6 +58,7 @@ from omnigent.server.schemas import PaginatedList
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.session_recovery import SessionRecovery
 from omnigent.spec.types import SkillSpec
+from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -5056,51 +5058,83 @@ async def test_list_sessions_exposes_pending_elicitations_count(
     pending_elicitations.reset_for_tests()
 
 
-async def test_list_sessions_pending_count_falls_back_to_row_for_bound_session(
+@pytest.mark.parametrize(
+    ("prompt_holder", "runner_stamp_age_s", "tunnel_on_this_replica", "expected_count"),
+    [
+        pytest.param("row", 0, False, 2, id="row-runner-live-on-another-replica"),
+        pytest.param("row", None, False, 0, id="row-runner-disconnected"),
+        pytest.param("row", RUNNER_LIVENESS_TTL_S + 1, False, 0, id="row-runner-stamp-expired"),
+        pytest.param(
+            "row", RUNNER_LIVENESS_TTL_S + 1, True, 2, id="row-runner-tunnel-here-stamp-expired"
+        ),
+        pytest.param("index", None, False, 0, id="index-runner-disconnected"),
+    ],
+)
+async def test_list_sessions_pending_count_for_bound_session_follows_runner_liveness(
+    app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
+    prompt_holder: str,
+    runner_stamp_age_s: int | None,
+    tunnel_on_this_replica: bool,
+    expected_count: int,
 ) -> None:
-    """A runner-bound session surfaces its persisted pending count when the
-    local in-memory index is empty (the cross-replica fallback).
+    """A runner-bound session lists its pending count only while its runner is up.
 
     The tunnel-holding replica writes ``pending_elicitation_count`` to the
-    row; a replica that does NOT hold the tunnel has an empty
-    ``pending_elicitations`` index for that session and must fall back to
-    the row so a parked approval isn't hidden. ``_build_session_list_item``
-    only consults the row when the session is runner-bound — this pins that
-    fallback fires for a bound session, complementing
-    ``test_list_sessions_exposes_pending_elicitations_count`` (which covers
-    the index-authoritative, unbound path).
+    row, so a replica without the tunnel (and an empty index) falls back to
+    the row instead of hiding a parked approval. A runner that is gone left
+    no prompt to show, so its count reads as zero from either source, as the
+    updates stream reports it. Complements
+    ``test_list_sessions_exposes_pending_elicitations_count`` (the unbound path).
 
+    :param app: The app behind ``client``; its tunnel registry may get the runner.
     :param client: Test HTTP client backed by the real app.
     :param db_uri: The app's DB, opened directly to seed the row the way a
         different replica's live-state write would have.
+    :param prompt_holder: ``"row"`` seeds the persisted count; ``"index"``
+        seeds only this replica's in-memory index.
+    :param runner_stamp_age_s: Age of the ``runner_last_seen`` stamp in
+        seconds, or ``None`` when a disconnect cleared it.
+    :param tunnel_on_this_replica: Whether this replica holds the runner's tunnel.
+    :param expected_count: The listed pending count.
     """
     from omnigent.runtime import pending_elicitations
-    from omnigent.stores.conversation_store.sqlalchemy_store import (
-        SqlAlchemyConversationStore,
-    )
+    from omnigent.server import session_live_state
 
     agent = await create_test_agent(client)
     session = await _create_session(client, agent["id"])
     session_id = session["id"]
+    runner_id = "runner_bound_pending"
 
-    # Bind a runner and seed the persisted count directly — simulating the
-    # tunnel-holding replica's row write. THIS replica's index stays empty
-    # (no record_publish here), so a correct read falls back to the row.
     pending_elicitations.reset_for_tests()
     store = SqlAlchemyConversationStore(db_uri)
-    assert store.set_runner_id(session_id, "runner_other_replica")
-    store.set_pending_elicitation_count(session_id, 2)
+    assert store.set_runner_id(session_id, runner_id)
+    if prompt_holder == "row":
+        store.set_pending_elicitation_count(session_id, 2)
+    else:
+        pending_elicitations.record_publish(
+            session_id,
+            {"type": "response.elicitation_request", "elicitation_id": "elicit_offline"},
+        )
+        session_live_state.submit("drain", lambda: None).result(timeout=10)
+        conversation = store.get_conversation(session_id)
+        assert conversation is not None and conversation.pending_elicitation_count == 1
+        # A lost row-mirror write leaves the prompt only in this replica's index.
+        store.set_pending_elicitation_count(session_id, 0)
+    if runner_stamp_age_s is not None:
+        store.touch_runner_liveness([runner_id], int(time.time()) - runner_stamp_age_s)
+    if tunnel_on_this_replica:
+        register_test_runner(app, runner_id)
 
     resp = await client.get("/v1/sessions")
     assert resp.status_code == 200
     row = next((r for r in resp.json()["data"] if r["id"] == session_id), None)
     assert row is not None
-    # Index empty + row=2 + runner-bound → fallback surfaces the row's count.
-    assert row["pending_elicitations_count"] == 2
+    assert row["pending_elicitations_count"] == expected_count
 
     store.set_pending_elicitation_count(session_id, 0)
+    pending_elicitations.reset_for_tests()
 
 
 @pytest.mark.parametrize(
@@ -5149,6 +5183,8 @@ async def test_get_session_repairs_stale_pending_count_from_a_complete_index(
         register_test_runner(app, "runner_stale_pending")
     store = SqlAlchemyConversationStore(db_uri)
     assert store.set_runner_id(session_id, "runner_stale_pending")
+    if not holds_runner:
+        store.touch_runner_liveness(["runner_stale_pending"], int(time.time()))
     store.set_pending_elicitation_count(session_id, 1)
     if child_runner is not None:
         child = store.create_conversation(

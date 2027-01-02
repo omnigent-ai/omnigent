@@ -298,6 +298,7 @@ from omnigent.server.routes._sessions.helpers import (
     _validated_cost_control_mode_override,
     _validated_subagent_routing_override,
     reconcile_orphaned_running_status,
+    runner_tunnel_is_up,
     tunnel_is_local,
 )
 from omnigent.server.routes._sessions.orchestration import (
@@ -4859,6 +4860,8 @@ def register_core_routes(
         page = reads.page
         family_info = reads.family_info
         user_is_admin = reads.user_is_admin
+        tunnel_registry = getattr(request.app.state, "tunnel_registry", None)
+        offline_runner_session_ids: set[str] = set()
         items: list[SessionListItem] = []
         for batch in reads.batches:
             list_batch = batch.conversations
@@ -4890,6 +4893,16 @@ def register_core_routes(
                     == LEVEL_OWNER
                 ),
             )
+            if tunnel_registry is not None:
+                liveness_now = int(time.time())
+                offline_runner_session_ids.update(
+                    conv.id
+                    for conv in list_batch
+                    if conv.runner_id is not None
+                    and not runner_tunnel_is_up(
+                        conv.runner_id, conv.runner_last_seen, tunnel_registry, now=liveness_now
+                    )
+                )
             # Build items after reconciliation so each settled row reads its new
             # status straight from the (now-updated) cache.
             items.extend(
@@ -4917,6 +4930,10 @@ def register_core_routes(
             item.family = family_info.get(item.id)
             if item.family and item.family.pinned and item.family.representative_id == item.id:
                 item.labels[PINNED_LABEL_KEY] = item.family.pinned_at or "1"
+            # A dead runner's prompts died with it, but its stored count and this
+            # replica's index outlive it; the updates stream also reads them as 0.
+            if item.id in offline_runner_session_ids:
+                item.pending_elicitations_count = 0
         # Skip per-item liveness (runner_online / host_online) to keep connectivity
         # and host queries off GET /v1/sessions; web clients get liveness from WS
         # /v1/sessions/updates (preserved across HTTP refreshes) and /health.
