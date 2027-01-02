@@ -1,0 +1,6 @@
+Vendor/
+*.xcodeproj/
+*.xcworkspace/
+Derived/
+.swiftpm/
+.build/
