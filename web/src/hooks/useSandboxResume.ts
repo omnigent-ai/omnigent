@@ -4,12 +4,12 @@
 
 import { useCallback } from "react";
 
+import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { useSession } from "@/hooks/useSession";
 import { livenessRowFromSession, useSessionLiveness } from "@/hooks/useSessionLiveness";
 import { useSessionActive } from "@/hooks/useWorkspaceChangedFiles";
 import { sandboxResumeDisplay, type SandboxResumeStatus } from "@/lib/sandboxResume";
 import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
-import { useChatStore } from "@/store/chatStore";
 import { type CommandAvailability, HIDDEN } from "@/store/paletteCommands";
 import {
   resumeSandbox,
@@ -45,9 +45,7 @@ export function useSandboxResume(sessionId: string | null | undefined): SandboxR
   // The resume ends, or fails on a launch error, from what this session's host reports.
   useSandboxResumeObserver(sessionId);
   const resume = useSandboxResumeState(sessionId);
-  const launch = useChatStore((state) =>
-    state.conversationId === sessionId ? state.sandboxStatus : null,
-  );
+  const launch = useConversationEntryValue(sessionId ?? null, (state) => state.sandboxStatus);
   const reportedLaunch = launch ?? session?.sandboxStatus ?? null;
   const launchInProgress =
     !!session?.hostResumable && reportedLaunch !== null && !isSandboxLaunchStopped(reportedLaunch);

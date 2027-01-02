@@ -1,12 +1,15 @@
+import type * as UseRunnerHealthModule from "@/hooks/useRunnerHealth";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
-import { act, render, renderHook, screen } from "@testing-library/react";
+import { act, fireEvent, render, renderHook, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toast } from "sonner";
 
 import { retrySession } from "@/lib/sessionsApi";
 import type { SandboxStatus } from "@/lib/types";
 import { SandboxResumeNotice } from "@/components/SandboxResumeNotice";
 import { SANDBOX_RESUME_TIMED_OUT, SANDBOX_RESUME_TOTAL_LIMIT_MS } from "@/lib/sandboxResume";
 import { useChatStore } from "@/store/chatStore";
+import { conversationRegistry } from "@/store/conversationRegistry";
 import {
   resetSandboxResumes,
   resumeSandbox,
@@ -39,7 +42,10 @@ vi.mock("@/hooks/useSessionLiveness", () => ({
     return { kind: fixture.liveness };
   },
 }));
-vi.mock("@/hooks/useRunnerHealth", () => ({ refreshRunnerHealth: vi.fn() }));
+vi.mock("@/hooks/useRunnerHealth", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseRunnerHealthModule>()),
+  refreshRunnerHealth: vi.fn(),
+}));
 vi.mock("@/hooks/RunnerHealthProvider", () => ({
   useSessionHostOnline: () => fixture.hostOnline,
 }));
@@ -57,6 +63,8 @@ beforeEach(() => {
   fixture.turnActive = false;
   fixture.session = { hostResumable: true, sandboxStatus: null };
   useChatStore.setState({ conversationId: null, sandboxStatus: null });
+  // A session's launch stage lives in its registry entry, which outlives the open chat.
+  conversationRegistry.clear();
 });
 afterEach(() => {
   resetSandboxResumes();
@@ -73,6 +81,7 @@ describe("useSandboxResume", () => {
 
   it.each([
     ["the open session's chat store", "store"],
+    ["a grid cell's own conversation entry", "entry"],
     ["the session snapshot", "snapshot"],
   ] as const)(
     "shows a launch the server reports in %s as resuming, without sending a resume",
@@ -81,6 +90,8 @@ describe("useSandboxResume", () => {
       if (source === "store") {
         useChatStore.setState({ conversationId: "session" });
         useChatStore.setState({ sandboxStatus: provisioning });
+      } else if (source === "entry") {
+        conversationRegistry.acquire("session").setState({ sandboxStatus: provisioning });
       } else {
         fixture.session = { hostResumable: true, sandboxStatus: provisioning };
       }
@@ -143,6 +154,30 @@ describe("useSandboxResume", () => {
     fixture.session = { hostResumable: false, sandboxStatus: provisioning };
     const { result } = renderHook(() => useSandboxResume("session"));
     expect(result.current.status).toBe("none");
+  });
+
+  it("keeps a failure that came after its notice left for the notice's return, with no toast", async () => {
+    let reject!: (error: Error) => void;
+    vi.mocked(retrySession).mockReturnValue(
+      new Promise((_resolve, fail) => {
+        reject = fail;
+      }),
+    );
+    const notice = render(<SandboxResumeNotice sessionId="session" purpose="browse files" />);
+    fireEvent.click(screen.getByTestId("sandbox-resume-button"));
+    // The user opens another session before the request answers.
+    notice.unmount();
+    await act(async () => {
+      reject(new Error("managed host wake timed out"));
+    });
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(useSandboxResumeStore.getState().bySession.session?.phase).toBe("failed");
+
+    render(<SandboxResumeNotice sessionId="session" purpose="browse files" />);
+    const back = screen.getByTestId("sandbox-resume-notice");
+    expect(back).toHaveAttribute("data-status", "failed");
+    expect(back).toHaveTextContent("Couldn't resume the sandbox: managed host wake timed out");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
   it("follows the session's own resume while it runs", async () => {

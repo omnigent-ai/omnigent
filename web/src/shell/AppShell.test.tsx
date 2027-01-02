@@ -88,7 +88,7 @@ import { writeOpenLinksInApp } from "@/lib/linkOpenPreferences";
 import { maybeOpenLinkInApp } from "@/lib/openLinkInApp";
 import { readSessionWorkspaceState, writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
-import { useSessionReconnect } from "@/hooks/useSessionReconnect";
+import { resetSandboxResumes, resumeSandbox } from "@/store/sandboxResume";
 import { writeWorkspacePanelDefault } from "@/lib/workspacePanelPreferences";
 import { writePinnedWorkspaceTabs } from "@/lib/workspaceTabPreferences";
 
@@ -739,14 +739,9 @@ function sessionShellTree(
 
 function SandboxAutoWakeProbe({ canWake }: { canWake: boolean | null }) {
   const { conversationId } = useParams<{ conversationId: string }>();
-  const { reconnect } = useSessionReconnect({
-    sessionId: conversationId ?? null,
-    hostId: "sandbox-1",
-    hostResumable: true,
-    hostOnline: false,
-    isOwner: true,
+  useSandboxAutoWake(conversationId, canWake, () => {
+    if (conversationId) void resumeSandbox(conversationId);
   });
-  useSandboxAutoWake(conversationId, canWake, () => void reconnect());
   return null;
 }
 
@@ -983,6 +978,7 @@ afterEach(() => {
   shellRunner.held = null;
   toast.dismiss();
   cleanup();
+  resetSandboxResumes();
   vi.useRealTimers();
 });
 

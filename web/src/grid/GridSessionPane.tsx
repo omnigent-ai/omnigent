@@ -42,7 +42,17 @@ import { useWorkspaceResources } from "@/shell/useWorkspaceResources";
 import { supportsBrowser } from "@/lib/nativeBridge";
 import { isNativeWrapper, nativeCodingAgentForSubagentWrapper } from "@/lib/nativeCodingAgents";
 import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
-import { isOwnerLevel } from "@/lib/permissionsApi";
+import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { isSandboxResumeActive } from "@/lib/sandboxResume";
+import { isSandboxLaunchStopped } from "@/lib/sandboxStatus";
+import { canAutoWakeSandbox, useSandboxAutoWake } from "@/hooks/useSandboxAutoWake";
+import {
+  resumeSandbox,
+  resumeSandboxOrThrow,
+  useSandboxResumeObserver,
+  useSandboxResumeState,
+} from "@/store/sandboxResume";
+import { subAgentComposerLabel } from "@/shell/subagentLabel";
 import type { Session } from "@/lib/types";
 import { retrySession } from "@/lib/sessionsApi";
 import { readOnlyReasonForSessionLabels } from "@/lib/sessionCapabilities";
@@ -154,6 +164,25 @@ export function GridSessionPane({
     launchedAt: state.runnerLaunchedAt,
   });
   const unreachable = liveness.kind === "host_offline" || liveness.kind === "local_stranded";
+  // A cell's file links and view actions wake its asleep sandbox with the full-screen view's gates.
+  const wakeLaunch = state.sandboxStatus ?? session?.sandboxStatus ?? null;
+  useSandboxAutoWake(
+    sessionId,
+    !session || liveness.kind === "unknown"
+      ? null
+      : canAutoWakeSandbox({
+          asleep: liveness.kind === "host_asleep",
+          launching: wakeLaunch !== null && !isSandboxLaunchStopped(wakeLaunch),
+          canEdit:
+            isEditorLevel(permissionLevel) &&
+            readOnlyReasonForSessionLabels(session, null) === null &&
+            !subAgentComposerLabel(session),
+          status: session.status,
+        }),
+    () => void resumeSandbox(sessionId),
+  );
+  useSandboxResumeObserver(sessionId);
+  const sandboxResuming = isSandboxResumeActive(useSandboxResumeState(sessionId));
   const permission = useGridPermissionControl(session, permissionLevel, unreachable);
   const wrapper = session?.labels?.["omnigent.wrapper"];
   const isClaudeNative = wrapper === "claude-code-native-ui";
@@ -248,10 +277,12 @@ export function GridSessionPane({
         !!session?.createdAt &&
         Date.now() / 1000 - session.createdAt < STARTING_GRACE_S));
   const resume = useCallback(async () => {
+    // An asleep sandbox joins its shared resume, so Resume never races another wake.
+    if (liveness.kind === "host_asleep") return resumeSandboxOrThrow(sessionId);
     const result = await retrySession(sessionId);
     if (!result.recovered)
       throw new Error("The session is already connected; no recovery was performed");
-  }, [sessionId]);
+  }, [sessionId, liveness.kind]);
   const deleteTerminal = useDeleteTerminal(sessionId);
   // Shells whose kill is in flight; a bulk close kills several at once, and the
   // mutation's ``variables`` holds only the last.
@@ -566,6 +597,7 @@ export function GridSessionPane({
                           appearance="composer"
                           readOnly={!canEdit}
                           launch={state.sandboxStatus}
+                          starting={sandboxResuming}
                         />
                         <GridPermissionPicker permission={permission} />
                       </>
