@@ -348,11 +348,11 @@ class _ChildExit(SystemExit):
 
 
 def _wait_ready(
-    children: list[subprocess.Popen[bytes]], client: httpx.Client, shutdown: threading.Event
+    children: list[subprocess.Popen[bytes]], client: httpx.Client, stop_signals: list[int]
 ) -> None:
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
-        if shutdown.is_set():
+        if stop_signals:
             raise _ChildExit(0)
         for child in children:
             if child.poll() is not None:
@@ -550,10 +550,11 @@ def run_pair(
     lease.shutdown_grace_s = shutdown_grace(shutdown_drain_s)
     lease.local = canonical or os.environ.get("OMNIGENT_PLANE_LOCAL_PAIR") == "1"
     read_fd, write_fd = os.pipe()
-    shutdown = threading.Event()
+    # Not a threading.Event: a signal arriving while wait() holds its lock would deadlock.
+    stop_signals: list[int] = []
     previous = {}
     for signum in (signal.SIGINT, signal.SIGTERM):
-        previous[signum] = signal.signal(signum, lambda *_: shutdown.set())
+        previous[signum] = signal.signal(signum, lambda received, _: stop_signals.append(received))
     env = {
         **os.environ,
         TOKEN: secrets.token_hex(32),
@@ -587,17 +588,17 @@ def run_pair(
                     timeout=1,
                     headers={"X-Omnigent-Plane-Token": env[TOKEN]},
                 ) as client:
-                    _wait_ready(children, client, shutdown)
+                    _wait_ready(children, client, stop_signals)
             else:
                 with httpx.Client(base_url=url, timeout=1, trust_env=False) as client:
-                    _wait_ready(children, client, shutdown)
+                    _wait_ready(children, client, stop_signals)
         lease.write(children, url, ready=True)
         if canonical:
             from omnigent.host.local_server import register_local_server
 
             register_local_server(port, two_process=True)
         click.echo(f"Two-process server ready at {url}")
-        while not shutdown.wait(0.1):
+        while not stop_signals:
             for plane, child in zip(("project", "session"), children, strict=True):
                 if child.poll() is not None:
                     click.echo(
@@ -606,6 +607,7 @@ def run_pair(
                         err=True,
                     )
                     raise _ChildExit(child.returncode)
+            time.sleep(0.1)
     except _ChildExit as exc:
         assert isinstance(exc.code, int)
         outcome = exc.code
