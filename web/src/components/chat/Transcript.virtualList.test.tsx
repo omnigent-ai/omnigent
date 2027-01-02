@@ -50,7 +50,24 @@ const assistantBubble: Extract<Bubble, { kind: "assistant" }> = {
   items: [{ kind: "text", itemId: "assistant-1", text: "hello back", final: true }],
 };
 
-it("omits hidden sub-agent wakes from visible row geometry", () => {
+const failedAssistantBubble: Extract<Bubble, { kind: "assistant" }> = {
+  kind: "assistant",
+  responseId: "response-failed",
+  stableId: "response-failed",
+  lifecycle: "failed",
+  error: null,
+  items: [
+    {
+      kind: "error",
+      itemId: "error-failed",
+      message: "Required terminal exited unexpectedly",
+      source: "execution",
+      code: "required_terminal_exited",
+    },
+  ],
+};
+
+it("omits empty assistant rows and hidden sub-agent wakes from visible row geometry", () => {
   const wake: Bubble = {
     kind: "user",
     itemId: "wake",
@@ -66,7 +83,13 @@ it("omits hidden sub-agent wakes from visible row geometry", () => {
     itemId: "timer",
     content: [{ type: "input_text", text: "[System: timer reminder fired]" }],
   };
-  const bubbles = [assistantBubble, wake, timer, bubble];
+  const empty: Bubble = { ...assistantBubble, items: [] };
+  const whitespace: Bubble = {
+    ...assistantBubble,
+    lifecycle: "streaming",
+    items: [{ kind: "text", itemId: null, text: " ", final: false }],
+  };
+  const bubbles = [assistantBubble, wake, timer, bubble, empty, whitespace];
   const visible = visibleTranscriptBubbles(bubbles);
 
   expect(visible).toEqual([assistantBubble, timer, bubble]);
@@ -203,6 +226,28 @@ function messageList(bubbles: Bubble[], showsWorking: boolean, sessionIdle: bool
   );
 }
 
+function recoveryList(disableVirtualization: boolean, recoveryDisabled: boolean) {
+  return (
+    <Conversation>
+      <ConversationContent>
+        <VirtualBubbleList
+          bubbles={[failedAssistantBubble]}
+          scrollEl={document.createElement("div")}
+          lastAssistantIndex={0}
+          showsWorking={false}
+          sessionIdle
+          conversationId="conv-retry"
+          hasTasks={false}
+          disableVirtualization={disableVirtualization}
+          recoveryDisabled={recoveryDisabled}
+          loadingMoreHistory={false}
+          onGeometryChange={vi.fn()}
+        />
+      </ConversationContent>
+    </Conversation>
+  );
+}
+
 function actionFooter(button: HTMLElement): HTMLElement {
   return button.parentElement!.parentElement!;
 }
@@ -241,13 +286,13 @@ it("remeasures scrollMargin when task padding changes without changing bubbles",
     const row = view.container.querySelector<HTMLElement>('[data-index="1"]')!;
     expect(row).toHaveAttribute("data-bubble-key", "user:user-1");
     const wrapper = row.parentElement!;
-    expect(wrapper).toHaveStyle("padding-top: 216px; padding-bottom: 216px");
+    expect(wrapper).toHaveStyle("padding-top: 224px; padding-bottom: 224px");
     wrapper.getBoundingClientRect = () => ({ top: 64 }) as DOMRect;
 
     view.rerender(list(true, scrollEl, vi.fn(), false, bubbles));
 
     await waitFor(() => expect(vi.mocked(useVirtualizer).mock.lastCall?.[0].scrollMargin).toBe(64));
-    expect(wrapper).toHaveStyle("padding-top: 216px; padding-bottom: 216px");
+    expect(wrapper).toHaveStyle("padding-top: 224px; padding-bottom: 224px");
   } finally {
     vi.mocked(useVirtualizer).mockImplementation(passThrough);
   }
@@ -343,6 +388,23 @@ it("renders every bubble in normal flow after native find, keeping the selected 
     vi.mocked(useVirtualizer).mockImplementation(passThrough);
   }
 });
+
+it.each([
+  { path: "non-virtualized", disableVirtualization: true },
+  { path: "virtualized", disableVirtualization: false },
+])(
+  "hides recovery actions on the $path bubble-list path when read-only",
+  async ({ disableVirtualization }) => {
+    const view = render(recoveryList(disableVirtualization, true));
+
+    await screen.findByRole("button", { name: /terminal exited unexpectedly/i });
+    expect(screen.queryByRole("button", { name: "Resume session" })).toBeNull();
+
+    view.rerender(recoveryList(disableVirtualization, false));
+
+    expect(await screen.findByRole("button", { name: "Resume session" })).toBeInTheDocument();
+  },
+);
 
 it("keeps actions visible only on a final assistant message while idle", () => {
   const bubbles: Bubble[] = [bubble, assistantBubble, { kind: "compaction", itemId: "compact-1" }];

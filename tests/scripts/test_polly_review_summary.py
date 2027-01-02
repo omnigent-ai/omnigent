@@ -3993,6 +3993,9 @@ def test_single_changed_test_file_accepts_case_only_rows(case: str, reference: s
     [
         "test_route[/v1/items]",
         "**test_route[/v1/items]**",
+        "`[dead]`",
+        "`[None]`, `[dead]`",
+        "[sign_in_pending]",
         "test_a, test_b",
         "test_route[/v1/items], test_route[/v2/items]",
     ],
@@ -4088,7 +4091,7 @@ def test_single_file_requires_exact_path_in_tests(reference: str) -> None:
         )
 
 
-@pytest.mark.parametrize("label", ["**", "` `"])
+@pytest.mark.parametrize("label", ["**", "` `", "[]", "`[ ]`"])
 def test_single_file_rejects_empty_case_label(label: str) -> None:
     review = _REVIEW.replace("tests/test_parser.py::test_empty", label).replace(
         "### Tests\n", "### Tests\nChanged file: `tests/test_parser.py`.\n"
@@ -4151,8 +4154,11 @@ def test_workflow_inserts_computed_summary_before_secret_scan_and_publication(
     gh.chmod(0o755)
     for name in ("Build review summary", "Post review comment"):
         step = next(step for step in steps if step["name"] == name)
-        script = step["run"].replace(".github/scripts/polly-review-summary.py", str(_SCRIPT))
+        script = step["run"].replace(
+            ".github/scripts/polly-review-summary.py", "__POLLY_REVIEW_SUMMARY_SCRIPT__"
+        )
         script = script.replace("/tmp/", str(tmp_path) + "/")
+        script = script.replace("__POLLY_REVIEW_SUMMARY_SCRIPT__", str(_SCRIPT))
         result = subprocess.run(
             ["bash", "-e", "-o", "pipefail", "-c", script],
             cwd=tmp_path,
@@ -4329,3 +4335,21 @@ def test_linked_issues_lookup_failure_records_unavailable(
     assert detail in result.stdout
     assert result.stdout.count("\n") == 1
     assert json.loads((tmp_path / "linked_issues.json").read_text()) is None
+
+
+def test_process_logs_skip_links_configs_and_special_files(tmp_path):
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "runner").mkdir()
+    (logs / "runner/run.log").write_text("process evidence")
+    secret = tmp_path / "secret"
+    secret.write_text("do not export")
+    (logs / "config.yaml").write_text("private config")
+    (logs / "symlink.log").symlink_to(secret)
+    (logs / "directory-link").symlink_to(tmp_path, target_is_directory=True)
+    os.link(secret, logs / "hardlink.log")
+    os.mkfifo(logs / "pipe.log")
+    assert dict(_HELPERS["process_logs"](logs)) == {"runner/run.log": "process evidence"}
+    alias = tmp_path / "alias"
+    alias.symlink_to(logs, target_is_directory=True)
+    assert dict(_HELPERS["process_logs"](alias)) == {}

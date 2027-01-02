@@ -39,8 +39,11 @@ vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
 }));
 vi.mock("@/store/chatStore", () => ({ useChatStore: () => undefined }));
 
+import { captureDownloads } from "@/test/downloadTestHelpers";
+import { SLICE_KEY_PARAM } from "@/lib/routingKey";
 import { clearHostKeyless, markHostKeyless, setSessionHost } from "@/lib/sessionHost";
 import {
+  downloadApiFile,
   downloadWorkspaceFile,
   fetchFileContent,
   fetchFileContentViaRest,
@@ -70,13 +73,18 @@ describe("downloadWorkspaceFile base-path handling", () => {
   it("prefixes the standalone download anchor with the configured base path", async () => {
     window.__OMNIGENT_BASE_PATH__ = "/proxy/6767";
     isDatabricksWorkspace.mockReturnValue(false);
-    const appendSpy = vi.spyOn(document.body, "append").mockImplementation(() => {});
+    const downloads = captureDownloads();
+    const content = "/v1/projects/project/files/file/content";
 
     await downloadWorkspaceFile("sess_abc", "src/main.py");
+    await downloadApiFile(content, "notes.txt");
+    await downloadWorkspaceFile("temp:project-file:project:file", "demo.webm");
 
-    expect(appendSpy).toHaveBeenCalledTimes(1);
-    const anchor = appendSpy.mock.calls[0]?.[0] as HTMLAnchorElement;
-    expect(anchor.getAttribute("href")).toBe(`/proxy/6767${RAW_URL}`);
+    expect(downloads).toEqual([
+      [`/proxy/6767${RAW_URL}`, "main.py"],
+      [`/proxy/6767${content}?${SLICE_KEY_PARAM}=project`, "notes.txt"],
+      [`/proxy/6767${content}?${SLICE_KEY_PARAM}=project`, "demo.webm"],
+    ]);
     expect(authenticatedFetch).not.toHaveBeenCalled();
   });
 
@@ -207,5 +215,15 @@ describe("workspaceFileMediaUrl", () => {
     setSessionHost("sess_abc", "host_1");
     markHostKeyless("host_1");
     expect(workspaceFileMediaUrl("sess_abc", "demo.mp4")).toBe(`https://ws.example${MEDIA_URL}`);
+  });
+
+  it("routes a project file's media load by its project, or fetches without a resolver", () => {
+    const id = "temp:project-file:proj_1:file_1";
+
+    expect(workspaceFileMediaUrl(id, "demo.webm")).toBe(
+      "https://ws.example/v1/projects/proj_1/files/file_1/content?omnigent_slice_key=proj_1",
+    );
+    resolveMediaUrl.mockReturnValue(null);
+    expect(workspaceFileMediaUrl(id, "demo.webm")).toBeNull();
   });
 });

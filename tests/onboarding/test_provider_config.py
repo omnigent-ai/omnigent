@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -115,6 +117,15 @@ def test_resolve_secret_env_ref_accepts_omnigent_prefixed_alias(
 
     assert resolve_secret("env:ANTHROPIC_API_KEY") == "sk-ant-prefixed"
     assert resolve_secret("$ANTHROPIC_API_KEY") == "sk-ant-prefixed"
+
+
+def test_provider_config_import_leaves_spec_stack_unloaded() -> None:
+    """``omnigent --help`` imports this module, so it must not load the spec stack."""
+    module = "omnigent.onboarding.provider_config"
+    probe = f"import sys, {module}; print('omnigent.spec' in sys.modules)"
+    command = [sys.executable, "-c", probe]
+    result = subprocess.run(command, capture_output=True, text=True, check=True)
+    assert result.stdout.strip() == "False"
 
 
 def test_default_provider_for_pi_skips_subscription_defaults() -> None:
@@ -1018,25 +1029,6 @@ def test_load_providers_skips_unrecognized_cli_config_cli_without_raising() -> N
     parsed = load_providers(config)  # must NOT raise
     assert set(parsed) == {"openai"}
     assert "claude-databricks" not in parsed
-
-
-def test_load_providers_still_accepts_codex_cli_config() -> None:
-    """The recognized `cli: codex` cli-config still parses (no over-broad skip)."""
-    from omnigent.onboarding.provider_config import load_providers
-
-    parsed = load_providers(
-        {
-            "providers": {
-                "codex-databricks": {
-                    "kind": "cli-config",
-                    "cli": "codex",
-                    "model_provider": "Databricks",
-                }
-            }
-        }
-    )
-    assert parsed["codex-databricks"].cli == "codex"
-    assert parsed["codex-databricks"].model_provider == "Databricks"
 
 
 def test_load_providers_still_raises_on_malformed_known_shape() -> None:

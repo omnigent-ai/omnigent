@@ -125,7 +125,7 @@ export function PullRequestReviewMenu({ state }: { state: PullRequestDetailsStat
   );
 }
 
-/** `account`'s latest review state among the PR's reviewers, for a host review's Check Again. */
+/** `account`'s latest review state among the PR's reviewers, for a host review's Check again. */
 function hostReviewStateOf(
   reviewers: readonly PullRequestReviewer[] | undefined,
   account: string | null | undefined,
@@ -384,7 +384,7 @@ function HostReviewMenu({
   );
 }
 
-/** Keep as Draft's confirmation: a review GitHub did make would be sent twice. */
+/** Keep as draft's confirmation: a review GitHub did make would be sent twice. */
 function KeepAsDraftDialog({ keep }: { keep: ReviewSubmitController["keepAsDraft"] }) {
   return (
     <Dialog
@@ -405,7 +405,7 @@ function KeepAsDraftDialog({ keep }: { keep: ReviewSubmitController["keepAsDraft
           <Button variant="outline" onClick={keep.cancel}>
             Cancel
           </Button>
-          <Button onClick={keep.confirm}>Keep as Draft</Button>
+          <Button onClick={keep.confirm}>Keep as draft</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -437,7 +437,7 @@ function DiscardPendingReviewDialog({ finish }: { finish: PendingFinish }) {
             Cancel
           </Button>
           <Button variant="destructive" onClick={finish.discard.confirm}>
-            Discard Review
+            Discard review
           </Button>
         </DialogFooter>
       </DialogContent>
@@ -511,7 +511,7 @@ function PendingFinishSummary({
             Use GitHub’s
           </Button>
           <Button variant="link" size="sm" className="h-auto p-0" onClick={finish.keepMine}>
-            Keep Mine
+            Keep mine
           </Button>
         </div>
       )}
@@ -538,7 +538,7 @@ function PendingFinishSummary({
               disabled={finish.unresolved.hold.checking}
               onClick={finish.checkDiscard}
             >
-              {finish.unresolved.hold.checking ? "Checking…" : "Check Again"}
+              {finish.unresolved.hold.checking ? "Checking…" : "Check again"}
             </Button>
             <Button
               variant="link"
@@ -578,7 +578,7 @@ function ReviewSubmitForm({
     : null;
   const locked = status.kind === "submitting" || status.kind === "uncertain";
   const summaryId = useId();
-  // ⌘↵ submits from anywhere in the form, as Submit Review would: a verdict, a button, the
+  // ⌘↵ submits from anywhere in the form, as Submit review would: a verdict, a button, the
   // summary's tabs and formatting buttons. Where the summary's editor submits on ⌘↵ itself (its
   // text and its preview), it marks the key handled, and the form leaves it. Only there: a radio
   // marks every Enter handled too, and must still submit.
@@ -616,7 +616,7 @@ function ReviewSubmitForm({
           value={review.body}
           onChange={review.setBody}
           onSubmit={review.submit}
-          submitLabel="Submit Review"
+          submitLabel="Submit review"
           submitVerb="submit"
           size="comment"
           label="Review summary"
@@ -706,7 +706,7 @@ function ReviewSubmitForm({
               disabled={status.checking}
               onClick={review.checkAgain}
             >
-              {status.checking ? "Checking…" : "Check Again"}
+              {status.checking ? "Checking…" : "Check again"}
             </Button>
             <Button
               variant="link"
@@ -723,7 +723,7 @@ function ReviewSubmitForm({
                 className="h-auto p-0"
                 onClick={review.keepAsDraft.ask}
               >
-                Keep as Draft…
+                Keep as draft…
               </Button>
             )}
           </span>
@@ -743,11 +743,11 @@ function ReviewSubmitForm({
             }
             onClick={finish.discard.ask}
           >
-            Discard Review…
+            Discard review…
           </Button>
         )}
         <Button size="sm" disabled={reason !== null} onClick={review.submit}>
-          {status.kind === "submitting" ? "Submitting…" : "Submit Review"}
+          {status.kind === "submitting" ? "Submitting…" : "Submit review"}
         </Button>
       </div>
     </div>

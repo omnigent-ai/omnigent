@@ -149,15 +149,57 @@ describe("the header's account", () => {
   });
 
   it("is a plain label where there is nothing to switch to, or the host can't switch it", () => {
-    const { unmount } = renderTrigger(
-      account({ accounts: [{ login: "octo", active: true, state: "success", host: null }] }),
-    );
+    const only = [{ login: "octo", active: true, state: "success", host: null }];
+    const why = "The only GitHub account this session's host offers";
+    const label = () => screen.getByLabelText("Changes as @octo");
+    // Where the host could switch but offers just the account shown, the label says so.
+    let rendered = renderTrigger(account({ accounts: only }));
     expect(screen.queryByRole("button")).toBeNull();
-    expect(screen.getByLabelText("Changes as @octo")).toHaveTextContent("@octo");
-    unmount();
+    expect(label()).toHaveTextContent("@octo");
+    expect(label()).toHaveAttribute("title", `Changes as @octo. ${why}`);
+    expect(label()).toHaveAccessibleDescription(why);
+    rendered.unmount();
+
+    // Elsewhere there's no other account to explain: a host that can't switch, or whose
+    // one account isn't the one shown.
+    const cantSwitch = account({ accounts: only });
+    cantSwitch.info = { ...cantSwitch.info, capabilities: { account_switching: false } as never };
+    for (const unexplained of [
+      cantSwitch,
+      account({ accounts: [{ login: "octo-work", active: false, state: "success", host: null }] }),
+    ]) {
+      rendered = renderTrigger(unexplained);
+      expect(screen.queryByRole("button")).toBeNull();
+      expect(label()).toHaveAttribute("title", "Changes as @octo");
+      expect(label()).not.toHaveAttribute("aria-description");
+      rendered.unmount();
+    }
     served.methods = new Set();
-    renderTrigger(account());
-    expect(screen.queryByRole("button")).toBeNull();
+    for (const unserved of [account(), account({ accounts: only })]) {
+      rendered = renderTrigger(unserved);
+      expect(screen.queryByRole("button")).toBeNull();
+      expect(label()).not.toHaveAttribute("aria-description");
+      rendered.unmount();
+    }
+  });
+
+  it("names a managed user's login and offers to switch to the host's other account", async () => {
+    // What the host reports for gh's two github.com accounts, the active one a managed user's.
+    const hostAccounts = [
+      { login: "mona-cat_octo", active: true, state: "success", host: "github.com" },
+      { login: "monacat", active: false, state: "success", host: "github.com" },
+    ];
+    renderTrigger(account({ accounts: hostAccounts, selected_account: "mona-cat_octo" }));
+    const trigger = screen.getByRole("button", { name: "Changes as @mona-cat_octo. Change" });
+    expect(trigger).toHaveTextContent("@mona-cat_octo");
+    expect(screen.queryByText("Account unknown")).toBeNull();
+    await userEvent.click(trigger);
+    const menu = await screen.findByRole("menu");
+    expect(
+      within(menu)
+        .getAllByRole("menuitemradio")
+        .map((item) => item.textContent),
+    ).toEqual([expect.stringContaining("@mona-cat_octo"), expect.stringContaining("@monacat")]);
   });
 
   it("switches through the session that changes the PR, saying the choice is the repository's", async () => {
@@ -331,6 +373,28 @@ describe("shownLogin", () => {
     expect(shownLogin("octo-work")).toBe("octo-work");
     expect(shownLogin("a".repeat(39))).toBe("a".repeat(39));
     for (const bad of ["", "-octo", "octo-", "oc--to", "a".repeat(40), "octo cat", "<b>", null]) {
+      expect(shownLogin(bad)).toBeNull();
+    }
+  });
+
+  it("keeps a managed user's login, its `_` and enterprise code within GitHub's 39 characters", () => {
+    expect(shownLogin("mona-cat_octo")).toBe("mona-cat_octo");
+    const longest = `${"a".repeat(34)}_octo`;
+    expect(longest).toHaveLength(39);
+    expect(shownLogin(longest)).toBe(longest);
+    for (const bad of [
+      `${"a".repeat(35)}_octo`,
+      "mona_",
+      "_octo",
+      "mona__octo",
+      "mona_oc-to",
+      "mona_octo_cat",
+      "mona-_octo",
+      "monä_octo",
+      "mona_octé",
+      "mona_octo\n",
+      "mona\u0000_octo",
+    ]) {
       expect(shownLogin(bad)).toBeNull();
     }
   });

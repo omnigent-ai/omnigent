@@ -263,7 +263,7 @@ function CommitsStatusMessage({
 function CommitsPageStatus({ status, onRetry }: { status: CommitsTabStatus; onRetry: () => void }) {
   const retry = (
     <Button variant="outline" size="sm" onClick={onRetry}>
-      Try Again
+      Try again
     </Button>
   );
   switch (status.kind) {
@@ -532,7 +532,7 @@ function CommitDiffView({
   // The new page's states for the commit's changes, in the reference's shapes.
   const retryButton = (
     <Button variant="outline" size="sm" onClick={retryDiff}>
-      Try Again
+      Try again
     </Button>
   );
   const commitDiffState =

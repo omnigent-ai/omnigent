@@ -1,129 +1,160 @@
-"""A Factory project's stage document (format 1) and the checks on editing it."""
+"""Stage documents preserve older readers, bounded storage and private activity snapshots."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import pytest
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.stages import (
-    STAGES_MAX,
-    default_stages,
-    project_stages,
-    stage_change,
-    validate_stages,
-)
+from omnigent.factory.stages import STAGES_MAX, project_stages, validate_stages
+
+END_STAGES: dict[str, Any] = {
+    "stages": [
+        {"id": "open", "name": "Open"},
+        {"id": "review", "name": "Review"},
+        {"id": "merged", "name": "Merged", "is_complete": True},
+        {"id": "cancelled", "name": "Cancelled", "is_complete": True, "outcome": "cancelled"},
+    ]
+}
 
 
-def _document(*stages: tuple[str, str], **extra: Any) -> dict[str, Any]:
-    return {"stages": [{"id": stage_id, "name": name} for stage_id, name in stages], **extra}
+class _OlderStage(BaseModel):
+    """A stage as the older server's format-1 reader parses it, frozen here."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[a-z][a-z0-9_-]*$")]
+    name: str = Field(min_length=1, max_length=60)
+    instructions: str = Field(default="", max_length=500)
+    color: Literal["gray", "blue", "purple", "pink", "red", "orange", "amber", "green"] | None = (
+        None
+    )
+    icon: (
+        Literal[
+            "circle-dashed",
+            "circle",
+            "circle-dot",
+            "circle-check",
+            "clipboard-list",
+            "eye",
+            "clock",
+            "pause",
+            "search",
+            "flag",
+            "wrench",
+            "rocket",
+        ]
+        | None
+    ) = None
+    is_complete: bool = False
 
 
-def _refused(document: object) -> str:
-    with pytest.raises(OmnigentError) as refused:
-        validate_stages(document)
-    assert refused.value.code == ErrorCode.INVALID_INPUT
-    return str(refused.value)
+class _OlderStages(BaseModel):
+    """The older server's stage document: only the last stage ends tickets."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    stages: list[_OlderStage] = Field(min_length=1, max_length=20)
+    initial_stage_id: str | None = None
+
+    @model_validator(mode="after")
+    def _derive(self) -> _OlderStages:
+        last = len(self.stages) - 1
+        self.stages = [
+            stage.model_copy(update={"is_complete": index == last})
+            for index, stage in enumerate(self.stages)
+        ]
+        return self
 
 
-def test_a_stored_document_validates_unchanged_and_derives_its_ends() -> None:
-    stored = {
-        "stages": [
-            {
-                "id": "todo",
-                "name": "To do",
-                "instructions": "Triage first.",
-                "color": "blue",
-                "icon": "circle",
-                "is_complete": True,
-            },
-            {"id": "shipped", "name": "Shipped", "instructions": "", "is_complete": False},
-        ],
-        "initial_stage_id": "shipped",
-    }
-    stages = validate_stages(stored)
-    # The first stage is where tickets start and the last is complete, whatever was stored.
-    assert stages.initial_stage_id == "todo" and stages.initial.name == "To do"
+def test_stage_documents_round_trip_through_older_readers() -> None:
+    """Stored stages remain readable by an older server while outcomes survive its edits."""
+    stages = validate_stages(END_STAGES)
+    older = _OlderStages.model_validate(stages.document())
+    with pytest.raises(ValidationError):
+        _OlderStages.model_validate(stages.view())
+    assert (
+        project_stages({"stages": stages.document(), "stage_outcomes": stages.outcomes()})
+        == stages
+    )
+    restored = project_stages(
+        {"stages": older.model_dump(mode="json"), "stage_outcomes": stages.outcomes()}
+    )
+    assert [(stage.id, stage.outcome) for stage in restored.end_stages] == [
+        ("cancelled", "cancelled")
+    ]
+
+
+def test_legacy_documents_derive_their_initial_and_end_stages() -> None:
+    """Legacy positional flags and stored initial IDs cannot change where tickets start or end."""
+    stages = project_stages(
+        {
+            "stages": {
+                "stages": [
+                    {"id": "todo", "name": "To do", "is_complete": True},
+                    {"id": "shipped", "name": "Shipped", "is_complete": False},
+                ],
+                "initial_stage_id": "shipped",
+            }
+        }
+    )
+    assert stages.initial_stage_id == "todo"
     assert [stage.is_complete for stage in stages.stages] == [False, True]
-    assert validate_stages(stages.document()) == stages
-    assert stages.document()["stages"][0] == {
-        "id": "todo",
-        "name": "To do",
-        "instructions": "Triage first.",
-        "color": "blue",
-        "icon": "circle",
-        "is_complete": False,
-    }
-    assert stages.get("shipped") is not None and stages.get("open") is None
-
-
-def test_projects_without_a_document_use_the_default_stages() -> None:
-    defaults = default_stages()
-    assert [stage.id for stage in defaults.stages] == ["open", "in_progress", "review", "done"]
-    assert project_stages({}) == defaults
-    assert project_stages({"stages": _document(("a", "A"))}).initial_stage_id == "a"
-    with pytest.raises(OmnigentError):
-        project_stages({"stages": {"stages": []}})
 
 
 @pytest.mark.parametrize(
-    "document",
+    ("instructions", "name_length", "case_collision", "fits"),
     [
-        None,
-        [],
-        {"stages": []},
-        _document(*((f"s{index}", f"S{index}") for index in range(STAGES_MAX + 1))),
-        _document(("open", "Open"), ("open", "Again")),
-        _document(("open", "Open"), ("other", " open ")),
-        _document(("Open", "Open")),
-        _document(("1st", "First")),
-        _document(("open", "   ")),
-        _document(("open", "Open"), unknown=1),
-        {"stages": [{"id": "open", "name": "Open", "colour": "red"}]},
-        {"stages": [{"id": "open", "name": "Open", "color": "teal"}]},
-        {"stages": [{"id": "open", "name": "x" * 61}]},
-        {"stages": [{"id": "open", "name": "Open", "instructions": "x" * 501}]},
-        # Within every field limit, but too long once escaped for the config.
-        {
-            "stages": [
-                {"id": f"s{index}", "name": f"S{index}", "instructions": "漢" * 500}
-                for index in range(STAGES_MAX)
-            ]
-        },
+        ("i" * 500, 60, False, True),
+        ("漢" * 500, 60, False, False),
+        ("i" * 501, 60, False, False),
+        ("i" * 500, 61, False, False),
+        ("i" * 500, 60, True, False),
+    ],
+    ids=[
+        "maximum-plain",
+        "escaped-overflow",
+        "instructions-too-long",
+        "name-too-long",
+        "case-insensitive-names",
     ],
 )
-def test_invalid_documents_are_refused(document: object) -> None:
-    assert _refused(document).startswith("Invalid stages")
-
-
-def test_the_largest_plain_document_fits() -> None:
+def test_stage_document_storage_capacity(
+    instructions: str, name_length: int, case_collision: bool, fits: bool
+) -> None:
+    """Stage text and escaped storage stay bounded, with names unique regardless of case."""
     document = {
         "stages": [
             {
                 "id": f"s{index:02d}" + "x" * 60,
-                "name": f"{index:02d}" + "n" * 58,
-                "instructions": "i" * 500,
+                "name": f"{index:02d}" + "n" * (name_length - 2),
+                "instructions": instructions,
                 "color": "purple",
                 "icon": "clipboard-list",
             }
             for index in range(STAGES_MAX)
         ]
     }
-    assert len(validate_stages(document).stages) == STAGES_MAX
-
-
-def test_an_edit_moves_only_removed_stages_into_remaining_ones() -> None:
-    before = validate_stages(_document(("open", "Open"), ("doing", "Doing"), ("done", "Done")))
-    after = _document(("open", "Open"), ("done", "Done"))
-    change = stage_change(before, after, {"doing": "done"})
-    assert [stage.id for stage in change.stages.stages] == ["open", "done"]
-    assert {source: stage.id for source, stage in change.moves.items()} == {"doing": "done"}
-    # A removed stage may be left out of the moves; the write checks it's empty.
-    assert stage_change(before, after, {}).moves == {}
-    for moves in ({"open": "done"}, {"doing": "doing"}, {"doing": "missing"}, {"nope": "done"}):
+    if case_collision:
+        document["stages"][1]["name"] = document["stages"][0]["name"].upper()
+    if fits:
+        assert len(validate_stages(document).stages) == STAGES_MAX
+    else:
         with pytest.raises(OmnigentError) as refused:
-            stage_change(before, after, moves)
+            validate_stages(document)
         assert refused.value.code == ErrorCode.INVALID_INPUT
-    with pytest.raises(OmnigentError):
-        stage_change(before, {"stages": []}, {})
+
+
+def test_activity_snapshots_exclude_stage_instructions() -> None:
+    """Ticket activity snapshots omit a stage's working instructions."""
+    stage = validate_stages(
+        {"stages": [{"id": "done", "name": "Done", "instructions": "Private working notes."}]}
+    ).initial
+    assert stage.snapshot() == {
+        "id": "done",
+        "name": "Done",
+        "is_complete": True,
+        "outcome": "done",
+    }

@@ -9,9 +9,11 @@
 import { type ReactNode, useEffect } from "react";
 import {
   ArchiveIcon,
+  BellIcon,
   ArrowLeftIcon,
   BlocksIcon,
   BotIcon,
+  BrainIcon,
   DownloadIcon,
   GitBranchIcon,
   KeyboardIcon,
@@ -26,6 +28,7 @@ import {
   UsersIcon,
   VectorSquareIcon,
 } from "lucide-react";
+import { joinTitle } from "@/lib/documentTitle";
 import { Link, useLocation } from "@/lib/routing";
 import { Button } from "@/components/ui/button";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -33,13 +36,17 @@ import {
   adminGeneralSettingsAvailable,
   customAgentsSettingsEnabled,
   isSingleUserMode,
+  sharingSettingsAvailable,
+  userDirectoryAvailable,
 } from "@/lib/capabilities";
+import { isBootFallbackInfo } from "@/lib/bootCapabilities";
 import { useIsAdmin } from "@/hooks/useIsAdmin";
-import { isElectronShell } from "@/lib/nativeBridge";
+import { isElectronShell, isMacElectronShell } from "@/lib/nativeBridge";
 import { cn } from "@/lib/utils";
 import { SIDEBAR_ROW } from "./sidebarStyles";
 
 export type SettingsSectionId =
+  | "notifications"
   | "appearance"
   | "harnesses"
   | "custom-agents"
@@ -49,6 +56,7 @@ export type SettingsSectionId =
   | "mcp"
   | "shortcuts"
   | "import"
+  | "managed-memory"
   | "account"
   | "admin"
   | "members"
@@ -59,6 +67,7 @@ export type SettingsSectionId =
   | "updates";
 
 const SECTION_IDS: readonly SettingsSectionId[] = [
+  "notifications",
   "appearance",
   "harnesses",
   "custom-agents",
@@ -68,6 +77,7 @@ const SECTION_IDS: readonly SettingsSectionId[] = [
   "mcp",
   "shortcuts",
   "import",
+  "managed-memory",
   "account",
   "admin",
   "members",
@@ -102,9 +112,11 @@ interface SettingsNavGroup {
  * exists), so an SSO user can see who they're signed in as and sign out; it's
  * absent only in header single-user mode. The Admin group (Members / Policies)
  * appears for admins in ANY multi-user mode since both accounts and OIDC share
- * the `users.is_admin` flag and the server enforces admin on every route; the
- * Desktop group (Local CLI) appears only in the Electron shell. Harnesses is
- * left out when the deployment curated out every harness.
+ * the `users.is_admin` flag and the server enforces admin on every route;
+ * a `userDirectory` of false (no user directory to list) also hides Members, and
+ * a `sharingSettings` of false (no sharing setting an admin can change) hides
+ * Sharing. The Desktop group (Local CLI) appears only in the Electron shell.
+ * Harnesses is left out when the deployment curated out every harness.
  */
 export function settingsNavGroups(
   hasAuthSession: boolean,
@@ -116,6 +128,10 @@ export function settingsNavGroups(
   mcpEnabled = false,
   adminGeneralEnabled = false,
   harnessesOffered = true,
+  isMacDesktop = false,
+  memoryEnabled = false,
+  userDirectory = true,
+  sharingSettings = true,
 ): SettingsNavGroup[] {
   const harnesses: SettingsNavItem = {
     id: "harnesses",
@@ -128,6 +144,9 @@ export function settingsNavGroups(
     { id: "git", label: "Git", icon: GitBranchIcon },
     { id: "shortcuts", label: "Keyboard shortcuts", icon: KeyboardIcon, hideOnMobile: true },
     { id: "import", label: "Import sessions", icon: DownloadIcon },
+    ...(memoryEnabled
+      ? [{ id: "managed-memory" as const, label: "Manage memory", icon: BrainIcon }]
+      : []),
   ];
   if (!customAgentsEnabled && harnessesOffered) general.splice(2, 0, harnesses);
   // Provider credentials and MCP accounts have separate settings pages.
@@ -161,6 +180,9 @@ export function settingsNavGroups(
     groups.push({
       title: "Desktop",
       items: [
+        ...(isMacDesktop
+          ? [{ id: "notifications" as const, label: "Notifications", icon: BellIcon }]
+          : []),
         { id: "cli", label: "Local CLI", icon: TerminalIcon },
         { id: "updates", label: "Updates", icon: DownloadIcon },
       ],
@@ -174,11 +196,17 @@ export function settingsNavGroups(
   if (isAdmin) {
     // Members (manage other accounts) and Sharing (grant sessions to other
     // users) have no meaning in single-user mode — there are no other users —
-    // so drop both from the nav there. Policies stays: global policies apply
-    // to a solo user's own sessions too.
-    if (!isSingleUser) adminItems.push({ id: "members", label: "Members", icon: UsersIcon });
+    // so drop both from the nav there. Members also lists the server's user
+    // directory, which header mode and a custom auth provider don't mount.
+    // Sharing also needs a setting the deployment leaves to its admins.
+    // Policies stays: global policies apply to a solo user's own sessions too.
+    if (!isSingleUser && userDirectory) {
+      adminItems.push({ id: "members", label: "Members", icon: UsersIcon });
+    }
     adminItems.push({ id: "policies", label: "Policies", icon: ShieldCheckIcon });
-    if (!isSingleUser) adminItems.push({ id: "sharing", label: "Sharing", icon: Share2Icon });
+    if (!isSingleUser && sharingSettings) {
+      adminItems.push({ id: "sharing", label: "Sharing", icon: Share2Icon });
+    }
   }
   if (adminItems.length > 0) groups.push({ title: "Admin", items: adminItems });
   groups.push({
@@ -186,6 +214,30 @@ export function settingsNavGroups(
     items: [{ id: "archived", label: "Archived sessions", icon: ArchiveIcon }],
   });
   return groups;
+}
+
+/** A Settings section's tab title, e.g. "Appearance · Settings" or "Members · Admin settings". */
+export function settingsSectionTitle(section: SettingsSectionId): string {
+  // Every flag is on except isSingleUser (the fourth), which hides Members and Sharing,
+  // so each id finds its label and group.
+  const groups = settingsNavGroups(
+    true,
+    true,
+    true,
+    false,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+    true,
+  );
+  for (const group of groups) {
+    const item = group.items.find((entry) => entry.id === section);
+    if (item) return joinTitle(item.label, group.title === "Admin" ? "Admin settings" : "Settings");
+  }
+  return "Settings";
 }
 
 /**
@@ -214,12 +266,17 @@ export function useSettingsRoute(): {
   // pages self-gate + the server 403s, so no accounts-mode carve-out here.
   // Members and Sharing are the exception: single-user mode has no other
   // users, so a direct hit to either falls back to the default section.
+  // Members falls back too where the server reports no user directory to list,
+  // and Sharing where it reports no sharing setting an admin can change.
   const singleUser = isSingleUserMode(info);
   const isValidSection =
     (SECTION_IDS as readonly string[]).includes(next) &&
     !(singleUser && (next === "members" || next === "sharing")) &&
+    !(next === "members" && !userDirectoryAvailable(info)) &&
+    !(next === "sharing" && !sharingSettingsAvailable(info)) &&
     !(next === "admin" && !adminGeneralSettingsAvailable(info)) &&
-    !(next === "custom-agents" && !customAgentsSettingsEnabled(info));
+    !(next === "custom-agents" && !customAgentsSettingsEnabled(info)) &&
+    !(next === "managed-memory" && (info === "loading" || info.memory !== true));
   const section = isValidSection ? (next as SettingsSectionId) : defaultSection;
   const harness = section === "harnesses" ? segments[idx + 2] : undefined;
   if (section === "custom-agents" && segments[idx + 2]) {
@@ -280,6 +337,17 @@ export function useSettingsNavGroups(harnessesOffered = true): SettingsNavGroup[
     mcpEnabled,
     adminGeneralSettingsAvailable(info),
     harnessesOffered,
+    isMacElectronShell(),
+    info !== "loading" && info.memory === true,
+    // Members waits for the server's answer, like memory and integrations. Until
+    // /v1/info answers, the app can't tell whether the server has a user
+    // directory, and showing Members early makes it drop out again on a server
+    // without one. A direct /settings/members link still keeps the Members
+    // section while the probe loads (see useSettingsRoute).
+    info !== "loading" && !isBootFallbackInfo(info) && userDirectoryAvailable(info),
+    // Sharing waits for the answer too, so it doesn't drop out again where the
+    // deployment sets every sharing setting itself.
+    info !== "loading" && !isBootFallbackInfo(info) && sharingSettingsAvailable(info),
   );
 }
 

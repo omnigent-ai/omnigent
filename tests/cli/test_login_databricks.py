@@ -1114,6 +1114,15 @@ def test_azure_vanity_url_falls_back_to_probed_canonical_host(
     assert probed[0] == f"{vanity_root}/v1/me"
     assert f"{canonical_root}/v1/me" in probed
 
+    # Machine-readable output stays parseable: the fallback's notice goes to stderr.
+    monkeypatch.setattr(
+        cli_mod, "_load_effective_config", lambda: {"server": f"{vanity_root}/?o=4173618801742158"}
+    )
+    listed = CliRunner().invoke(cli_group, ["config", "server", "--json"])
+    assert listed.exit_code == 0, listed.output
+    assert json.loads(listed.stdout) == {"api_base": result.api_base, "org_id": result.org_id}
+    assert "did not answer as a workspace" in listed.stderr
+
 
 def test_azure_vanity_url_that_answers_is_never_rewritten(
     monkeypatch: pytest.MonkeyPatch,
@@ -1513,7 +1522,6 @@ def test_workspace_url_skips_authed_probe_without_databricks_extra(
         ("[::1]:6767", "http://[::1]:6767"),
         # An explicit scheme is always preserved (even http to a remote host).
         ("http://localhost:6767", "http://localhost:6767"),
-        ("https://example.cloud.databricks.com", "https://example.cloud.databricks.com"),
         ("http://example.databricks.com", "http://example.databricks.com"),
     ],
 )

@@ -10,9 +10,20 @@ after per-repo storage would see no repo and clone an empty sandbox.
 
 from __future__ import annotations
 
-from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY
+from unittest.mock import patch
+
+from omnigent.server.managed_hosts import MANAGED_REPO_LABEL_KEY, read_managed_repo_workspaces
 from omnigent.server.routes._sessions.orchestration import _labels_for_viewer
-from omnigent.stores.conversation_store import muted_label_key, pinned_label_key
+from omnigent.server.startup_inputs import SENT_AT_LABEL
+from omnigent.stores.conversation_store import (
+    LOOP_TIMER_LABEL_KEY,
+    MUTED_LABEL_KEY,
+    PINNED_LABEL_KEY,
+    family_pinned_label_key,
+    muted_label_key,
+    pinned_label_key,
+)
+from omnigent.stores.sandbox_profile_store import PROFILE_LABEL_PREFIX
 
 
 def test_collapses_per_repo_labels_to_the_bare_space_joined_key() -> None:
@@ -32,10 +43,40 @@ def test_collapses_per_repo_labels_to_the_bare_space_joined_key() -> None:
 
 
 def test_no_repo_labels_leaves_no_bare_key() -> None:
-    """A session with no sandbox repos exposes no sandbox-repo label."""
-    viewer = _labels_for_viewer({"kept": "yes"}, None)
+    """Ordinary sidebar rows need no second scan for repository labels."""
+    labels = {
+        "kept": "yes",
+        f"{MANAGED_REPO_LABEL_KEY}_extra": "other",
+        f"{PINNED_LABEL_KEY}_extra": "other",
+        f"{MUTED_LABEL_KEY}_extra": "other",
+    }
+    with patch(
+        "omnigent.server.routes._sessions.orchestration.read_managed_repo_workspaces",
+        wraps=read_managed_repo_workspaces,
+    ) as read_repos:
+        viewer = _labels_for_viewer(labels, None)
+    read_repos.assert_not_called()
     assert MANAGED_REPO_LABEL_KEY not in viewer
-    assert viewer == {"kept": "yes"}
+    assert viewer == labels
+    assert viewer is not labels
+
+
+def test_internal_keys_stay_hidden_when_collapsing_legacy_repos() -> None:
+    labels = {
+        "kept": "yes",
+        PINNED_LABEL_KEY: "stale",
+        MUTED_LABEL_KEY: "stale",
+        family_pinned_label_key(None): "123",
+        LOOP_TIMER_LABEL_KEY: "timer",
+        SENT_AT_LABEL: "sent",
+        f"{PROFILE_LABEL_PREFIX}name": "profile",
+        MANAGED_REPO_LABEL_KEY: "first  second",
+        f"{MANAGED_REPO_LABEL_KEY}.invalid": "ignored",
+    }
+    assert _labels_for_viewer(labels, None) == {
+        "kept": "yes",
+        MANAGED_REPO_LABEL_KEY: "first second",
+    }
 
 
 def test_still_collapses_the_pin_family() -> None:

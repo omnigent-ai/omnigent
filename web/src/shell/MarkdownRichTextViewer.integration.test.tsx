@@ -139,7 +139,10 @@ vi.mock("./MarkdownEditorToolbar", () => ({
     return null;
   },
 }));
-vi.mock("@/hooks/usePermissions", () => ({ useCanEdit: vi.fn().mockReturnValue(true) }));
+vi.mock("@/hooks/usePermissions", () => ({
+  useCanEdit: vi.fn().mockReturnValue(true),
+  useCanComment: vi.fn().mockReturnValue(true),
+}));
 vi.mock("@/hooks/useWriteFileContent", () => ({ useWriteFileContent: vi.fn() }));
 // The pre-write conflict check GETs the live file before every save.
 vi.mock("@/hooks/useFileContent", async (importOriginal) => ({

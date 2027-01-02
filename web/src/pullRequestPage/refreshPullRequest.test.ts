@@ -23,6 +23,7 @@ import {
   showCommitDiff,
 } from "@/hooks/usePullRequestCommits";
 import { pullRequestNativeStackQueryKey } from "@/hooks/usePullRequestNativeStack";
+import { pullRequestReviewCandidatesKey } from "@/newPullRequestPage/hooks/usePullRequests";
 
 import {
   onPullRequestRefreshRequested,
@@ -445,10 +446,25 @@ describe("when a refresh is done", () => {
   it("doesn't wait for readers nothing shows, such as a closed picker", async () => {
     const client = new QueryClient();
     mount(client, ["pr-page-github-info", SESSION, PR], async () => overviewOf("h1"));
-    // Cached, with no observer: read when a picker last opened.
-    client.setQueryData(["pr-page-github-reviewers", SESSION, PR], []);
+    // Cached, with no observer: read when its menu last opened.
+    client.setQueryData(["pr-page-github-merge-options", SESSION, PR], []);
     await settle();
     expect(await refreshPullRequest(client, TARGET, { deadlineMs: 2_000 })).toEqual({ kind: "ok" });
+  });
+
+  it("leaves an open picker's repository candidates as they are", async () => {
+    const client = new QueryClient();
+    const overview = vi.fn(async () => overviewOf("h1"));
+    const candidates = vi.fn(async () => ({ object: "list", data: [], has_more: false }));
+    mount(client, ["pr-page-github-info", SESSION, PR], overview);
+    // The repository's, not this PR's: a refresh of the PR reads none of it again.
+    const candidatesKey = pullRequestReviewCandidatesKey(SESSION, PR);
+    mount(client, candidatesKey, candidates);
+    await settle();
+    expect(await refreshPullRequest(client, TARGET, { deadlineMs: 2_000 })).toEqual({ kind: "ok" });
+    expect(overview).toHaveBeenCalledTimes(2);
+    expect(candidates).toHaveBeenCalledTimes(1);
+    expect(client.getQueryState(candidatesKey)).toMatchObject({ status: "success" });
   });
 
   it("waits for a part of the page that holds its own state, and takes its failure", async () => {

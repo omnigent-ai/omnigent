@@ -3,10 +3,10 @@
 Revision ID: 7a1d9c4e82b6
 Revises: e65ac7910b42
 
-Server-side lanes and filters will use these columns in a later release. The
-model defers them and omits unset values from inserts so existing ticket code
-also works before this revision is applied. Every DDL step checks the schema
-so an interrupted or unstamped attempt can be retried.
+Apply this revision before deploying application code that writes ticket filter
+columns. The model defers reads of these columns, but projection writers require
+them. Every DDL step checks the schema so an interrupted or unstamped attempt
+can be retried.
 
 Roll back filter-using application code before downgrading. Run downgrade with a
 revision-aware build before starting an older binary that rejects unknown revisions.

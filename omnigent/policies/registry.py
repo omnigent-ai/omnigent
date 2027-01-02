@@ -58,6 +58,12 @@ class PolicyRegistryEntry:
         factory parameters. Only meaningful when ``kind`` is
         ``"factory"``. ``None`` when the handler takes no
         factory params.
+    :param automation_default: How a new automation gets this policy by
+        default: its ``name`` on the automation and, for a factory, its
+        ``factory_params``, e.g. ``{"name": "no_gmail", "factory_params":
+        {"allow_read": False}}``. ``None`` when it is not a default. Clients
+        that create automations for a person pre-select these; the server
+        adds none itself.
     """
 
     handler: str
@@ -66,6 +72,7 @@ class PolicyRegistryEntry:
     description: str
     params_schema: dict[str, object] | None = None
     internal_only: bool = False
+    automation_default: dict[str, object] | None = None
 
 
 # Module-level singleton. Populated by load_registry().
@@ -174,6 +181,7 @@ def load_registry(
                 internal_only=(
                     internal_only_value if isinstance(internal_only_value, bool) else False
                 ),
+                automation_default=_automation_default(declaration, module_path),
             )
             _registry.append(entry)
             _registry_by_handler[entry.handler] = entry
@@ -186,6 +194,34 @@ def load_registry(
         len(_registry),
         len(all_modules),
     )
+
+
+def _automation_default(
+    declaration: dict[str, object], module_path: str
+) -> dict[str, object] | None:
+    """Read an entry's ``automation_default``, dropping one that is malformed.
+
+    :param declaration: The raw registry entry.
+    :param module_path: The declaring module, for the warning.
+    :returns: ``{"name": ...}`` with ``factory_params`` when given, or ``None``.
+    """
+    raw = declaration.get("automation_default")
+    if raw is None:
+        return None
+    default = _string_object_dict(raw)
+    name = default.get("name") if default is not None else None
+    factory_params = default.get("factory_params") if default is not None else None
+    if (
+        default is None
+        or not isinstance(name, str)
+        or not name
+        or (factory_params is not None and _string_object_dict(factory_params) is None)
+    ):
+        _logger.warning("Ignoring malformed automation_default in %s: %r", module_path, raw)
+        return None
+    if factory_params is None:
+        return {"name": name}
+    return {"name": name, "factory_params": factory_params}
 
 
 def get_registry() -> list[PolicyRegistryEntry]:
@@ -268,6 +304,27 @@ def function_policy_handler_allowed(
         target = arguments.get("target") if isinstance(arguments, dict) else None
         return isinstance(target, str) and is_registered_handler(target)
     return False
+
+
+def resolve_function_policy(
+    path: str,
+    arguments: dict[str, object] | None,
+) -> tuple[str, dict[str, object] | None]:
+    """Resolve a legacy-shim-wrapped function policy to its real handler and params.
+
+    :param path: The policy's function path, possibly the legacy shim.
+    :param arguments: The policy's factory arguments.
+    :returns: ``(handler, factory_params)``; unchanged unless *path* is the shim.
+    """
+    from omnigent.spec._omnigent_legacy_shim import BUILD_PATH as _SHIM_BUILD_PATH
+
+    if path != _SHIM_BUILD_PATH or not isinstance(arguments, dict):
+        return path, arguments
+    target = arguments.get("target")
+    kwargs = arguments.get("factory_kwargs")
+    if not isinstance(target, str):
+        return path, arguments
+    return target, kwargs if isinstance(kwargs, dict) else None
 
 
 def get_params_schema(handler: str) -> dict[str, object] | None:

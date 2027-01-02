@@ -7,9 +7,14 @@ import type { FileDiffMetadata } from "@pierre/diffs";
 import type { FileDiffComputer } from "./fileDiffComputation";
 import type { DiffReviewContent } from "./reviewItems";
 
-/** A file's before and after text, or why the source can't diff it. */
+/**
+ * A file's before and after text, its diff already parsed from a patch made with or
+ * without whitespace changes, or why the source can't diff it.
+ */
 export type DiffSourceText =
-  { before: string | null; after: string | null } | { unavailable: string };
+  | { before: string | null; after: string | null }
+  | { patch: string; fileDiff: FileDiffMetadata; ignoreWhitespace: boolean }
+  | { unavailable: string };
 
 /** One file to load, with a fingerprint that changes whenever its content may have. */
 export interface DiffContentRequest {
@@ -25,6 +30,8 @@ export interface DiffTextRequest {
   fingerprint: string;
   /** Aborts when the loader is disposed or the file is no longer listed. */
   signal: AbortSignal;
+  /** Whether a patch should leave whitespace-only changes out, as the review shows them. */
+  ignoreWhitespace: boolean;
 }
 
 export interface DiffContentLoaderOptions {
@@ -153,12 +160,12 @@ export class DiffContentLoader {
     this.pump();
   }
 
-  /** Load `path` next, ahead of files still waiting. */
-  prioritize(path: string): void {
-    const index = this.queue.indexOf(path);
-    if (index <= 0) return;
-    this.queue.splice(index, 1);
-    this.queue.unshift(path);
+  /** Load `paths` next, in their order, ahead of files still waiting. */
+  prioritize(...paths: string[]): void {
+    const first = new Set(paths.filter((path) => this.entries.get(path)?.queued));
+    if (first.size === 0) return;
+    const rest = this.queue.filter((path) => !first.has(path));
+    this.queue.splice(0, this.queue.length, ...first, ...rest);
   }
 
   /** Recompute every loaded diff with or without whitespace changes. */
@@ -166,7 +173,8 @@ export class DiffContentLoader {
     if (ignoreWhitespace === this.ignoreWhitespace) return;
     this.ignoreWhitespace = ignoreWhitespace;
     for (const [path, entry] of this.entries) {
-      if (entry.text) this.enqueue(path);
+      // A first load under way is queued too: it may bring a patch for the old setting.
+      if (entry.text || this.loadingPaths.has(path)) this.enqueue(path);
     }
     this.pump();
   }
@@ -215,6 +223,15 @@ export class DiffContentLoader {
     this.queue.length = 0;
     this.listeners.clear();
     this.computer.dispose();
+  }
+
+  /** A patch made for the other whitespace setting is fetched again; text is diffed again. */
+  private staleText(entry: Entry): boolean {
+    const { text } = entry;
+    return (
+      entry.textRevision < entry.changeRevision ||
+      (text !== undefined && "patch" in text && text.ignoreWhitespace !== this.ignoreWhitespace)
+    );
   }
 
   private needsLoad(entry: Entry): boolean {
@@ -276,7 +293,7 @@ export class DiffContentLoader {
         this.setContent(entry, { status: "failed", message: errorMessage(cause) });
       }
     };
-    if (entry.textRevision < entry.changeRevision) {
+    if (this.staleText(entry)) {
       // Loads for one file never overlap, so this request starts after every
       // change counted so far and its text includes them.
       const revision = entry.changeRevision;
@@ -284,9 +301,10 @@ export class DiffContentLoader {
       this.fetches.set(path, controller);
       try {
         const text = await this.fetchText(path, {
-          fresh: entry.text !== undefined,
+          fresh: entry.textRevision < entry.changeRevision && entry.text !== undefined,
           fingerprint: entry.fingerprint,
           signal: controller.signal,
+          ignoreWhitespace: this.ignoreWhitespace,
         });
         // A newer version was listed meanwhile; its own load shows it.
         if (!current() || entry.changeRevision !== revision) return;
@@ -322,6 +340,13 @@ export class DiffContentLoader {
         message: text.unavailable,
         revision: entry.fingerprint,
       });
+      return;
+    }
+    if ("patch" in text) {
+      // Fetched for a setting toggled meanwhile: the queued reload asks for this one's.
+      if (text.ignoreWhitespace !== ignoreWhitespace) return;
+      // Already diffed by the host, for the whitespace setting it was asked with.
+      this.show(entry, text, text.ignoreWhitespace, { status: "ready", fileDiff: text.fileDiff });
       return;
     }
     try {
@@ -371,6 +396,14 @@ function sameText(left: DiffSourceText, right: DiffSourceText): boolean {
   if ("unavailable" in left || "unavailable" in right) {
     return (
       "unavailable" in left && "unavailable" in right && left.unavailable === right.unavailable
+    );
+  }
+  if ("patch" in left || "patch" in right) {
+    return (
+      "patch" in left &&
+      "patch" in right &&
+      left.patch === right.patch &&
+      left.ignoreWhitespace === right.ignoreWhitespace
     );
   }
   return left.before === right.before && left.after === right.after;

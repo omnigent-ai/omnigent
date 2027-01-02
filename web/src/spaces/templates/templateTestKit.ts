@@ -13,6 +13,14 @@ export const SERVER_SCHEMA_KEYWORDS: ReadonlySet<string> = new Set(
   JSON.parse(readFileSync("src/spaces/templates/spaceSchemaKeywords.json", "utf8")) as string[],
 );
 
+/** The server's byte limits, as spaceServiceLimits.json records them (see SPACE_SERVICE_LIMITS). */
+export function readServiceLimits(): { documentBytes: number; guardBytes: number } {
+  return JSON.parse(readFileSync("src/spaces/templates/spaceServiceLimits.json", "utf8")) as {
+    documentBytes: number;
+    guardBytes: number;
+  };
+}
+
 /** Every keyword a schema uses, through its properties, items and additionalProperties. */
 export function schemaKeywords(schema: unknown, out = new Set<string>()): Set<string> {
   if (schema && typeof schema === "object" && !Array.isArray(schema)) {

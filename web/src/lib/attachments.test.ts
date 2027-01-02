@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 import {
   ATTACHMENT_SIZE_LIMITS_MB,
@@ -5,6 +6,7 @@ import {
   attachmentFilename,
   attachmentKey,
   classifyAttachment,
+  factoryFileAccept,
   validateAttachments,
 } from "./attachments";
 
@@ -96,11 +98,6 @@ describe("classifyAttachment", () => {
     ).toBeNull();
   });
 
-  it("recognizes a text/code extension the MIME mislabels", () => {
-    // .csv tagged as an office MIME still uses the text size limit.
-    expect(classifyAttachment(makeFile("data.csv", "application/vnd.ms-excel"))).toBe("text");
-  });
-
   it("follows the server's filesystem attachment policy", () => {
     const allTypes = { extensions: [".zip"], all_types: true };
     // Inline types stay inline; anything else becomes a file.
@@ -139,6 +136,16 @@ describe("attachmentAccept", () => {
     expect(attachmentAccept({ extensions: [".gz"], all_types: false })?.split(",")).toContain(
       ".tsv",
     );
+  });
+});
+
+describe("factoryFileAccept", () => {
+  it("names supported text and code extensions with unreliable browser MIME types", () => {
+    const accepted = factoryFileAccept().split(",");
+    expect(accepted).toContain(".tsv");
+    expect(accepted).toContain(".ts");
+    expect(accepted).toContain(".sh");
+    expect(accepted).not.toContain(".zip");
   });
 });
 

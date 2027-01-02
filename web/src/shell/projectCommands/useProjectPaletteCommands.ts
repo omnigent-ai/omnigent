@@ -12,11 +12,10 @@ import { useMemo } from "react";
 
 import { type Conversation, type ProjectSummary, useProjects } from "@/hooks/useConversations";
 import { useOpenSessionRow } from "@/hooks/useOpenSessionRow";
-import { useViewerId } from "@/hooks/useViewerId";
+import { useSidebarViewerId } from "@/hooks/useSidebarData";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isSingleUserMode } from "@/lib/capabilities";
 import { useSearchParams } from "@/lib/routing";
-import { PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
 import type { PaletteCommand } from "@/store/paletteCommands";
 
 import { type CommandView, useCommandContext } from "../commandContext";
@@ -42,7 +41,6 @@ export function newSessionInProjectPath(projectName: string): string {
 export function projectInView({
   view,
   session,
-  ownSession,
   newSessionProject,
   projects,
 }: {
@@ -61,8 +59,7 @@ export function projectInView({
   if (session.project_id != null) {
     return projects.find((project) => project.id === session.project_id) ?? null;
   }
-  const label = ownSession ? session.labels?.[PROJECT_LABEL_KEY] : undefined;
-  return label ? (projects.find((project) => project.name === label) ?? null) : null;
+  return null;
 }
 
 const COMMANDS: readonly {
@@ -142,7 +139,7 @@ export function useProjectPaletteCommands(): void {
   const sessionRow = useOpenSessionRow(view === "session" ? (session?.id ?? null) : null);
   const [searchParams] = useSearchParams();
   const { data: projects } = useProjects();
-  const viewerId = useViewerId();
+  const viewerId = useSidebarViewerId();
   const serverInfo = useServerInfo();
   const project = projectInView({
     view,
