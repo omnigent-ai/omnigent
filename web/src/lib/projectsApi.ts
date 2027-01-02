@@ -78,6 +78,8 @@ export interface ProjectConfig {
    * model's ladder. Unset = the harness's own configured effort.
    */
   effort?: string;
+  /** Added to every session in this project, after the owner's default system prompt. */
+  system_prompt?: string;
   /** Factory opt-in flag returned by the server. */
   factory?: { enabled?: boolean };
 }
@@ -94,8 +96,15 @@ export interface Project {
   config?: ProjectConfig;
   /** True when another user owns this Factory project and has shared it with the caller. */
   shared?: boolean;
+  /** Share level on an authorized shared-project response. */
+  permission_level?: number;
   /** Owner user id on an authorized shared-project response. */
   owner_id?: string | null;
+}
+
+/** Shared project reads omit protected settings on servers without creator config access. */
+export function isFilteredProjectConfig(project: Project | undefined): boolean {
+  return project?.shared === true && Object.keys(project.config ?? {}).length === 0;
 }
 
 interface ProjectListResponse {

@@ -144,6 +144,7 @@ from omnigent.runner.session_instructions import (
     claim_instructions_publication,
     latest_session_instructions,
     latest_session_skills,
+    latest_session_update_instructions,
     remember_given_instructions,
 )
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
@@ -3288,10 +3289,10 @@ async def _auto_create_pi_terminal(
     # posts with the tunnel binding token, not a Databricks bearer; the per-turn
     # refresh runs env-scrubbed and can only preserve this header, so bake it in
     # here at launch (harmless additive header on bearer-authenticated servers).
-    from omnigent.runner._entry import _runner_tunnel_binding_token_from_env
+    from omnigent.runner.event_redaction import runner_binding_token
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 
-    binding_token = _runner_tunnel_binding_token_from_env()
+    binding_token = runner_binding_token()
     if binding_token:
         auth_headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
     # Build the Omnigent tool surface (sys_* tools) the Pi extension registers
@@ -7347,11 +7348,11 @@ async def _apply_codex_launch_plan_mode(
 
 def _codex_forwarder_auth_headers(auth_token: str | None) -> dict[str, str]:
     """Keep the runner's binding on its own transcript and child-registration requests."""
-    from omnigent.runner._entry import _runner_tunnel_binding_token_from_env
+    from omnigent.runner.event_redaction import runner_binding_token
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
 
     headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
-    binding_token = _runner_tunnel_binding_token_from_env()
+    binding_token = runner_binding_token()
     if binding_token is not None:
         headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
     return headers
@@ -12076,7 +12077,7 @@ async def _auto_create_claude_terminal(
         memory_suppressed=memory_opted_out is not False,
         memory_guidance_task=memory_guidance_task,
     )
-    given_project_instructions = latest_session_instructions(session_id)
+    given_project_instructions = latest_session_update_instructions(session_id)
     # A project config that changed since the check above can still refuse the launch here.
     try:
         # Settings writes are drained on cancellation so a retry's files are not overwritten.

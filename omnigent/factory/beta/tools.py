@@ -118,6 +118,8 @@ TOOLS: dict[str, BetaTool] = {
         "Reserve one Slack reply for a ticket's slack-thread label. Only the current "
         "router session may call. Give the ticket UUID and exact text to post. "
         "No slot, no post: post once to the returned channel_id and thread_ts only. "
+        "With top_level=true, it reserves a post at the top level of the ticket's linked "
+        "channel instead, and returns no thread_ts. "
         "Duplicates and hourly limits are refused. Then call slack_thread_reply_record.",
         ReplySlot.model_json_schema(),
         reserve_slack_reply,

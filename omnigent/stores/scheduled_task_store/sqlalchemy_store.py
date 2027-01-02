@@ -1332,6 +1332,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         next_run_at=row.next_run_at,
         project_id=row.project_id,
         delegation_ref=row.delegation_ref,
+        owner_team=row.owner_team,
     )
 
 
@@ -1462,6 +1463,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         kind: str = "automation",
         schedule_anchor: int | None = None,
         trigger_config: dict[str, Any] | None = None,
+        owner_team: str | None = None,
     ) -> ScheduledTask:
         """Insert a new scheduled task with a required recurring ``rrule``.
 
@@ -1503,6 +1505,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 prompt=_joined_prompt(trigger_config, prompt),
                 rrule=rrule,
                 user_id=user_id,
+                owner_team=owner_team,
                 agent_id=agent_id,
                 timezone=timezone,
                 model_override=model_override,
@@ -1590,7 +1593,11 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 .order_by(asc(SqlScheduledTask.created_at), asc(SqlScheduledTask.id))
             )
             if owner_user_id is not None:
-                stmt = stmt.where(SqlScheduledTask.user_id == owner_user_id).with_hint(
+                # A team's task is no person's, its creator's included.
+                stmt = stmt.where(
+                    SqlScheduledTask.user_id == owner_user_id,
+                    SqlScheduledTask.owner_team.is_(None),
+                ).with_hint(
                     SqlScheduledTask,
                     "FORCE INDEX (ix_scheduled_tasks_user_scope)",
                     dialect_name="mysql",
@@ -1640,7 +1647,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             rows = session.execute(stmt).scalars().all()
         cursor = (rows[-1].created_at, rows[-1].id) if len(rows) == limit else None
         deleted = encode_scheduled_task_state("deleted")
-        return [_to_entity(row) for row in rows if row.state != deleted], cursor, len(rows)
+        # A team's task is no person's: filtered after paging, like deleted rows.
+        owned = [row for row in rows if row.state != deleted and row.owner_team is None]
+        return [_to_entity(row) for row in owned], cursor, len(rows)
 
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100
@@ -2359,6 +2368,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 SqlScheduledTask.account_generation,
                 SqlScheduledTask.user_id,
                 SqlScheduledTask.kind,
+                SqlScheduledTask.owner_team,
             ).where(
                 SqlScheduledTask.workspace_id == current_workspace_id(),
                 SqlScheduledTask.user_id == owner_user_id,
@@ -2384,6 +2394,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 task
                 for task in page
                 if task.user_id == owner_user_id
+                and task.owner_team is None
                 and task.kind != _TIMER_KIND
                 and task.state != encode_scheduled_task_state("deleted")
                 and (not check_generation or task.account_generation == generation)

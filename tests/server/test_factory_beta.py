@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.budgets import budget
+from tests.factory._beta_helpers import record_project_team
 from tests.server.helpers import create_test_session
 from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc
 
@@ -340,6 +342,132 @@ async def test_memory_routes_round_trip_and_share_levels(make: Any, db_uri: str)
     assert (await client.get(f"{base}/entry", params={"path": body["path"]})).status_code == 404
 
 
+#: Each caller's refusal message, or None where the role memory change goes through.
+ROLE_MEMORY_CALLERS = {
+    "owner": None,
+    "reader": "You need more access to the project for this",
+    "editor": "You need more access to the project for this",
+    "personal_manager": None,
+    "team_manager": None,
+    "agent_of_a_manager": "Only a person can do this, not an agent",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+@pytest.mark.parametrize("who", ROLE_MEMORY_CALLERS)
+async def test_role_memory_routes_require_a_manager_in_person(
+    make: Any, db_uri: str, method: str, who: str
+) -> None:
+    """Role memory changes need Manager access in person, on any project; entries stay readable."""
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.factory.team import FactoryTeam
+    from tests._helpers.factory_team import team_hook
+    from tests._helpers.home_space import share_project
+    from tests.server.routes.test_factory_routes import _from_agent
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    team_hook(
+        app.state.factory,
+        FactoryTeam("team", "principal", "host") if who == "team_manager" else None,
+    )
+    levels = {"reader": LEVEL_READ, "editor": LEVEL_EDIT}
+    if who != "owner":
+        share_project(db_uri, project, BOB, levels.get(who, LEVEL_MANAGE))
+    headers = (
+        {}
+        if who == "owner"
+        else _from_agent(db_uri, BOB)
+        if who == "agent_of_a_manager"
+        else {"X-Forwarded-Email": BOB}
+    )
+    endpoint = f"/v1/projects/{project}/memory/entry"
+    path = f"/identities/{LEAD_IDENTITY_UUID}/working-state"
+    original = {"path": path, "text": "Status: pending"}
+    assert (await client.put(endpoint, json=original)).status_code == 200
+    reader = headers if who != "agent_of_a_manager" else {"X-Forwarded-Email": BOB}
+    assert (await client.get(endpoint, params={"path": path}, headers=reader)).json() == original
+    refusal = ROLE_MEMORY_CALLERS[who]
+
+    async def change(target: str) -> httpx.Response:
+        if method == "DELETE":
+            return await client.delete(endpoint, params={"path": target}, headers=headers)
+        body = (
+            {"path": target, "text": "Status: done"}
+            if method == "PUT"
+            else {"path": target, "append_text": "\nNext: review"}
+        )
+        return await client.request(method, endpoint, json=body, headers=headers)
+
+    response = await change(path)
+    assert response.status_code == (403 if refusal else 200), response.text
+    stored = await client.get(endpoint, params={"path": path})
+    if refusal:
+        assert response.json()["error"]["message"] == refusal
+        assert stored.json() == original
+        missing = f"/identities/{LEAD_IDENTITY_UUID}/new-note"
+        assert (await change(missing)).status_code == 403
+        assert (await client.get(endpoint, params={"path": missing})).status_code == 404
+    elif method == "DELETE":
+        assert stored.status_code == 404
+    else:
+        assert stored.json() == {
+            "path": path,
+            "text": "Status: done" if method == "PUT" else "Status: pending\nNext: review",
+        }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+async def test_memory_route_path_validation_precedes_the_manager_check(
+    make: Any, db_uri: str, method: str
+) -> None:
+    """Directory roots and noncanonical paths keep their validation response for Editors."""
+    from tests._helpers.home_space import share_project
+
+    _, client, project, _ = await make("factory", opted_in=True, people=True)
+    share_project(db_uri, project, BOB, LEVEL_EDIT)
+    endpoint = f"/v1/projects/{project}/memory/entry"
+    for path in (
+        "/identities",
+        "/identities/lead",
+        "/identities/lead/../note",
+        "/identities//note",
+    ):
+        options = (
+            {"params": {"path": path}}
+            if method == "DELETE"
+            else {"json": {"path": path, "text" if method == "PUT" else "append_text": "Note"}}
+        )
+        response = await client.request(
+            method, endpoint, headers={"X-Forwarded-Email": BOB}, **options
+        )
+        assert response.status_code == 400, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["write", "edit"])
+async def test_memory_routes_stored_payload_size_conflict(make: Any, operation: str) -> None:
+    """A stored payload over the cap returns 409 with the stored-payload message.
+
+    The entry is left unchanged.
+    """
+    from tests.factory._beta_helpers import stored_payload_overflow_text
+
+    _, client, project, _ = await make("factory", opted_in=True)
+    endpoint = f"/v1/projects/{project}/memory/entry"
+    entry = {"path": "/project/limit", "text": "Saved knowledge."}
+    assert (await client.put(endpoint, json=entry)).status_code == 200
+    text = stored_payload_overflow_text()
+    if operation == "write":
+        response = await client.put(endpoint, json={**entry, "text": text})
+    else:
+        response = await client.patch(endpoint, json={"path": entry["path"], "append_text": text})
+    assert response.status_code == 409, response.text
+    assert response.json()["error"]["message"] == "Memory stored payload is at most 16,383 bytes"
+    assert (await client.get(endpoint, params={"path": entry["path"]})).json() == entry
+
+
 @pytest.mark.asyncio
 async def test_memory_edit_route_atomicity_limits_and_access(make: Any, db_uri: str) -> None:
     """PATCH preserves entries on refusal and admits the same project editors as PUT."""
@@ -419,6 +547,34 @@ async def test_memory_edit_route_atomicity_limits_and_access(make: Any, db_uri: 
 
 
 @pytest.mark.asyncio
+async def test_memory_tool_stored_payload_size_refusal(make: Any) -> None:
+    """The tool names the stored-payload cap for envelope overflow and keeps the entry."""
+    from omnigent.factory.beta.memory import ProjectMemory
+    from omnigent.factory.beta.tools import BetaToolProvider
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+    from tests.factory._beta_helpers import stored_payload_overflow_text
+
+    app, _, project, session_id = await make("factory", opted_in=True)
+    runtime = app.state.factory
+    sessions = runtime.conversation_store
+    sessions.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    assert runtime.identities.set_active_session(
+        project, LEAD_IDENTITY_UUID, session_id, expected=None
+    )
+    session = sessions.get_conversation(session_id)
+    provider = BetaToolProvider(runtime)
+    memory = ProjectMemory(runtime.beta, project)
+    path, original = "/project/limit", "Saved knowledge."
+    memory.write(path, original)
+    text = stored_payload_overflow_text()
+    result = await provider.call(session, "memory_write", {"path": path, "text": text}, None)
+    assert result.get("isError"), result
+    assert result["result"]["output"] == "Refused: Memory stored payload is at most 16,383 bytes"
+    assert memory.read(path) == {"path": path, "text": original}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("lead", [False, True], ids=["role", "lead"])
 async def test_memory_edit_tool_role_permissions(make: Any, lead: bool) -> None:
     """Edits share write's role boundaries, including replaced and unassigned sessions."""
@@ -478,6 +634,136 @@ async def test_memory_edit_tool_role_permissions(make: Any, lead: bool) -> None:
         )
         assert result.get("isError"), result
     assert memory.read(own_path)["text"] == "Status: done"
+
+
+# Each caller's expected status for (owner-only settings key, the Home space key, KPIs,
+# accepting a proposal, an approvals edit, Factory off).
+CREATOR_SETTINGS_CALLERS = {
+    "owner": (200, 200, 200, 200, 200, 200),
+    "team_manager": (200, 403, 200, 200, 200, 200),
+    "team_editor": (403, 403, 404, 404, 403, 404),
+    "personal_manager": (403, 403, 404, 404, 403, 404),
+    "agent": (403, 403, 403, 403, 403, 403),
+    # A Home space write needs no team, so an unreadable one refuses it as the owner's.
+    "unreadable_team": (503, 403, 503, 503, 503, 503),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("who", CREATOR_SETTINGS_CALLERS)
+async def test_a_team_projects_managers_have_the_creators_settings(
+    make: Any, db_uri: str, who: str
+) -> None:
+    """A team's Manager in person changes the creator's settings and sees them; below Manager,
+    an agent or off a team, refused as today. The team is never read in the settings lock."""
+    import inspect
+
+    from omnigent.factory.team import FactoryTeam
+    from omnigent.factory.work_rules import software_template
+    from tests._helpers.home_space import share_project
+    from tests.server.routes.test_factory_routes import _from_agent
+    from tests.server.test_factory_beta_work_rules import _publish, _revision
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    factory, inside = app.state.factory, []
+
+    def team_of(_found: Any) -> FactoryTeam | None:
+        inside.append(
+            any(
+                f.function == "write" and f.filename.endswith("project_settings.py")
+                for f in inspect.stack()
+            )
+        )
+        if who == "unreadable_team":
+            raise RuntimeError("team directory unavailable")
+        return None if who == "personal_manager" else FactoryTeam("team-a", "principal", "host")
+
+    factory.factory_team = team_of
+    record_project_team(db_uri, project, None if who == "personal_manager" else "team-a")
+    if who != "owner":
+        share_project(db_uri, project, BOB, LEVEL_EDIT if who == "team_editor" else LEVEL_MANAGE)
+    headers = (
+        {}
+        if who == "owner"
+        else _from_agent(db_uri, BOB)
+        if who == "agent"
+        else {"X-Forwarded-Email": BOB}
+    )
+    settings_path, kpis = f"/v1/projects/{project}/factory", f"/v1/projects/{project}/kpis"
+    view = (await client.get(settings_path, headers=headers)).json()
+    creator = who in ("owner", "team_manager")
+    # Only the owner sees, and links, the Home space.
+    shown = (view["creator_controls"], "board_readers" in view, "home_space_id" in view)
+    assert shown == (creator, creator, who == "owner"), view
+
+    async def stored() -> tuple[Any, ...]:
+        return factory.project(project).config, (await client.get(kpis)).json()["revision"]
+
+    # A Manager's kind edit needs no creator's controls, so it reads no team before the
+    # update, and an unreadable team doesn't refuse it.
+    match = {"If-Match": f'"{await _revision(app, project)}"'}
+    kind = {"work_rules": {"action": "add", "value": "Incident"}}
+    edited = await client.patch(
+        settings_path + "/settings", json=kind, headers={**headers, **match}
+    )
+    assert edited.status_code == (403 if who in ("team_editor", "agent") else 200), edited.text
+    revision, proposal_id = await _revision(app, project), uuid.uuid4().hex
+    approval = {"id": "owner-ok", "name": "Owner approval", "when": [{}]}
+    _publish(
+        app,
+        project,
+        proposal_id,
+        {
+            "v": 1,
+            "rules": {"format": 3, "kinds": [], "approvals": [approval]},
+            "base_revision": revision,
+            "reasons": [],
+            "source_session_id": "lead-session",
+            "proposed_by_user_id": ALICE,
+            "proposed_ns": 1,
+        },
+    )
+    proposal = f"{settings_path}/work-rules-proposals/{proposal_id}/accept"
+    reads = [len(inside)]
+    for (method, path, body), expected in zip(
+        (
+            ("PATCH", settings_path + "/settings", {"board_readers": []}),
+            ("PATCH", settings_path + "/settings", {"home_space_id": "overview_1"}),
+            ("PUT", kpis, {"kpis": [KPI_DEFINITION], "base_revision": 0}),
+            ("POST", proposal, None),
+            # After the proposal, whose base revision it changes.
+            ("PATCH", settings_path + "/settings", {"work_rules": software_template().document()}),
+            # Last, since the routes above need Factory on.
+            ("PUT", settings_path, {"enabled": False}),
+        ),
+        CREATOR_SETTINGS_CALLERS[who],
+        strict=True,
+    ):
+        match = {"If-Match": f'"{await _revision(app, project)}"'} if "/settings" in path else {}
+        before, count = await stored(), len(inside)
+        response = await client.request(method, path, json=body, headers={**headers, **match})
+        reads.append(len(inside) - count)
+        assert response.status_code == expected, (method, path, response.text)
+        if expected == 200 and path.startswith(settings_path) and path != proposal:
+            # A settings response reuses the team its check read.
+            assert response.json()["creator_controls"] is True, (method, path)
+        # A refused write changes nothing; an accepted proposal changes the work rules.
+        assert expected == 200 or await stored() == before, (method, path)
+        if path == proposal:
+            assert (await _revision(app, project) != revision) is creator
+        if who == "personal_manager" and body is not None and "work_rules" in body:
+            # Approval edits are for a verified team's Managers, not a personal project's.
+            assert "Only the project owner can edit approvals" in response.text
+    assert True not in inside
+    # At most once per request: each of a team Manager's but the Home space write, the
+    # owner's only for a settings response, and a team Editor's only for the view. A kind
+    # edit reads only for its response, so the first count, the view's and the kind edit's,
+    # is two.
+    assert reads == {
+        "owner": [2, 1, 1, 0, 0, 1, 1],
+        "team_manager": [2, 1, 0, 1, 1, 1, 1],
+        "team_editor": [1, 0, 0, 0, 0, 0, 0],
+    }.get(who, reads)
 
 
 @pytest.mark.asyncio

@@ -29,7 +29,6 @@ import { markMissingHighlightInheritance } from "./lib/highlightInheritance";
 import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
-import { initBrowserTelemetry } from "./lib/telemetry";
 import {
   applyStoredUiFontSize,
   applyUiFontFamily,
@@ -45,10 +44,14 @@ import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
 import "./index.css";
 
-// Start tracing before any request fires so fetch/XHR are patched in time
-// and a trace begins in the browser. No-op unless a collector endpoint is
-// configured (VITE_OTEL_EXPORTER_OTLP_ENDPOINT).
-initBrowserTelemetry();
+// Start tracing only when a collector endpoint is configured
+// (VITE_OTEL_EXPORTER_OTLP_ENDPOINT). Startup does not wait for the tracing
+// code, so requests sent before it loads are not traced from the browser.
+if (import.meta.env.VITE_OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) {
+  void import("./lib/telemetry")
+    .then(({ initBrowserTelemetry }) => initBrowserTelemetry())
+    .catch((error: unknown) => console.warn("Browser telemetry failed to start", error));
+}
 
 // Single client at module scope — shared across the whole app.
 //
