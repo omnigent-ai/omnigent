@@ -26,7 +26,11 @@ Two seams are exercised:
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import functools
+import itertools
 import json
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +42,8 @@ from mcp.types import CallToolRequest, CallToolRequestParams
 from omnigent.inner.claude_sdk_executor import _build_mcp_tools
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import create_os_environment
+from omnigent.runtime.harnesses._executor_adapter import _bridge_one_dispatch
+from omnigent.runtime.harnesses._scaffold import TurnContext
 from omnigent.tools.base import ToolContext
 from omnigent.tools.builtins.os_env import build_os_env_tools
 
@@ -76,13 +82,34 @@ async def _call_public(executor: Any) -> dict[str, Any]:
     return result.model_dump(by_alias=True, mode="json")
 
 
-async def _call_wire(executor: Any) -> dict[str, Any]:
-    """Call the tool the way the CLI does: an ``mcp_message`` routed through ``Query``."""
+@contextlib.asynccontextmanager
+async def _wire_connection(
+    executor: Any,
+) -> AsyncIterator[Callable[[], Awaitable[dict[str, Any]]]]:
+    """Connect to the SDK server as the CLI does and yield a function that calls the tool.
+
+    Each call is an ``mcp_message`` routed through ``Query`` over the same connection.
+    """
     query = Query(
         transport=object(),  # type: ignore[arg-type]  # never used by this path
         is_streaming_mode=True,
         sdk_mcp_servers={"omnigent": _server(executor)},
     )
+    request_ids = itertools.count(2)
+
+    async def call_tool() -> dict[str, Any]:
+        response = await query._handle_sdk_mcp_request(
+            "omnigent",
+            {
+                "jsonrpc": "2.0",
+                "id": next(request_ids),
+                "method": "tools/call",
+                "params": {"name": "any_tool", "arguments": {}},
+            },
+        )
+        assert response is not None and "result" in response, response
+        return response["result"]
+
     try:
         init = await query._handle_sdk_mcp_request(
             "omnigent",
@@ -101,21 +128,31 @@ async def _call_wire(executor: Any) -> dict[str, Any]:
         await query._handle_sdk_mcp_request(
             "omnigent", {"jsonrpc": "2.0", "method": "notifications/initialized"}
         )
-        response = await query._handle_sdk_mcp_request(
-            "omnigent",
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/call",
-                "params": {"name": "any_tool", "arguments": {}},
-            },
-        )
+        yield call_tool
     finally:
         # 0.2.173 and later keep one bridge per server; 0.2.121 has none.
         for bridge in getattr(query, "_sdk_mcp_bridges", {}).values():
             await bridge.aclose()
-    assert response is not None and "result" in response, response
-    return response["result"]
+
+
+async def _call_wire(executor: Any) -> dict[str, Any]:
+    """Call the tool the way the CLI does: an ``mcp_message`` routed through ``Query``."""
+    async with _wire_connection(executor) as call_tool:
+        return await call_tool()
+
+
+def _turn() -> tuple[TurnContext, asyncio.Queue[Any], Any]:
+    """A turn whose Omnigent tool calls park on ``dispatch_tool``, as the runner's do."""
+    events: asyncio.Queue[Any] = asyncio.Queue()
+    ctx = TurnContext("resp_test", events, asyncio.Event())
+    return ctx, events, functools.partial(_bridge_one_dispatch, ctx, "agent")
+
+
+async def _parked_call_id(events: asyncio.Queue[Any]) -> str:
+    """The id of the next tool call the turn parks on, from its ``action_required`` item."""
+    event = await asyncio.wait_for(events.get(), timeout=10)
+    assert event.item["status"] == "action_required", event
+    return event.item["call_id"]
 
 
 _CALLS = pytest.mark.parametrize("call", [_call_public, _call_wire], ids=["public", "wire"])
@@ -146,6 +183,45 @@ async def test_tool_exception_is_flagged(call: Any) -> None:
     out = await call(executor)
     assert out.get("isError") is True
     assert "boom" in out["content"][0]["text"]
+
+
+async def test_interrupting_a_parked_tool_call_keeps_the_server_serving() -> None:
+    """An interrupt fails the parked call only, not the SDK server's session.
+
+    The interrupt cancels the call's dispatch future. Escaping the handler, that
+    ``CancelledError`` ends the session (``SdkMcpBridge``, 0.2.173 and later), and every
+    later call is answered "SDK MCP server 'omnigent' stopped: its run() returned".
+    """
+    ctx, events, executor = _turn()
+    async with _wire_connection(executor) as call_tool:
+        interrupted = asyncio.create_task(call_tool())
+        await _parked_call_id(events)
+        ctx._cancel_pending()
+        first = await interrupted
+        assert ctx._pending_tool_calls == {}
+
+        following = asyncio.create_task(call_tool())
+        assert ctx._complete_tool(await _parked_call_id(events), '{"stdout": "after-ok"}')
+        second = await following
+
+    assert first.get("isError") is True
+    assert "cancelled" in first["content"][0]["text"]
+    assert second.get("isError") in (False, None)
+    assert json.loads(second["content"][0]["text"]) == {"stdout": "after-ok"}
+
+
+async def test_cancelling_the_call_still_cancels_the_tool() -> None:
+    ctx, events, executor = _turn()
+    handler = _server(executor).request_handlers[CallToolRequest]
+    request = CallToolRequest(
+        method="tools/call", params=CallToolRequestParams(name="any_tool", arguments={})
+    )
+    call = asyncio.create_task(handler(request))
+    await _parked_call_id(events)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    assert ctx._pending_tool_calls == {}
 
 
 @_CALLS
