@@ -8,6 +8,7 @@ import logging
 import queue
 import sys
 import threading
+from collections import deque
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -135,6 +136,43 @@ async def test_exports_startup_runtime_and_eof_with_active_session_attribution(
         )
     finally:
         await server.close()
+
+
+async def test_reuses_session_attribution_until_bridge_state_changes(
+    server: app_server.CodexNativeAppServer,
+    output: _Output,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    diagnostics = stderr_diagnostics.CodexStderrDiagnostics(
+        session_id=server.session_id, bridge_dir=server.bridge_dir, pid=123
+    )
+    diagnostics._emit(deque([b"startup"]), 0, 0, 0)
+    startup = record_to_row(await output.next(), "runner")
+    assert startup["session_id"] == "child-session"
+
+    state_reads: list[Path] = []
+    original_read = stderr_diagnostics.read_bridge_state
+
+    def count_reads(bridge_dir: Path) -> CodexNativeBridgeState | None:
+        state_reads.append(bridge_dir)
+        return original_read(bridge_dir)
+
+    monkeypatch.setattr(stderr_diagnostics, "read_bridge_state", count_reads)
+    diagnostics._emit(deque([b"unchanged runtime"]), 0, 0, 0)
+    unchanged = record_to_row(await output.next(), "runner")
+    assert unchanged["session_id"] == "child-session"
+    assert state_reads == []
+
+    write_bridge_state(
+        server.bridge_dir,
+        CodexNativeBridgeState("switched-session", "codex.sock", "thread", "codex-home"),
+    )
+    diagnostics._emit(deque([b"switched runtime"]), 0, 0, 0)
+    switched = record_to_row(await output.next(), "runner")
+    assert switched["session_id"] == "switched-session"
+    assert state_reads == [server.bridge_dir]
+
+    await asyncio.to_thread(diagnostics.close)
 
 
 @pytest.mark.parametrize("setting", [None, "0"])
