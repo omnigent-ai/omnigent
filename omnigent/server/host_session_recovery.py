@@ -338,20 +338,20 @@ class HostSessionRecoverer:
         after = None
         while self.hosts.get(connection.host_id) is connection:
             ids = await asyncio.to_thread(
-                self.store.list_host_conversation_ids, connection.host_id, after=after
+                self.store.list_host_conversation_ids, connection.host_id, after=after, limit=500
             )
-            for session_id in ids:
+            recoveries = await asyncio.to_thread(self.store.get_session_recoveries, ids)
+            for session_id, previous in recoveries.items():
                 if self.hosts.get(connection.host_id) is not connection:
                     return
-                previous = await asyncio.to_thread(self.store.get_session_recovery, session_id)
-                if previous is not None and previous.phase not in {"stopped", "failed"}:
+                if previous.phase not in {"stopped", "failed"}:
                     await asyncio.to_thread(
                         self.store.replace_session_recovery,
                         session_id,
                         previous,
                         replace(previous, phase="stopped"),
                     )
-            if len(ids) < 32:
+            if len(ids) < 500:
                 return
             after = ids[-1]
 
