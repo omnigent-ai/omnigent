@@ -4,7 +4,10 @@ An action runs in the desktop app's embedded browser by default. A ``mac_chrome`
 claim runs it in Google Chrome on the session owner's Mac instead, signed in as
 them, so only the owner's desktop bound to the session may make one, and only for
 an action the session's own runner marked eligible. That desktop gets a short head
-start over embedded claims; after it, they take the action as before.
+start over embedded claims; after it, they take the action as before. An action issued
+while no desktop was bound runs on the owner's Mac Chrome only by promotion: the desktop
+that won its embedded claim binds the session to itself and promotes that same lease
+(``browser/action_promote``), checked against the live session as a ``mac_chrome`` claim is.
 """
 
 from __future__ import annotations
@@ -19,9 +22,9 @@ from fastapi import (
     APIRouter,
     Request,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from omnigent.chrome_browser_desktop_binding import bound_device_id
+from omnigent.chrome_browser_desktop_binding import bound_device_id, desktop_binding_generation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runtime import (
     session_stream,
@@ -112,6 +115,10 @@ class MacChromeRefusal(StrEnum):
     WRONG_DEVICE = "wrong_device"
     BINDING_CHANGED = "binding_changed"
     SHARED = "shared"
+    # Only from ``browser/action_promote``.
+    EXPIRED = "expired"
+    WRONG_TOKEN = "wrong_token"
+    ISSUED_BOUND = "issued_bound"
 
 
 class BrowserActionClaimRequest(BaseModel):
@@ -123,6 +130,15 @@ class BrowserActionClaimRequest(BaseModel):
     decline: bool = False
     """With ``mac_chrome``: the bound device won't run this action, so embedded
     claims stop waiting for it at once. Takes no lease."""
+
+
+class BrowserActionPromoteRequest(BaseModel):
+    """The lease a desktop holds on an action, and the binding to its device it made."""
+
+    claim_token: str = Field(min_length=1, max_length=256)
+    device_id: str = Field(min_length=1, max_length=128)
+    generation: str = Field(min_length=1, max_length=128)
+    """The generation that device's bind answered with."""
 
 
 def register_browser_routes(
@@ -447,6 +463,43 @@ def register_browser_routes(
             and servers without permissions) reads it here.
         :param ancestry: The parents authorization read, for the owner-private walk.
         """
+        refusal = await owner_only_refusal(request, user_id, session_id, conversation, ancestry)
+        if refusal is not None:
+            return refusal
+        live_binding = await read_live_binding(session_id)
+        # No await from here to the caller's lease.
+        if _browser_action_owners.get(action_id) != session_id:
+            return None
+        mac_action = _browser_action_mac_chrome.get(action_id)
+        if mac_action is None:
+            return MacChromeRefusal.NOT_ELIGIBLE
+        if mac_action.bound_device is None:
+            return MacChromeRefusal.NOT_BOUND
+        if claim.device_id != mac_action.bound_device:
+            return MacChromeRefusal.WRONG_DEVICE
+        # Any unbind or rebind since the action was issued revokes it, even one back to
+        # the same device: each bind writes a new generation.
+        if live_binding != mac_action.binding:
+            return MacChromeRefusal.BINDING_CHANGED
+        return None
+
+    async def owner_only_refusal(
+        request: Request,
+        user_id: str | None,
+        session_id: str,
+        conversation: Conversation | None,
+        ancestry: dict[str, Conversation | None],
+    ) -> MacChromeRefusal | None:
+        """Why the session's owner's Mac Chrome may not run its actions now, for this caller.
+
+        The checks every ``mac_chrome`` claim and promotion make, against live state: the
+        server enables it, the caller owns the session (no admin bypass), and still no one
+        else can add input to it.
+
+        :param conversation: The session as authorization read it; ``None`` (for admins
+            and servers without permissions) reads it here.
+        :param ancestry: The parents authorization read, for the owner-private walk.
+        """
         if not mac_chrome_on(request):
             return MacChromeRefusal.TURNED_OFF
         if conversation is None:
@@ -476,26 +529,108 @@ def register_browser_routes(
                 permission_store=permission_store,
             )
             return MacChromeRefusal.SHARED if owner else MacChromeRefusal.NOT_OWNER
-        live_binding = (
+        return None
+
+    async def read_live_binding(session_id: str) -> str | None:
+        return (
             await asyncio.to_thread(
                 conversation_store.get_labels,
                 session_id,
                 (CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,),
             )
         ).get(CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY)
-        # No await from here to the caller's lease.
-        if _browser_action_owners.get(action_id) != session_id:
-            return None
+
+    @router.post(
+        "/sessions/{session_id}/browser/action_promote/{action_id}",
+        # Internal embedded-browser flow — hidden from the public API reference.
+        include_in_schema=False,
+        response_model=None,
+    )
+    async def browser_action_promote(
+        request: Request,
+        session_id: str,
+        action_id: str,
+        body: BrowserActionPromoteRequest,
+    ) -> dict[str, Any]:
+        """
+        Let the session owner's Mac Chrome run an action whose embedded lease they hold.
+
+        For the first action of a session no desktop was bound to when the action was
+        issued: a ``mac_chrome`` claim can't take it, since it names the binding the action
+        was issued under. The desktop that won the embedded claim asks its owner, binds the
+        session to itself, and then promotes that same lease, just before running it.
+        Decided here against live state, as a ``mac_chrome`` claim is: the server enables
+        it, the caller owns the session and still no one else can add input to it, the
+        lease is held with ``claim_token``, the runner marked the action eligible and no
+        device was bound when it was issued, and the session is bound to ``device_id`` at
+        ``generation`` now. The lease is the same either way: a refusal leaves it to run
+        in the embedded browser.
+
+        :param request: The inbound request, used for identity extraction.
+        :param session_id: Session/conversation identifier, e.g. ``"conv_abc123"``.
+        :param action_id: The held action, e.g. ``"baction_abc123"``.
+        :param body: The lease's token, and the binding the caller made.
+        :returns: ``{"promoted": true}``, or ``{"promoted": false, "refused": <reason>}``
+            naming a :class:`MacChromeRefusal`.
+        :raises OmnigentError: 404 if no session exists.
+        """
+        user_id = _get_user_id(request, auth_provider)
+        ancestry: dict[str, Conversation | None] = {}
+        access = await _require_access_and_level(
+            user_id,
+            session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+            label_keys=_OWNERSHIP_LABEL_KEYS,
+            ancestry=ancestry,
+        )
+        refusal = await owner_only_refusal(
+            request, user_id, session_id, access.conversation, ancestry
+        )
+        if refusal is None:
+            live_binding = await read_live_binding(session_id)
+            # No await from here to the answer, so nothing it checked changes before it.
+            refusal = promotion_refusal(session_id, action_id, body, live_binding)
+        if refusal is not None:
+            _logger.info(
+                "Browser action %s on session %s stays embedded: promotion refused (%s)",
+                action_id,
+                session_id,
+                refusal.value,
+            )
+            return {"promoted": False, "refused": refusal.value}
+        mac_action = _browser_action_mac_chrome[action_id]
+        mac_action.promoted_device = body.device_id
+        return {"promoted": True}
+
+    def promotion_refusal(
+        session_id: str,
+        action_id: str,
+        body: BrowserActionPromoteRequest,
+        live_binding: str | None,
+    ) -> MacChromeRefusal | None:
+        """Why this held action can't be promoted to ``body``'s device; ``None`` when it may."""
+        future = _browser_action_registry.get(action_id)
+        if _browser_action_owners.get(action_id) != session_id or future is None or future.done():
+            return MacChromeRefusal.EXPIRED
+        lease = _browser_action_claims.get(action_id)
+        if lease is None or not secrets.compare_digest(lease, body.claim_token):
+            return MacChromeRefusal.WRONG_TOKEN
         mac_action = _browser_action_mac_chrome.get(action_id)
         if mac_action is None:
             return MacChromeRefusal.NOT_ELIGIBLE
-        if mac_action.bound_device is None:
-            return MacChromeRefusal.NOT_BOUND
-        if claim.device_id != mac_action.bound_device:
-            return MacChromeRefusal.WRONG_DEVICE
-        # Any unbind or rebind since the action was issued revokes it, even one back to
-        # the same device: each bind writes a new generation.
-        if live_binding != mac_action.binding:
+        # A bound action's device takes it with a ``mac_chrome`` claim, under its head start.
+        if mac_action.bound_device is not None:
+            return MacChromeRefusal.ISSUED_BOUND
+        if bound_device_id(live_binding) != body.device_id:
+            return (
+                MacChromeRefusal.NOT_BOUND
+                if live_binding is None
+                else MacChromeRefusal.WRONG_DEVICE
+            )
+        # Any unbind or rebind since the caller's bind, even back to the same device.
+        if desktop_binding_generation(live_binding) != body.generation:
             return MacChromeRefusal.BINDING_CHANGED
         return None
 

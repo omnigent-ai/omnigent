@@ -15,7 +15,11 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
-from omnigent.chrome_browser_desktop_binding import bound_device_id, new_desktop_binding
+from omnigent.chrome_browser_desktop_binding import (
+    bound_device_id,
+    desktop_binding_generation,
+    new_desktop_binding,
+)
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.routes._agent_origin import is_agent_connection
@@ -42,6 +46,21 @@ class ChromeBrowserDesktopBinding(BaseModel):
     """The device a session's Chrome browser is bound to; ``null`` when unbound."""
 
     device_id: DesktopDeviceId | None = None
+
+
+class ChromeBrowserDesktopBindIfUnbound(BaseModel):
+    """The device a desktop binds a session to on its own, only while none is."""
+
+    device_id: DesktopDeviceId
+
+
+class ChromeBrowserDesktopBound(BaseModel):
+    """The device a session's Chrome browser is bound to, and that binding's generation."""
+
+    device_id: DesktopDeviceId
+    generation: str
+    """Names this one binding, so an action promoted to the device's Mac Chrome runs only
+    while the binding is still this one (``browser/action_promote``)."""
 
 
 def create_chrome_browser_desktop_router(
@@ -134,5 +153,50 @@ def create_chrome_browser_desktop_router(
                 require_conversation=True,
             )
         return body
+
+    @router.post("/sessions/{session_id}/resources/chrome_browser/desktop/bind_if_unbound")
+    async def bind_chrome_browser_desktop_if_unbound(
+        request: Request, session_id: str, body: ChromeBrowserDesktopBindIfUnbound
+    ) -> ChromeBrowserDesktopBound:
+        """
+        Bind this session's Chrome browser to a device only while no device is bound.
+
+        What a desktop does on its own (offering its Mac's Chrome for an agent's action,
+        or opening the session's Chrome tab), which must never move a session the owner
+        bound to another device meanwhile; moving one is ``PUT``'s. Its own route, not a
+        flag on ``PUT``, so a server without it answers 404 rather than bind regardless.
+        A session already bound to the same device answers that binding.
+
+        :returns: The device and the generation of the binding it now has.
+        :raises OmnigentError: 403 for anyone but the owner or for an agent, 404 if no
+            session exists, 409 when another device is bound.
+        """
+        await owned_session(request, session_id, label_keys=())
+        if is_agent_connection(request):
+            raise OmnigentError(
+                "Agents can't change the desktop a session's Chrome browser runs on",
+                code=ErrorCode.FORBIDDEN,
+            )
+        binding = new_desktop_binding(body.device_id)
+        existing = await asyncio.to_thread(
+            conversation_store.set_label_unless_set,
+            session_id,
+            CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+            binding,
+        )
+        if existing is not None:
+            if bound_device_id(existing) != body.device_id:
+                raise OmnigentError(
+                    "The session's Chrome browser is bound to another desktop",
+                    code=ErrorCode.CONFLICT,
+                )
+            binding = existing
+        generation = desktop_binding_generation(binding)
+        if generation is None:
+            raise OmnigentError(
+                "The session's Chrome browser binding has no generation",
+                code=ErrorCode.CONFLICT,
+            )
+        return ChromeBrowserDesktopBound(device_id=body.device_id, generation=generation)
 
     return router

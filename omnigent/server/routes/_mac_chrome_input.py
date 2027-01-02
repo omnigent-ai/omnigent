@@ -342,11 +342,19 @@ _SESSION_PATH: Final[re.Pattern[str]] = re.compile(
     r"^/v1/sessions/(?P<session_id>[^/]+)(?P<rest>/.*)?$"
 )
 # Writes that reach neither the agent nor its history: marking a session read, the
-# owner-only desktop binding, and claiming a browser action (its result is a write).
+# owner-only desktop binding, and claiming or promoting a browser action (its result is
+# a write).
 _NOT_INPUT_ROUTES: Final[frozenset[str]] = frozenset(
-    {"/read-state", "/resources/chrome_browser/desktop"}
+    {
+        "/read-state",
+        "/resources/chrome_browser/desktop",
+        "/resources/chrome_browser/desktop/bind_if_unbound",
+    }
 )
-_NOT_INPUT_ROUTE_PREFIXES: Final[tuple[str, ...]] = ("/browser/action_claim/",)
+_NOT_INPUT_ROUTE_PREFIXES: Final[tuple[str, ...]] = (
+    "/browser/action_claim/",
+    "/browser/action_promote/",
+)
 
 
 def _routed_path(scope: Scope) -> str:

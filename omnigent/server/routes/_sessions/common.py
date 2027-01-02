@@ -527,6 +527,9 @@ class _BrowserMacChromeAction:
     # ``head_start_ends_at``, which the waiting claim times out on.
     head_start_over: asyncio.Event
     head_start_ends_at: float
+    # The device whose Mac Chrome runs it under the embedded lease, once promoted
+    # (``browser/action_promote``): only an action issued unbound is.
+    promoted_device: str | None = None
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- server-minted action_id

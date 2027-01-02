@@ -89,7 +89,8 @@ export async function macChromeDeviceId(): Promise<string | null> {
 }
 
 /**
- * Whether the relay decides where this action runs: a desktop's Mac Chrome may.
+ * Whether the relay decides where this action runs: a desktop's Mac Chrome may, the
+ * bound one's or, for a session no desktop runs yet, this one's once its owner allows it.
  * It says which once it has the claim: `onMacChromeAction` for the Mac's Chrome,
  * `onEmbeddedFallback` for the embedded browser, so nothing else predicts it.
  */
@@ -97,7 +98,8 @@ export function routedByRelay(event: {
   macChromeEligible?: boolean;
   boundDevice?: string | null;
 }): boolean {
-  return event.macChromeEligible === true && typeof event.boundDevice === "string";
+  if (event.macChromeEligible !== true) return false;
+  return typeof event.boundDevice === "string" || macChromeBridge() !== null;
 }
 
 type MacChromeActionListener = (sessionId: string, action: string) => void;
@@ -227,6 +229,50 @@ export async function bindSession(sessionId: string, deviceId: string | null): P
   } catch {
     return false;
   }
+}
+
+/**
+ * A bind that takes only an unbound session. `bound`: this device holds it now, under
+ * `generation` (a bind of its own, or one this device already had). `taken`: another
+ * device is bound (409), and the session stays as it is. `unsupported`: the server has no
+ * such bind (404, as an older one answers), and nothing was written. `error`: it didn't
+ * take, or couldn't be told.
+ */
+export type BindIfUnbound =
+  { kind: "bound"; generation: string } | { kind: "taken" | "unsupported" | "error" };
+
+/**
+ * Bind the session's Chrome browser to a device only while no other device is bound, in
+ * one write on the server: what the desktop does on its own, which must never move a
+ * session the user bound elsewhere since it looked. Its own route, so a server without it
+ * refuses rather than bind regardless. Moving a bound session is `bindSession`'s.
+ */
+export async function bindSessionIfUnbound(
+  sessionId: string,
+  deviceId: string,
+): Promise<BindIfUnbound> {
+  let response: Response;
+  try {
+    response = await authenticatedFetch(`${bindingPath(sessionId)}/bind_if_unbound`, {
+      method: "POST",
+      // Safe to resend: it binds only a session no other device holds.
+      retryRateLimited: true,
+      // The user's own choice of a device, made meanwhile, supersedes it.
+      replaces: `session:${sessionId}:chrome_browser_desktop`,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_id: deviceId }),
+    });
+  } catch {
+    return { kind: "error" };
+  }
+  if (response.status === 409) return { kind: "taken" };
+  if (response.status === 404 || response.status === 405) return { kind: "unsupported" };
+  if (!response.ok) return { kind: "error" };
+  const body: unknown = await response.json().catch(() => undefined);
+  const generation = (body as { generation?: unknown } | undefined)?.generation;
+  return typeof generation === "string" && generation
+    ? { kind: "bound", generation }
+    : { kind: "error" };
 }
 
 /** A route-shaped reply from Electron main: the server setup and copy routes' JSON. */

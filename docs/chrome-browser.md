@@ -164,6 +164,7 @@ origin, each lookup bounded at 5 seconds (a slower one counts as not public).
   agent hasn't used for those. Not held, until the egress proxy: a service or
   shared worker's own requests (it runs outside the tab), and a pop-up's
   requests before the agent's first action in it.
+
 - The runner also watches where those tabs' pages actually connected. A page
   that reached a non-public address (a name that resolved to one for Chrome,
   say), including through a redirect on the way, or opened a WebSocket to one,
@@ -220,15 +221,20 @@ server or the host. The Mac needs the desktop app and Google Chrome in
 - **Where it runs.** Chrome runs headless on the Mac, at 2x, driven over a
   DevTools pipe: it has no debugging port, so no other program on the Mac can
   reach it. Frames go straight from Electron to the tab and never reach the
-  server. Opening the tab on a Mac binds the session to that Mac. Another device
+  server. Opening the tab on a Mac binds an unbound session to that Mac. Another device
   or a plain browser tab shows "This session's Chrome runs in the Omnigent
   desktop app on your Mac" instead; another Mac's desktop app also offers
   **Use this Mac's Chrome instead**.
 - **One profile.** All of your sessions on a server share one Chrome profile on
   the Mac, so a sign-in serves them all. Each session has its own tabs.
 - **Agents.** A session's agent uses this Chrome only after you allow it for that
-  session, on its first browser action; an action whose dialog is still open as
-  its time runs out tells the agent it's waiting for you. **⋯** > **Stop this
+  session, on its first browser action. That action usually runs there too, and
+  the Chrome tab comes forward as it starts; if the server can't confirm it in
+  time, or the session changed meanwhile, it runs in the embedded Browser and
+  says so. An action whose dialog is still open as its time runs out runs
+  nowhere and tells the agent it's waiting for you; your answer still counts
+  for its next action. Allowing it never moves a session you've meanwhile
+  opened on another Mac. **⋯** > **Stop this
   session's agent using this Chrome** takes that back: the agent's browser
   actions are refused at once until you choose **⋯** > **Let this session's
   agent use this Chrome…** (after a reload, its next action asks again). After a
@@ -449,7 +455,7 @@ The copy refuses, before it adds anything, when:
 
 - the host isn't a Mac;
 - there's no everyday Chrome on the host (`~/Library/Application
-  Support/Google/Chrome`), or it has no cookies;
+Support/Google/Chrome`), or it has no cookies;
 - that folder or its cookie file belongs to another user;
 - macOS doesn't allow the Keychain read, the prompt isn't answered within 90
   seconds, or the key isn't in the login Keychain;

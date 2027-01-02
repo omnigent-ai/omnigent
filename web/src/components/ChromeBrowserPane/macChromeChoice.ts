@@ -8,6 +8,7 @@
 
 import {
   bindSession,
+  bindSessionIfUnbound,
   macChromeDeviceId,
   type MacChromeViewerBridge,
   readSessionBinding,
@@ -99,9 +100,15 @@ export async function chooseMacChrome({
   ]);
   const choice = decideMacChrome({ binding, canShow, device, available });
   // Opening the tab here binds the session's agent to this Mac; a failed bind is asked again,
-  // as the pane would otherwise show a Chrome the agent never reaches.
+  // as the pane would otherwise show a Chrome the agent never reaches. Only while no other
+  // Mac holds it: one another Mac took meanwhile shows that Mac's card on the read again.
   if (choice.kind === "mac" && choice.bind && device !== null) {
-    if (!(await bindSession(sessionId, device))) return { kind: "retry" };
+    const bound = await bindSessionIfUnbound(sessionId, device);
+    // A server without the conditional bind binds as it always did, at the user's opening.
+    const took =
+      bound.kind === "bound" ||
+      (bound.kind === "unsupported" && (await bindSession(sessionId, device)));
+    if (!took) return { kind: "retry" };
   }
   return choice;
 }

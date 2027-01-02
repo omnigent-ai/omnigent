@@ -138,6 +138,7 @@ from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     _INSTANCE_SCOPED_LABEL_KEYS,
     _INSTANCE_SCOPED_LABEL_PREFIXES,
+    _LABEL_SWAP_ATTEMPTS,
     _SANDBOX_REPO_LABEL_KEY,
     _SANDBOX_REQUESTED_HOST_ID_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
@@ -7560,6 +7561,48 @@ class SqlAlchemyConversationStore(ConversationStore):
             return labels.get(key)
 
         return run_write_transaction(self._conv_session_immediate, "arm_loop", write)
+
+    def set_label_unless_set(self, conversation_id: str, key: str, value: str) -> str | None:
+        """Set one label only while absent, holding the conversation. See base class."""
+        from sqlalchemy.exc import IntegrityError
+
+        value = _prepare_label_updates({key: value})[key]
+
+        def write(session: Session) -> str | None:
+            # Labels have no foreign key, so a write racing a delete would leave one behind;
+            # the key share excludes the delete until this commits.
+            if (
+                session.get(
+                    SqlConversation,
+                    (current_workspace_id(), conversation_id),
+                    with_for_update={"key_share": self._supports_no_key_update},
+                )
+                is None
+            ):
+                raise ConversationNotFoundError(conversation_id)
+            current = _fetch_labels(session, conversation_id, keys=(key,)).get(key)
+            if current is not None:
+                return current
+            session.execute(
+                insert(SqlConversationLabel).values(
+                    workspace_id=current_workspace_id(),
+                    conversation_id=conversation_id,
+                    key=key,
+                    value=value,
+                    updated_at=now_epoch(),
+                )
+            )
+            return None
+
+        for _ in range(_LABEL_SWAP_ATTEMPTS):
+            try:
+                return run_write_transaction(
+                    self._conv_session_immediate, "set_label_unless_set", write
+                )
+            except IntegrityError:
+                # Another writer set it first: read what it set, in a transaction of its own.
+                continue
+        raise RuntimeError(f"label {key!r} on {conversation_id!r} kept changing")
 
     def replace_label_if(
         self,
