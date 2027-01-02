@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from itertools import batched
 from typing import cast
 
-from sqlalchemy import Engine, bindparam, case, func, or_, select, true, update
+from sqlalchemy import Engine, bindparam, case, func, null, or_, select, true, update
 from sqlalchemy import delete as sql_delete
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -50,6 +50,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
 from omnigent.server.feature_flags import (
     bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
     managed_resume_single_flight_enabled,
     rotation_moves_scheduled_tasks_enabled,
 )
@@ -320,14 +321,50 @@ def delete_host_in_session(session: Session, row: SqlHost) -> Host:
     """Delete an already locked host while retaining pending provider cleanup."""
     host_id = row.host_id
     deleted = _row_to_host(row)
-    session.execute(
-        update(SqlConversationMetadata)
-        .where(
-            SqlConversationMetadata.workspace_id == current_workspace_id(),
-            SqlConversationMetadata.host_id == host_id,
+    if bounded_store_reads_p1_enabled():
+        workspace_id = current_workspace_id()
+        dialect_name = session.bind.dialect.name if session.bind is not None else ""
+        # D1 caps binds at 100 (workspace_id + host_id + <=98 IDs).
+        detach_chunk = 98 if dialect_name == "cloudflare_d1" else 200
+        while True:
+            bound_ids = list(
+                session.scalars(
+                    select(SqlConversationMetadata.id)
+                    .with_hint(
+                        SqlConversationMetadata,
+                        "FORCE INDEX (ix_conversation_metadata_host_id)",
+                        dialect_name="mysql",
+                    )
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.host_id == host_id,
+                    )
+                    .order_by(SqlConversationMetadata.id.asc())
+                    .limit(detach_chunk)
+                    .with_for_update()
+                ).all()
+            )
+            if not bound_ids:
+                break
+            session.execute(
+                update(SqlConversationMetadata)
+                .where(
+                    SqlConversationMetadata.workspace_id == workspace_id,
+                    SqlConversationMetadata.id.in_(sorted(bound_ids)),
+                    SqlConversationMetadata.host_id == host_id,
+                )
+                .values(host_id=null())
+                .with_hint("FORCE INDEX (PRIMARY)", dialect_name="mysql")
+            )
+    else:
+        session.execute(
+            update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.host_id == host_id,
+            )
+            .values(host_id=None)
         )
-        .values(host_id=None)
-    )
     if row.sandbox_provider is None or (
         row.sandbox_id is None and row.terminating_sandbox_id is None
     ):
