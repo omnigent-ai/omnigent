@@ -14,9 +14,18 @@ import type { RunnerHealthInput, SessionLiveness } from "@/hooks/useRunnerHealth
 vi.mock("@/hooks/useConversations", () => ({
   useConversations: vi.fn(),
 }));
-vi.mock("@/hooks/useRunnerHealth", () => ({
+vi.mock("@/hooks/useRunnerHealth", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   useRunnerHealth: vi.fn(),
 }));
+vi.mock("@/hooks/useSessionUpdatesConnected", () => ({
+  useSessionUpdatesConnected: vi.fn(() => false),
+}));
+vi.mock("@/hooks/SessionUpdatesProvider", async () => ({
+  StreamedSessionIdsContext: (await import("react")).createContext<ReadonlySet<string>>(new Set()),
+}));
+vi.mock("@/hooks/useReducedUiPolling", () => ({ useReducedUiPolling: vi.fn(() => true) }));
+vi.mock("@/hooks/useSessionReconnect", () => ({ useSandboxStarting: vi.fn(() => false) }));
 vi.mock("@/hooks/useSession", async (importOriginal) => ({
   sessionQueryOptions: (await importOriginal<{ sessionQueryOptions: unknown }>())
     .sessionQueryOptions,
@@ -25,6 +34,10 @@ vi.mock("@/hooks/useSession", async (importOriginal) => ({
 
 import { useRunnerHealth } from "@/hooks/useRunnerHealth";
 import { useSession } from "@/hooks/useSession";
+import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
+import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
+import { useSandboxStarting } from "@/hooks/useSessionReconnect";
+import { StreamedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
 import {
   RunnerHealthProvider,
   useRunnerHealthRegistration,
@@ -36,6 +49,10 @@ import {
 const useConvMock = vi.mocked(useConversations);
 const useRunnerHealthMock = vi.mocked(useRunnerHealth);
 const useSessionMock = vi.mocked(useSession);
+const useConnectedMock = vi.mocked(useSessionUpdatesConnected);
+const reducedPollingMock = vi.mocked(useReducedUiPolling);
+const sandboxStartingMock = vi.mocked(useSandboxStarting);
+let streamedIds: ReadonlySet<string> = new Set();
 
 function liveness(
   runner_online: boolean,
@@ -79,12 +96,18 @@ function RegisterProbe({ sessions }: { sessions: RunnerHealthInput[] }) {
 // Render inside a router (the provider reads the active conv from the
 // URL via `useLocation`) and the provider itself. `initialEntries`
 // drives which conversation is "active".
-function renderInProvider(ui: ReactNode, initialEntries: string[] = ["/"]) {
-  return render(
+function providerTree(ui: ReactNode, initialEntries: string[]) {
+  return (
     <MemoryRouter initialEntries={initialEntries}>
-      <RunnerHealthProvider>{ui}</RunnerHealthProvider>
-    </MemoryRouter>,
+      <StreamedSessionIdsContext.Provider value={streamedIds}>
+        <RunnerHealthProvider>{ui}</RunnerHealthProvider>
+      </StreamedSessionIdsContext.Provider>
+    </MemoryRouter>
   );
+}
+
+function renderInProvider(ui: ReactNode, initialEntries: string[] = ["/"]) {
+  return render(providerTree(ui, initialEntries));
 }
 
 beforeEach(() => {
@@ -99,6 +122,10 @@ beforeEach(() => {
     isLoading: false,
     error: null,
   });
+  useConnectedMock.mockReturnValue(false);
+  reducedPollingMock.mockReturnValue(true);
+  sandboxStartingMock.mockReturnValue(false);
+  streamedIds = new Set();
 });
 
 afterEach(() => {
@@ -225,14 +252,7 @@ describe("RunnerHealthProvider map identity", () => {
     });
     useConvMock.mockReturnValue(rows("idle") as unknown as ReturnType<typeof useConversations>);
     const view = renderInProvider(<MapProbe />);
-    const rerender = () =>
-      view.rerender(
-        <MemoryRouter initialEntries={["/"]}>
-          <RunnerHealthProvider>
-            <MapProbe />
-          </RunnerHealthProvider>
-        </MemoryRouter>,
-      );
+    const rerender = () => view.rerender(providerTree(<MapProbe />, ["/"]));
     // A turn edge changes the row but not its liveness: same map.
     useConvMock.mockReturnValue(rows("running") as unknown as ReturnType<typeof useConversations>);
     rerender();
@@ -306,11 +326,7 @@ describe("RunnerHealthProvider open-session-scoped fallback poll", () => {
   });
 
   it("always polls the open session even when the stream covers it", () => {
-    // Stream connected AND the open session is a sidebar row the stream
-    // reports — but the open session is STILL polled directly. The stream
-    // only re-emits on DB changes, so a runner-tunnel drop (in-memory) would
-    // leave its stream runner_online stale-online; the /health poll is the
-    // tunnel-accurate source for the session the user is looking at.
+    // A sidebar row the stream reports still keeps a /health backstop.
     useConvMock.mockReturnValue({
       data: { pages: [{ data: [{ id: "conv_open", runner_online: true }] }] },
     } as unknown as ReturnType<typeof useConversations>);
@@ -368,11 +384,7 @@ describe("RunnerHealthProvider stream + poll merge", () => {
   });
 
   it("lets the poll win over the stream for a session both cover", () => {
-    // A session the stream reports online (stale, e.g. its runner tunnel
-    // just dropped — an in-memory event the stream never pushed) while the
-    // direct /health poll reports offline. The poll is the tunnel-accurate
-    // source for a covered session, so its fresh offline must override the
-    // stale stream online — otherwise the reconnect/fork banner never shows.
+    // An unwatched row can keep an old streamed value; the poll's offline wins.
     useConvMock.mockReturnValue({
       data: { pages: [{ data: [{ id: "conv_x", runner_online: true }] }] },
     } as unknown as ReturnType<typeof useConversations>);
@@ -439,11 +451,98 @@ describe("RunnerHealthProvider registration", () => {
 
     // Unmount the registrant — its key is removed so the extra session
     // leaves the poll set (no leaked background polling once the view closes).
-    rerender(
-      <MemoryRouter initialEntries={["/"]}>
-        <RunnerHealthProvider>{null}</RunnerHealthProvider>
-      </MemoryRouter>,
-    );
+    rerender(providerTree(null, ["/"]));
     expect(useRunnerHealthMock.mock.calls.at(-1)?.[0]).toEqual([]);
+  });
+});
+
+describe("RunnerHealthProvider poll pacing", () => {
+  interface Row {
+    id: string;
+    runner_online?: boolean;
+    host_online?: boolean | null;
+  }
+  function openSession(id: string, sidebarRows: Row[]) {
+    useConvMock.mockReturnValue({
+      data: { pages: [{ data: sidebarRows }] },
+    } as unknown as ReturnType<typeof useConversations>);
+    useSessionMock.mockReturnValue({
+      session: { id },
+      isLoading: false,
+      error: null,
+    } as unknown as ReturnType<typeof useSession>);
+  }
+  const lastInterval = () => useRunnerHealthMock.mock.calls.at(-1)?.[1];
+  const lastRefreshKey = () => useRunnerHealthMock.mock.calls.at(-1)?.[2];
+  const coveredRows: Row[] = [{ id: "conv_open", runner_online: true, host_online: true }];
+
+  it("slows the poll while the connected stream watches every polled session", () => {
+    useConnectedMock.mockReturnValue(true);
+    streamedIds = new Set(["conv_open"]);
+    openSession("conv_open", coveredRows);
+    renderInProvider(<RegisterProbe sessions={[{ id: "conv_open" }]} />, ["/c/conv_open"]);
+    expect(lastInterval()).toBe(60_000);
+  });
+
+  const covered = { connected: true, reduced: true as boolean | undefined, waking: false };
+  it.each([
+    ["the stream is disconnected", { ...covered, connected: false }, ["conv_open"], coveredRows],
+    ["reduced UI polling is off", { ...covered, reduced: false }, ["conv_open"], coveredRows],
+    ["the flag is still loading", { ...covered, reduced: undefined }, ["conv_open"], coveredRows],
+    [
+      "the open session's sandbox is waking",
+      { ...covered, waking: true },
+      ["conv_open"],
+      coveredRows,
+    ],
+    ["a cached row has left the watch set", covered, [], coveredRows],
+    ["a polled session has no streamed row", covered, ["conv_open"], []],
+  ])("keeps the 10 s poll when %s", (_case, state, watched, rows) => {
+    useConnectedMock.mockReturnValue(state.connected);
+    reducedPollingMock.mockReturnValue(state.reduced);
+    sandboxStartingMock.mockReturnValue(state.waking);
+    streamedIds = new Set(watched);
+    openSession("conv_open", rows);
+    renderInProvider(<MapKeysProbe />, ["/c/conv_open"]);
+    expect(lastInterval()).toBe(10_000);
+  });
+
+  it("keeps the refresh key when registered sessions reorder", () => {
+    const rows: Row[] = ["conv_a", "conv_b"].map((id) => ({ id, runner_online: true }));
+    openSession("conv_open", [...coveredRows, ...rows]);
+    const registered = [{ id: "conv_a" }, { id: "conv_b" }];
+    const { rerender } = renderInProvider(<RegisterProbe sessions={registered} />, [
+      "/c/conv_open",
+    ]);
+    const firstKey = lastRefreshKey();
+    rerender(
+      providerTree(<RegisterProbe sessions={[...registered].reverse()} />, ["/c/conv_open"]),
+    );
+    expect(lastRefreshKey()).toBe(firstKey);
+  });
+
+  it.each([
+    ["runner", { runner_online: false, host_online: true }],
+    ["host", { runner_online: true, host_online: false }],
+  ])("re-polls when the stream changes a polled session's %s liveness", (_kind, changed) => {
+    useConnectedMock.mockReturnValue(true);
+    streamedIds = new Set(["conv_open", "conv_row"]);
+    const row: Row = { id: "conv_row", runner_online: true, host_online: true };
+    openSession("conv_open", [...coveredRows, row]);
+    const { rerender } = renderInProvider(<MapKeysProbe />, ["/c/conv_open"]);
+    const coveredKey = lastRefreshKey();
+
+    // An unpolled row's change leaves the poll alone.
+    openSession("conv_open", [...coveredRows, { ...row, ...changed }]);
+    rerender(providerTree(<MapKeysProbe />, ["/c/conv_open"]));
+    expect(lastRefreshKey()).toBe(coveredKey);
+
+    openSession("conv_open", [
+      { id: "conv_open", ...changed },
+      { ...row, ...changed },
+    ]);
+    rerender(providerTree(<MapKeysProbe />, ["/c/conv_open"]));
+    expect(lastRefreshKey()).not.toBe(coveredKey);
+    expect(lastInterval()).toBe(60_000);
   });
 });

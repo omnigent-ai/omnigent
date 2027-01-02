@@ -5,13 +5,11 @@ import { useLoadedConversations } from "@/hooks/useSidebarData";
 //
 // The sidebar's many rows get liveness from the `WS /v1/sessions/updates`
 // push stream, which folds `runner_online` + `host_online` onto the watched
-// conversation rows in the cache. The OPEN session additionally gets a
-// direct single-session `GET /health` poll (`useRunnerHealth`), because the
-// stream only re-emits on DB-backed changes and a runner tunnel dropping is
-// an in-memory event it never pushes — so the stream's runner_online would
-// go stale-online for a crashed runner. The poll is scoped to the open
-// session (plus any sessions a transient view registered) — never the whole
-// sidebar list, so it's one request, not the old fleet-wide poll.
+// conversation rows in the cache. The OPEN session (plus any sessions a
+// transient view registered) additionally gets a direct `GET /health` poll
+// (`useRunnerHealth`) — never the whole sidebar list. The poll slows down
+// while the stream watches every polled session, and refreshes at once when
+// the stream changes one of them.
 //
 // Two maps are exposed:
 //   - runner-online (`Map<string, boolean>`) — strict runner-tunnel
@@ -35,7 +33,16 @@ import {
 } from "react";
 import { useActiveConversationId } from "@/hooks/useActiveConversationId";
 import { isTempConvId } from "@/store/chatStore";
-import { type RunnerHealthInput, useRunnerHealth } from "@/hooks/useRunnerHealth";
+import {
+  POLL_INTERVAL_MS,
+  type RunnerHealthInput,
+  STREAM_COVERED_POLL_INTERVAL_MS,
+  useRunnerHealth,
+} from "@/hooks/useRunnerHealth";
+import { useSessionUpdatesConnected } from "@/hooks/useSessionUpdatesConnected";
+import { StreamedSessionIdsContext } from "@/hooks/SessionUpdatesProvider";
+import { useReducedUiPolling } from "@/hooks/useReducedUiPolling";
+import { useSandboxStarting } from "@/hooks/useSessionReconnect";
 import { useSession } from "@/hooks/useSession";
 
 const RunnerHealthContext = createContext<Map<string, boolean>>(new Map());
@@ -149,24 +156,33 @@ export function RunnerHealthProvider({ children }: { children: ReactNode }) {
     return map;
   }, [sidebarSessions]);
 
-  // Always poll the fallback set (the open session + any registered
-  // sessions) — even while the stream is connected. The
-  // `WS /v1/sessions/updates` stream only re-emits a row when a *DB*-backed
-  // field changes; a runner tunnel dropping is an in-memory registry event
-  // with no DB write, so the stream's `runner_online` goes stale-online and
-  // never flips. The open session is the one place that staleness is
-  // user-visible (the reconnect/fork banner), so we keep a direct `/health`
-  // poll on it. This is a single session, not the old fleet-wide poll — the
-  // sidebar's many rows still get their liveness purely from the stream.
-  const polledHealth = useRunnerHealth(fallbackSet);
+  // The updates socket re-reads the same tunnel liveness as `/health` on every
+  // rescan, so while it watches every polled session the poll only backstops it.
+  // A sandbox wake counts polls to give up, so it keeps the fast cadence.
+  const streamConnected = useSessionUpdatesConnected();
+  const streamedIds = useContext(StreamedSessionIdsContext);
+  const reducedPolling = useReducedUiPolling();
+  const activeSandboxStarting = useSandboxStarting(activeId);
+  const streamCovered =
+    streamConnected &&
+    reducedPolling === true &&
+    !activeSandboxStarting &&
+    fallbackSet.every(({ id }) => streamedIds.has(id) && streamRunner.has(id));
+  // A streamed liveness change re-polls at once, since the poll wins the merge below.
+  const streamedLivenessKey = fallbackSet
+    .map(({ id }) => `${id}:${String(streamRunner.get(id))}:${String(streamHost.get(id))}`)
+    .sort()
+    .join(",");
+  const polledHealth = useRunnerHealth(
+    fallbackSet,
+    streamCovered ? STREAM_COVERED_POLL_INTERVAL_MS : POLL_INTERVAL_MS,
+    streamedLivenessKey,
+  );
 
   // Merge stream + poll, with the POLL winning for the rows it covers (the
   // open + registered sessions): `/health` is the freshest, tunnel-accurate
   // source for those, while the stream is the only source for the rest of the
-  // sidebar. Applying the poll last lets a fresh offline override a stale
-  // stream online for the open session. (Runner liveness is poll-driven: the
-  // former real-time `session.runner_status` push was removed upstream, so a
-  // stop/relaunch reflects within the poll interval, not instantly.)
+  // sidebar. A stream change for a polled session re-polls at once.
   const runnerHealth = useStableMap(
     useMemo(() => {
       const merged = new Map<string, boolean>();

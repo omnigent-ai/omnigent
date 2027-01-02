@@ -41,7 +41,9 @@ export interface SessionLiveness {
   host_version: string | null;
 }
 
-const POLL_INTERVAL_MS = 10_000;
+export const POLL_INTERVAL_MS = 10_000;
+// While the updates socket pushes every polled session's liveness, the poll is only a safety net.
+export const STREAM_COVERED_POLL_INTERVAL_MS = 60_000;
 // Exponential-backoff ceiling on consecutive /health failures.
 const POLL_MAX_INTERVAL_MS = 60_000;
 
@@ -97,11 +99,15 @@ interface BatchHealthResponse {
  *
  * @param sessions - Sessions to poll. Each entry needs only ``id``. Pass
  *   an empty array (or `undefined`) to poll nothing.
+ * @param pollIntervalMs - Delay between successful polls.
+ * @param refreshKey - A change polls at once, e.g. when the stream reports new liveness.
  * @returns A map keyed by session id. Missing entries mean "not yet
  *   polled" — consumers treat that as unknown.
  */
 export function useRunnerHealth(
   sessions: RunnerHealthInput[] | undefined,
+  pollIntervalMs: number = POLL_INTERVAL_MS,
+  refreshKey = "",
 ): Map<string, SessionLiveness> {
   const [statusMap, setStatusMap] = useState<Map<string, SessionLiveness>>(new Map());
   const [hostStatusRevision, setHostStatusRevision] = useState(0);
@@ -134,7 +140,9 @@ export function useRunnerHealth(
     let inFlight = false;
     // Self-rescheduling poll: backs off on error so we don't hammer
     // /health when it's already returning 5xx.
-    let nextDelayMs = POLL_INTERVAL_MS;
+    let nextDelayMs = pollIntervalMs;
+    // Failures back off from the fast cadence, so a failed refresh retries soon.
+    let failureDelayMs = POLL_INTERVAL_MS;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     async function poll(scheduled: boolean) {
@@ -171,9 +179,11 @@ export function useRunnerHealth(
       inFlight = false;
       if (cancelled) return;
       if (success) {
-        nextDelayMs = POLL_INTERVAL_MS;
+        failureDelayMs = POLL_INTERVAL_MS;
+        nextDelayMs = pollIntervalMs;
       } else {
-        nextDelayMs = Math.min(nextDelayMs * 2, POLL_MAX_INTERVAL_MS);
+        failureDelayMs = Math.min(failureDelayMs * 2, POLL_MAX_INTERVAL_MS);
+        nextDelayMs = failureDelayMs;
       }
       if (isVisible()) {
         timer = setTimeout(() => void poll(true), nextDelayMs);
@@ -201,7 +211,7 @@ export function useRunnerHealth(
       document.removeEventListener("visibilitychange", onVisibilityChange);
       if (timer !== null) clearTimeout(timer);
     };
-  }, [sessionIdsKey, hostStatusRevision]);
+  }, [sessionIdsKey, hostStatusRevision, pollIntervalMs, refreshKey]);
 
   return statusMap;
 }
