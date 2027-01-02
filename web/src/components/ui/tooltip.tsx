@@ -53,6 +53,8 @@ function TooltipProvider({
 // which a list of rows pays per tooltip. It mounts once the tooltip first opens instead.
 const TooltipOpenedContext = React.createContext(true);
 
+const CancelPendingOpenContext = React.createContext(() => {});
+
 function Tooltip({
   open: openProp,
   defaultOpen = false,
@@ -64,21 +66,30 @@ function Tooltip({
   const open = openProp ?? uncontrolledOpen;
   const [opened, setOpened] = React.useState(open);
   if (open && !opened) setOpened(true);
+  const requestedOpen = React.useRef(open);
   const handleOpenChange = React.useCallback(
     (next: boolean) => {
+      requestedOpen.current = next;
       if (openProp === undefined) setUncontrolledOpen(next);
       onOpenChange?.(next);
     },
     [openProp, onOpenChange],
   );
+  // Radix skips a close while its last rendered state is still closed, so an open that was
+  // requested but hasn't rendered yet is taken back here.
+  const cancelPendingOpen = React.useCallback(() => {
+    if (requestedOpen.current && !open) handleOpenChange(false);
+  }, [open, handleOpenChange]);
   return (
     <TooltipOpenedContext.Provider value={opened}>
-      <TooltipPrimitive.Root
-        data-slot="tooltip"
-        open={open}
-        onOpenChange={handleOpenChange}
-        {...props}
-      />
+      <CancelPendingOpenContext.Provider value={cancelPendingOpen}>
+        <TooltipPrimitive.Root
+          data-slot="tooltip"
+          open={open}
+          onOpenChange={handleOpenChange}
+          {...props}
+        />
+      </CancelPendingOpenContext.Provider>
     </TooltipOpenedContext.Provider>
   );
 }
@@ -88,8 +99,19 @@ function Tooltip({
 const TooltipTrigger = React.forwardRef<
   React.ElementRef<typeof TooltipPrimitive.Trigger>,
   React.ComponentPropsWithoutRef<typeof TooltipPrimitive.Trigger>
->(function TooltipTrigger(props, ref) {
-  return <TooltipPrimitive.Trigger ref={ref} data-slot="tooltip-trigger" {...props} />;
+>(function TooltipTrigger({ onClick, ...props }, ref) {
+  const cancelPendingOpen = React.useContext(CancelPendingOpenContext);
+  return (
+    <TooltipPrimitive.Trigger
+      ref={ref}
+      data-slot="tooltip-trigger"
+      {...props}
+      onClick={(event) => {
+        onClick?.(event);
+        if (!event.defaultPrevented) cancelPendingOpen();
+      }}
+    />
+  );
 });
 
 const TooltipContent = React.forwardRef<
