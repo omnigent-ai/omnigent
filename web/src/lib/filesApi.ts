@@ -1,7 +1,17 @@
 import { attachmentFilename } from "./attachments";
 import type { UploadProgressListener } from "./host";
 import { authenticatedFetch } from "./identity";
+import {
+  cacheUploadedImage,
+  forgetSessionImage,
+  sessionImageKey,
+  sessionImageScope,
+} from "./sessionImageCache";
 import { apiErrorFromResponse } from "./sessionsApi";
+
+export function sessionFileContentPath(sessionId: string, fileId: string): string {
+  return `/v1/sessions/${encodeURIComponent(sessionId)}/resources/files/${encodeURIComponent(fileId)}/content`;
+}
 
 export interface UploadedFile {
   id: string;
@@ -23,6 +33,7 @@ export async function uploadFile(
     retryRateLimited?: boolean;
   } = {},
 ): Promise<UploadedFile> {
+  const scope = file.type.startsWith("image/") ? sessionImageScope() : null;
   const form = new FormData();
   const filename = attachmentFilename(file);
   form.append("file", file, filename);
@@ -42,6 +53,7 @@ export async function uploadFile(
   if (!res.ok) throw await apiErrorFromResponse(res);
   const resource = (await res.json()) as {
     id: string;
+    session_id?: string;
     name?: string;
     metadata?: {
       filename?: string;
@@ -49,6 +61,19 @@ export async function uploadFile(
       created_at?: number;
     };
   };
+  // The server only re-encodes oversized images, always to a smaller size.
+  // Missing metadata cannot confirm that the original bytes were stored.
+  if (
+    scope?.viewer &&
+    resource.session_id === sessionId &&
+    resource.id &&
+    resource.metadata?.bytes === file.size
+  ) {
+    cacheUploadedImage(
+      sessionImageKey(sessionFileContentPath(sessionId, resource.id), scope),
+      file,
+    );
+  }
   return {
     id: resource.id,
     filename: resource.metadata?.filename ?? resource.name ?? filename,
@@ -58,11 +83,13 @@ export async function uploadFile(
 }
 
 export async function deleteSessionFile(sessionId: string, fileId: string): Promise<void> {
+  const scope = sessionImageScope();
   const res = await authenticatedFetch(
     `/v1/sessions/${encodeURIComponent(sessionId)}/resources/files/${encodeURIComponent(fileId)}`,
     { method: "DELETE" },
   );
   if (!res.ok) throw await apiErrorFromResponse(res);
+  if (scope) forgetSessionImage(sessionImageKey(sessionFileContentPath(sessionId, fileId), scope));
 }
 
 /**
@@ -78,9 +105,7 @@ export async function downloadSessionFile(
   fileId: string,
   filename: string,
 ): Promise<File> {
-  const res = await authenticatedFetch(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/resources/files/${encodeURIComponent(fileId)}/content`,
-  );
+  const res = await authenticatedFetch(sessionFileContentPath(sessionId, fileId));
   if (!res.ok) throw await apiErrorFromResponse(res);
   const blob = await res.blob();
   // Its bytes, not the Blob itself: a File from another implementation (e.g. a test

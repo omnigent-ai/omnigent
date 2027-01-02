@@ -14,6 +14,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const getOmnigentHostConfig = vi.fn();
 const authenticatedFetch = vi.fn();
+const getCurrentUserId = vi.fn<() => string | null>(() => "viewer");
+const getOmnigentHostGeneration = vi.fn(() => 1);
 const isAndroidShell = vi.fn(() => false);
 const toastError = vi.fn();
 
@@ -26,12 +28,14 @@ vi.mock("sonner", () => ({ toast: { error: (message: string) => toastError(messa
 
 vi.mock("@/lib/host", () => ({
   getOmnigentHostConfig: () => getOmnigentHostConfig(),
+  getOmnigentHostGeneration: () => getOmnigentHostGeneration(),
   getEmbedRoot: () => null,
   isDatabricksWorkspace: () => false,
 }));
 
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: (path: string) => authenticatedFetch(path),
+  getCurrentUserId: () => getCurrentUserId(),
 }));
 
 // The Spinner is a brand glyph that renders nothing meaningful in jsdom; a
@@ -73,6 +77,8 @@ afterEach(() => {
   authenticatedFetch.mockReset();
   vi.restoreAllMocks();
   isAndroidShell.mockReturnValue(false);
+  getCurrentUserId.mockReset();
+  getOmnigentHostGeneration.mockReset();
 });
 
 describe("SessionImage (standalone, no host fetcher)", () => {
@@ -254,6 +260,106 @@ describe("SessionImage (standalone, no host fetcher)", () => {
 describe("SessionImage (embedded, host fetcher present)", () => {
   beforeEach(() => {
     getOmnigentHostConfig.mockReturnValue({ fetcher: () => {} });
+  });
+
+  it.each(["standalone", "unknown viewer", "non-image", "object URL error"])(
+    "keeps uploads working without a cached preview (%s)",
+    async (reason) => {
+      const { uploadFile } = await import("@/lib/filesApi");
+      if (reason === "standalone") getOmnigentHostConfig.mockReturnValue({});
+      if (reason === "unknown viewer") getCurrentUserId.mockReturnValue(null);
+      if (reason === "object URL error") {
+        createObjectURL.mockImplementationOnce(() => {
+          throw new Error("Cannot create preview");
+        });
+      }
+      const type = reason === "non-image" ? "text/plain" : "image/png";
+      const file = new File(["photo"], "attachment", { type });
+      authenticatedFetch.mockResolvedValueOnce(
+        Response.json({ id: "f", session_id: "s", metadata: { bytes: file.size } }),
+      );
+      await expect(uploadFile("s", file)).resolves.toMatchObject({ id: "f" });
+      expect(createObjectURL).toHaveBeenCalledTimes(reason === "object URL error" ? 1 : 0);
+    },
+  );
+
+  it("paints a confirmed upload immediately only for its exact session and file", async () => {
+    const { uploadFile } = await import("@/lib/filesApi");
+    const photo = new File(["photo"], "image.png", { type: "image/png" });
+    authenticatedFetch
+      .mockResolvedValueOnce(
+        Response.json({ id: "file/1", session_id: "s/1", metadata: { bytes: photo.size } }),
+      )
+      .mockReturnValue(new Promise(() => {}));
+    await uploadFile("s/1", photo);
+
+    const path = "/v1/sessions/s%2F1/resources/files/file%2F1/content";
+    const { rerender } = render(
+      <SessionImage path={path} alt="image.png" variant="userAttachment" />,
+    );
+    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("img", { name: "image.png" })).toHaveAttribute("src", "blob:fake-url");
+    expect(createObjectURL.mock.calls[0]![0]).toBe(photo);
+
+    for (const other of [path.replace("s%2F1", "s2"), path.replace("file%2F1", "file2")]) {
+      rerender(<SessionImage path={other} alt="image.png" variant="userAttachment" />);
+      expect(authenticatedFetch).toHaveBeenLastCalledWith(other);
+      expect(screen.getByRole("status")).toBeInTheDocument();
+    }
+  });
+
+  it.each([
+    ["compressed", { session_id: "s", metadata: { bytes: 2 } }],
+    ["missing stored size", { session_id: "s" }],
+    ["different session", { session_id: "other", metadata: { bytes: 5 } }],
+  ])("downloads the stored image when the upload is %s", async (_, resource) => {
+    const { uploadFile } = await import("@/lib/filesApi");
+    const photo = new File(["photo"], "image.png", { type: "image/png" });
+    authenticatedFetch
+      .mockResolvedValueOnce(Response.json({ id: "f", ...resource }))
+      .mockResolvedValueOnce(new Response("ok"));
+    await uploadFile("s", photo);
+
+    const path = "/v1/sessions/s/resources/files/f/content";
+    render(<SessionImage path={path} alt="image.png" variant="userAttachment" />);
+    await screen.findByRole("img", { name: "image.png" });
+    expect(authenticatedFetch).toHaveBeenLastCalledWith(path);
+    expect(createObjectURL.mock.calls[0]![0].size).toBe(2);
+  });
+
+  it("does not reuse uploaded bytes across viewers or host mounts", async () => {
+    const { uploadFile } = await import("@/lib/filesApi");
+    const photo = new File(["photo"], "image.png", { type: "image/png" });
+    authenticatedFetch
+      .mockResolvedValueOnce(Response.json({ id: "f", session_id: "s", metadata: { bytes: 5 } }))
+      .mockReturnValue(new Promise(() => {}));
+    await uploadFile("s", photo);
+    const path = "/v1/sessions/s/resources/files/f/content";
+    const { rerender } = render(<SessionImage path={path} alt="image.png" />);
+    expect(screen.getByRole("img")).toHaveAttribute("src", "blob:fake-url");
+
+    getCurrentUserId.mockReturnValue("other");
+    rerender(<SessionImage path={path} alt="image.png" />);
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    getCurrentUserId.mockReturnValue("viewer");
+    getOmnigentHostGeneration.mockReturnValue(2);
+    rerender(<SessionImage path={path} alt="image.png" />);
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    expect(authenticatedFetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("revokes a removed upload's preview", async () => {
+    const { uploadFile, deleteSessionFile } = await import("@/lib/filesApi");
+    const photo = new File(["photo"], "image.png", { type: "image/png" });
+    authenticatedFetch
+      .mockResolvedValueOnce(Response.json({ id: "f", session_id: "s", metadata: { bytes: 5 } }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockReturnValue(new Promise(() => {}));
+    await uploadFile("s", photo);
+    await deleteSessionFile("s", "f");
+    expect(revokeObjectURL).toHaveBeenCalledWith("blob:fake-url");
+    render(<SessionImage path="/v1/sessions/s/resources/files/f/content" alt="image.png" />);
+    expect(screen.getByRole("status")).toBeInTheDocument();
   });
 
   it("shows the loading placeholder before the fetch resolves", () => {
