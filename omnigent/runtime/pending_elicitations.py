@@ -49,6 +49,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from itertools import islice
 from typing import Any, Literal
 
 from cachetools import LRUCache
@@ -652,6 +653,10 @@ def generation_is_current(session_id: str, elicitation_id: str, generation: str)
         ) == generation and elicitation_id in _pending.get(session_id, {})
 
 
+# Match the default compact activity length in tools/builtins/spawn.py.
+_PEEK_PROMPT_MAX_CHARS = 2000
+_PEEK_FIELDS_MAX = 16
+_PEEK_FIELD_MAX_CHARS = 120
 # Bounds on what one peeked prompt shows of a structured question or a preview.
 _PEEK_QUESTIONS_MAX = 4
 _PEEK_QUESTION_MAX_CHARS = 500
@@ -689,25 +694,44 @@ def project_for_peek(event: dict[str, Any]) -> dict[str, Any]:
         ``{"type": "pending_elicitation", "elicitation_id":
         "elicit_abc123", "prompt": "Approve running 'rm -rf'?",
         "fields": ["approve"]}``. ``prompt`` is ``None`` when the
-        payload carried no message; ``fields`` is omitted when the
+        payload carried no text message; ``fields`` is omitted when the
         elicitation is not a form (or has no declared properties).
         A structured question adds ``questions``, e.g. ``[{"question":
         "Which one?", "options": ["A", "B"]}]``; any other prompt with
         a preview of what it would allow adds ``preview``. Both are
-        shortened.
+        shortened. Long prompts end with `` [truncated]``; non-text
+        messages set ``prompt_omitted``. Only complete field names are
+        returned, with ``fields_omitted`` counting names excluded by the
+        count or length limits, or because they are not strings.
     """
     params = event.get("params")
     params = params if isinstance(params, dict) else {}
     item: dict[str, Any] = {
         "type": "pending_elicitation",
         "elicitation_id": event.get("elicitation_id"),
-        "prompt": params.get("message"),
+        "prompt": None,
     }
+    message = params.get("message")
+    if isinstance(message, str):
+        item["prompt"] = message[:_PEEK_PROMPT_MAX_CHARS]
+        if len(message) > _PEEK_PROMPT_MAX_CHARS:
+            item["prompt"] += " [truncated]"
+    elif message is not None:
+        item["prompt_omitted"] = True
     schema = params.get("requestedSchema")
     if isinstance(schema, dict):
         properties = schema.get("properties")
         if isinstance(properties, dict) and properties:
-            item["fields"] = list(properties.keys())
+            # A shortened identifier could name a different field; omit it instead.
+            fields = [
+                name
+                for name in islice(properties, _PEEK_FIELDS_MAX)
+                if isinstance(name, str) and len(name) <= _PEEK_FIELD_MAX_CHARS
+            ]
+            item["fields"] = fields
+            omitted = len(properties) - len(fields)
+            if omitted:
+                item["fields_omitted"] = omitted
     ask = params.get("ask_user_question")
     questions = ask.get("questions") if isinstance(ask, dict) else None
     preview = params.get("content_preview")
