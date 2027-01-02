@@ -11,6 +11,7 @@ import pytest
 import omnigent.extensions.registry as registry
 from omnigent.extensions import (
     EXTENSION_API_VERSION,
+    AutomationTemplateContribution,
     CommandContribution,
     ExtensionEntrypoints,
     ExtensionManifest,
@@ -775,3 +776,99 @@ def test_load_errors_are_a_stably_ordered_dict(monkeypatch: pytest.MonkeyPatch) 
 
     assert isinstance(errors, dict)
     assert list(errors) == ["a-bad", "z-bad"]
+
+
+def _template(
+    template_id: str = "acme.review.gitlab-mr",
+    **overrides: object,
+) -> AutomationTemplateContribution:
+    base = AutomationTemplateContribution(
+        id=template_id,
+        title="GitLab merge requests",
+        description="Review open merge requests assigned to you.",
+        prompt="Check open GitLab MRs.\nSummarize blocking comments.",
+        name="GitLab MR review",
+        schedule="FREQ=HOURLY;INTERVAL=1",
+        needs="Requires a GitLab MCP server.",
+        icon="git-pull-request",
+        order=100,
+    )
+    return replace(base, **overrides) if overrides else base
+
+
+def test_accepts_automation_template_contributions_without_browser_bundle() -> None:
+    manifest = replace(
+        _manifest(),
+        entrypoints=ExtensionEntrypoints(),
+        activation_events=(),
+        pages=(),
+        primary_navigation=(),
+        automation_templates=(_template(),),
+        hidden_automation_templates=("linear", "google_calendar"),
+    )
+
+    registry.validate_manifest(manifest)
+
+
+@pytest.mark.parametrize(
+    ("patch", "match"),
+    [
+        (
+            {"automation_templates": (_template("other.pack.mr"),)},
+            r"namespaced under 'acme\.review'",
+        ),
+        ({"automation_templates": (_template(prompt="   "),)}, "prompt must be non-empty"),
+        ({"automation_templates": (_template(prompt="x" * 16_001),)}, "at most 16000 characters"),
+        ({"automation_templates": (_template(schedule="every monday"),)}, "schedule is invalid"),
+        ({"automation_templates": (_template(order=True),)}, "order must be an integer"),
+        ({"automation_templates": (_template(order=2**80),)}, "order must be an integer between"),
+        (
+            {"automation_templates": (_template(), _template())},
+            "duplicate automation template ids",
+        ),
+        (
+            {"automation_templates": tuple(_template(f"acme.review.t-{i}") for i in range(21))},
+            "maximum is 20",
+        ),
+        (
+            {
+                "automation_templates": tuple(
+                    _template(f"acme.review.big-{i}", prompt="x" * 14_000) for i in range(5)
+                )
+            },
+            "exceed 65536 total characters",
+        ),
+        ({"hidden_automation_templates": ("not_a_builtin",)}, "is not a built-in template"),
+        (
+            {"hidden_automation_templates": ("linear", "linear")},
+            "duplicate hidden automation template ids",
+        ),
+    ],
+)
+def test_rejects_invalid_automation_template_contributions(
+    patch: dict[str, object], match: str
+) -> None:
+    with pytest.raises(registry.ExtensionValidationError, match=match):
+        registry.validate_manifest(replace(_manifest(), **patch))
+
+
+def test_rejects_automation_template_id_collisions(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(registry.ExtensionValidationError, match="duplicate contribution ids"):
+        registry.validate_manifest(
+            replace(_manifest(), automation_templates=(_template("acme.review.dashboard"),))
+        )
+
+    first = replace(
+        _manifest("acme.review"),
+        automation_templates=(_template("acme.review.sub.open"),),
+    )
+    second = _manifest("acme.review.sub")
+    _install_entry_points(
+        monkeypatch,
+        _EntryPoint("review", first),
+        _EntryPoint("sub", second),
+    )
+    state = registry.plugin_state()
+    assert state.manifests == ()
+    assert "contribution:acme.review.sub.open" in state.load_errors["review"]
+    assert "contribution:acme.review.sub.open" in state.load_errors["sub"]

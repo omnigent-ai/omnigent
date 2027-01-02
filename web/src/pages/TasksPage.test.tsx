@@ -10,6 +10,8 @@ import { useViewerId } from "@/hooks/useViewerId";
 import * as hooks from "@/hooks/useScheduledTasks";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
+import { ExtensionCatalogProvider } from "@/extensions/ExtensionProvider";
+import type { ExtensionCatalogItem } from "@/extensions/types";
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
 import { ScheduledTaskApiError, type ScheduledTask } from "@/lib/scheduledTasksApi";
 import { showToast } from "@/components/ui/toast";
@@ -221,26 +223,29 @@ function renderPage(
   path = "/tasks",
   basename = "",
   info: typeof SERVER_INFO_OFFLINE_FALLBACK = TRIGGER_INFO,
+  extensions: ExtensionCatalogItem[] = [],
 ) {
   return render(
     <CapabilitiesProvider info={info}>
-      <TooltipProvider>
-        <MemoryRouter initialEntries={[`${basename}${path}`]}>
-          <RoutingProvider value={basenamedRouting(basename)}>
-            <Routes>
-              <Route path={`${basename}/tasks`} element={<TasksPage />} />
-              <Route
-                path={`${basename}/tasks/templates`}
-                element={<TasksPage key="templates" templatesOnly />}
-              />
-              <Route
-                path={`${basename}/tasks/:taskId`}
-                element={<div data-testid="task-detail-route" />}
-              />
-            </Routes>
-          </RoutingProvider>
-        </MemoryRouter>
-      </TooltipProvider>
+      <ExtensionCatalogProvider extensions={extensions}>
+        <TooltipProvider>
+          <MemoryRouter initialEntries={[`${basename}${path}`]}>
+            <RoutingProvider value={basenamedRouting(basename)}>
+              <Routes>
+                <Route path={`${basename}/tasks`} element={<TasksPage />} />
+                <Route
+                  path={`${basename}/tasks/templates`}
+                  element={<TasksPage key="templates" templatesOnly />}
+                />
+                <Route
+                  path={`${basename}/tasks/:taskId`}
+                  element={<div data-testid="task-detail-route" />}
+                />
+              </Routes>
+            </RoutingProvider>
+          </MemoryRouter>
+        </TooltipProvider>
+      </ExtensionCatalogProvider>
     </CapabilitiesProvider>,
   );
 }
@@ -385,6 +390,78 @@ describe("TasksPage list", () => {
     expect(within(suggestions).getByText("Linear issues")).toBeInTheDocument();
     expect(within(suggestions).getByText("PagerDuty incidents")).toBeInTheDocument();
     expect(within(suggestions).getByText("Google Calendar events")).toBeInTheDocument();
+  });
+
+  it("merges extension automation templates, omits hidden built-ins, and prefills the dialog", () => {
+    setTasks([]);
+    const pack: ExtensionCatalogItem = {
+      object: "extension",
+      id: "acme.pack",
+      display_name: "Acme Pack",
+      distribution: "omnigent-acme-pack",
+      version: "1.0.0",
+      extension_api: 1,
+      status: "enabled",
+      permissions: [],
+      pages: [],
+      primary_navigation: [],
+      automation_templates: [
+        {
+          id: "acme.pack.outlook-prep",
+          title: "Outlook calendar prep",
+          description: "Draft briefs for tomorrow's Outlook meetings.",
+          name: null,
+          prompt: "Check Outlook calendar for tomorrow and summarize attendees.",
+          schedule: null,
+          needs: null,
+          icon: "calendar",
+          order: 200,
+        },
+        {
+          id: "acme.pack.gitlab-mr",
+          title: "GitLab merge requests",
+          description: "Review open merge requests assigned to you.",
+          name: "GitLab MR sweep",
+          prompt: "List open GitLab MRs and summarize blockers.",
+          schedule: "FREQ=HOURLY;INTERVAL=1",
+          needs: "Requires a GitLab MCP server.",
+          icon: "git-pull-request",
+          order: 100,
+        },
+      ],
+      hidden_automation_templates: ["linear", "google_calendar"],
+      browser: {
+        declared: false,
+        has_styles: false,
+        digest: null,
+        script_url: null,
+        style_url: null,
+      },
+    };
+    renderPage("/tasks", "", TRIGGER_INFO, [pack]);
+
+    const suggestions = screen.getByTestId("tasks-suggestions");
+    const cards = within(suggestions).getAllByTestId(/^suggestion-/);
+    expect(cards.map((card) => card.getAttribute("data-testid"))).toEqual([
+      "suggestion-trigger-jira",
+      "suggestion-trigger-slack",
+      "suggestion-trigger-github",
+      "suggestion-trigger-pagerduty",
+      "suggestion-template-acme.pack.gitlab-mr",
+      "suggestion-template-acme.pack.outlook-prep",
+    ]);
+    expect(within(suggestions).getByText("Requires a GitLab MCP server.")).toBeInTheDocument();
+
+    fireEvent.click(within(suggestions).getByTestId("suggestion-template-acme.pack.gitlab-mr"));
+    const dialog = screen.getByTestId("manual-dialog-open");
+    expect(dialog).toHaveAttribute("data-initial-name", "GitLab MR sweep");
+    expect(dialog).toHaveAttribute(
+      "data-initial-prompt",
+      "List open GitLab MRs and summarize blockers.",
+    );
+    expect(dialog).toHaveAttribute("data-initial-schedule", "FREQ=HOURLY;INTERVAL=1");
+    expect(dialog).toHaveAttribute("data-initial-trigger", "");
+    expect(dialog).toHaveAttribute("data-initial-template", "custom");
   });
 
   it("shows suggestions below populated lists and the full gallery on Templates", () => {

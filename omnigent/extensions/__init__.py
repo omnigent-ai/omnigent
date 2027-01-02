@@ -1,7 +1,9 @@
 """Public API for installed Omnigent extensions."""
 
 from omnigent.extensions.api import (
+    BUILTIN_AUTOMATION_TEMPLATE_IDS,
     EXTENSION_API_VERSION,
+    AutomationTemplateContribution,
     CommandContribution,
     ExtensionEntrypoints,
     ExtensionManifest,
@@ -26,9 +28,11 @@ from omnigent.extensions.registry import (
 )
 
 __all__ = [
+    "BUILTIN_AUTOMATION_TEMPLATE_IDS",
     "ENTRY_POINT_GROUP",
     "EXTENSION_API_VERSION",
     "SUPPORTED_EXTENSION_API_VERSIONS",
+    "AutomationTemplateContribution",
     "CommandContribution",
     "ExtensionEntrypoints",
     "ExtensionManifest",
