@@ -240,6 +240,28 @@ def _write_all(fd: int, data: bytes) -> None:
         data = data[os.write(fd, data) :]
 
 
+# A killed child can hang mid-exit (macOS state E) and never be reaped.
+_REAP_AFTER_KILL_S = 5.0
+# The wait status of a process killed by SIGKILL.
+_KILLED_STATUS = 9
+
+
+def _reap_after_kill(pid: int, timeout: float = _REAP_AFTER_KILL_S) -> int:
+    """Reap a SIGKILLed child, or report it killed once *timeout* passes.
+
+    Waiting without a bound would leave the relay alive, parentless, for as
+    long as the child stays stuck exiting.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        child, result = os.waitpid(pid, os.WNOHANG)
+        if child:
+            return result
+        if time.monotonic() >= deadline:
+            return _KILLED_STATUS
+        time.sleep(0.05)
+
+
 def relay(path: Path, app: str, command: list[str]) -> int:
     """Run a command in an inner PTY, answering queries before tmux can answer DA.
 
@@ -388,7 +410,7 @@ def relay(path: Path, app: str, command: list[str]) -> int:
                 os.killpg(pid, signal.SIGKILL)
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(pid, signal.SIGKILL)
-            _, exit_status = os.waitpid(pid, 0)
+            exit_status = _reap_after_kill(pid)
         os.close(master)
         with contextlib.suppress(OSError, termios.error):
             termios.tcsetattr(0, termios.TCSANOW, original)
