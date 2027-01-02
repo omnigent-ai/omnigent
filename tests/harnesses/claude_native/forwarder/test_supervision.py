@@ -251,6 +251,64 @@ def test_loop_retry_delay_doubles_per_failure_up_to_a_bound() -> None:
     assert forwarder._loop_retry_delay_s(0.25, 1000) == forwarder._LOOP_FAILURE_MAX_BACKOFF_S
 
 
+@pytest.mark.asyncio
+async def test_forwarder_posts_a_transcript_append_without_waiting_for_the_poll(
+    tmp_path: Path,
+) -> None:
+    """A line Claude appends to the transcript is forwarded well before the next poll."""
+    bridge_dir = tmp_path / "bridge"
+    transcript_path = tmp_path / "session.jsonl"
+    transcript_path.write_text("", encoding="utf-8")
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "session_id": "claude-session",
+            "transcript_path": str(transcript_path),
+        },
+    )
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_abc",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=30.0,
+        )
+    )
+    try:
+        await asyncio.sleep(0.5)
+        with transcript_path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "uuid": "appended-between-polls",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "appended between polls"}],
+                        },
+                    }
+                )
+                + "\n"
+            )
+        request = await _get_recorded_item_request(server, timeout_s=5.0)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+    assert request["body"]["data"]["item_data"]["content"] == [
+        {"type": "output_text", "text": "appended between polls"}
+    ]
+
+
 # ── supervise_forwarder ────────────────────────────────────────────
 
 
