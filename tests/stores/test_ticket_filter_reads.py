@@ -749,3 +749,213 @@ def test_priority_pages_use_bounded_index_ranges(
     for filters in ({}, {"stage_id": "open", "owner": ""}, {"stage_id": "open", "kind": ""}):
         with pytest.raises(TicketStoreError, match="requires stage_id"):
             store.list_tickets(project, order="priority", **filters)
+
+
+@pytest.mark.parametrize("limit", [0, 5_001])
+def test_count_project_tickets_rejects_invalid_limits_before_reading(
+    store: SqlAlchemyProjectTicketStore, db_uri: str, limit: int
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    project = uuid.uuid4().hex
+    with store._session("count_project_tickets") as session:
+        for features in (set(), {Feature.BOUNDED_STORE_READS_P2}):
+            with serving_features(features), recorded_statements(db_uri) as statements:
+                with pytest.raises(ValueError, match="limit"):
+                    ticket_store.count_project_tickets(session, project, limit=limit)
+            assert statements == []
+
+
+@pytest.mark.parametrize("count", [0, 1, 499, 500, 501, 1_050])
+def test_count_project_tickets_page_boundaries_and_isolation(
+    store: SqlAlchemyProjectTicketStore, monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    ws = current_workspace_id()
+    project, other = uuid.uuid4().hex, uuid.uuid4().hex
+    _ensure_project(store, project)
+    _seed(store, other, monkeypatch, count=2)
+    with workspace_scope(ws + 1):
+        _seed(store, project, monkeypatch, count=3)
+
+    # Clone a valid row in bulk so the real page cap is exercised even on remote databases.
+    if count:
+        table = SqlProjectTicket.__table__
+        with store._engine.begin() as connection:
+            template = (
+                connection.execute(sa.select(table).where(table.c.project_id == other).limit(1))
+                .mappings()
+                .one()
+            )
+            connection.execute(
+                table.insert(),
+                [
+                    {**template, "project_id": project, "id": f"{i:032x}", "number": None}
+                    for i in reversed(range(1, count + 1))
+                ],
+            )
+
+    def counts(limit: int) -> tuple[int, int, int]:
+        with store._session("count_project_tickets") as session:
+            mine = ticket_store.count_project_tickets(session, project, limit=limit)
+            neighbour = ticket_store.count_project_tickets(session, other)
+        with workspace_scope(ws + 1), store._session("count_project_tickets") as session:
+            elsewhere = ticket_store.count_project_tickets(session, project)
+        return mine, neighbour, elsewhere
+
+    for limit in sorted({1, max(1, count - 1), max(1, count), count + 1, 5_000}):
+        with serving_features(set()) as active:
+            off = counts(limit)
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            on = counts(limit)
+        assert off == on == (min(count, limit), 2, 3), limit
+
+
+def test_count_project_tickets_statement_budget_and_index_plans(
+    store: SqlAlchemyProjectTicketStore, db_uri: str
+) -> None:
+    import re
+
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+
+    project = uuid.uuid4().hex
+    _ensure_project(store, project)
+    with store._engine.begin() as connection:
+        connection.execute(
+            SqlProjectTicket.__table__.insert().values(
+                project_id=project,
+                title="Ticket",
+                description="",
+                stage_id="open",
+                tags=[],
+                latest_update="",
+                comment_count=0,
+                next_event_position=0,
+                created_at=1,
+                updated_at=1,
+            ),
+            [{"id": f"{i:032x}"} for i in range(1, 1_051)],
+        )
+
+    captured: list[tuple[str, Any, Any]] = []
+
+    def capture(conn: Any, cursor: Any, sql: str, params: Any, context: Any, many: bool) -> None:
+        captured.append((sql, params, context.invoked_statement))
+
+    with store._session("count_project_tickets") as session, serving_features(set()) as active:
+        connection = session.connection()
+        sa.event.listen(connection, "before_cursor_execute", capture)
+        try:
+            with recorded_statements(db_uri) as legacy:
+                off = ticket_store.count_project_tickets(session, project, limit=1_025)
+            active.add(Feature.BOUNDED_STORE_READS_P2)
+            with recorded_statements(db_uri) as pages:
+                on = ticket_store.count_project_tickets(session, project, limit=1_025)
+        finally:
+            sa.event.remove(connection, "before_cursor_execute", capture)
+
+        assert off == on == 1_025
+        [aggregate] = legacy
+        sql = " ".join(aggregate.upper().split())
+        assert sql.startswith("SELECT COUNT(*)") and "FROM (SELECT PROJECT_TICKETS.ID" in sql
+        assert sql.count("LIMIT") == 1
+        assert len(pages) == 3
+        assert [statement for statement, _, _ in captured] == [aggregate, *pages]
+        for index, page in enumerate(pages):
+            sql = " ".join(page.upper().split())
+            assert sql.startswith("SELECT PROJECT_TICKETS.ID FROM PROJECT_TICKETS")
+            assert "COUNT(" not in sql and "ORDER BY PROJECT_TICKETS.ID ASC" in sql
+            assert sql.count("LIMIT") == 1
+            assert bool(re.search(r"PROJECT_TICKETS\.ID\)? > ", sql)) == (index > 0)
+
+        for (statement, params, expression), cap in zip(
+            captured, [1_025, 500, 500, 25], strict=True
+        ):
+            compiled = str(expression.compile(dialect=mysql.dialect()))
+            assert compiled.count("FORCE INDEX (PRIMARY)") == 1
+            if store._dialect == "sqlite":
+                # SQLite emits OFFSET 0 even for a keyset query.
+                assert params[-2:] == (cap, 0)
+                plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params).all()
+                details = [row[-1] for row in plan]
+                assert any("SEARCH project_tickets" in detail for detail in details), details
+                assert all("TEMP B-TREE" not in detail for detail in details), details
+        if store._dialect == "sqlite":
+            for (_, params, _), cursor in zip(captured[2:], [500, 1_000], strict=True):
+                assert bytes(params[-3]) == cursor.to_bytes(16, "big")
+
+
+def test_count_project_tickets_d1_multi_page_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy.orm import Session
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.server.feature_flags import Feature
+    from tests._helpers.import_host_harness import serving_features
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _TXN_KEYWORDS, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    project = uuid.uuid4()
+    requests: list[tuple[str, list[Any], list[Any]]] = []
+
+    with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing:
+        # D1's binary UUIDs travel as base64 text, whose sort order differs from hex.
+        backing.execute(
+            "CREATE TABLE project_tickets (workspace_id INTEGER, project_id TEXT, id TEXT, "
+            "PRIMARY KEY (workspace_id, project_id, id))"
+        )
+        encoded_project = base64.b64encode(project.bytes).decode("ascii")
+        backing.executemany(
+            "INSERT INTO project_tickets VALUES (?, ?, ?)",
+            [
+                (
+                    current_workspace_id(),
+                    encoded_project,
+                    base64.b64encode(i.to_bytes(16, "big")).decode("ascii"),
+                )
+                for i in range(650)
+            ],
+        )
+
+        def raw(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content)
+            sql, params = payload["sql"], payload.get("params", [])
+            assert len(params) <= 100, sql
+            if sql.lstrip().split()[0].upper() in _TXN_KEYWORDS:
+                return httpx.Response(200, json=_d1_response([], []))
+            cursor = backing.execute(sql, params)
+            columns = [field[0] for field in cursor.description or ()]
+            rows = cursor.fetchall()
+            if "project_tickets" in sql:
+                requests.append((sql, params, rows))
+            return httpx.Response(200, json=_d1_response(columns, rows))
+
+        with respx.mock() as router:
+            router.post(f"{_D1_BASE}/raw").mock(side_effect=raw)
+            engine = sa.create_engine("cloudflare_d1://acct:token@db")
+            try:
+                assert isinstance(engine.dialect, CloudflareD1Dialect)
+                with Session(engine) as session, serving_features(set()) as active:
+                    off = ticket_store.count_project_tickets(session, project.hex, limit=600)
+                    active.add(Feature.BOUNDED_STORE_READS_P2)
+                    on = ticket_store.count_project_tickets(session, project.hex, limit=600)
+            finally:
+                engine.dispose()
+
+    assert off == on == 600
+    (aggregate, _, _), (first, _, rows), (second, params, rest) = requests
+    assert "COUNT(*)" in aggregate.upper()
+    assert (len(rows), len(rest)) == (500, 100)
+    assert rows[-1][0] in params and rows[-1][0] < rest[0][0]
+    for sql in (first, second):
+        assert "COUNT(" not in sql.upper() and "OFFSET" not in sql.upper()
