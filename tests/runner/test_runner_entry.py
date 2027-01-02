@@ -133,13 +133,18 @@ def test_apply_host_interactive_shells_only_replaces_native_wrappers(
 
     monkeypatch.setenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, '["zsh", "bash"]')
     native = SimpleNamespace(name=CLAUDE_NATIVE_AGENT_NAME, terminals={"bash": object()})
+    acp_picker = SimpleNamespace(
+        name="grok", executor=SimpleNamespace(harness_kind="grok"), terminals={"bash": object()}
+    )
     custom_terminal = object()
     custom = SimpleNamespace(name="custom", terminals={"project": custom_terminal})
 
     _apply_host_interactive_shells(native)
+    _apply_host_interactive_shells(acp_picker)
     _apply_host_interactive_shells(custom)
 
     assert list(native.terminals) == ["zsh", "bash"]
+    assert list(acp_picker.terminals) == ["zsh", "bash"]
     assert native.terminals["zsh"].command is not None
     assert native.terminals["zsh"].command.endswith("zsh")
     assert custom.terminals == {"project": custom_terminal}

@@ -42,7 +42,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import native_terminal_name
 from omnigent.inner.terminal import CwdOverrideRefused
 from omnigent.native.native_coding_agents import (
-    native_coding_agent_for_agent_name,
+    declares_user_shells,
     native_coding_agent_for_terminal_name,
 )
 from omnigent.runner.app_support import (
@@ -649,7 +649,7 @@ def register_resource_routes(
 
         if (
             declared_terminal is None
-            and native_coding_agent_for_agent_name(getattr(agent_spec, "name", None)) is not None
+            and declares_user_shells(agent_spec)
             and normalize_interactive_shells([terminal_name])
         ):
             return JSONResponse(

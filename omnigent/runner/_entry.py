@@ -117,14 +117,14 @@ def _host_interactive_shells_from_env() -> list[str] | None:
 
 
 def _apply_host_interactive_shells(spec: AgentSpec) -> None:
-    """Replace a native wrapper's portable terminals with its host inventory."""
+    """Replace a spec's generated user-shell terminals with its host inventory."""
     from omnigent.native.native_coding_agents import (
-        native_coding_agent_for_agent_name,
+        declares_user_shells,
         native_shell_terminal_specs,
     )
 
     shells = _host_interactive_shells_from_env()
-    if shells is None or native_coding_agent_for_agent_name(getattr(spec, "name", None)) is None:
+    if shells is None or not declares_user_shells(spec):
         return
     spec.terminals = native_shell_terminal_specs(shells)
 
