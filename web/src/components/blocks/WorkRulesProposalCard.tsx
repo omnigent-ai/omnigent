@@ -12,6 +12,7 @@ import {
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
+import { creatorControlsFor } from "@/projectHome/useFactoryProject";
 import { teamAccess } from "@/projectHome/FactoryTeamDialog";
 import { TOOL_SURFACE_WIDTH_CLASS } from "./toolSurface";
 import { useFenceCardProject } from "./useFenceCardProject";
@@ -58,6 +59,7 @@ export function WorkRulesProposalCard({
     },
   });
   if (!enabled && !project.loading) return fallback;
+  const creatorControls = creatorControlsFor(project.settings.data, project.owner);
   const canManage = teamAccess(
     project.owner,
     project.settings.data?.permission_level ?? 0,
@@ -75,9 +77,9 @@ export function WorkRulesProposalCard({
     >
       <div className="flex items-center gap-1.5 font-medium">
         <ScrollTextIcon className="size-3.5 text-muted-foreground" aria-hidden />
-        {project.owner
+        {creatorControls
           ? "Work rules change for your approval"
-          : "Work rules change for the owner's approval"}
+          : "Work rules change for the project owner or a Manager to approve"}
       </div>
       {status.isLoading || project.loading ? <p>Loading…</p> : null}
       {status.error && (
@@ -90,9 +92,9 @@ export function WorkRulesProposalCard({
       {pending && (
         <>
           <p className="font-medium">
-            {project.owner
+            {creatorControls
               ? "Needs your acceptance because"
-              : "Needs the owner's acceptance because"}
+              : "Needs the project owner or a Manager to accept because"}
           </p>
           <ul className="list-disc pl-5">
             {pending.reasons.map((reason) => (
@@ -110,24 +112,24 @@ export function WorkRulesProposalCard({
             </>
           )}
           {pending.stale && <p>This change is out of date. Ask the Lead to propose it again.</p>}
-          {!project.owner && (
+          {!creatorControls && (
             <p className="text-muted-foreground">
-              {canManage
-                ? "Waiting for the project owner to accept"
-                : "Waiting for the project owner"}
+              Waiting for the project owner or a Manager to accept
             </p>
           )}
-          {canManage && (
+          {(canManage || creatorControls) && (
             <div className="flex justify-end gap-1">
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={resolve.isPending}
-                onClick={() => resolve.mutate(false)}
-              >
-                Dismiss
-              </Button>
-              {project.owner && (
+              {canManage && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={resolve.isPending}
+                  onClick={() => resolve.mutate(false)}
+                >
+                  Dismiss
+                </Button>
+              )}
+              {creatorControls && (
                 <Button
                   size="sm"
                   disabled={pending.stale || resolve.isPending}
