@@ -67,9 +67,9 @@ class EventRedactor:
                 boundary = len(value) if next_begin < 0 else next_begin
                 end_marker = f"-----END {match['label']}-----"
                 # Bound each END lookup so unmatched BEGINs never rescan the suffix.
-                # A complete END can overlap the next BEGIN's opening dashes.
+                # The - 1 keeps the END's start before the next BEGIN.
                 end_start = value.find(end_marker, match.end(), boundary + len(end_marker) - 1)
-                end = boundary if end_start < 0 else end_start + len(end_marker)
+                end = boundary if end_start < 0 else min(boundary, end_start + len(end_marker))
             if parts is None:
                 return cast("_Value", self._redact_tokens(value))
             parts.append(self._redact_tokens(value[end:]))

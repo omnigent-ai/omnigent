@@ -41,6 +41,9 @@ def credential_output(token: str) -> tuple[dict[str, Any], dict[str, Any]]:
             pem_marker("END", "RSA PRIVATE KEY"),
         )
     )
+    shared_dashes = pem_block("RSA PRIVATE KEY") + pem_block("RSA PRIVATE KEY").removeprefix(
+        "-----"
+    )
     incomplete = "prefix kept\n" + (pem_marker("BEGIN", "PRIVATE KEY") + "\n") * 10_000
     content = [
         token,
@@ -55,6 +58,7 @@ def credential_output(token: str) -> tuple[dict[str, Any], dict[str, Any]]:
         pem_block("PGP PRIVATE KEY BLOCK"),
         pgp_public_key,
         dashed_key,
+        f"before {shared_dashes} after",
     ]
     expected = [
         "[REDACTED]",
@@ -69,6 +73,7 @@ def credential_output(token: str) -> tuple[dict[str, Any], dict[str, Any]]:
         "[REDACTED]",
         pgp_public_key,
         "[REDACTED]",
+        "before [REDACTED][REDACTED] after",
     ]
     return (
         {"nested": [{"output": content}], "labels": {token: {"copy": token}}},
