@@ -1,11 +1,12 @@
 """Optional host-owned background work supplied by an installed package.
 
 An extension is selected by ``OMNIGENT_HOST_EXTENSION`` and registered in the
-``omnigent.host_extension`` entry-point group. The host starts it once, keeps
-its child processes out of orphan cleanup, and stops it after a failed start or
-on graceful in-process shutdown. SIGTERM, including that sent by
-``omnigent host stop``, terminates the process without invoking ``stop()``.
-Without a selected extension the host follows its normal lifecycle.
+``omnigent.host_extension`` entry-point group. The host hands it a read-only
+:class:`HostExtensionContext`, starts it once, keeps its child processes out of
+orphan cleanup, and stops it after a failed start or on graceful in-process
+shutdown. SIGTERM, including that sent by ``omnigent host stop``, terminates
+the process without invoking ``stop()``. Without a selected extension the host
+follows its normal lifecycle.
 
 Entry-point discovery, import, and construction run synchronously before the
 host event loop starts. Extension imports and constructors must be lightweight;
@@ -18,12 +19,34 @@ import abc
 import importlib.metadata
 import logging
 import os
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 HOST_EXTENSION_ENV_VAR = "OMNIGENT_HOST_EXTENSION"
 HOST_EXTENSION_ENTRY_POINT_GROUP = "omnigent.host_extension"
 
 _logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class HostExtensionContext:
+    """A read-only view of the host, handed to :meth:`HostExtension.attach` once.
+
+    :param host_id: This host's ID, as the server knows it.
+    :param server_url: The URL of the server the host connects to, without a
+        trailing slash.
+    :param live_session_ids: Returns the IDs of the sessions whose runner the
+        host hasn't seen exit. It never blocks and changes nothing. Call it only
+        on the host's event-loop thread, for example from ``start()`` or a task
+        that ``start()`` creates: the host's runner table belongs to that thread,
+        so on any other thread, including in ``before_runner_spawn()``, it
+        raises ``RuntimeError``.
+    """
+
+    host_id: str
+    server_url: str
+    live_session_ids: Callable[[], frozenset[str]]
 
 
 class HostExtension(abc.ABC):
@@ -48,6 +71,15 @@ class HostExtension(abc.ABC):
     @abc.abstractmethod
     async def stop(self) -> None:
         """Release resources after a failed start or graceful host shutdown."""
+
+    def attach(self, context: HostExtensionContext) -> None:
+        """Optionally keep the host's context, which arrives once before ``start()``.
+
+        Called on the host's event-loop thread, so it must return promptly. If
+        it raises, the host logs it and treats it as a failed start: ``start()``
+        doesn't run, and ``stop()`` does.
+        """
+        del context
 
     def before_runner_spawn(
         self,

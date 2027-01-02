@@ -7,6 +7,7 @@ import contextlib
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from omnigent.host.connect import HostProcess, run_host_process
-from omnigent.host.extension import HostExtension, load_host_extension
+from omnigent.host.extension import HostExtension, HostExtensionContext, load_host_extension
 from omnigent.host.frames import HostLaunchRunnerFrame
 from omnigent.host.identity import HostIdentity
 from omnigent.host.maintenance import HostMaintenanceJanitor
@@ -527,3 +528,150 @@ def test_extension_child_retains_its_exit_status(
             process.wait(timeout=5)
         if process.stdout is not None:
             process.stdout.close()
+
+
+class AttachingExtension(ExampleExtension):
+    """Records the context it gets and the thread each callback runs on."""
+
+    def __init__(self, *, fail_attach: bool = False) -> None:
+        super().__init__()
+        self.fail_attach = fail_attach
+        self.context: HostExtensionContext | None = None
+        self.events: list[tuple[str, int]] = []
+
+    def attach(self, context: HostExtensionContext) -> None:
+        self.events.append(("attach", threading.get_ident()))
+        self.context = context
+        if self.fail_attach:
+            raise RuntimeError("synthetic attach failure")
+
+    async def start(self) -> None:
+        self.events.append(("start", threading.get_ident()))
+        await super().start()
+
+    async def stop(self) -> None:
+        self.events.append(("stop", threading.get_ident()))
+        await super().stop()
+
+
+def _runner(*, session_id: str | None, exited: bool) -> SimpleNamespace:
+    return SimpleNamespace(
+        proc=SimpleNamespace(poll=lambda: 0 if exited else None), session_id=session_id
+    )
+
+
+@pytest.mark.asyncio
+async def test_extension_gets_host_context_on_the_loop_thread_before_start(
+    monkeypatch: pytest.MonkeyPatch, isolated_host_run: None
+) -> None:
+    extension = AttachingExtension()
+    host = HostProcess(
+        identity=HostIdentity(host_id="host_extension_test", name="extension-test"),
+        server_url="http://localhost:8000/",
+        interactive_shells=["bash"],
+        host_extension=extension,
+    )
+
+    await _run_until_connect(host, monkeypatch)
+
+    loop_thread = threading.get_ident()
+    assert extension.events == [
+        ("attach", loop_thread),
+        ("start", loop_thread),
+        ("stop", loop_thread),
+    ]
+    assert extension.context is not None
+    assert extension.context.host_id == "host_extension_test"
+    assert extension.context.server_url == "http://localhost:8000"
+
+
+@pytest.mark.asyncio
+async def test_failed_attach_skips_start_and_still_stops(
+    monkeypatch: pytest.MonkeyPatch, isolated_host_run: None
+) -> None:
+    extension = AttachingExtension(fail_attach=True)
+    host = _host(extension)
+
+    await _run_until_connect(host, monkeypatch)
+
+    assert [name for name, _thread in extension.events] == ["attach", "stop"]
+    assert extension.start_calls == 0
+    assert extension.stop_calls == 1
+    assert host._host_extension is None
+
+
+def test_live_session_ids_lists_sessions_whose_runner_is_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = _host(ExampleExtension())
+    runners = {
+        "runner_a": _runner(session_id="conv_a", exited=False),
+        "runner_a2": _runner(session_id="conv_a", exited=False),
+        "runner_b": _runner(session_id="conv_b", exited=True),
+        "runner_c": _runner(session_id=None, exited=False),
+        "runner_d": _runner(session_id="conv_d", exited=False),
+    }
+    monkeypatch.setattr(host, "_runners", runners)
+    context = host._host_extension_context()
+
+    assert context.live_session_ids() == frozenset({"conv_a", "conv_d"})
+    assert list(host._runners) == ["runner_a", "runner_a2", "runner_b", "runner_c", "runner_d"]
+
+    runners["runner_d"] = _runner(session_id="conv_d", exited=True)
+    assert context.live_session_ids() == frozenset({"conv_a"})
+
+
+@pytest.mark.asyncio
+async def test_live_session_ids_refuses_other_threads() -> None:
+    host = _host(ExampleExtension())
+    context = host._host_extension_context()
+
+    with pytest.raises(RuntimeError, match="event-loop thread"):
+        await asyncio.to_thread(context.live_session_ids)
+    assert context.live_session_ids() == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_runner_spawn_hook_cannot_read_live_sessions_but_runner_still_starts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    failures: list[BaseException] = []
+
+    class ReadingExtension(AttachingExtension):
+        def before_runner_spawn(self, **_kwargs: object) -> None:
+            assert self.context is not None
+            try:
+                self.context.live_session_ids()
+            except RuntimeError as exc:
+                failures.append(exc)
+                raise
+
+    extension = ReadingExtension()
+    host = _host(extension)
+    extension.attach(host._host_extension_context())
+    spawned: list[str] = []
+
+    def spawn(_env: dict[str, str], _slug: str, _workspace: Path) -> object:
+        spawned.append("spawn")
+        return SimpleNamespace(pid=1234, poll=lambda: None), tmp_path / "runner.log"
+
+    monkeypatch.setattr("omnigent.host.connect.harness_is_configured", lambda _harness: True)
+    monkeypatch.setattr(host, "_current_auth_token", lambda **_kwargs: None)
+    monkeypatch.setattr(host, "_spawn_runner_proc", spawn)
+    monkeypatch.setattr(host, "_watch_runner", AsyncMock())
+    monkeypatch.setattr(host, "_watch_runner_connect", AsyncMock())
+
+    result = await host._handle_launch(
+        HostLaunchRunnerFrame(
+            request_id="request_synthetic",
+            binding_token="binding_synthetic",
+            workspace=str(tmp_path),
+            session_id="conv_synthetic",
+            harness="codex-native",
+        )
+    )
+
+    assert result.status == "launched"
+    assert spawned == ["spawn"]
+    assert len(failures) == 1
+    assert "event-loop thread" in str(failures[0])

@@ -25,6 +25,17 @@ synchronously before the host event loop; keep imports and constructors light.
 `owned_pids` property. Return the PIDs of direct children whose exit status
 the extension will collect. The host excludes those PIDs from its orphan reaper.
 
+The optional synchronous `attach()` callback receives a read-only
+`HostExtensionContext` once, on the host's event-loop thread, just before
+`start()`. The context holds the `host_id`, the `server_url` the host connects
+to, and `live_session_ids()`, which returns the IDs of the sessions whose
+runner hasn't exited. It never blocks. Call `live_session_ids()` only on the
+event-loop thread, for example from `start()` or a task that `start()` creates;
+on any other thread, including in `before_runner_spawn()`, it raises
+`RuntimeError`. If `attach()` raises, the host logs it and treats it as a
+failed start: `start()` doesn't run, and `stop()` does. An extension that
+doesn't need the context can leave `attach()` out.
+
 The optional synchronous `before_runner_spawn()` callback receives the
 server-provided session ID and canonical harness (if present), the validated
 workspace, token-bound runner ID, and server URL.

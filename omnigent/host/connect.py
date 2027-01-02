@@ -76,7 +76,7 @@ from omnigent.harness_aliases import (
 from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailability
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
-from omnigent.host.extension import HostExtension, load_host_extension
+from omnigent.host.extension import HostExtension, HostExtensionContext, load_host_extension
 from omnigent.host.frames import (
     DISK_STATUS_MAX_VOLUMES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
@@ -1864,9 +1864,33 @@ class HostProcess:
         self._lifecycle_task: asyncio.Task[None] | None = None
         self._lifecycle_lost = asyncio.Event()
 
+    def _host_extension_context(self) -> HostExtensionContext:
+        """Build the extension's view of this host, on the event-loop thread."""
+        loop_thread = threading.get_ident()
+
+        def live_session_ids() -> frozenset[str]:
+            if threading.get_ident() != loop_thread:
+                raise RuntimeError(
+                    "HostExtensionContext.live_session_ids() must be called on the host's "
+                    "event-loop thread"
+                )
+            return self._live_session_ids()
+
+        return HostExtensionContext(
+            host_id=self._identity.host_id,
+            server_url=self._server_url,
+            live_session_ids=live_session_ids,
+        )
+
     async def _start_host_extension(self) -> None:
         extension = self._host_extension
         if extension is None:
+            return
+        try:
+            extension.attach(self._host_extension_context())
+        except Exception:
+            _logger.exception("Optional host extension could not attach")
+            self._schedule_host_extension_cleanup()
             return
         task = asyncio.create_task(extension.start(), name="host-extension-start")
         self._host_extension_start_task = task
@@ -2146,6 +2170,21 @@ class HostProcess:
             if code is None:
                 alive.append(runner_id)
         return alive
+
+    def _live_session_ids(self) -> frozenset[str]:
+        """Return the sessions with a live runner, without waiting on forkserver replies.
+
+        Uses the same liveness as :meth:`_alive_runner_ids`, and like it, reads
+        the runner table, so call it on the event-loop thread.
+
+        :returns: Distinct session IDs whose runner has not been seen to exit.
+        """
+        alive = set(self._alive_runner_ids())
+        return frozenset(
+            handle.session_id
+            for runner_id, handle in self._runners.items()
+            if runner_id in alive and handle.session_id
+        )
 
     def _tunnel_url(self) -> str:
         """Build the WebSocket tunnel URL.
