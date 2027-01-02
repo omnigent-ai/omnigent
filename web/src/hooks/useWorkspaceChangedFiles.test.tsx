@@ -1972,6 +1972,23 @@ describe("looksLikeWorkspaceFilePath", () => {
     ["../x/y", false, "parent-traversal segment"],
     ["a/./b", false, "current-dir segment"],
     ["/a", false, "leading slash → no parent segment"],
+    ["10/10", false, "a score"],
+    ["70/89", false, "a count"],
+    ["4/4", false, "a count"],
+    ["3/4", false, "a ratio"],
+    ["1/2/3", false, "numbers only"],
+    ["2027/01/02", false, "a date"],
+    ["10/10 (100%)", false, "a score and its percentage"],
+    ["70/89 vs. 80/89", false, "two counts compared"],
+    ["10/10,", false, "a score before a comma"],
+    ["10/10.", false, "a score ending a sentence"],
+    ["10/10%", false, "a score with a percent sign"],
+    ["70/89)", false, "a count before a closing parenthesis"],
+    ["(70/89)", false, "a count in parentheses"],
+    ["2027/01/02.md", true, "a dated file name"],
+    ["docs/2027/notes.md", true, "a number segment inside a path"],
+    ["2027/01/notes.md", true, "a dated folder with a file name"],
+    ["v1/10", true, "a segment that isn't a number"],
   ])("returns %o → %s (%s)", (input, expected) => {
     expect(looksLikeWorkspaceFilePath(input as string)).toBe(expected);
   });
