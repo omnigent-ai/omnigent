@@ -2369,6 +2369,35 @@ describe("SettingsPage", () => {
     ).not.toBeNull();
   });
 
+  it("saves a Sourcegraph URL and says when the text isn't one", () => {
+    localStorage.clear();
+    renderPage("/settings/git");
+    expect(document.querySelector('[data-settings-item="sourcegraph-url"]')).not.toBeNull();
+    const input = screen.getByRole("textbox", { name: "Sourcegraph URL" });
+    expect(input).toHaveValue("");
+    expect(input).toHaveAccessibleDescription(
+      "Add Open in Sourcegraph to the file viewer's menu for files in a pushed repository. Leave blank to hide it.",
+    );
+
+    fireEvent.change(input, { target: { value: "sourcegraph.example.com" } });
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(input).toHaveAccessibleDescription(
+      "Add Open in Sourcegraph to the file viewer's menu for files in a pushed repository. " +
+        "Leave blank to hide it. Enter an http or https URL without a username, query or " +
+        "fragment, such as https://sourcegraph.example.com.",
+    );
+
+    fireEvent.change(input, { target: { value: "https://sourcegraph.example.com" } });
+    expect(screen.queryByTestId("settings-sourcegraph-url-error")).toBeNull();
+    expect(localStorage.getItem("omnigent:sourcegraph-url")).toBe(
+      "https://sourcegraph.example.com",
+    );
+
+    // Emptying the field hides the menu item again.
+    fireEvent.change(input, { target: { value: "" } });
+    expect(localStorage.getItem("omnigent:sourcegraph-url")).toBeNull();
+  });
+
   it("renders the Git rows from their Settings catalog entries", () => {
     renderPage("/settings/git");
     for (const id of ["always-use-worktree", "default-base-branch"]) {

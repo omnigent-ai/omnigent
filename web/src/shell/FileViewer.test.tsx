@@ -35,6 +35,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { Comment } from "@/hooks/useComments";
 import { isFilePositionPending } from "./filePositionState";
 import { pendingWorkItems } from "@/lib/pendingWork";
+import { writeSourcegraphUrlSetting } from "@/lib/sourcegraphPreferences";
 import { registerFindSurface } from "@/lib/findRouting";
 import { unloadBlocked } from "@/test/unloadBlocked";
 
@@ -2935,7 +2936,10 @@ describe("FileViewer view-settings menu", () => {
       return resolve;
     };
 
-    afterEach(() => setWorkspaceSidebarSourceForTests(null));
+    afterEach(() => {
+      setWorkspaceSidebarSourceForTests(null);
+      writeSourcegraphUrlSetting("");
+    });
 
     it("links the file at its pushed commit, below the workspace's place in the repository", async () => {
       answering(repositoryContext());
@@ -2994,7 +2998,42 @@ describe("FileViewer view-settings menu", () => {
       );
     });
 
+    it("adds Open in Sourcegraph after Open in GitHub once a Sourcegraph URL is set", async () => {
+      answering(repositoryContext());
+      render(viewerTree({ open: true }));
+      openSettingsMenu();
+      await screen.findByRole("menuitem", { name: "Open in GitHub" });
+      expect(screen.queryByRole("menuitem", { name: "Open in Sourcegraph" })).toBeNull();
+
+      // Saving the setting in another view reaches the open menu without a reload.
+      act(() => writeSourcegraphUrlSetting("https://sourcegraph.example.com/"));
+      const item = await screen.findByRole("menuitem", { name: "Open in Sourcegraph" });
+      expect(item).toHaveAttribute(
+        "href",
+        `https://sourcegraph.example.com/github.com/acme/app@${pushed}/-/blob/web/file1.py`,
+      );
+      const names = screen.getAllByRole("menuitem").map((row) => row.textContent);
+      expect(names.indexOf("Open in Sourcegraph")).toBe(names.indexOf("Open in GitHub") + 1);
+    });
+
+    it("offers Sourcegraph alone for a repository GitHub doesn't host", async () => {
+      writeSourcegraphUrlSetting("https://sourcegraph.example.com");
+      answering(
+        repositoryContext({
+          push: { ...pushTarget, host: "gitlab.com", trackingSha: "" },
+          remotes: [{ name: "origin", host: "gitlab.com", owner: "acme", repo: "app" }],
+        }),
+      );
+      render(viewerTree({ open: true }));
+      openSettingsMenu();
+      const item = await screen.findByRole("menuitem", { name: "Open in Sourcegraph" });
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      expect(item).toHaveAccessibleDescription("Push this branch to open the file in Sourcegraph.");
+      expect(screen.queryByRole("menuitem", { name: /Open in GitHub/ })).toBeNull();
+    });
+
     it("leaves the item out of a workspace that isn't a repository", async () => {
+      writeSourcegraphUrlSetting("https://sourcegraph.example.com");
       answering(
         repositoryContext({
           problem: RepositoryContextProblem.NOT_A_REPOSITORY,
@@ -3018,6 +3057,7 @@ describe("FileViewer view-settings menu", () => {
       openSettingsMenu();
       expect(screen.getByRole("menuitem", { name: "Download file" })).toBeInTheDocument();
       expect(screen.queryByRole("menuitem", { name: /Open in GitHub/ })).toBeNull();
+      expect(screen.queryByRole("menuitem", { name: /Open in Sourcegraph/ })).toBeNull();
     });
   });
 
