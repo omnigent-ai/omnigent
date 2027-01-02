@@ -325,10 +325,18 @@ async def _drive(base_url: str, session_id: str, *, initially_ready: bool) -> No
             ).to_have_attribute("data-state", "checked")
 
             await page.evaluate(_MENU_RECORDER)
+            await page.evaluate(
+                """() => {
+                  const original = window.setTimeout.bind(window);
+                  window.setTimeout = (callback, delay, ...rest) =>
+                    original(callback, delay || 200, ...rest);
+                }"""
+            )
             await _close_entry_models(page)
             await expect(page.get_by_test_id("new-chat-landing-agent-select")).to_have_attribute(
                 "aria-expanded", "false"
             )
+            await page.wait_for_function("!document.querySelector('[role=menu]')")
             await page.get_by_test_id("new-chat-landing-agent-select").press("ArrowDown")
             try:
                 await page.get_by_test_id("new-chat-landing-agent-ag_claude_e2e").click()
