@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from omnigent.api.workspace.v1alpha1 import workspace_connect
 from omnigent.errors import OmnigentError
 from omnigent.host.frames import CAP_WORKSPACE_API
+from omnigent.host.workspace_methods import WORKSPACE_METHODS
 from omnigent.inner import sandbox
 from omnigent.server.auth import (
     LEVEL_COMMENT,
@@ -28,8 +29,10 @@ from omnigent.server.auth import (
     UnifiedAuthProvider,
 )
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.pull_request_viewers import PullRequestViewer
 from omnigent.server.routes.sessions import routes_resources
-from omnigent.server.workspace_api import HostTarget
+from omnigent.server.workspace_access import METHOD_GATES, WorkspaceGate
+from omnigent.server.workspace_api import VIEWER_SHAPED_METHODS, HostTarget
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -218,3 +221,77 @@ def test_a_sub_agents_workspace_takes_the_parents_comment_grant(
         response = client.post(f"/sessions/{child.id}/workspace/{READ_METHOD}", json={})
     assert response.status_code == (200 if allowed else 403), response.text
     assert forwarded == ([work] if allowed else [])
+
+
+def _side_chat_on_host_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_level: int
+) -> tuple[TestClient, str, list[PullRequestViewer]]:
+    """A caller's own side chat that routes to another session's host, where the caller
+    holds *host_level*."""
+    uri = f"sqlite:///{tmp_path / 'permissions.db'}"
+    conversations = SqlAlchemyConversationStore(uri)
+    permissions = SqlAlchemyPermissionStore(uri)
+    HostStore(uri).upsert_on_connect(HOST_ID, HOST_ID, "local")
+    host_session = conversations.create_conversation(host_id=HOST_ID, workspace=str(tmp_path))
+    side_chat = conversations.create_conversation(
+        labels={SIDE_CHAT_LABEL_KEY: "1", SIDE_CHAT_SOURCE_LABEL_KEY: host_session.id},
+        workspace=str(tmp_path),
+    )
+    permissions.grant(COLLABORATOR, side_chat.id, LEVEL_OWNER)
+    permissions.grant(COLLABORATOR, host_session.id, host_level)
+    _stub_host_reach(monkeypatch, weak_conversation_id=None)
+    viewers: list[PullRequestViewer] = []
+
+    def fake_application(service, *, read_max_bytes):
+        async def asgi(scope, receive, send):
+            viewers.append(service._pull_requests.viewer)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
+
+        return asgi
+
+    monkeypatch.setattr(workspace_connect, "WorkspaceServiceASGIApplication", fake_application)
+    host = SimpleNamespace(hello=SimpleNamespace(capabilities={CAP_WORKSPACE_API}))
+    app = _app_for(uri, conversations, permissions, host)
+    client = TestClient(app, headers={"X-Forwarded-Email": COLLABORATOR})
+    base = f"/sessions/{side_chat.id}/workspace/omnigent.workspace.v1alpha1.WorkspaceService"
+    return client, base, viewers
+
+
+@pytest.mark.parametrize(
+    "method", ["GetPullRequest", "ListLabels", "UpdateLabels", "MergePullRequest"]
+)
+@pytest.mark.parametrize("host_level", [LEVEL_READ, LEVEL_EDIT, LEVEL_OWNER])
+def test_owner_methods_through_inherited_host_need_the_host_sessions_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, host_level: int
+) -> None:
+    """Owning the side chat isn't enough: the host acts as its own session owner's
+    code-host account."""
+    assert METHOD_GATES[method] is WorkspaceGate.SESSION_OWNER
+    mutating = not WORKSPACE_METHODS[method].no_side_effects
+    client, base, viewers = _side_chat_on_host_session(tmp_path, monkeypatch, host_level)
+    with client:
+        response = client.post(f"{base}/{method}", json={})
+    if host_level == LEVEL_OWNER:
+        assert response.status_code == 200, response.text
+        assert viewers == [PullRequestViewer.OWNER]
+    else:
+        assert response.status_code == 403, response.text
+        assert viewers == []
+        if not mutating or host_level == LEVEL_EDIT:
+            assert "Only the session's owner" in response.text
+
+
+@pytest.mark.parametrize(
+    "method", sorted(VIEWER_SHAPED_METHODS - {"GetPullRequest", "SetPullRequestAccount"})
+)
+@pytest.mark.parametrize("host_level", [LEVEL_EDIT, LEVEL_OWNER])
+def test_thread_reads_through_inherited_host_show_the_owner_shape_to_its_owner_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, host_level: int
+) -> None:
+    client, base, viewers = _side_chat_on_host_session(tmp_path, monkeypatch, host_level)
+    with client:
+        response = client.post(f"{base}/{method}", json={})
+    assert response.status_code == 200, response.text
+    expected = PullRequestViewer.OWNER if host_level == LEVEL_OWNER else PullRequestViewer.VIEWER
+    assert viewers == [expected]
