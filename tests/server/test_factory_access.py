@@ -68,6 +68,7 @@ from tests._helpers.factory_team import team_hook
 from tests._helpers.polling import poll_until_async
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.budgets import budget
+from tests.factory._beta_helpers import record_project_team
 from tests.server.helpers import wait_for_tunnel_registration
 from tests.server.integration.test_host_tunnel_route import (
     _HOST_ID,
@@ -1441,6 +1442,7 @@ async def test_a_shared_project_is_readable_without_its_defaults_but_not_writabl
     async with _client(app) as client:
         _, project_id = await _seed(db_uri, client, opted_in=True, level=level)
         calls = team_hook(app.state.factory, team)
+        record_project_team(db_uri, project_id, team.owner_team if team else None)
         fetched = (await client.get(f"/v1/projects/{project_id}", headers=AS_BOB)).json()
         get_calls = len(calls)
         listed = (await client.get("/v1/projects", headers=AS_BOB)).json()["shared_projects"]
@@ -1461,9 +1463,8 @@ async def test_a_shared_project_is_readable_without_its_defaults_but_not_writabl
     assert fetched.items() >= shared.items() and bool(fetched["config"]) == creator
     assert listed == [{**fetched, "config": {}}]
     assert patched.status_code == (200 if creator else 404), patched.text
-    # A personal project's Manager learns it is personal from the hook as well.
-    reads = {LEVEL_READ: 0, LEVEL_EDIT: 0, LEVEL_MANAGE: 1}[level]
-    assert (get_calls, list_calls, patch_calls) == (reads, 0, reads)
+    # Only a team row's Manager reads the team; a personal row answers without it.
+    assert (get_calls, list_calls, patch_calls) == (int(creator), 0, int(creator))
     assert deleted.status_code == (200 if level == LEVEL_MANAGE else 403), deleted.text
     assert remaining.status_code == (404 if level == LEVEL_MANAGE else 200)
     assert renamed.status_code == 200, renamed.text
@@ -1503,6 +1504,7 @@ async def test_a_team_projects_manager_edits_its_settings_within_the_owners_choi
             project_id, actor_user_id=ALICE, changes={"home_space_id": "overview_1"}
         )
         team_hook(app.state.factory, TEAM)
+        record_project_team(db_uri, project_id, "team-a")
         home = (await client.get(url, headers=AS_ALICE)).json()["config"]["factory"]
         read = (await client.get(url, headers=AS_BOB)).json()["config"]
         echoed = await client.patch(url, json={"config": config}, headers=AS_BOB)

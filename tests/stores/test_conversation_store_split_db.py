@@ -297,7 +297,13 @@ def test_set_session_state_lands_in_omnigent_db(
         ("cloudflare_d1", False, 501),
         ("sqlite", True, 501),
     ],
-    ids=["d1-at-limit", "d1-over-limit", "d1-large", "d1-flag-off", "sqlite-flag-on"],
+    ids=[
+        "d1-at-limit",
+        "d1-over-limit",
+        "d1-large",
+        "d1-flag-off-unchanged-statements-and-counts",
+        "sqlite-flag-on-unchanged-statements-and-counts",
+    ],
 )
 def test_spawn_tree_usage_respects_d1_bind_limit(
     store: SqlAlchemyConversationStore,
@@ -307,7 +313,11 @@ def test_spawn_tree_usage_respects_d1_bind_limit(
     bounded: bool,
     member_count: int,
 ) -> None:
-    """D1 bind-limit batches preserve split-database rows and leave other SQL unchanged."""
+    """D1 bind-limit batches preserve split-database rows.
+
+    Flag-off and SQLite flag-on controls make the same statements as flag off,
+    with unchanged counts.
+    """
     from sqlalchemy import delete, event, select
 
     from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
@@ -351,7 +361,7 @@ def test_spawn_tree_usage_respects_d1_bind_limit(
     try:
         with serving_features(set()) as active:
             expected = read(root.id, limit=member_count)
-            baseline = list(statements)
+            flag_off_statements = list(statements)
             statements.clear()
             if bounded:
                 active.add(Feature.BOUNDED_STORE_READS)
@@ -376,9 +386,9 @@ def test_spawn_tree_usage_respects_d1_bind_limit(
     assert sum(row.session_usage.get("total_cost_usd", 0) for row in actual.data) == (
         0.5 + (member_count - 2) * 0.25
     )
-    baseline_usage_count = (member_count + 499) // 500 if paged else 1
-    assert len([sql for sql, _ in baseline if not sql.startswith("PRAGMA")]) == (
-        1 + baseline_usage_count
+    flag_off_usage_count = (member_count + 499) // 500 if paged else 1
+    assert len([sql for sql, _ in flag_off_statements if not sql.startswith("PRAGMA")]) == (
+        1 + flag_off_usage_count
     )
     usage_statements = [
         (sql, params) for sql, params in statements if "FROM omnigent_conversation_metadata" in sql
@@ -392,8 +402,8 @@ def test_spawn_tree_usage_respects_d1_bind_limit(
             1 + len(usage_statements)
         )
     else:
-        assert len(usage_statements) == baseline_usage_count
-        assert statements == baseline
+        assert len(usage_statements) == flag_off_usage_count
+        assert statements == flag_off_statements
 
 
 def test_increment_session_usage(store: SqlAlchemyConversationStore) -> None:

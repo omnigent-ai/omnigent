@@ -12,6 +12,7 @@ from omnigent.factory.beta.watcher_ownership import is_current_watcher, watcher_
 from omnigent.factory.managed_tasks import (
     ConnectionProvider,
     WatcherTarget,
+    connection_label,
     start_failed_reason,
     watcher_target,
 )
@@ -43,6 +44,15 @@ def manager_operation_expired(operation: Any, now: float) -> bool:
         isinstance(operation, dict)
         and type(operation.get("started_at")) is int
         and operation["started_at"] <= int(now) - MANAGER_OPERATION_TIMEOUT_SECONDS
+    )
+
+
+def holds_manager_operation(payload: Mapping[str, Any] | None, operation: Any, now: float) -> bool:
+    """Whether the connection *payload* still holds *operation*, the caller's, unexpired."""
+    return (
+        payload is not None
+        and payload.get("manager_operation") == operation
+        and not manager_operation_expired(operation, now)
     )
 
 
@@ -317,5 +327,5 @@ def run_refusal(provider: ConnectionProvider, health: WatcherHealth) -> str | No
     if health.state in ("healthy", "lead_not_started", "starting"):
         return None
     if health.state == "paused":
-        return f"This {provider.name} link is paused in Connections."
+        return f"This {connection_label(provider)} is paused in Connections."
     return health.reason or f"Use Connections to repair this {provider.name} watcher."

@@ -25,10 +25,17 @@ from omnigent.factory.beta.connection_rules import (
     ConnectionRule,
     ConnectionRuleStore,
     connection_owner,
+    parse_first_line,
 )
 from omnigent.factory.beta.rule_watcher import rule_id, rule_payload, rule_target, save_rule
 from omnigent.factory.beta.slack_manager import watcher_configuration
-from omnigent.factory.managed_tasks import PROVIDERS, RULE_PROVIDERS, watcher_target
+from omnigent.factory.connectors.jira import browse_url
+from omnigent.factory.managed_tasks import (
+    PROVIDERS,
+    RULE_PROVIDERS,
+    first_line_text,
+    watcher_target,
+)
 from omnigent.factory.session_messaging import forwarding_destination
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_READ, RESERVED_USER_LOCAL
@@ -37,6 +44,7 @@ from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
 from tests._helpers.factory_team import team_hook
 from tests._helpers.home_space import share_project
 from tests._helpers.statements import recorded_statements
+from tests.factory._beta_helpers import record_project_team
 from tests.server.test_factory_beta import ALICE, BOB
 from tests.server.test_factory_beta_slack_link import (
     BOUND_CONNECTED_POLL_STATEMENTS,
@@ -44,6 +52,7 @@ from tests.server.test_factory_beta_slack_link import (
     _accounts,
     _connection_usage,
     _fire,
+    _link,
     _manager,
     _reply,
     _team_project,
@@ -266,8 +275,13 @@ async def test_the_owner_saves_one_rule_per_source_whose_watcher_runs_beside_the
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", RULE_PROVIDERS)
-async def test_a_client_sent_site_url_is_never_stored(make: Any, provider: str) -> None:
+@pytest.mark.parametrize(
+    "provider",
+    [name for name in RULE_PROVIDERS if "site_url" not in PROVIDERS[name].url_scope_fields],
+)
+async def test_a_client_sent_site_url_is_dropped_where_links_dont_use_it(
+    make: Any, provider: str
+) -> None:
     app, client, project = await rule_project(make)
     instance, scope, event = SOURCES[provider]
     sent = {**scope, "site_url": "https://example.test"}
@@ -283,6 +297,35 @@ async def test_a_client_sent_site_url_is_never_stored(make: Any, provider: str) 
         refusal = f"This server can't run this {definition.name} watcher."
         assert (response.status_code, response.json()["error"]["message"]) == (409, refusal)
         assert (rules, app.state.scheduled_task_store.list()) == ([], [])
+
+
+@pytest.mark.asyncio
+async def test_a_jira_rule_keeps_the_site_its_forwards_link_to(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Jira rule keeps its site, so its forwards' links can be built; a site that isn't a
+    Jira Cloud address is refused before anything is stored."""
+    make_live(monkeypatch, "jira")
+    app, client, project = await rule_project(make)
+    instance, scope, event = SOURCES["jira"]
+    body = _body(provider="jira", provider_instance=instance, events=[event])
+    other = {**scope, "site_url": "https://jira.example.test"}
+    refused = await save(client, project, {**body, "source_scope": other})
+    assert (refused.status_code, refused.json()["error"]["message"]) == (
+        400,
+        "Give the source's site_url as Jira writes it",
+    )
+    site = {**scope, "site_url": "https://example.atlassian.net"}
+    response = await save(client, project, {**body, "source_scope": site})
+    assert response.status_code == 200, response.text
+    beta = app.state.factory.beta
+    rule = ConnectionRuleStore(beta).get(project, response.json()["id"])
+    assert rule is not None and rule.source_scope == site
+    url = browse_url(site["site_url"], "EXAMPLE-1")
+    line = first_line_text(PROVIDERS["jira"], "EXAMPLE", "1", event, url, "10001")
+    occurrence = parse_first_line(rule, line)
+    assert occurrence is not None
+    assert beta.accept_forwarded(rule, rule.manager_task_id, occurrence).receipt is not None
 
 
 #: Scopes that only name their source, then GitHub repository ids that aren't positive numbers.
@@ -503,6 +546,7 @@ async def test_rule_controls_refuse_callers_without_the_creators_controls(
         share_project(db_uri, project, BOB, level)
     if team == "personal":
         app.state.factory.factory_team = None
+        record_project_team(db_uri, project, None)
     elif team != "team":
         team_hook(app.state.factory, None, error=RuntimeError("teams unavailable"))
     rules, tasks = ConnectionRuleStore(app.state.factory.beta), app.state.scheduled_task_store
@@ -531,16 +575,11 @@ async def test_rule_controls_refuse_callers_without_the_creators_controls(
         assert stored() == before, (method, path)
 
 
-@pytest.mark.asyncio
-async def test_each_rule_request_reads_the_team_once(make: Any) -> None:
-    """A write and the view it answers with share one team read; a page reads it once, and
-    an empty page not at all."""
-    app, client, project, rule, _ = await saved_rule(make)
-    calls: list[str] = []
-    app.state.factory.factory_team = lambda found: calls.append(found.id)
-    url = _rules(project, rule.id)
+def _rule_requests(project: str, rule_id: str) -> list[tuple[str, str, Any]]:
+    """A page, a rule, each write on it, then an empty page."""
+    url = _rules(project, rule_id)
     other = _body("save-2", source_scope={"repository_id": 1, "repository": "example/other"})
-    for method, path, body in (
+    return [
         ("GET", _rules(project), None),
         ("GET", url, None),
         ("POST", _rules(project), other),
@@ -550,11 +589,47 @@ async def test_each_rule_request_reads_the_team_once(make: Any) -> None:
         ("PUT", url + "/reply-settings", {"allow_lead_reply": False, "ask_ticket_link": False}),
         ("DELETE", url, None),
         ("GET", _rules(project) + "?provider=jira", None),
-    ):
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("team", [False, True], ids=["personal", "team"])
+async def test_each_rule_request_reads_a_team_rows_team_once(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, team: bool
+) -> None:
+    """A personal project's row has no team, so no rule request asks the team hook. A team
+    project's request reads its team once, and an empty page not at all; a save or Repair
+    reads it once more, to prepare the watcher's session on the team's host."""
+    app, client, project, rule, _ = await (
+        team_rule(make, db_uri, monkeypatch) if team else saved_rule(make)
+    )
+    hook, calls = app.state.factory.factory_team or (lambda _found: None), []
+    app.state.factory.factory_team = lambda found: calls.append(found.id) or hook(found)
+    for method, path, body in _rule_requests(project, rule.id):
         calls.clear()
         response = await client.request(method, path, json=body)
         assert response.is_success, (method, path, response.text)
-        assert calls == ([] if "provider=jira" in path else [project]), (method, path)
+        prepares = method == "POST" and not path.endswith(("/pause", "/resume"))
+        reads = 0 if not team or "provider=jira" in path else 2 if prepares else 1
+        assert calls == [project] * reads, (method, path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_team", [None, "team-a"], ids=["personal", "team"])
+async def test_a_watchers_fire_reads_a_team_rows_team_once(
+    make: Any, db_uri: str, owner_team: str | None
+) -> None:
+    """A watcher's fire reads its project's team once for a team's row, in its preflight,
+    and asks no team hook for a personal row."""
+    from omnigent.factory.team import FactoryTeam
+
+    app, _client, project, _rule, task = await saved_rule(make)
+    calls = team_hook(
+        app.state.factory, FactoryTeam("team-a", "principal@example.test", "team-host")
+    )
+    record_project_team(db_uri, project, owner_team)
+    await _fire(app, task)
+    assert calls == ([project] if owner_team else [])
 
 
 @pytest.mark.asyncio
@@ -627,6 +702,14 @@ async def test_a_watcher_with_no_place_to_run_saves_nothing(
     assert response.status_code == 409, response.text
     assert ConnectionRuleStore(app.state.factory.beta).list_by_project(project).items == []
     assert watchers(app) == []
+    if placement is None:
+        # A rule and a Slack link say the same thing while the Lead isn't running.
+        linked = (await _link(client, project)).json()
+        assert [response.json()["error"]["message"], linked["manager_reason"]] == [
+            f"Start the Lead, then try again: the {name} manager runs beside it."
+            for name in ("GitHub", "Slack")
+        ]
+        assert linked["manager_state"] == "lead_not_started"
 
 
 @pytest.mark.asyncio

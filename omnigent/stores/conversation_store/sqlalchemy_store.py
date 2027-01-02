@@ -1492,7 +1492,6 @@ def _fetch_labels_bulk(
 _RUNNER_SESSIONS_PAGE_SIZE = 500
 _RUNNER_SESSIONS_ID_CHUNK_SIZE = 200
 _GET_CONVERSATIONS_CHUNK_SIZE = 200
-_GET_CONVERSATIONS_D1_CHUNK_SIZE = 99
 _RUNNER_SESSION_LABELS_PAGE_SIZE = 500
 _RUNNER_SESSION_LABELS_UNION_CONVS = 10
 
@@ -1869,6 +1868,8 @@ def _read_pending_input_statuses(
 # 100 binds; SQLite's floor is 999 on pre-3.32 builds (MySQL allows 65535).
 _D1_MAX_BOUND_PARAMETERS = 100
 _SQLITE_MAX_BOUND_PARAMETERS = 999
+# Reads bind the workspace alongside the IDs.
+_D1_IDS_PER_STATEMENT = _D1_MAX_BOUND_PARAMETERS - 1
 # Byte budget for dialects without a per-statement packet limit. MySQL reads
 # the connection's actual max_allowed_packet instead (see
 # _bulk_insert_budget_bytes).
@@ -3270,7 +3271,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         release_shared_read_session(self._engine)
 
         conv_chunk_size = (
-            _GET_CONVERSATIONS_D1_CHUNK_SIZE
+            _D1_IDS_PER_STATEMENT
             if self._conv_engine.dialect.name == "cloudflare_d1"
             else _GET_CONVERSATIONS_CHUNK_SIZE
         )
@@ -3297,7 +3298,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
         meta_chunk_size = (
-            _GET_CONVERSATIONS_D1_CHUNK_SIZE
+            _D1_IDS_PER_STATEMENT
             if self._engine.dialect.name == "cloudflare_d1"
             else _GET_CONVERSATIONS_CHUNK_SIZE
         )
@@ -8473,9 +8474,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         if members and not joined:
             batch_size = _USAGE_METADATA_BATCH_SIZE
             if self._engine.dialect.name == "cloudflare_d1" and bounded_store_reads_enabled():
-                batch_size = min(
-                    batch_size, _bulk_insert_max_rows(self._engine.dialect.name, 1) - 1
-                )
+                batch_size = min(batch_size, _D1_IDS_PER_STATEMENT)
             with self._session("list_spawn_tree_usage_page") as session:
                 for member_ids in batched([row.id for row in members], batch_size):
                     for row in session.execute(
@@ -8529,14 +8528,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stmt = select(
                     SqlConversationMetadata.id, SqlConversationMetadata.session_usage
                 ).where(SqlConversationMetadata.workspace_id == current_workspace_id())
-                if (
-                    self._engine.dialect.name == "cloudflare_d1"
-                    and bounded_store_reads_enabled()
-                    and len(members) > _D1_MAX_BOUND_PARAMETERS - 1
-                ):
+                if self._engine.dialect.name == "cloudflare_d1" and bounded_store_reads_enabled():
                     for member_ids in batched(
                         [row.id for row in members],
-                        _bulk_insert_max_rows(self._engine.dialect.name, 1) - 1,
+                        _D1_IDS_PER_STATEMENT,
                     ):
                         for row in session.execute(
                             stmt.where(SqlConversationMetadata.id.in_(member_ids))

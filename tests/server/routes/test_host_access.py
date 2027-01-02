@@ -473,6 +473,7 @@ async def test_host_list_scope_errors_before_host_reads(
 async def test_host_access_device_grant_identity(
     runtime_init: None, db_uri: str, tmp_path: Path, revoked: bool
 ) -> None:
+    """Guard host admission's caller and authority while sharing the HTTP lookup."""
     secret = secrets.token_bytes(32)
     config = OIDCConfig(
         issuer="https://identity.example",
@@ -548,8 +549,8 @@ async def test_host_access_device_grant_identity(
                         assert response.json()["host_id"] == _HOST_ID
                         assert response.json()["owner"] == _OWNER
                     loop_reads = sum(thread == loop_thread for thread in reads)
-                    # Attribution middleware (app.py) also calls get_user_id on the loop.
-                    assert (len(reads), loop_reads) == ((2, 1) if installed else (2, 2))
+                    # Admission reuses the identity resolved for attribution.
+                    assert (len(reads), loop_reads) == (1, 0)
     finally:
         event.remove(engine, "before_cursor_execute", record)
 

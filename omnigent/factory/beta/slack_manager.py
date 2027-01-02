@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import time
 import uuid
 from collections.abc import Callable
@@ -44,7 +43,7 @@ from omnigent.factory.beta.watcher_health import (
     START_FAILURE_FIELD,
     WatcherHealth,
     health_view,
-    manager_operation_expired,
+    holds_manager_operation,
     observed_watcher_health,
     run_refusal,
     unsupported_watcher,
@@ -66,6 +65,7 @@ from omnigent.factory.managed_tasks import (
     WatcherTarget,
     connection_label,
     document_provider,
+    first_line_source,
     is_connection_watcher,
     start_failed_reason,
     target_provider,
@@ -154,10 +154,9 @@ def watcher_configuration(
         if (
             provider is None
             or not provider.live
-            or provider.first_line is None
             or not isinstance(source, str)
-            or not re.fullmatch(provider.first_line.source_pattern, source)
             or not isinstance(scope, dict)
+            or first_line_source(provider, scope) is None
             or source_scope_key(provider.source, scope) is None
             or not isinstance(events, list)
             or not events
@@ -707,8 +706,9 @@ def retire_and_delete(
             if (
                 current is None
                 or current.payload.get("manager_task_id") != task_id
-                or current.payload.get("manager_operation") != payload.get("manager_operation")
-                or manager_operation_expired(payload.get("manager_operation"), factory.beta.now())
+                or not holds_manager_operation(
+                    current.payload, payload.get("manager_operation"), factory.beta.now()
+                )
             ):
                 raise OmnigentError(f"The {label} changed; retry", code=ErrorCode.CONFLICT)
 
@@ -826,11 +826,8 @@ def _require_repair_operation(
     factory: FactoryRuntime, target: WatcherTarget, operation: Any
 ) -> None:
     doc = factory.beta.get_doc(target.project_id, target.kind, target.connection_id)
-    if (
-        doc is None
-        or doc.payload.get("manager_operation") != operation
-        or manager_operation_expired(operation, factory.beta.now())
-    ):
+    payload = doc.payload if doc is not None else None
+    if not holds_manager_operation(payload, operation, factory.beta.now()):
         raise _ManagerRetirementConflict(
             f"The {target_provider(target).name} repair expired or changed; retry Repair",
             code=ErrorCode.CONFLICT,

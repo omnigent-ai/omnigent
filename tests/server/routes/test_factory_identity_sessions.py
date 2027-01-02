@@ -103,6 +103,7 @@ from tests._helpers.polling import poll_until_async
 from tests._helpers.session import bundle_files
 from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.budgets import budget
+from tests.factory._beta_helpers import record_project_team
 from tests.factory.test_session_ids import DECIMAL, OWNER, _project
 from tests.server.helpers import observe_activity
 from tests.server.routes.test_factory_routes import AS_BOB, BOB, _from_agent, _share, _token_only
@@ -3983,7 +3984,8 @@ async def test_a_team_projects_managers_start_any_role(
 ) -> None:
     """On a verified team's project a Manager in person starts any role as the owner may,
     recorded as its starter; the Lead's start keeps today's answers. Only a non-owner
-    Manager's role start reads the team, and never while the role's start lock is held."""
+    Manager's role start on a team's row reads the team, never while the role's start lock
+    is held."""
     from omnigent.factory import identity_sessions
     from omnigent.factory.team import FactoryTeam
 
@@ -4002,6 +4004,7 @@ async def test_a_team_projects_managers_start_any_role(
         return None if who == "personal_manager" else FactoryTeam("team-a", "principal", "host")
 
     app.state.factory.factory_team = team_of
+    record_project_team(db_uri, project_id, None if who == "personal_manager" else "team-a")
     if who != "owner":
         _share(db_uri, project_id, LEVEL_EDIT if who == "team_editor" else LEVEL_MANAGE)
     headers = HEADERS if who == "owner" else _from_agent(db_uri, BOB) if who == "agent" else AS_BOB
@@ -4021,9 +4024,7 @@ async def test_a_team_projects_managers_start_any_role(
         assert identity.active_session_id is None
     lead = await _start(client, project_id, "orchestrator", headers)
     assert lead.status_code == (403 if who in ("team_editor", "agent") else 200), lead.text
-    assert locked == (
-        [False] if who in ("team_manager", "personal_manager", "unreadable_team") else []
-    )
+    assert locked == ([False] if who in ("team_manager", "unreadable_team") else [])
 
 
 @pytest.mark.parametrize("form", ["inprocess", "http"])
