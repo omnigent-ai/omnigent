@@ -1,5 +1,5 @@
 // Guards session content-write transport, cache updates and refusal outcomes.
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
@@ -119,6 +119,51 @@ describe("useWriteFileContent", () => {
     expect(invalidateSpy).toHaveBeenCalledExactlyOnceWith({
       queryKey: ["file-content", "sess_3", "a.md"],
     });
+  });
+
+  it("refreshes changed-files to the post-save listing when a read is already in flight", async () => {
+    fetchMock.mockResolvedValue(okResponse());
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const reads: { resolve: (files: string[]) => void }[] = [];
+    const observer = new QueryObserver<string[]>(qc, {
+      queryKey: ["workspace-changed-files", "sess_2"],
+      queryFn: () =>
+        new Promise<string[]>((resolve) => {
+          reads.push({ resolve });
+        }),
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      await waitFor(() => expect(reads).toHaveLength(1));
+      reads[0].resolve(["before.md"]);
+      await waitFor(() =>
+        expect(qc.getQueryData(["workspace-changed-files", "sess_2"])).toEqual(["before.md"]),
+      );
+
+      // Start a slow refresh before the save lands.
+      void qc.invalidateQueries({ queryKey: ["workspace-changed-files", "sess_2"] });
+      await waitFor(() => expect(reads).toHaveLength(2));
+
+      const { result } = renderHook(() => useWriteFileContent("sess_2"), { wrapper: wrapper(qc) });
+      await act(async () => {
+        await result.current.mutateAsync({ path: "README.md", content: "hi" });
+      });
+
+      // The in-flight read returns pre-save data; a follow-up read must land the saved file.
+      reads[1].resolve(["before.md"]);
+      await waitFor(() => expect(reads).toHaveLength(3));
+      reads[2].resolve(["before.md", "README.md"]);
+      await waitFor(() =>
+        expect(qc.getQueryData(["workspace-changed-files", "sess_2"])).toEqual([
+          "before.md",
+          "README.md",
+        ]),
+      );
+    } finally {
+      unsubscribe();
+    }
   });
 
   it("throws on non-ok response", async () => {

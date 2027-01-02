@@ -23,6 +23,7 @@ import {
 } from "@/lib/workingCopyComparisonOwner";
 import { baseIntentSource, resetFolderBaseIntentsForTests } from "@/lib/workingCopyBasePreference";
 import { workspaceSidebarSource } from "@/lib/workspaceSidebarSource";
+import { refreshWorkspaceChangedFiles } from "@/lib/workspaceChangedFilesRefresh";
 
 /** The runner's last-commit list for a session; branch-point lists add a suffix. */
 export const WORKING_COPY_CHANGES_KEY = "workspace-changed-files";
@@ -240,7 +241,7 @@ export function invalidateWorkingCopyChanges(
   queryClient: QueryClient | null | undefined,
   sessionId: string,
 ): void {
-  void queryClient?.invalidateQueries({ queryKey: [WORKING_COPY_CHANGES_KEY, sessionId] });
+  refreshWorkspaceChangedFiles(queryClient, sessionId);
   void queryClient?.invalidateQueries({ queryKey: [BRANCH_COMMITS_KEY, sessionId] });
   workingCopyComparisons().invalidate(sessionId);
   for (const owner of repositoryOwners.values()) owner.invalidate(sessionId);
