@@ -124,7 +124,10 @@ from omnigent.entities import (
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
-from omnigent.server.feature_flags import bounded_store_reads_enabled
+from omnigent.server.feature_flags import (
+    bounded_store_reads_enabled,
+    bounded_store_reads_p1_enabled,
+)
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
 from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
 from omnigent.session_recovery import (
@@ -10102,6 +10105,49 @@ class SqlAlchemyConversationStore(ConversationStore):
         return host_ids
 
     def touch_profile_runner_liveness(self, runner_id: str, now: int) -> None:
+        if bounded_store_reads_p1_enabled():
+            dialect_name = self._engine.dialect.name
+            workspace_id = current_workspace_id()
+            # Cloudflare D1 caps single-statement binds at 100 (now + workspace_id + <=98 IDs).
+            update_chunk = 98 if dialect_name == "cloudflare_d1" else 200
+
+            def write_bounded(session: Session) -> None:
+                ids = list(
+                    session.scalars(
+                        select(SqlConversationMetadata.id)
+                        .with_hint(
+                            SqlConversationMetadata,
+                            "FORCE INDEX (ix_conversation_metadata_runner_id)",
+                            dialect_name="mysql",
+                        )
+                        .where(
+                            SqlConversationMetadata.workspace_id == workspace_id,
+                            SqlConversationMetadata.runner_id == runner_id,
+                        )
+                        .order_by(SqlConversationMetadata.id)
+                        .limit(_RUNNER_HOST_LOOKUP_LIMIT + 1)
+                        .with_for_update()
+                    )
+                )
+                if len(ids) > _RUNNER_HOST_LOOKUP_LIMIT:
+                    raise ValueError(
+                        "Runner host lookup exceeds the safety limit; launch a new runner"
+                    )
+                # Row locks retain each runner binding until all <=200-ID PK chunks commit.
+                for chunk in batched(ids, update_chunk):
+                    session.execute(
+                        update(SqlConversationMetadata)
+                        .where(
+                            SqlConversationMetadata.workspace_id == workspace_id,
+                            SqlConversationMetadata.id.in_(chunk),
+                        )
+                        .values(runner_last_seen=now)
+                        .with_hint("FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                    )
+
+            run_write_transaction(self._session_immediate, "admit_profile_runner", write_bounded)
+            return
+
         def write(session: Session) -> None:
             ids = list(
                 session.scalars(

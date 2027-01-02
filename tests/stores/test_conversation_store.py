@@ -15648,3 +15648,219 @@ def test_fork_of_a_cleanup_fenced_session_carries_no_proof(
         )
         assert not proofs & fork.labels.keys()
         assert not proofs & store.get_conversation(fork.id).labels.keys()
+
+
+@pytest.mark.parametrize(
+    ("count", "bounded_chunks"),
+    [
+        (0, []),
+        (1, [1]),
+        (199, [199]),
+        (200, [200]),
+        (201, [200, 1]),
+        (450, [200, 200, 50]),
+        (10_000, [200] * 50),
+        (10_001, []),
+    ],
+    ids=["empty", "one", "199", "200", "201", "450", "at-cap", "overflow"],
+)
+def test_profile_runner_liveness_parity(
+    conversation_store: SqlAlchemyConversationStore, count: int, bounded_chunks: list[int]
+) -> None:
+    """Check the entire table and the SQL issued from lookup through the last write."""
+    from sqlalchemy import insert, select, update
+
+    from omnigent.db import current_query_name
+    from omnigent.db.db_models import SqlConversationMetadata as Metadata
+    from omnigent.db.db_models import workspace_scope
+
+    engine = conversation_store._engine
+    ws, now = 37, 1_700_000_000
+    runner = "runner-target"
+    target_ids = [f"{index:032x}" for index in range(count)]
+    other_id = "f" * 32
+    with engine.begin() as conn:
+        with workspace_scope(ws):
+            if target_ids:
+                conn.execute(
+                    insert(Metadata),
+                    [{"id": cid, "runner_id": runner} for cid in reversed(target_ids)],
+                )
+            conn.execute(
+                insert(Metadata),
+                {"id": other_id, "runner_id": "other", "runner_last_seen": 11},
+            )
+        # Collisions in both directions expose a missing workspace predicate on either step.
+        with workspace_scope(ws + 1):
+            conn.execute(
+                insert(Metadata),
+                [
+                    {"id": "0" * 32, "runner_id": runner, "runner_last_seen": 22},
+                    {"id": other_id, "runner_id": runner, "runner_last_seen": 33},
+                ],
+            )
+
+    def snapshot() -> dict[tuple[int, str], int | None]:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                select(Metadata.workspace_id, Metadata.id, Metadata.runner_last_seen)
+            )
+            return {(workspace, cid): stamp for workspace, cid, stamp in rows}
+
+    def run(enabled: bool, chunks: list[int]) -> dict[tuple[int, str], int | None]:
+        mysql_sql = []
+        transactions = set()
+        sizes = []
+
+        def observe(conn, cursor, statement, params, context, many):
+            if not statement.lstrip().upper().startswith(("SELECT", "UPDATE")):
+                return
+            assert current_query_name() == "omnigent.conversation_store.admit_profile_runner"
+            transactions.add(conn.get_transaction())
+            mysql_sql.append(str(context.compiled.statement.compile(dialect=mysql.dialect())))
+            if context.isupdate:
+                assert not many
+                assert "id IN (" in statement
+                sizes.append(len(params) - 2)  # timestamp and workspace precede the IDs
+            else:
+                assert _extract_sql_limits(statement, params) == [10_001]
+
+        event.listen(engine, "before_cursor_execute", observe)
+        try:
+            with (
+                workspace_scope(ws),
+                serving_features({Feature.BOUNDED_STORE_READS_P1} if enabled else set()),
+                recorded_statements(engines=[engine, conversation_store._conv_engine]) as sql,
+            ):
+                if count > 10_000:
+                    with pytest.raises(ValueError, match="exceeds the safety limit"):
+                        conversation_store.touch_profile_runner_liveness(runner, now=now)
+                else:
+                    conversation_store.touch_profile_runner_liveness(runner, now=now)
+        finally:
+            event.remove(engine, "before_cursor_execute", observe)
+
+        setup = ["PRAGMA", "PRAGMA", "BEGIN"] if engine.dialect.name == "sqlite" else []
+        verbs = [s.split()[0].upper() for s in sql]
+        assert verbs == [*setup, "SELECT"] + ["UPDATE"] * len(chunks)
+        assert len(transactions) == 1 and None not in transactions
+        assert sizes == chunks
+        lookup, *writes = mysql_sql
+        assert lookup.endswith("FOR UPDATE")
+        assert "ORDER BY omnigent_conversation_metadata.id" in lookup
+        assert len(writes) == len(chunks)
+        if enabled:
+            assert "FORCE INDEX (ix_conversation_metadata_runner_id)" in lookup
+            for write in writes:
+                assert "UPDATE omnigent_conversation_metadata FORCE INDEX (PRIMARY)" in write
+        else:
+            assert all("FORCE INDEX" not in s for s in [*sql, *mysql_sql])
+        return snapshot()
+
+    initial = snapshot()
+    expected = initial.copy()
+    if count <= 10_000:
+        expected.update({(ws, cid): now for cid in target_ids})
+    legacy = run(False, [count] if 0 < count <= 10_000 else [])
+    assert legacy == expected
+    with engine.begin() as conn:
+        conn.execute(
+            update(Metadata)
+            .where(Metadata.workspace_id == ws, Metadata.runner_id == runner)
+            .values(runner_last_seen=None)
+        )
+    assert snapshot() == initial
+    assert run(True, bounded_chunks) == legacy
+
+
+def test_profile_runner_liveness_rolls_back_earlier_chunks(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from sqlalchemy import insert, select
+
+    from omnigent.db.db_models import SqlConversationMetadata as Metadata
+
+    engine = conversation_store._engine
+    with engine.begin() as conn:
+        conn.execute(
+            insert(Metadata),
+            [
+                {"id": f"{i:032x}", "runner_id": "runner", "runner_last_seen": i}
+                for i in range(201)
+            ],
+        )
+
+    updates = 0
+
+    def fail_second_chunk(conn, cursor, statement, parameters, context, many):
+        nonlocal updates
+        if context.isupdate:
+            updates += 1
+            if updates == 2:
+                raise RuntimeError("second liveness update failed")
+
+    event.listen(engine, "before_cursor_execute", fail_second_chunk)
+    try:
+        with (
+            serving_features({Feature.BOUNDED_STORE_READS_P1}),
+            pytest.raises(RuntimeError, match="second liveness update failed"),
+        ):
+            conversation_store.touch_profile_runner_liveness("runner", now=999)
+    finally:
+        event.remove(engine, "before_cursor_execute", fail_second_chunk)
+
+    with engine.connect() as conn:
+        stamps = conn.scalars(select(Metadata.runner_last_seen).order_by(Metadata.id))
+        assert list(stamps) == list(range(201))
+
+
+def test_profile_runner_liveness_d1_bind_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise D1's UUID conversion and measure actual /raw request payloads."""
+    import sqlite3
+
+    import httpx
+    import respx
+    from sqlalchemy import create_engine, insert, select
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    from omnigent.db import utils
+    from omnigent.db.db_models import SqlConversationMetadata as Metadata
+    from tests.db.test_d1_fts_dialect import _D1_BASE, _d1_response
+
+    monkeypatch.setenv("CF_D1_BASE_URL", _D1_BASE)
+    uri = "cloudflare_d1://acct:token@db"
+    updates = []
+
+    def serve_raw(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sql, params = body["sql"], body.get("params", [])
+        assert len(params) <= 100
+        cursor = backing.execute(sql, params)
+        if sql.lstrip().upper().startswith("UPDATE"):
+            updates.append((cursor.rowcount, len(params)))
+        columns = [column[0] for column in cursor.description or ()]
+        return httpx.Response(200, json=_d1_response(columns, cursor.fetchall()))
+
+    with (
+        contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as backing,
+        respx.mock() as router,
+    ):
+        router.post(f"{_D1_BASE}/raw").mock(side_effect=serve_raw)
+        engine = create_engine(uri)
+        try:
+            assert isinstance(engine.dialect, CloudflareD1Dialect)
+            # Preload just the metadata schema so the store needn't run migrations over HTTP.
+            monkeypatch.setitem(utils._engine_cache, uri, engine)
+            Metadata.__table__.create(engine)
+            store = SqlAlchemyConversationStore(uri)
+            ids = [f"{i:032x}" for i in range(105)]
+            with engine.begin() as conn:
+                conn.execute(insert(Metadata), [{"id": cid, "runner_id": "runner"} for cid in ids])
+            with serving_features({Feature.BOUNDED_STORE_READS_P1}):
+                store.touch_profile_runner_liveness("runner", now=123)
+            assert updates == [(98, 100), (7, 9)]
+            with engine.connect() as conn:
+                rows = conn.execute(select(Metadata.id, Metadata.runner_last_seen))
+                assert dict(rows.all()) == dict.fromkeys(ids, 123)
+        finally:
+            engine.dispose()
