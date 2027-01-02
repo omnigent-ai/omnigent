@@ -15,6 +15,7 @@ import asyncio
 import base64
 import contextlib
 import contextvars
+import functools
 import json
 import logging
 import math
@@ -42,6 +43,7 @@ from omnigent.spec.types import RetryPolicy
 from omnigent.util.json_types import JsonObject as _JsonObject
 from omnigent.util.reasoning_effort import OPENAI_AGENTS_EFFORTS, validate_effort
 
+from ._openai_agents_tool_images import prepare_tool_images
 from .async_utils import run_sync_on_thread
 from .executor import (
     Executor,
@@ -1476,6 +1478,7 @@ class OpenAIAgentsSDKExecutor(Executor):
         base_url_override: str | None = None,
         gateway_host: str | None = None,
         gateway_auth_command: str | None = None,
+        image_tool_models: frozenset[str] = frozenset(),
         reasoning_item_id_policy: ReasoningItemIdPolicy | None = None,
     ) -> None:
         """Create an OpenAIAgentsSDKExecutor.
@@ -1522,6 +1525,7 @@ class OpenAIAgentsSDKExecutor(Executor):
             ``"databricks auth token --host https://example.databricks.com ..."``
             or ``"printf %s sk-..."``. Set from
             ``HARNESS_OPENAI_AGENTS_GATEWAY_AUTH_COMMAND``.
+        :param image_tool_models: Exact model IDs that accept MCP images.
         :param reasoning_item_id_policy: Optional Responses API replay policy.
             ``"preserve"`` retains reasoning item IDs; ``"omit"`` is available
             for legacy providers that reject orphaned reasoning items. ``None``
@@ -1564,6 +1568,7 @@ class OpenAIAgentsSDKExecutor(Executor):
         self._owns_client = client is None
         self._profile = profile
         self._use_responses = use_responses
+        self._image_tool_models = image_tool_models
         self._model_override = model
         self._reasoning_item_id_policy = reasoning_item_id_policy
         self._databricks = _is_databricks_openai_client(self._client)
@@ -2010,7 +2015,7 @@ class OpenAIAgentsSDKExecutor(Executor):
             "model": model,
             "model_provider": provider,
             "tracing_disabled": True,
-            "call_model_input_filter": self._filter_model_input,
+            "call_model_input_filter": functools.partial(self._filter_model_input, model=model),
         }
         if self._reasoning_item_id_policy is not None:
             run_config_kwargs["reasoning_item_id_policy"] = self._reasoning_item_id_policy
@@ -2416,10 +2421,13 @@ class OpenAIAgentsSDKExecutor(Executor):
 
         yield TurnComplete(response=final_text, usage=turn_usage)
 
-    @staticmethod
-    def _filter_model_input(data: _CallModelData) -> _ModelInputData:
+    async def _filter_model_input(self, data: _CallModelData, *, model: str) -> _ModelInputData:
         # Sanitize so identity fields (long ``id`` strings) are stripped
         # and content blocks are normalized for the chat-completions path.
         sanitized = [_sanitize_replay_item(item) for item in data.model_data.input]
-        data.model_data.input = _normalize_responses_items_for_chat(sanitized)
+        data.model_data.input = await prepare_tool_images(
+            _normalize_responses_items_for_chat(sanitized),
+            supports_vision=model in self._image_tool_models,
+            use_responses=self._use_responses,
+        )
         return data.model_data
