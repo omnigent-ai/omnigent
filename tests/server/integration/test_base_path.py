@@ -20,7 +20,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-from tests.server.integration.oidc_fixtures import make_oidc_config
+from tests.server.integration.oidc_fixtures import TEST_SIGNING_KEY, make_oidc_config
 
 # --------------------------------------------------------------------------- #
 # Pure helpers
@@ -365,12 +365,7 @@ async def test_oidc_invite_link_opens_sign_in_under_base_path(
         auth_provider=UnifiedAuthProvider(source="oidc", oidc_config=config),
         permission_store=permission_store,
     )
-    admin_token = mint_session_cookie(
-        user_id="admin@example.com",
-        cookie_secret=config.cookie_secret,
-        ttl_hours=1,
-        provider="oidc",
-    )
+    admin_token = mint_session_cookie("admin@example.com", TEST_SIGNING_KEY, 1, "oidc")
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(
         transport=transport, base_url="https://app.example.com"
