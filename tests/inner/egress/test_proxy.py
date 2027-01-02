@@ -2114,7 +2114,7 @@ async def test_connect_blocks_http2_when_relay_requires_http1(
         pytest.param(
             b"POST /v1/messages HTTP/1.1\r\n",
             b"X-Label: caf\xe9\r\n",
-            b"X-Label: =?unknown-8bit?q?caf=E9?=\r\n",
+            b"X-Label: caf\xe9\r\n",
             id="non-ascii-header",
         ),
         pytest.param(

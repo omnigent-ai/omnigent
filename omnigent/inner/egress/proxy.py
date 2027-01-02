@@ -26,11 +26,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import email.errors
 import email.policy
 import hmac
 import importlib
 import ipaddress
 import logging
+import re
 import socket
 import ssl
 import urllib.request
@@ -128,6 +130,26 @@ _CREDENTIAL_INJECTION_FORBIDDEN_METHODS = frozenset({"TRACE", "OPTIONS"})
 _MAX_FORWARDS_METHODS = frozenset({"TRACE", "OPTIONS"})
 
 
+# ``utf8=True`` writes non-ASCII values back as sent instead of refolding them
+# through the RFC 5322 header parsers; _serialize_http_headers checks the output.
+_HTTP_HEADER_POLICY = email.policy.HTTP.clone(utf8=True)
+
+# One forwarded header field line. NUL and bytes that can end a line are refused;
+# other control bytes in values and RFC 9110 delimiters in names pass through.
+_HEADER_FIELD_LINE = re.compile(
+    rb"""[!#$%&'*+.^_`|~0-9A-Za-z\-"(),/;<=>?@\[\\\]{}]+:[^\x00\x0a-\x0d\x1c-\x1e]*"""
+)
+
+# Control bytes other than CR and LF that ``str.splitlines`` also breaks at;
+# serialization can fold a value there into lines that look like header fields.
+_SPLITLINES_ONLY_BREAKS = re.compile(rb"[\x0b\x0c\x1c-\x1e]")
+
+# RFC 9112 §5.2 lets a proxy replace each obs-fold (a line break followed by
+# whitespace) with a space before forwarding. Doing that before parsing keeps
+# the forwarded block one line per header, so the proxy and upstream agree.
+_OBS_FOLD = re.compile(rb"(?:\r\n|\r|\n)[ \t]+")
+
+
 def _parse_http_headers(headers_raw: bytes) -> Message:
     """
     Parse a raw HTTP request header block with the stdlib email parser.
@@ -137,21 +159,68 @@ def _parse_http_headers(headers_raw: bytes) -> Message:
     :mod:`http.client` uses under the hood — tokenizes header blocks
     correctly: case-insensitive field names, surrounding whitespace,
     obsolete line folding, and repeated headers, none of which a
-    hand-rolled ``split(b"\\r\\n")`` loop handles. ``policy.HTTP``
-    round-trips with CRLF line separators and ``max_line_length=None``
-    (no folding on output), preserving header order and values so a
-    re-serialized block stays byte-faithful to what the client sent.
+    hand-rolled ``split(b"\\r\\n")`` loop handles. The parse uses
+    :data:`_HTTP_HEADER_POLICY`, but the stdlib's output alone is not
+    byte-faithful (a decoded value can introduce a physical line break), so
+    :func:`_serialize_http_headers` is what keeps a re-serialized block intact.
 
     :param headers_raw: Raw request header block (CRLF-separated,
         terminated by a blank line), e.g.
         ``b"Host: github.com\\r\\nUser-Agent: git/2\\r\\n\\r\\n"``. The
         request line and body are handled by the caller, not included
-        here.
+        here. Obsolete folded continuation lines are joined to their header
+        with one space, as RFC 9112 §5.2 permits a proxy to do.
     :returns: The parsed message (headers only; an empty payload). Set
         headers via ``msg["Name"] = value`` / ``del msg["Name"]`` and
-        re-serialize with ``msg.as_bytes(policy=email.policy.HTTP)``.
+        re-serialize with :func:`_serialize_http_headers`.
+    :raises ValueError: If the block holds a control byte that ends a line
+        (``\\x0b``, ``\\x0c``, ``\\x1c``-``\\x1e``), or a line that is not a
+        header field (such as one without a colon). The proxy and the upstream
+        would otherwise disagree on where the headers end.
     """
-    return BytesParser(policy=email.policy.HTTP).parsebytes(headers_raw)
+    if _SPLITLINES_ONLY_BREAKS.search(headers_raw):
+        raise ValueError("request header block contains a line-breaking control byte")
+    headers_raw = _OBS_FOLD.sub(b" ", headers_raw)
+    msg = BytesParser(policy=_HTTP_HEADER_POLICY).parsebytes(headers_raw, headersonly=True)
+    if msg.get_payload():
+        raise ValueError("request header block contains a line that is not a header field")
+    return msg
+
+
+def _serialize_http_headers(msg: Message) -> bytes:
+    """
+    Serialize a header block parsed by :func:`_parse_http_headers`.
+
+    :param msg: The (possibly edited) parsed header block.
+    :returns: CRLF-terminated header field lines followed by one blank line.
+    :raises ValueError: If any emitted line is not a single header field
+        line, e.g. a value that serialized with a line break in it.
+    """
+    try:
+        data = msg.as_bytes(policy=_HTTP_HEADER_POLICY)
+    except email.errors.MessageError as exc:
+        # Python releases with ``verify_generated_headers`` refuse a folded
+        # line break themselves; callers handle ValueError.
+        raise ValueError("serialized request headers contain a malformed line") from exc
+    if data == b"\r\n":
+        return data
+    if not data.endswith(b"\r\n\r\n"):
+        raise ValueError("serialized request headers are not terminated by one blank line")
+    lines = data[: -len(b"\r\n\r\n")].split(b"\r\n")
+    if len(lines) != len(msg):
+        raise ValueError("serialized request headers do not have one line per header")
+    for line in lines:
+        if not _HEADER_FIELD_LINE.fullmatch(line):
+            raise ValueError("serialized request headers contain a malformed line")
+    return data
+
+
+_MALFORMED_HEADERS = "malformed request headers"
+
+
+def _log_malformed_headers(method: str, url: str, exc: ValueError) -> None:
+    """Log the fixed refusal reason; the header block itself is never logged."""
+    logger.warning("REJECT-MALFORMED-HEADERS %s %s — %s", method, url, exc)
 
 
 @dataclass(frozen=True)
@@ -165,11 +234,14 @@ class _AuthRewriteResult:
         ``403`` (placeholder misuse) or ``502`` (credential source failure),
         or ``None`` when the request may proceed.
     :param status_code: HTTP error status when ``error`` is set.
+    :param malformed: ``True`` when the header block could not be parsed or
+        re-serialized, so the caller refuses it as malformed.
     """
 
     headers: bytes
     error: str | None
     status_code: int = 403
+    malformed: bool = False
 
 
 async def _open_upstream(
@@ -949,7 +1021,8 @@ class EgressProxy:
                         connect_host=host,
                         connect_port=port,
                     )
-                except ValueError:
+                except ValueError as exc:
+                    logger.warning("REJECT-MALFORMED-INNER-REQUEST https://%s — %s", host, exc)
                     await self._send_forbidden(tls_writer, "malformed inner request")
                     return
 
@@ -986,9 +1059,15 @@ class EgressProxy:
                 # exhausted TRACE / OPTIONS at the proxy over the MITM tunnel
                 # (never forwarding it into the credential-injection path);
                 # decrement a positive budget on the forwarded headers.
-                terminate, inner_headers_raw = self._apply_max_forwards(
-                    inner_method, inner_headers_raw
-                )
+                try:
+                    terminate, inner_headers_raw = self._apply_max_forwards(
+                        inner_method, inner_headers_raw
+                    )
+                except ValueError as exc:
+                    await self._reject_malformed_headers(
+                        tls_writer, inner_method, f"https://{host}{inner_path}", exc
+                    )
+                    return
                 if terminate:
                     logger.info(
                         "MAX-FORWARDS-TERMINATE %s https://%s%s", inner_method, host, inner_path
@@ -1107,7 +1186,11 @@ class EgressProxy:
     def _parse_inner_content_length(headers_raw: bytes) -> int:
         """Parse body framing for the generic proxy."""
         headers = EgressProxy._parse_header_dict(headers_raw)
-        return int(headers.get("content-length", "0"))
+        try:
+            return int(headers.get("content-length", "0"))
+        except ValueError:
+            # Fixed text: callers log this message, and int() would echo the value.
+            raise ValueError("Content-Length is not an integer") from None
 
     def _allows_http2(self, host: str) -> bool:
         """Return whether L7-inspected HTTP/2 MITM is allowed for *host*."""
@@ -1176,7 +1259,7 @@ class EgressProxy:
         del message["Content-Length"]
         del message["Transfer-Encoding"]
         message["Content-Length"] = str(len(transformed))
-        return message.as_bytes(policy=email.policy.HTTP), transformed
+        return _serialize_http_headers(message), transformed
 
     async def _forward_http2(
         self,
@@ -1231,9 +1314,15 @@ class EgressProxy:
         body: bytes,
     ) -> bool:
         """Open a real TLS connection to the target and relay."""
-        headers_raw, body = self._transform_request_body(
-            method, host, port, path, headers_raw, body
-        )
+        try:
+            headers_raw, body = self._transform_request_body(
+                method, host, port, path, headers_raw, body
+            )
+        except ValueError as exc:
+            await self._reject_malformed_headers(
+                client_writer, method, f"https://{host}{path}", exc
+            )
+            return False
         try:
             pinned_ip = await self._assert_destination_allowed(host, port)
         except PermissionError as exc:
@@ -1264,16 +1353,23 @@ class EgressProxy:
             if rewrite.status_code == 502:
                 await self._send_bad_gateway(client_writer, rewrite.error)
                 return False
-            logger.warning(
-                "BLOCKED-CREDENTIAL %s https://%s%s — %s", method, host, path, rewrite.error
-            )
+            if not rewrite.malformed:
+                logger.warning(
+                    "BLOCKED-CREDENTIAL %s https://%s%s — %s", method, host, path, rewrite.error
+                )
             await self._send_forbidden(client_writer, rewrite.error)
             return False
         # Single-shot the upstream so ``_relay_response`` gets a prompt EOF
         # instead of blocking on a keep-alive socket — and so pipelining
         # clients (git's libcurl) don't stall waiting to reuse a tunnel the
         # proxy only services once. See ``_force_connection_close``.
-        headers_raw = self._force_connection_close(rewrite.headers)
+        try:
+            headers_raw = self._force_connection_close(rewrite.headers)
+        except ValueError as exc:
+            await self._reject_malformed_headers(
+                client_writer, method, f"https://{host}{path}", exc
+            )
+            return False
         try:
             upstream_reader, upstream_writer = await asyncio.wait_for(
                 (
@@ -1433,7 +1529,14 @@ class EgressProxy:
         # answered here as the final recipient, never forwarded (and so
         # never reaching the credential-injection path). A positive budget
         # is decremented on the forwarded header block.
-        terminate, headers_raw = self._apply_max_forwards(method, headers_raw)
+        try:
+            # Plain HTTP keeps the generic framing parser: the strict
+            # overrides belong to the model hosts' CONNECT path.
+            content_length = EgressProxy._parse_inner_content_length(headers_raw)
+            terminate, headers_raw = self._apply_max_forwards(method, headers_raw)
+        except ValueError as exc:
+            await self._reject_malformed_headers(writer, method, f"http://{host}{path}", exc)
+            return
         if terminate:
             logger.info("MAX-FORWARDS-TERMINATE %s http://%s%s", method, host, path)
             await self._send_max_forwards_reply(
@@ -1448,15 +1551,17 @@ class EgressProxy:
             await self._send_forbidden(writer, str(exc))
             return
 
-        inner_headers = self._parse_header_dict(headers_raw)
-        content_length = int(inner_headers.get("content-length", "0"))
         body = b""
         if content_length > 0:
             body = await asyncio.wait_for(reader.readexactly(content_length), timeout=30)
 
-        headers_raw, body = self._transform_request_body(
-            method, host, port, path, headers_raw, body
-        )
+        try:
+            headers_raw, body = self._transform_request_body(
+                method, host, port, path, headers_raw, body
+            )
+        except ValueError as exc:
+            await self._reject_malformed_headers(writer, method, f"http://{host}{path}", exc)
+            return
 
         relative_line = f"{method} {path} HTTP/1.1\r\n".encode("latin-1")
         rewrite = await self._rewrite_authorization_async(
@@ -1466,14 +1571,19 @@ class EgressProxy:
             if rewrite.status_code == 502:
                 await self._send_bad_gateway(writer, rewrite.error)
                 return
-            logger.warning(
-                "BLOCKED-CREDENTIAL %s http://%s%s — %s", method, host, path, rewrite.error
-            )
+            if not rewrite.malformed:
+                logger.warning(
+                    "BLOCKED-CREDENTIAL %s http://%s%s — %s", method, host, path, rewrite.error
+                )
             await self._send_forbidden(writer, rewrite.error)
             return
         # Single-shot the upstream (prompt EOF for the relay, no stalled
         # tunnel reuse). See ``_force_connection_close``.
-        headers_raw = self._force_connection_close(rewrite.headers)
+        try:
+            headers_raw = self._force_connection_close(rewrite.headers)
+        except ValueError as exc:
+            await self._reject_malformed_headers(writer, method, f"http://{host}{path}", exc)
+            return
 
         # Connect to the IP pinned by the destination check (or the
         # hostname when blocking is disabled and ``pinned_ip`` is
@@ -1736,6 +1846,13 @@ class EgressProxy:
             exc = e
         return bytes_written, exc
 
+    async def _reject_malformed_headers(
+        self, writer: asyncio.StreamWriter, method: str, url: str, exc: ValueError
+    ) -> None:
+        """Log a refused header block and answer 403 without echoing it."""
+        _log_malformed_headers(method, url, exc)
+        await self._send_forbidden(writer, _MALFORMED_HEADERS)
+
     @staticmethod
     async def _send_forbidden(writer: asyncio.StreamWriter, message: str) -> None:
         """Send HTTP 403 response."""
@@ -1848,7 +1965,10 @@ class EgressProxy:
 
         A non-synthetic ``Authorization`` header the client set itself is
         left untouched (and suppresses injection), so the proxy never
-        clobbers an unrelated credential a tool deliberately sent.
+        clobbers an unrelated credential a tool deliberately sent. When the
+        request also carries a placeholder, only the placeholder is swapped:
+        the client's other ``Authorization`` values are dropped, not
+        re-serialized, because the serializer would emit their decoded form.
 
         No injection or swap happens on the loopback/diagnostic verbs in
         :data:`_CREDENTIAL_INJECTION_FORBIDDEN_METHODS` (``TRACE`` /
@@ -1874,17 +1994,24 @@ class EgressProxy:
         format_auth = format_auth or self._format_real_auth
         host_key = host.lower()
         host_rule = self._cred_by_host.get(host_key)
-        msg = _parse_http_headers(headers_raw)
+        try:
+            msg = _parse_http_headers(headers_raw)
+        except ValueError as exc:
+            _log_malformed_headers(method, host, exc)
+            return _AuthRewriteResult(
+                headers=headers_raw, error=_MALFORMED_HEADERS, malformed=True
+            )
         existing = msg.get_all("Authorization")
         changed = False
         if existing:
             rewritten: list[str] = []
+            foreign = 0
             for value in existing:
                 synthetic = self._extract_synthetic(value)
                 if synthetic is None:
-                    # A real/foreign Authorization the client set itself —
-                    # leave it alone (and don't also inject over it).
-                    rewritten.append(value)
+                    # A non-placeholder value the client set: kept when the request
+                    # has no placeholder (below), dropped alongside one (see docstring).
+                    foreign += 1
                     continue
                 rules = self._cred_by_synthetic.get(synthetic)
                 rule = rules.get(host_key) if rules is not None else None
@@ -1900,6 +2027,8 @@ class EgressProxy:
                 rewritten.append(format_auth(rule))
                 changed = True
             if changed:
+                if foreign:
+                    logger.warning("DROP-FOREIGN-AUTHORIZATION %s %s — %d", method, host, foreign)
                 del msg["Authorization"]
                 for value in rewritten:
                     msg["Authorization"] = value
@@ -1912,7 +2041,13 @@ class EgressProxy:
             # Nothing matched — forward the client's bytes untouched rather
             # than round-tripping them through the serializer.
             return _AuthRewriteResult(headers=headers_raw, error=None)
-        return _AuthRewriteResult(headers=msg.as_bytes(policy=email.policy.HTTP), error=None)
+        try:
+            return _AuthRewriteResult(headers=_serialize_http_headers(msg), error=None)
+        except ValueError as exc:
+            _log_malformed_headers(method, host, exc)
+            return _AuthRewriteResult(
+                headers=headers_raw, error=_MALFORMED_HEADERS, malformed=True
+            )
 
     @staticmethod
     def _extract_synthetic(auth_value: str) -> str | None:
@@ -2133,7 +2268,7 @@ class EgressProxy:
         del msg["Proxy-Connection"]
         del msg["Keep-Alive"]
         msg["Connection"] = "close"
-        return msg.as_bytes(policy=email.policy.HTTP)
+        return _serialize_http_headers(msg)
 
     @staticmethod
     def _apply_max_forwards(method: str, headers_raw: bytes) -> tuple[bool, bytes]:
@@ -2177,7 +2312,7 @@ class EgressProxy:
             return True, headers_raw
         del msg["Max-Forwards"]
         msg["Max-Forwards"] = str(remaining - 1)
-        return False, msg.as_bytes(policy=email.policy.HTTP)
+        return False, _serialize_http_headers(msg)
 
     @staticmethod
     def _build_trace_echo(request_line: bytes, headers_raw: bytes) -> bytes:
@@ -2201,7 +2336,7 @@ class EgressProxy:
         del msg["Authorization"]
         del msg["Cookie"]
         del msg["Proxy-Authorization"]
-        return request_line + msg.as_bytes(policy=email.policy.HTTP)
+        return request_line + _serialize_http_headers(msg)
 
     async def _send_max_forwards_reply(
         self,
@@ -2231,7 +2366,13 @@ class EgressProxy:
         :param headers_raw: Raw request header block, echoed for TRACE.
         """
         if method == "TRACE":
-            body = self._build_trace_echo(request_line, headers_raw)
+            try:
+                body = self._build_trace_echo(request_line, headers_raw)
+            except ValueError as exc:
+                await self._reject_malformed_headers(
+                    writer, method, request_line.decode("latin-1").split(" ")[1], exc
+                )
+                return
             resp = (
                 b"HTTP/1.1 200 OK\r\n"
                 b"Content-Type: message/http\r\n"
