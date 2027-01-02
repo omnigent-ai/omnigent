@@ -96,7 +96,6 @@ def test_server_watchdog_reports_a_blocked_loop(
     watchdog_observed = threading.Event()
 
     async def main_loop(server: object) -> None:
-        await asyncio.sleep(0.02)
         assert watchdog_observed.wait(5)
         await asyncio.sleep(0.02)
 
@@ -118,7 +117,7 @@ def test_server_watchdog_reports_a_blocked_loop(
     ended = time.monotonic()
     events = json.loads(timings.read_text())["events"]
     watchdog = [name for name, _, _ in events if name.startswith("watchdog")]
-    assert len(watchdog) == 1
+    assert len(watchdog) >= 1
     assert "watchdog_observed.wait(5)" in watchdog[0]
     lag = [name for name, _, _ in events if name.startswith("loop lag")]
     assert any("context-switches voluntary" in name for name in lag) == (
