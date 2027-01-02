@@ -986,12 +986,12 @@ async function fetchWorkspaceDirectory(
  * before its first slash, not be absolute (absolute forms are collapsed or
  * kept host-absolute by {@link resolveChatFilePath}, which marks its results
  * trusted so they bypass this gate), not be a URL or carry a query/fragment,
- * not start with numbers alone (`10/10`, `2027/01/02`), and not have whitespace
- * before its first slash (which marks a command like `git diff src/app`
- * rather than a path). Every slash-delimited segment must be non-empty and
- * not a `.`/`..` traversal segment (rejects `a/`, `a//b`, `../x`). Spaces
- * *inside* a segment are allowed — `docs/Design Notes.md` is a real filename
- * and segments are URL-encoded when listed.
+ * not start with numbers alone (`10/10`, `2027/01/02`, `(70/89)`, `10/10,`),
+ * and not have whitespace before its first slash (which marks a command like
+ * `git diff src/app` rather than a path). Every slash-delimited segment must
+ * be non-empty and not a `.`/`..` traversal segment (rejects `a/`, `a//b`,
+ * `../x`). Spaces *inside* a segment are allowed — `docs/Design Notes.md` is a
+ * real filename and segments are URL-encoded when listed.
  */
 export function looksLikeWorkspaceFilePath(text: string): boolean {
   if (!text) return false;

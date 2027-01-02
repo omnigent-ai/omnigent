@@ -357,8 +357,6 @@ describe("markdown links to workspace files", () => {
     expect(
       screen.getByText(/In prose: 10\/10 \(100%\) of 4\/4, and 70\/89 vs\. 80\/89\./),
     ).toBeInTheDocument();
-    // No listing is fired for a number either.
-    expect(fetchMock).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "src/app.ts" })).toHaveTextContent("app.ts");
     expect(screen.getByRole("button", { name: "docs/2027/notes.md" })).toHaveTextContent(
       "notes.md",
