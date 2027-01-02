@@ -11555,7 +11555,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     after_pos: int | None = None
                     while True:
                         page_stmt = (
-                            select(SqlConversationItem)
+                            select(
+                                SqlConversationItem,
+                                (
+                                    SqlConversationItem.response_id != PENDING_INPUT_RESPONSE_ID
+                                ).label("is_visible"),
+                            )
                             .with_hint(
                                 SqlConversationItem,
                                 "FORCE INDEX (ix_conversation_items_conversation_id_position)",
@@ -11579,9 +11584,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                         page_stmt = page_stmt.order_by(SqlConversationItem.position.asc()).limit(
                             500
                         )
-                        item_page = list(session.execute(page_stmt).scalars().all())
-                        for item in item_page:
-                            if item.response_id != PENDING_INPUT_RESPONSE_ID:
+                        item_page = list(session.execute(page_stmt).all())
+                        for item, is_visible in item_page:
+                            if is_visible:
                                 source_items_list.append(item)
                                 if (
                                     max_copied_items is not None
@@ -11596,7 +11601,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 skipped_pending_positions.append(item.position)
                         if len(item_page) < 500:
                             break
-                        after_pos = item_page[-1].position
+                        after_pos = item_page[-1][0].position
                     if conv_dialect != "cloudflare_d1":
                         break
                     current_next_pos = session.scalar(
@@ -11605,15 +11610,39 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversation.id == source_conversation_id,
                         )
                     )
-                    if current_next_pos == expected_next_pos or not skipped_pending_positions:
+                    # Verify source still exists with unchanged counter and, if items were
+                    # copied across D1 autocommit pages, that the first copied item was not
+                    # concurrently removed by delete_conversation mid-copy.
+                    first_still_exists = True
+                    if source_items_list:
+                        first_item = source_items_list[0]
+                        first_still_exists = (
+                            session.scalar(
+                                select(SqlConversationItem.id)
+                                .where(
+                                    SqlConversationItem.workspace_id == workspace_id,
+                                    SqlConversationItem.conversation_id == source_conversation_id,
+                                    SqlConversationItem.id == first_item.id,
+                                    SqlConversationItem.created_at == first_item.created_at,
+                                )
+                                .limit(1)
+                            )
+                            is not None
+                        )
+                    if (
+                        current_next_pos is not None
+                        and current_next_pos == expected_next_pos
+                        and first_still_exists
+                    ):
                         break
                     if attempt + 1 >= max_d1_attempts:
                         raise OmnigentError(
                             "Source conversation changed concurrently during fork",
                             code=ErrorCode.CONFLICT,
                         )
-                    if current_next_pos is not None:
-                        expected_next_pos = current_next_pos
+                    if current_next_pos is None:
+                        raise LookupError(f"conversation not found: {source_conversation_id!r}")
+                    expected_next_pos = current_next_pos
                     # Expire cached ORM item instances so the retry reloads replaced rows.
                     session.expire_all()
                 source_items: Sequence[SqlConversationItem] = source_items_list

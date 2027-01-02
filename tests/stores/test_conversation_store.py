@@ -15993,14 +15993,14 @@ def test_fork_conversation_p1_cloudflare_d1(db_uri: str, monkeypatch: pytest.Mon
 
             visible = [0, *range(502, 534)]
             for options, positions, limits in (
-                ({}, visible, [500, 500]),
-                ({"up_to_response_id": "visible"}, visible, [500, 1, 500, 500]),
+                ({}, visible, [500, 500, 1]),
+                ({"up_to_response_id": "visible"}, visible, [500, 1, 500, 500, 1]),
                 (
                     {"up_to_response_id": PENDING_INPUT_RESPONSE_ID},
                     [0],
-                    [500, 200, 500, 1, 500, 500],
+                    [500, 200, 500, 1, 500, 500, 1],
                 ),
-                ({"before_item_id": rows[505]["id"]}, [0, 502, 503, 504], [2, 500, 500]),
+                ({"before_item_id": rows[505]["id"]}, [0, 502, 503, 504], [2, 500, 500, 1]),
             ):
                 with serving_features(set()) as active:
                     for bounded in (False, True):
