@@ -126,12 +126,17 @@ from omnigent.server.activity_logging import (
     install_server_activity_observer,
 )
 from omnigent.server.auth import (
+    HTTP_REQUEST_IDENTITY_KEY,
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
     AuthProvider,
+    HttpRequestIdentity,
     SharingMode,
+    UnifiedAuthProvider,
     auth_mode,
+    authenticate_connection,
     authentication_requires_identity,
+    end_http_identity_share,
     env_var_is_truthy,
 )
 from omnigent.server.background_session_titles import (
@@ -1321,12 +1326,23 @@ class _HttpMetricsMiddleware:
         # (incl. the "local" single-user sentinel) is kept; it is a meaningful
         # queryable value in the debug table.
         try:
-            set_current_user_id(
-                self._auth_provider.get_user_id(request)
-                if self._auth_provider is not None
-                else None
-            )
+            provider = self._auth_provider
+            if isinstance(provider, UnifiedAuthProvider) and provider._source == "oidc":
+                if provider.cookie_lookup_needs_thread(request):
+                    from omnigent.db.account_authority import clear_account_authority
+
+                    clear_account_authority()
+                    identity = await asyncio.to_thread(authenticate_connection, provider, request)
+                else:
+                    identity = authenticate_connection(provider, request)
+                scope[HTTP_REQUEST_IDENTITY_KEY] = HttpRequestIdentity(identity, request.url.path)
+                # Restore worker context changes on the serving task without another read.
+                user_id = provider.get_user_id(request)
+            else:
+                user_id = provider.get_user_id(request) if provider is not None else None
+            set_current_user_id(user_id)
         except Exception:  # noqa: BLE001 — attribution is best-effort
+            end_http_identity_share(scope)
             set_current_user_id(None)
 
         # Resolve the operation + session id from the matched route up front so
@@ -1375,6 +1391,7 @@ class _HttpMetricsMiddleware:
             """
             nonlocal status_code, response_started
             if message["type"] == "http.response.start":
+                end_http_identity_share(scope)
                 status_code = message["status"]
                 response_started = True
                 # The server formats the access-log line when it receives the
@@ -1449,6 +1466,7 @@ class _HttpMetricsMiddleware:
                 failed = True
             raise
         finally:
+            end_http_identity_share(scope)
             request_failed = failed or (status_code is not None and status_code >= 500)
             duration_seconds = self._metrics.request_finished(
                 started_at=started_at,

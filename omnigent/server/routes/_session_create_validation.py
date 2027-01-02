@@ -39,6 +39,22 @@ if TYPE_CHECKING:
 
 _logger = logging.getLogger(__name__)
 
+_WHITESPACE_NORMALIZING_HARNESSES = frozenset({"cursor", "genie", "acp", *ACP_CLI_HARNESSES})
+
+
+def require_exact_permission_mode(mode: object, *, harness: str | None) -> None:
+    """Explain an unverifiable spelling when the approval guard has already refused it."""
+    if (
+        isinstance(mode, str)
+        and mode != mode.strip()
+        and canonicalize_harness(harness) not in _WHITESPACE_NORMALIZING_HARNESSES
+    ):
+        raise OmnigentError(
+            f"Unrecognized permission_mode {mode!r}; use an exact supported value "
+            "without surrounding whitespace so approval behavior can be verified.",
+            code=ErrorCode.INVALID_INPUT,
+        )
+
 
 def permission_mode_skips_approval(mode: str | None, *, harness: str | None) -> bool:
     """Judge normalized launch modes conservatively for exact-value harnesses."""
@@ -52,7 +68,7 @@ def permission_mode_skips_approval(mode: str | None, *, harness: str | None) -> 
             return True
     elif harness == "genie":
         normalized = normalized or "full-access"
-    elif mode != normalized and harness not in {"acp", *ACP_CLI_HARNESSES}:
+    elif mode != normalized and harness not in _WHITESPACE_NORMALIZING_HARNESSES:
         # Other launch paths retain exact values or have no known normalization contract.
         return True
     return normalized in APPROVAL_SKIPPING_PERMISSION_MODES
@@ -747,6 +763,7 @@ async def validate_existing_host_workspace(
 
 async def validate_uploaded_bundle_host_workspace(
     *,
+    request: Any,
     user_id: str | None,
     host_id: str,
     workspace: str | None,
@@ -766,6 +783,7 @@ async def validate_uploaded_bundle_host_workspace(
     wrong-replica classification, the seven-step host validation) so
     the two create forms cannot drift.
 
+    :param request: Originating request for the optional host check.
     :param user_id: Authenticated caller, or ``None`` when auth is off.
     :param host_id: Caller-supplied external host id.
     :param workspace: Caller-supplied absolute path on the host.
@@ -790,6 +808,9 @@ async def validate_uploaded_bundle_host_workspace(
         host_store=host_store,
         host_registry=host_registry,
     )
+    from omnigent.server.routes._request_host_check import check_request_host
+
+    await check_request_host(request, user_id, host_id)
     return await _canonical_workspace_or_invalid_input(
         host_registry=host_registry,
         host_id=host_id,

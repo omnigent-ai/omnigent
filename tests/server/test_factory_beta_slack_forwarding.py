@@ -56,17 +56,14 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY as ORIGIN_LABEL
+from tests._helpers.factory_team import team_hook
 from tests._helpers.statements import recorded_statements
 from tests.factory._beta_helpers import _damage, seed_legacy_manager_grant
 from tests.server.helpers import build_agent_bundle, create_test_session
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.scheduled.test_fire import _drain
 from tests.server.test_factory_beta import ALICE, BOB
-from tests.server.test_factory_beta_slack_link import (
-    TEAM_HOOK_ERROR,
-    _mount_automations,
-    _unreadable_team,
-)
+from tests.server.test_factory_beta_slack_link import TEAM_HOOK_ERROR, _mount_automations
 from tests.server.test_factory_beta_slack_link import make as make
 
 pytestmark = pytest.mark.asyncio
@@ -186,6 +183,7 @@ async def _ensure(env: Any) -> Any:
         WatcherTarget(env.project, env.binding, "slack_binding"),
         env.agent_id,
         placement=env.placement,
+        team=None,
         actor=env.factory.project(env.project).user_id,
     )
 
@@ -252,6 +250,7 @@ async def _private(env: Any, session: str) -> None:
         ("unshared", 2),
         ("missing-session", 0),
         ("wrong-owner", 2),
+        ("team-task", 0),
         ("foreign-project", 0),
     ],
 )
@@ -307,14 +306,16 @@ async def test_binding_security_and_read_budget(manager: Any, condition: str, re
         )
     elif condition == "project-deleted":
         assert env.factory._project_store.delete(env.project, user_id=ALICE)
-    elif condition == "wrong-owner":
+    elif condition in {"wrong-owner", "team-task"}:
         from omnigent.db.db_models import SqlScheduledTask
 
+        # A team's task is no person's, its creator's included.
+        owner = {"user_id": BOB} if condition == "wrong-owner" else {"owner_team": "team"}
         with get_or_create_engine(env.db_uri).begin() as connection:
             connection.execute(
                 sa.update(SqlScheduledTask)
                 .where(SqlScheduledTask.id == env.task_id)
-                .values(user_id=BOB)
+                .values(**owner)
             )
     elif condition.endswith("share"):
         user = RESERVED_USER_PUBLIC if condition == "public-share" else BOB
@@ -468,6 +469,21 @@ async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope:
     env.tasks.update(env.task_id, state="active")
     await _fire(env, env.task_id)
     assert env.launched == [(env.task_id, env.source)]
+
+
+@pytest.mark.parametrize("extra", [0, 1], ids=["at-cap", "over-cap"])
+def test_forwarded_slack_text_is_cut_at_the_ticket_quote_length(extra: int) -> None:
+    """A forward's fenced text is cut where a ticket quote is, with the same mark."""
+    from omnigent.factory.responder import QUOTE_MAX_CHARS
+    from omnigent.server.session_orchestration import orchestration_message
+
+    head = "Slack C0FORWARD 123.45\nSender Slack user ID: U0PERSON\n"
+    message = head + "x" * (QUOTE_MAX_CHARS - len(head) + extra)
+    context = session_messaging.link_context("p" * 32, "b" * 32, "C0FORWARD")
+    text = orchestration_message("9" * 32, message, context=context).data["content"][0]["text"]
+    fenced = text.partition("<<<SLACK_REQUEST\n")[2].removesuffix("\nSLACK_REQUEST>>>")
+    assert fenced == (message if not extra else message[:QUOTE_MAX_CHARS] + "…")
+    assert fenced.startswith(head)
 
 
 POLICY_REGISTRY = [{"handler": f"{__name__}._slack_input_policy", "kind": "callable"}]
@@ -817,7 +833,7 @@ async def test_a_failing_team_hook_never_reads_as_a_personal_project(manager: An
     env = manager
     ticket_id = await _thread_ticket(env)
     env.factory.slack_reply_instructions = lambda *_: "Reply with your own Slack tools."
-    env.factory.factory_team = _unreadable_team
+    team_hook(env.factory, None, error=RuntimeError(TEAM_HOOK_ERROR))
     # A watcher session without its label yet takes it on its first forward.
     env.conversations.delete_label(env.source, TARGET_LABEL)
     source = env.conversations.get_conversation(env.source)
@@ -1633,9 +1649,12 @@ async def test_removing_a_link_works_with_a_session_plane_that_cant_withdraw(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply_permalink", [False, True], ids=["root", "reply"])
 async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limits(
-    manager: Any, reply_permalink: bool
+    manager: Any, reply_permalink: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Saved labels and caller roles must be rechecked when reserving, not just when filed."""
+    per_thread, per_project = 3, 7
+    monkeypatch.setenv("OMNIGENT_FACTORY_REPLIES_PER_THREAD_PER_HOUR", str(per_thread))
+    monkeypatch.setenv("OMNIGENT_FACTORY_REPLIES_PER_HOUR", str(per_project))
     from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
@@ -1740,7 +1759,7 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
     )
     assert failed and "try again after 1s" in waiting, waiting
     clock.now += 1
-    for number in range(10):
+    for number in range(per_thread):
         clock.now += 5
         message = text if number == 0 else f"Update {number}: {text}"
         failed, slot = await _call(
@@ -1774,10 +1793,11 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
             )
             assert failed and "Duplicate" in duplicate, duplicate
     failed, limited = await _call(
-        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text="Eleventh update"
+        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text="One more update"
     )
-    assert failed and "limit" in limited and "10" in limited and "20" in limited, limited
-    assert len(posts) == 10 and sum(post[2] == text for post in posts) == 1
+    expected = f"({per_thread} per thread and {per_project} per project each hour)"
+    assert failed and expected in limited, limited
+    assert len(posts) == per_thread and sum(post[2] == text for post in posts) == 1
     old_headers = {**_bind_runner(env.db_uri, previous), ORCHESTRATION_SOURCE_HEADER: previous}
     ordinary = (await create_test_session(env.client))["id"]
     env.conversations.set_conversation_project(ordinary, env.project)

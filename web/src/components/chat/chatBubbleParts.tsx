@@ -1277,6 +1277,7 @@ function UserMessageMarkdown({ text, leadingCommand }: { text: string; leadingCo
       breaks
       mode="static"
       linkPullRequestRefs
+      linkFactoryTicketRefs
       remarkRehypeOptions={USER_MESSAGE_REMARK_REHYPE_OPTIONS}
       renderLocalReviewComment={renderLocalReviewComment}
       leadingCommand={leadingCommand}
