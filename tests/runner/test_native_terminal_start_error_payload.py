@@ -10,6 +10,7 @@ startup-defect code. These are fast, layer-local guards for that split.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import re
@@ -147,16 +148,41 @@ def test_generic_cause_names_errno_without_free_form_text() -> None:
     log — but only via structured facts, never the raw exception text.
     """
     payload = _native_terminal_start_error_payload(
-        OSError(28, "No space left on device"),
+        OSError(errno.EACCES, "Permission denied"),
         "Codex",
         session_id="conv_1",
     )
 
     assert (
-        "Native Codex terminal failed to start (OSError errno 28 ENOSPC); "
+        "Native Codex terminal failed to start (PermissionError errno 13 EACCES); "
         "see the runner log for details:"
     ) in payload["message"]
-    assert "No space left on device" not in payload["message"]
+    assert "Permission denied" not in payload["message"]
+
+
+@pytest.mark.parametrize(
+    "err",
+    [
+        OSError(errno.ENOSPC, "No space left on device"),
+        OSError(getattr(errno, "EDQUOT", errno.ENOSPC), "Disk quota exceeded"),
+    ],
+    ids=["enospc", "edquot"],
+)
+def test_disk_full_start_error_keeps_cause_guidance_and_error_id_in_label(err: OSError) -> None:
+    """A full disk gets a short message that the persisted label keeps whole.
+
+    The runner-log pointer is dropped for this cause, so the errno cause, the
+    remedy, and the Error ID all fit the label column.
+    """
+    message = _native_terminal_start_error_payload(err, "Codex", session_id="conv_1")["message"]
+
+    assert message.startswith(
+        f"Native Codex terminal failed to start (OSError errno {err.errno} "
+        f"{errno.errorcode[err.errno]}): host disk is full; free disk space and try again."
+    ), message
+    assert "runner log" not in message
+    assert _truncate_error_message_label(message) == message
+    assert _ERROR_ID_RE.search(message) is not None, message
 
 
 def test_cause_includes_errno_name_for_os_errors() -> None:
