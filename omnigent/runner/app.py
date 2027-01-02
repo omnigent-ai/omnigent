@@ -313,6 +313,8 @@ from omnigent.util.http_retry import clearly_unaccepted, retry_unaccepted
 from omnigent.util.json_types import JsonObject as _JsonObject
 
 _logger = logging.getLogger(__name__)
+
+_MAX_SESSION_MESSAGE_BUFFER = 64
 _CATCH_UP_ACCEPTED_RERUNS = itertools.count(1)
 _BRIDGE_NOTIFICATIONS = DedicatedExecutor(max_workers=2, thread_name_prefix="runner-bridge-notify")
 
@@ -6661,6 +6663,19 @@ def create_runner_app(
         if history and history[-1].get("content") == body.get("content"):
             # The queue records the message again when it sends it.
             history.pop()
+        queued = _session_message_buffers.get(conv_id, ())
+        if len(queued) >= _MAX_SESSION_MESSAGE_BUFFER:
+            # Keep the queue bounded while making the accepted input's refusal visible.
+            _logger.warning(
+                "Cannot hold sign-in-refused message for %s: session message buffer is full",
+                conv_id,
+                extra={"session_id": conv_id},
+            )
+            _undelivered_input_reports.setdefault(conv_id, []).append(
+                _prompt_wait_expired_failure(body)
+            )
+            _wake_input_report_delivery()
+            return
         _session_message_buffers.setdefault(conv_id, []).insert(0, body)
         hold = _sign_in_holds.get(conv_id)
         if hold is None:
@@ -10280,6 +10295,25 @@ def create_runner_app(
                 if conversation_id in _active_turns:
                     _native = _is_native_harness(conversation_id)
                     _awaiting_approval = pending_approvals.has_pending(conversation_id)
+                    if (
+                        len(_session_message_buffers.get(conversation_id, ()))
+                        >= _MAX_SESSION_MESSAGE_BUFFER
+                    ):
+                        _logger.warning(
+                            "post_session_events: session message buffer is full conv=%s",
+                            conversation_id,
+                            extra={"session_id": conversation_id},
+                        )
+                        return JSONResponse(
+                            status_code=429,
+                            content={
+                                "status": "buffer_full",
+                                "detail": (
+                                    "Session message buffer is full; wait for the current turn "
+                                    "or pending prompt to finish."
+                                ),
+                            },
+                        )
                     _can_forward = (
                         not _native
                         and not _awaiting_approval
@@ -10338,6 +10372,9 @@ def create_runner_app(
                         content={
                             "status": "buffered",
                             "detail": ("Message buffered; active turn will process it."),
+                            "buffered_reason": (
+                                "pending_approval" if _awaiting_approval else "active_turn"
+                            ),
                         },
                     )
 
@@ -10349,6 +10386,25 @@ def create_runner_app(
                             conversation_id
                         )
                     if has_queued_messages or pending_bridge_dir is not None:
+                        if (
+                            len(_session_message_buffers.get(conversation_id, ()))
+                            >= _MAX_SESSION_MESSAGE_BUFFER
+                        ):
+                            _logger.warning(
+                                "post_session_events: session message buffer is full conv=%s",
+                                conversation_id,
+                                extra={"session_id": conversation_id},
+                            )
+                            return JSONResponse(
+                                status_code=429,
+                                content={
+                                    "status": "buffer_full",
+                                    "detail": (
+                                        "Session message buffer is full; wait for the current "
+                                        "turn or pending prompt to finish."
+                                    ),
+                                },
+                            )
                         if conversation_id not in _session_histories:
                             _session_histories[conversation_id] = await _load_history_as_input(
                                 conversation_id,
@@ -10374,6 +10430,7 @@ def create_runner_app(
                                     if _message_held_for_sign_in(conversation_id)
                                     else "Message buffered until the pending prompt is resolved."
                                 ),
+                                "buffered_reason": "pending_approval",
                             },
                         )
 

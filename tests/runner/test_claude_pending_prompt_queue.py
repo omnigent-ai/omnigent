@@ -164,6 +164,8 @@ async def test_question_buffers_messages_and_resumes_fifo(
             second = await client.post(f"/v1/sessions/{sid}/events", json=_message("second"))
             assert first.status_code == second.status_code == 202
             assert first.json()["status"] == second.json()["status"] == "buffered"
+            assert first.json()["buffered_reason"] == "pending_approval"
+            assert second.json()["buffered_reason"] == "pending_approval"
             assert app.state.claude_prompt_waiters[sid] is waiter
             assert sid not in app.state.active_turns
             assert app.state.has_active_work()
@@ -183,7 +185,6 @@ async def test_question_buffers_messages_and_resumes_fifo(
                 assert row["session_id"] == sid
             assert harness.posted_bodies == []
             assert len(app.state.session_message_buffers[sid]) == 2
-
             pending_prompt["pending"] = False
             await _until(
                 lambda: (
@@ -205,6 +206,29 @@ async def test_question_buffers_messages_and_resumes_fifo(
     assert [row["attributes"].get("run_id") for row in dispatches] == [queued_run.run_id, None]
     assert [row["attributes"].get("task_id") for row in dispatches] == [queued_run.task_id, None]
     assert all(row["session_id"] == sid for row in dispatches)
+
+
+@pytest.mark.asyncio
+async def test_pending_prompt_buffer_rejects_overflow() -> None:
+    from omnigent.runner.app import _MAX_SESSION_MESSAGE_BUFFER
+
+    app, _ = _build_app()
+    sid = uuid.uuid4().hex
+    async with _runner_client(app) as client:
+        created = await client.post(
+            "/v1/sessions", json={"session_id": sid, "agent_id": uuid.uuid4().hex}
+        )
+        assert created.status_code == 201
+        app.state.session_message_buffers[sid] = [
+            {"type": "message", "content": f"queued {index}"}
+            for index in range(_MAX_SESSION_MESSAGE_BUFFER)
+        ]
+
+        response = await client.post(f"/v1/sessions/{sid}/events", json=_message("overflow"))
+
+    assert response.status_code == 429
+    assert response.json()["status"] == "buffer_full"
+    assert len(app.state.session_message_buffers[sid]) == _MAX_SESSION_MESSAGE_BUFFER
 
 
 @pytest.mark.asyncio

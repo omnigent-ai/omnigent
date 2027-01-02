@@ -88,6 +88,102 @@ async def test_message_alias_is_resolved_by_server_and_preserves_unsupported_res
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "acknowledgement",
+    [
+        {"queued": True, "delivery_state": "buffered_pending_approval"},
+        {"queued": True},
+    ],
+    ids=["delivery-state", "older-server"],
+)
+async def test_message_tool_preserves_acknowledgement_and_older_server_shape(acknowledgement):
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(202, json=acknowledgement)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_message_tool(
+                {"session_id": uuid4().hex, "message": "Work"}, client, "manager"
+            )
+        )
+
+    assert result == acknowledgement
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "details",
+    [None, {"item_id": "stored-message"}],
+    ids=["older-server-no-details", "older-server-item-id-only"],
+)
+async def test_message_tool_surfaces_persisted_runner_offline_acknowledgement(details):
+    item_id = "stored-message"
+
+    def respond(request):
+        error = {
+            "code": "runner_unavailable",
+            "message": (
+                "Runner is unreachable; message was persisted but could not be delivered."
+            ),
+        }
+        if details is not None:
+            error["details"] = details
+        return httpx.Response(503, json={"error": error})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_message_tool(
+                {"session_id": uuid4().hex, "message": "Work"}, client, "manager"
+            )
+        )
+
+    assert result["queued"] is True
+    assert result["delivery_state"] == "queued_runner_offline"
+    assert result["detail"] == "Queued for delivery when the session reconnects"
+    assert result.get("item_id") == (item_id if details is not None else None)
+
+
+@pytest.mark.asyncio
+async def test_buffer_full_refusal_with_persisted_item_id_is_not_retried():
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(
+            429,
+            json={
+                "error": {
+                    "code": "rate_limited",
+                    "message": "The runner message buffer is full.",
+                    "details": {"item_id": "stored-message", "reason": "buffer_full"},
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(respond), base_url="http://server"
+    ) as client:
+        result = json.loads(
+            await execute_message_tool(
+                {"session_id": uuid4().hex, "message": "Work"}, client, "manager"
+            )
+        )
+
+    assert result["delivery"] == "unconfirmed"
+    assert result["item_id"] == "stored-message"
+    assert "do not resend" in result["detail"]
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("alias", ["lead", "orchestrator"])
 async def test_alias_routing_refusal_retries_without_caching_a_destination(alias):
     from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER

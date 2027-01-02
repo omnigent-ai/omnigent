@@ -10989,6 +10989,7 @@ async def _forward_event_to_runner(
     factory_live: bool | None = None,
     actor_factory_live: bool | None = None,
     runs_genie: bool = False,
+    dispatch_result: _SessionEventDispatchResult | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -11527,6 +11528,12 @@ async def _forward_event_to_runner(
             json=runner_body,
             timeout=_RUNNER_FORWARD_TIMEOUT,
         )
+        try:
+            _forward_json = _forward_resp.json()
+        except (AttributeError, TypeError, ValueError):
+            _forward_json = None
+        if not isinstance(_forward_json, dict):
+            _forward_json = {}
         # httpx only raises on transport errors, so a rejection (e.g. a 400 on a
         # malformed body, or a 501 from a runner with no process manager) would
         # otherwise read as a started turn: input.consumed would tell the client
@@ -11537,6 +11544,17 @@ async def _forward_event_to_runner(
         # status rather than via ``raise_for_status`` so the runner-client fakes
         # that only expose ``status_code`` behave as they do in production.
         if _forward_resp.status_code >= 400:
+            if _forward_resp.status_code == 429 and _forward_json.get("status") == "buffer_full":
+                if persisted_items[0].id in forwarded_ids:
+                    forwarded_ids.remove(persisted_items[0].id)
+                if not forwarded_ids:
+                    _session_forwarded_input_ids.pop(session_id, None)
+                raise OmnigentError(
+                    "The runner message buffer is full; the message was persisted but not "
+                    "forwarded.",
+                    code=ErrorCode.RATE_LIMITED,
+                    details={"item_id": persisted_items[0].id, "reason": "buffer_full"},
+                )
             # The live runner took nothing, so ``idle`` would read as a finished
             # turn that never ran. Persist the reason: the status edge is
             # SSE-only and would vanish on reload. Not strictly terminal — the
@@ -11577,6 +11595,15 @@ async def _forward_event_to_runner(
                 f"Runner rejected the message: {_reject_detail}",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             )
+        if dispatch_result is not None:
+            if _forward_json.get("status") == "buffered":
+                dispatch_result.delivery_state = (
+                    "buffered_pending_approval"
+                    if _forward_json.get("buffered_reason") == "pending_approval"
+                    else "buffered_active_turn"
+                )
+            else:
+                dispatch_result.delivery_state = "dispatched"
         # Publish input.consumed AFTER the forward succeeds —
         # the runner has the message and will start the turn.
         if factory_live and factory is not None:
@@ -11690,6 +11717,10 @@ async def _forward_event_to_runner(
             "Runner is unreachable; message was persisted but could not be delivered. "
             "The runner may be restarting — retry or spawn a new session.",
             code=ErrorCode.RUNNER_UNAVAILABLE,
+            details={
+                "item_id": persisted_items[0].id,
+                "delivery_state": "queued_runner_offline",
+            },
         ) from exc
     finally:
         if factory_live and factory is not None:
@@ -12549,6 +12580,7 @@ async def _dispatch_session_event_to_runner_impl(
         conversation_store, session_id, conversation=conv
     ):
         return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
+    dispatch_result = _SessionEventDispatchResult(item_id=None, pending_id=None)
     item_id = await _forward_event_to_runner(
         session_id,
         conv,
@@ -12570,8 +12602,10 @@ async def _dispatch_session_event_to_runner_impl(
         factory=factory,
         factory_live=factory_live,
         actor_factory_live=actor_factory_live,
+        dispatch_result=dispatch_result,
     )
-    return _SessionEventDispatchResult(item_id=item_id, pending_id=None)
+    dispatch_result.item_id = item_id
+    return dispatch_result
 
 
 # Test-only override. Production config files do not read this name, and an

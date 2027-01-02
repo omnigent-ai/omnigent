@@ -2825,6 +2825,7 @@ def register_events_routes(
             return {
                 "queued": True,
                 "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
+                "delivery_state": "queued_startup",
             }
 
         if (held := await wait_for_startup(conv)) is not None:
@@ -5601,6 +5602,8 @@ def register_events_routes(
         response: dict[str, Any] = {"queued": True}
         if dispatch.item_id is not None:
             response["item_id"] = dispatch.item_id
+        if dispatch.delivery_state is not None:
+            response["delivery_state"] = dispatch.delivery_state
         # Native-terminal web message: hand back the pending-input id. It
         # identifies the snapshot's replayed bubble on rebind and is the
         # cleared_pending_id the consume event carries to drop it. Clients
