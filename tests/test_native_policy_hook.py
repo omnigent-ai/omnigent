@@ -1233,6 +1233,36 @@ def test_post_evaluate_with_retry_fast_5xx_still_exhausts_the_budget(
     assert 170.0 <= clock["t"] <= 180.0, "retried within the budget, then gave up"
 
 
+def test_post_evaluate_with_retry_keeps_the_policy_proxy_502_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The policy proxy's longest 502 body survives whole, so its trailing re-login step shows."""
+    from omnigent.harnesses.claude_native.bridge import _POLICY_PROXY_ERROR_DETAIL_MAX
+
+    clock = {"t": 0.0}
+    monkeypatch.setattr(native_policy_hook.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(
+        native_policy_hook.time,
+        "sleep",
+        lambda seconds: clock.__setitem__("t", clock["t"] + seconds),
+    )
+    relogin_step = "Run: databricks auth login --host https://workspace.example.com"
+    detail = "RequestError: " + "x" * _POLICY_PROXY_ERROR_DETAIL_MAX
+    detail = detail[: _POLICY_PROXY_ERROR_DETAIL_MAX - len(relogin_step)] + relogin_step
+    body = f"omnigent policy-eval proxy could not reach the Omnigent server: {detail}"
+    request = httpx.Request("POST", "https://ap/x")
+    monkeypatch.setattr(
+        native_policy_hook.httpx,
+        "Client",
+        _make_sequence_client([httpx.Response(502, text=body, request=request)], []),
+    )
+
+    resp, error = post_evaluate_with_retry("https://ap/x", {}, {"event": {}}, 5.0, "hook")
+
+    assert resp is None
+    assert error == f"retry budget exhausted (last error: server returned 502: {body})"
+
+
 def test_post_evaluate_with_retry_reauths_on_403_invalid_token(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

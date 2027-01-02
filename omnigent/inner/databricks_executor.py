@@ -1044,7 +1044,10 @@ def _databrickscfg_fingerprint() -> tuple[int, int, int, int] | None:
 
 
 class _ReusedDatabricksTokenSource:
-    """Reuse SDK auth until a mint fails, the config changes, or the workspace changes."""
+    """Reuse SDK auth until a mint fails, the config changes, or the workspace changes.
+
+    ``failure_reason`` holds the latest mint's credential error, or ``None`` after a success.
+    """
 
     def __init__(self, server_url: str | None = None, *, host: str | None = None) -> None:
         if server_url is not None and host is not None:
@@ -1055,6 +1058,7 @@ class _ReusedDatabricksTokenSource:
         # concurrent resolutions cannot pair auth with another resolution's state.
         self._cached: tuple[_DatabricksBearerAuth, _ConfigFileVersion, str | None] | None = None
         self._failure_logged = False
+        self.failure_reason: str | None = None
 
     @property
     def profile_name(self) -> str | None:
@@ -1091,6 +1095,7 @@ class _ReusedDatabricksTokenSource:
             else:
                 auth = _resolve_databricks_auth()[0]
         except (DatabricksAuthError, ImportError, ValueError) as exc:
+            self.failure_reason = str(exc)
             if not self._failure_logged:
                 self._failure_logged = True
                 logger.info("Databricks SDK auth unavailable: %s: %s", type(exc).__name__, exc)
@@ -1115,6 +1120,7 @@ class _ReusedDatabricksTokenSource:
             try:
                 token = cached[0].current_token()
                 if token:
+                    self.failure_reason = None
                     return token
             except DatabricksAuthError:
                 pass
@@ -1125,9 +1131,12 @@ class _ReusedDatabricksTokenSource:
             return None
         self._cached = resolved
         try:
-            return resolved[0].current_token()
-        except DatabricksAuthError:
+            token = resolved[0].current_token()
+        except DatabricksAuthError as exc:
+            self.failure_reason = str(exc)
             return None
+        self.failure_reason = None
+        return token
 
     def adopt(self, auth: _DatabricksBearerAuth) -> None:
         """Serve tokens from *auth*, which the server has already accepted.
@@ -1141,6 +1150,7 @@ class _ReusedDatabricksTokenSource:
         """
         self._cached = (auth, auth.resolved_config_file, auth.resolved_workspace_host)
         self._failure_logged = False
+        self.failure_reason = None
 
 
 _REMEMBERED_PROFILES_FILE = "databricks_profiles.json"
