@@ -10,12 +10,27 @@ SQLite file and tears it down automatically.
 
 from __future__ import annotations
 
-import pytest
-from sqlalchemy import event
+import re
+import sqlite3
+import unicodedata
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from typing import Any
 
-from omnigent.db.db_models import workspace_scope
-from omnigent.entities.comment import CommentsFingerprint
+import pytest
+from sqlalchemy import Engine, MetaData, String, create_engine, event, insert
+from sqlalchemy.dialects import mysql
+
+from omnigent.db import utils as db_utils
+from omnigent.db.db_models import SqlComment, current_workspace_id, workspace_scope
+from omnigent.db.enum_codecs import encode_comment_status
+from omnigent.db.query_context import current_query_name
+from omnigent.entities.comment import Comment, CommentsFingerprint
+from omnigent.server.feature_flags import Feature
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
+from tests._helpers.import_host_harness import serving_features
+from tests._helpers.statements import recorded_statements
+from tests.db.test_d1_fts_dialect import d1_engine as d1_engine
 
 
 @pytest.fixture()
@@ -128,6 +143,241 @@ def test_add_is_persisted_and_retrievable(store: SqlAlchemyCommentStore) -> None
 # ── list_for_conversation ─────────────────────────────────────────────────────
 
 
+_CONVERSATION = "a" * 32
+_APP_PATH = "src/app.py"
+_SQLITE_SESSION_SETUP = {"PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 20000"}
+
+
+def _comment_row(index: int, path: str = _APP_PATH) -> dict[str, Any]:
+    # Repeated, descending seconds put ties across page boundaries in PK order.
+    created_at = 1_700_000_000 - index % 7
+    return {
+        "workspace_id": current_workspace_id(),
+        "conversation_id": _CONVERSATION,
+        "id": f"{2 * index + 2:032x}",
+        "path": path,
+        "body": f"comment {index}",
+        "start_index": index,
+        "end_index": index + 1,
+        "status": encode_comment_status("draft" if index % 2 else "addressed"),
+        "created_at": created_at,
+        "updated_at": created_at * 1_000_000 + index,
+    }
+
+
+def _assert_list_parity(
+    store: SqlAlchemyCommentStore, path: str | None, row_count: int
+) -> list[Comment]:
+    engine = store.transaction_engine
+    queries: list[tuple[str, Any, str]] = []
+
+    def capture(_conn, _cursor, statement, parameters, context, _many):
+        if statement in _SQLITE_SESSION_SETUP:
+            return
+        assert current_query_name() == "omnigent.comment_store.list_comments"
+        # Exercise hint rendering even when the local test database is SQLite.
+        mysql_sql = str(context.compiled.statement.compile(dialect=mysql.dialect()))
+        queries.append((statement, parameters, mysql_sql))
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        with serving_features(set()) as active:
+            with recorded_statements(engines=[engine]) as legacy_sql:
+                legacy = store.list_for_conversation(_CONVERSATION, path=path)
+            (statement,) = [sql for sql in legacy_sql if sql not in _SQLITE_SESSION_SETUP]
+            assert statement.lstrip().startswith("SELECT")
+            assert "ORDER BY comments.created_at, comments.id" in statement
+            assert "LIMIT" not in statement and "FORCE INDEX" not in statement
+            [(_, _, legacy_mysql)] = queries
+            assert "FORCE INDEX" not in legacy_mysql
+            if path is not None:
+                assert "comments.path =" in statement.split("WHERE", 1)[1]
+
+            active.add(Feature.BOUNDED_STORE_READS_P1)
+            bounded = store.list_for_conversation(_CONVERSATION, path=path)
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    pages = queries[1:]
+    assert len(pages) == row_count // 500 + 1
+    for page, (sql, params, mysql_sql) in enumerate(pages):
+        assert "FORCE INDEX (PRIMARY)" in mysql_sql
+        assert "ORDER BY comments.id ASC" in sql and "LIMIT" in sql
+        assert 500 in (params.values() if isinstance(params, dict) else params)
+        assert ("FORCE INDEX (PRIMARY)" in sql) == (engine.dialect.name == "mysql")
+        if path is not None:
+            assert re.search(r"comments\.path = \S+ AS path_matches", sql), sql
+            assert "comments.path" not in sql.split("WHERE", 1)[1]
+        else:
+            assert "path_matches" not in sql
+        if engine.dialect.name == "cloudflare_d1":
+            assert len(params) <= 100
+        if engine.dialect.name == "sqlite":
+            assert "LIMIT ? OFFSET ?" in sql and params[-2:] == (500, 0)
+            with engine.connect() as conn:
+                plan = str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params).all())
+            assert "SEARCH comments USING INDEX" in plan
+            assert "workspace_id=? AND conversation_id=?" in plan
+            assert ("id>?" in plan) == (page > 0)
+            assert "TEMP B-TREE" not in plan
+
+    assert bounded == legacy
+    return bounded
+
+
+@pytest.mark.parametrize("count", [0, 1, 499, 500, 501, 1050])
+def test_list_for_conversation_bounded_pages(store: SqlAlchemyCommentStore, count: int) -> None:
+    rows = [_comment_row(i) for i in range(count)]
+    if rows:
+        with store.transaction_engine.begin() as conn:
+            conn.execute(insert(SqlComment), rows[::-1])
+    expected = sorted((row["created_at"], row["id"]) for row in rows)
+    for path in (None, _APP_PATH):
+        comments = _assert_list_parity(store, path, count)
+        assert [(c.created_at, c.id) for c in comments] == expected
+
+
+def test_list_for_conversation_sparse_path_and_isolation(store: SqlAlchemyCommentStore) -> None:
+    # Page one has no matches. Page two ends on a nonmatch, and page three still has hits.
+    matches = {500, 730, 1000, 1049}
+    rows = [_comment_row(i, _APP_PATH if i in matches else "other.py") for i in range(1050)]
+    ws = current_workspace_id()
+    neighbors = [
+        dict(_comment_row(i), id=f"{2 * i + 1:032x}", conversation_id="b" * 32)
+        for i in (0, 499, 500, 999, 1000, 1049)
+    ]
+    other_workspace = [
+        dict(_comment_row(i), workspace_id=ws + 1, body="other workspace") for i in (0, 500, 1049)
+    ]
+    with store.transaction_engine.begin() as conn:
+        conn.execute(insert(SqlComment), rows + neighbors + other_workspace)
+
+    for path in (None, _APP_PATH):
+        comments = _assert_list_parity(store, path, len(rows))
+        assert {c.start_index for c in comments} == (matches if path else set(range(1050)))
+        assert all(
+            c.conversation_id == _CONVERSATION and c.body == f"comment {c.start_index}"
+            for c in comments
+        )
+        with workspace_scope(ws + 1):
+            other = _assert_list_parity(store, path, len(other_workspace))
+            assert [c.body for c in other] == ["other workspace"] * 3
+
+
+def test_list_for_conversation_path_collation(store: SqlAlchemyCommentStore) -> None:
+    engine = store.transaction_engine
+    paths = [_APP_PATH, "Src/APP.py", "src/ápp.py", "src/app.py ", "src/other.py"]
+    with engine.begin() as conn:
+        conn.execute(insert(SqlComment), [_comment_row(i, path) for i, path in enumerate(paths)])
+    for path in paths[:-1]:
+        comments = _assert_list_parity(store, path, len(paths))
+        returned = {c.path for c in comments}
+        assert path in returned and "src/other.py" not in returned
+
+
+def test_list_for_conversation_database_equivalent_paths() -> None:
+    # Force SQL equality to differ from Python even on case-sensitive test databases.
+    def path_key(value: str) -> str:
+        normalized = unicodedata.normalize("NFD", value.casefold().rstrip(" "))
+        return "".join(char for char in normalized if not unicodedata.combining(char))
+
+    def compare(left: str, right: str) -> int:
+        a, b = path_key(left), path_key(right)
+        return (a > b) - (a < b)
+
+    engine = create_engine("sqlite://")
+    try:
+        table = SqlComment.metadata.tables["comments"].to_metadata(MetaData())
+        table.c.path.type = String(4096, collation="path_compare")
+        paths = ["Src/APP.py", "src/ápp.py", "src/app.py "]
+        with engine.begin() as conn:
+            backing = conn.connection.driver_connection
+            assert isinstance(backing, sqlite3.Connection)
+            backing.create_collation("path_compare", compare)
+            table.create(conn)
+            conn.execute(insert(SqlComment), [_comment_row(i, p) for i, p in enumerate(paths)])
+        with _store_with_engine(engine) as store:
+            comments = _assert_list_parity(store, _APP_PATH, len(paths))
+            assert {c.path for c in comments} == set(paths)
+    finally:
+        engine.dispose()
+
+
+@contextmanager
+def _store_with_engine(engine: Engine) -> Iterator[SqlAlchemyCommentStore]:
+    uri = engine.url.render_as_string(hide_password=False)
+    previous = db_utils._engine_cache.get(uri)
+    db_utils._engine_cache[uri] = engine
+    try:
+        store = SqlAlchemyCommentStore(uri)
+        assert store.transaction_engine is engine
+        yield store
+    finally:
+        if previous is None:
+            db_utils._engine_cache.pop(uri)
+        else:
+            db_utils._engine_cache[uri] = previous
+
+
+def test_list_for_conversation_releases_shared_checkout(db_uri: str) -> None:
+    engine = db_utils.create_small_pool_engine(db_uri, pool_size=1, pool_timeout=1)
+    with ExitStack() as cleanup:
+        cleanup.callback(engine.dispose)
+        store = cleanup.enter_context(_store_with_engine(engine))
+        rows = [_comment_row(i) for i in range(1050)]
+        with engine.begin() as conn:
+            conn.execute(insert(SqlComment), rows)
+
+        timeline: list[str] = []
+
+        def record(name: str):
+            return lambda *_args: timeline.append(name)
+
+        def on_statement(_conn, _cursor, statement, *_args):
+            if statement not in _SQLITE_SESSION_SETUP:
+                timeline.append(statement.split()[0])
+
+        event.listen(engine, "before_cursor_execute", on_statement)
+        cleanup.callback(event.remove, engine, "before_cursor_execute", on_statement)
+        for name in ("checkout", "checkin", "begin", "commit", "rollback"):
+            listener = record("end" if name in ("commit", "rollback") else name)
+            event.listen(engine, name, listener)
+            cleanup.callback(event.remove, engine, name, listener)
+
+        with serving_features(set()) as active:
+            for path in (None, _APP_PATH):
+                active.discard(Feature.BOUNDED_STORE_READS_P1)
+                legacy = store.list_for_conversation(_CONVERSATION, path=path)
+                active.add(Feature.BOUNDED_STORE_READS_P1)
+                with db_utils.shared_read_scope():
+                    warm = store.get(rows[0]["id"], _CONVERSATION)
+                    assert warm is not None
+                    timeline.clear()
+                    assert store.list_for_conversation(_CONVERSATION, path=path) == legacy
+                    assert (
+                        timeline
+                        == ["end", "checkin"]
+                        + ["checkout", "begin", "SELECT", "end", "checkin"] * 3
+                    )
+                    assert store.get(warm.id, _CONVERSATION) == warm
+
+
+@pytest.mark.parametrize("path", [None, _APP_PATH])
+def test_list_for_conversation_d1_bind_budget(d1_engine: Engine, path: str | None) -> None:
+    """The D1 fixture serves the real dialect's /raw requests via respx and sqlite3."""
+    from sqlalchemy_cloudflare_d1.dialect import CloudflareD1Dialect
+
+    assert isinstance(d1_engine.dialect, CloudflareD1Dialect)
+    SqlComment.metadata.tables["comments"].create(d1_engine)
+    # Base64 text on D1 sorts differently from decoded hex IDs within a second.
+    rows = [_comment_row(i, _APP_PATH if i % 3 else "other.py") for i in range(1050)]
+    with d1_engine.begin() as conn:
+        conn.execute(insert(SqlComment), rows)
+    with _store_with_engine(d1_engine) as store:
+        comments = _assert_list_parity(store, path, len(rows))
+        assert len(comments) == (1050 if path is None else 700)
+
+
 def test_list_for_conversation_returns_all_comments(store: SqlAlchemyCommentStore) -> None:
     """``list_for_conversation`` without path filter returns all comments."""
     store.add(
@@ -171,6 +421,7 @@ def test_comment_pages_use_session_primary_key(store: SqlAlchemyCommentStore) ->
     assert store.list_page("0" * 32) == ([], None)
     page, cursor = store.list_page(conversation_id, limit=2)
     assert page == comments[:2]
+    assert cursor is not None
     assert cursor == comments[1].id
     store.delete(cursor, conversation_id)
 

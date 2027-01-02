@@ -10,21 +10,27 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlComment, current_workspace_id
 from omnigent.db.enum_codecs import decode_comment_status, encode_comment_status
+from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
     SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch_us,
+    release_shared_read_session,
     run_write_transaction,
     schema_options,
 )
 from omnigent.entities import Comment, CommentsFingerprint
 from omnigent.entities.comment import PullRequestCommentAnchor
+from omnigent.server.feature_flags import bounded_store_reads_p1_enabled
 from omnigent.stores.comment_store import (
     MAX_COMMENT_PAGE_SIZE,
     CommentStore,
     serialize_comment_anchor,
 )
+
+# Primary-key page size for bounded ``list_for_conversation`` reads.
+_LIST_COMMENTS_PAGE_SIZE = 500
 
 
 def _to_entity(row: SqlComment) -> Comment:
@@ -126,6 +132,11 @@ class SqlAlchemyCommentStore(CommentStore):
             self._engine,
             query_name_prefix="omnigent.comment_store",
         )
+        self._unshared_session = make_named_managed_session_maker(
+            self._engine,
+            query_name_prefix="omnigent.comment_store",
+            reuse_shared_reads=False,
+        )
         self._session_immediate = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.comment_store",
@@ -190,6 +201,64 @@ class SqlAlchemyCommentStore(CommentStore):
         path: str | None = None,
     ) -> list[Comment]:
         """Return comments for a conversation. See base class for contract."""
+        if bounded_store_reads_p1_enabled():
+            workspace_id = current_workspace_id()
+            dialect_name = self._engine.dialect.name
+            release_shared_read_session(self._engine)
+            matched: list[Comment] = []
+            after_id: str | None = None
+            while True:
+                if path is not None:
+                    path_stmt = (
+                        select(SqlComment, (SqlComment.path == path).label("path_matches"))
+                        .with_hint(SqlComment, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            SqlComment.workspace_id == workspace_id,
+                            SqlComment.conversation_id == conversation_id,
+                        )
+                    )
+                    if after_id is not None:
+                        path_stmt = path_stmt.where(
+                            keyset_after(dialect_name, (SqlComment.id,), (after_id,))
+                        )
+                    path_stmt = path_stmt.order_by(SqlComment.id.asc()).limit(
+                        _LIST_COMMENTS_PAGE_SIZE
+                    )
+                    with self._unshared_session("list_comments") as session:
+                        page_pairs = list(session.execute(path_stmt).all())
+                    for row, path_matches in page_pairs:
+                        if path_matches:
+                            matched.append(_to_entity(row))
+                    if len(page_pairs) < _LIST_COMMENTS_PAGE_SIZE:
+                        break
+                    after_id = page_pairs[-1][0].id
+                else:
+                    plain_stmt = (
+                        select(SqlComment)
+                        .with_hint(SqlComment, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                        .where(
+                            SqlComment.workspace_id == workspace_id,
+                            SqlComment.conversation_id == conversation_id,
+                        )
+                    )
+                    if after_id is not None:
+                        plain_stmt = plain_stmt.where(
+                            keyset_after(dialect_name, (SqlComment.id,), (after_id,))
+                        )
+                    plain_stmt = plain_stmt.order_by(SqlComment.id.asc()).limit(
+                        _LIST_COMMENTS_PAGE_SIZE
+                    )
+                    with self._unshared_session("list_comments") as session:
+                        page_rows = list(session.execute(plain_stmt).scalars().all())
+                    matched.extend(_to_entity(row) for row in page_rows)
+                    if len(page_rows) < _LIST_COMMENTS_PAGE_SIZE:
+                        break
+                    after_id = page_rows[-1].id
+            # Rows already arrive in SQL ``id`` order (including D1 base64 text order),
+            # so a stable sort on ``created_at`` alone preserves exact SQL tie-breaking.
+            matched.sort(key=lambda comment: comment.created_at)
+            return matched
+
         stmt = select(SqlComment).where(
             SqlComment.workspace_id == current_workspace_id(),
             SqlComment.conversation_id == conversation_id,
