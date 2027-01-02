@@ -1773,6 +1773,7 @@ function SidebarImpl({
     }
   }, []);
   useEffect(() => cancelPeekClose, [cancelPeekClose]);
+  const [sessionDragging, setSessionDragging] = useState(false);
 
   return (
     <>
@@ -1911,6 +1912,8 @@ function SidebarImpl({
           // click falls through to the header toggle underneath, which pins
           // the sidebar open — what the user aimed for.
           peek && !prefersReducedMotion && !peekInteractive && "pointer-events-none",
+          // A session drag portals z-50 split targets into the panes under the card.
+          peek && sessionDragging && "md:z-[51]",
         )}
         style={
           {
@@ -2277,6 +2280,7 @@ function SidebarImpl({
                       onDeselectAll={deselectAll}
                       onExitSelectionMode={exitSelectionMode}
                       getVisibleIdsRef={getVisibleIdsRef}
+                      onSessionDragChange={setSessionDragging}
                     />
                   </NarrowSessionActionsContext.Provider>
                 ) : (
@@ -3151,6 +3155,7 @@ interface ConversationListProps {
   onDeselectAll: () => void;
   onExitSelectionMode: () => void;
   getVisibleIdsRef: RefObject<() => string[]>;
+  onSessionDragChange: (dragging: boolean) => void;
 }
 
 const ignoreChatStore = () => () => {};
@@ -3198,6 +3203,7 @@ function ConversationList({
   onDeselectAll,
   onExitSelectionMode,
   getVisibleIdsRef,
+  onSessionDragChange,
 }: ConversationListProps) {
   const grids = useGridSessions();
   const nestedDrafts = useNestedSessionDrafts();
@@ -4151,6 +4157,13 @@ function ConversationList({
     canDetachNest: boolean;
     canMoveProject: boolean;
   } | null>(null);
+  const sessionDragging = activeDrag !== null;
+  // Before paint, so the card never yields its pointer to the split targets for a frame.
+  useLayoutEffect(() => {
+    if (!sessionDragging) return;
+    onSessionDragChange(true);
+    return () => onSessionDragChange(false);
+  }, [sessionDragging, onSessionDragChange]);
   // Mouse: a small drag threshold so a plain click still navigates / opens the
   // kebab. Touch: a press-and-hold delay so scrolling the list isn't hijacked
   // into a drag. Project headers also support keyboard sorting.
@@ -4884,6 +4897,16 @@ function ConversationList({
           );
           if (!ordering) {
             const source = args.active.data.current;
+            // A peeking sidebar floats over the panes; a drop on it never splits one beneath it.
+            const sidebar = scrollContainerRef.current?.closest("aside")?.getBoundingClientRect();
+            const pointer = args.pointerCoordinates;
+            const overSidebar =
+              sidebar != null &&
+              pointer != null &&
+              pointer.x >= sidebar.left &&
+              pointer.x < sidebar.right &&
+              pointer.y >= sidebar.top &&
+              pointer.y < sidebar.bottom;
             const collisions = pointerWithin({
               ...args,
               droppableContainers: droppableContainers.filter((container) => {
@@ -4898,7 +4921,8 @@ function ConversationList({
                 // Only rows in the dragged session's own list are reorder targets.
                 if (target?.type === "session-order")
                   return target.id !== args.active.id && target.group === source?.reorderGroup;
-                return source?.canManage !== false || target?.type === "session-grid";
+                if (target?.type === "session-grid") return !overSidebar;
+                return source?.canManage !== false;
               }),
             });
             const detach = collisions.find((hit) => hit.id === "detach-nest");
