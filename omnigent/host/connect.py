@@ -1020,6 +1020,10 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         "OMNIGENT_CODEX_PATH",
         "OMNIGENT_GENIE_PATH",
         "OMNIGENT_PI_PATH",
+        # The MCP Databricks-profile host-binding switch and its allow-list; the
+        # runner's MCP clients read them, so host-set values must reach it.
+        "OMNIGENT_MCP_DATABRICKS_AUTH_HOST_BINDING_ENABLED",
+        "OMNIGENT_MCP_DATABRICKS_AUTH_ALLOWED_HOSTS",
         # Credential-env denylists must survive both daemon and runner hops.
         # This carries variable names only; their values still follow normal forwarding.
         "OMNIGENT_PI_ENV_UNSET",

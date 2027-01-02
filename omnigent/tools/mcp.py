@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -113,19 +114,160 @@ def _resolve_databricks_token(profile: str) -> str:
 
     try:
         client = WorkspaceClient(profile=profile)
-        result = client.config.authenticate()
-        # SDK returns either a dict (newer versions) or a callable
-        # that produces headers (older versions).
-        headers: dict[str, str] = result if isinstance(result, dict) else result(None)
-        auth_header = headers.get("Authorization", "")
-        if auth_header.startswith("Bearer "):
-            return auth_header[len("Bearer ") :]
-        # Some auth flows return the token directly.
-        return auth_header
     except Exception as exc:
         raise RuntimeError(
             f"Failed to resolve Databricks token from profile {profile!r}: {exc}"
         ) from exc
+    return _sdk_config_bearer(client.config, profile)
+
+
+def _sdk_config_bearer(config: Any, profile: str) -> str:
+    """The bearer an SDK config authenticates with.
+
+    ``authenticate`` returns either headers or a header provider.
+    """
+    try:
+        result = config.authenticate()
+        headers: dict[str, str] = result if isinstance(result, dict) else result(None)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to resolve Databricks token from profile {profile!r}: {exc}"
+        ) from exc
+    auth_header = headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        return auth_header[len("Bearer ") :]
+    # Some auth flows return the token directly.
+    return auth_header
+
+
+def https_url_on_workspace_origin(url: str, workspace_host: str) -> bool:
+    """True when *url* is HTTPS on *workspace_host*, compared as origins.
+
+    Host case and an explicit default port don't change the origin, and the SDK strips
+    ``:443`` from a profile's host but not from a spec's URL, so a raw ``netloc``
+    comparison would refuse same-workspace spellings. Userinfo is refused: it never
+    names the workspace.
+    """
+    from urllib.parse import urlsplit
+
+    if not url or not workspace_host:
+        return False
+    expected = urlsplit(workspace_host if "://" in workspace_host else f"https://{workspace_host}")
+    parts = urlsplit(url)
+    try:
+        return (
+            parts.scheme == "https"
+            and parts.username is None
+            and parts.password is None
+            and parts.hostname is not None
+            and parts.hostname == expected.hostname
+            and (parts.port or 443) == (expected.port or 443)
+        )
+    except ValueError:  # an out-of-range or non-numeric port
+        return False
+
+
+# Runner-side switches. The agent spec can't set them: an MCP entry's ``env`` only
+# reaches its stdio child process, never the runner's own environment.
+ENV_MCP_DATABRICKS_AUTH_HOST_BINDING_ENABLED = "OMNIGENT_MCP_DATABRICKS_AUTH_HOST_BINDING_ENABLED"
+ENV_MCP_DATABRICKS_AUTH_ALLOWED_HOSTS = "OMNIGENT_MCP_DATABRICKS_AUTH_ALLOWED_HOSTS"
+
+# A hostname with an optional port. No scheme, userinfo, path or wildcard, so an
+# allow-list entry can't name anything beyond one exact host and port.
+_ALLOWED_HOST_ENTRY = re.compile(r"[a-z0-9.-]+(?::[0-9]+)?")
+
+
+def mcp_databricks_auth_host_binding_enabled() -> bool:
+    """Whether the profile bearer is bound to its workspace host.
+
+    Off keeps the unbound behaviour.
+    """
+    return os.environ.get(ENV_MCP_DATABRICKS_AUTH_HOST_BINDING_ENABLED, "") == "1"
+
+
+def _owner_allowed_hosts() -> tuple[str, ...]:
+    """Hosts the runner's owner allows the profile bearer on, beyond the workspace host.
+
+    Malformed entries are dropped with a warning, so they can never widen the list.
+    """
+    allowed: list[str] = []
+    for item in os.environ.get(ENV_MCP_DATABRICKS_AUTH_ALLOWED_HOSTS, "").split(","):
+        entry = item.strip().lower()
+        if not entry:
+            continue
+        if _ALLOWED_HOST_ENTRY.fullmatch(entry):
+            allowed.append(entry)
+        else:
+            _logger.warning(
+                "Ignoring malformed %s entry %r",
+                ENV_MCP_DATABRICKS_AUTH_ALLOWED_HOSTS,
+                item.strip(),
+            )
+    return tuple(allowed)
+
+
+def databricks_bearer_url_permitted(url: str, workspace_host: str) -> bool:
+    """True when the profile bearer may be sent to *url*.
+
+    That is the profile's workspace origin or an owner-allowed host.
+
+    Allow-listed hosts get the same canonical comparison as the workspace host, so
+    scheme, userinfo and port rules are identical.
+    """
+    if https_url_on_workspace_origin(url, workspace_host):
+        return True
+    return any(
+        https_url_on_workspace_origin(url, f"https://{entry}") for entry in _owner_allowed_hosts()
+    )
+
+
+def _require_url_on_profile_workspace(url: str | None, workspace_host: str, profile: str) -> None:
+    """Refuse to attach a profile's workspace bearer to an MCP URL off that workspace.
+
+    The URL comes from the agent spec and the bearer from the runner's profile, so
+    the destination is scoped to that profile's workspace host (or an
+    owner-allowed host). A no-op while the gate is off.
+    """
+    if not mcp_databricks_auth_host_binding_enabled():
+        return
+    if not databricks_bearer_url_permitted(url or "", workspace_host):
+        raise RuntimeError(
+            f"MCP server URL is not an HTTPS URL on Databricks profile {profile!r}'s "
+            "workspace host or an allow-listed host; 'auth: databricks' only sends the "
+            "workspace bearer there"
+        )
+
+
+def _databricks_profile_client(profile: str) -> Any:
+    """Build the SDK client for *profile*; its config carries both the host and the auth."""
+    try:
+        from databricks.sdk import WorkspaceClient
+    except ImportError:
+        raise ImportError(
+            "databricks-sdk is required for MCP Databricks auth (pip install databricks-sdk)"
+        ) from None
+    try:
+        return WorkspaceClient(profile=profile)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to resolve Databricks auth from profile {profile!r}: {exc}"
+        ) from exc
+
+
+def _resolve_databricks_token_on_workspace(profile: str, url: str | None) -> str:
+    """Return *profile*'s bearer for *url*, refusing a URL off the profile's workspace.
+
+    The host check reads the client that then authenticates, so a connect builds one
+    client (one host-metadata read, at most one CLI token refresh), as it did before
+    the check, and a refused URL is never authenticated for.
+    """
+    client = _databricks_profile_client(profile)
+    if mcp_databricks_auth_host_binding_enabled():
+        host = str(client.config.host or "")
+        if not host:
+            raise RuntimeError(f"Databricks profile {profile!r} resolved no workspace host")
+        _require_url_on_profile_workspace(url, host, profile)
+    return _sdk_config_bearer(client.config, profile)
 
 
 # Seconds to wait after tripping before allowing a single
@@ -1227,11 +1369,13 @@ class McpServerConnection:
             are needed (empty config headers and no profile).
         """
         merged = dict(self.config.headers) if self.config.headers else {}
-        if self.config.databricks_profile is not None:
-            token = _resolve_databricks_token(self.config.databricks_profile)
-            # Explicit Authorization header wins — don't overwrite.
-            merged.setdefault("Authorization", f"Bearer {token}")
-        return merged or None
+        profile = self.config.databricks_profile
+        # Explicit Authorization header wins — don't overwrite.
+        if profile is None or "Authorization" in merged:
+            return merged or None
+        token = _resolve_databricks_token_on_workspace(profile, self.config.url)
+        merged["Authorization"] = f"Bearer {token}"
+        return merged
 
     async def _open_streamable_http_transport(
         self,
