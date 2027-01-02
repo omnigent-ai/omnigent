@@ -7,7 +7,7 @@ owner before any Factory data is read. Shared visitors do not need their own opt
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,12 +26,19 @@ from omnigent.server.auth import (
     LEVEL_READ,
     RESERVED_USER_LOCAL,
     AuthProvider,
+    level_rank,
+    level_satisfies,
 )
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes.scheduled_task_permissions import request_from_agent
+from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
 from omnigent.stores import ConversationStore, PermissionStore
-from omnigent.stores.conversation_store import SIDE_CHAT_SOURCE_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    BoundedSessionOwner,
+)
 
 #: How each level is shown to people.
 LEVEL_NAMES = {
@@ -179,6 +186,12 @@ def agent_caller(
     from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
     identity_id = source.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+    if require_current_role and source.project_id is None and source.parent_conversation_id:
+        # An unfiled execution child works on its parents' board without their roles.
+        raise OmnigentError(
+            "Only the role's own session can do this, not a session it started",
+            code=ErrorCode.FORBIDDEN,
+        )
     if identity_id and require_current_role:
         # The role is bound in the session's own project, which an edit of another board
         # isn't; that board's grants still come from *project* below.
@@ -214,6 +227,175 @@ def agent_caller(
         FactoryAuthority(principal),
         source_identity_id=identity_id,
     )
+
+
+#: The most execution parents followed to find the project a child works in.
+MAX_INHERITED_LINEAGE = 32
+
+
+class LineageRows(dict[str, Conversation | None]):
+    """Rows an access check reads, kept only as far as a child's board walk can use them.
+
+    The access check follows every ancestor, so a plain dict would hold the whole chain.
+    Rows past *limit* aren't kept; the walk reads those itself.
+    """
+
+    def __init__(self, limit: int = MAX_INHERITED_LINEAGE + 1) -> None:
+        super().__init__()
+        self._limit = limit
+
+    def __setitem__(self, key: str, value: Conversation | None) -> None:
+        if key in self or len(self) < self._limit:
+            super().__setitem__(key, value)
+
+
+#: The only labels the walk reads from each parent.
+_INHERITED_LABELS = (
+    TURN_LEVEL_CAP_LABEL,
+    FORWARDED_INPUT_CAP_LABEL,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+)
+
+
+@dataclass(frozen=True)
+class InheritedBoard:
+    """The project an unfiled execution child works in through its parents.
+
+    :param project: The nearest ancestor's active project.
+    :param level_cap: The lowest level cap any ancestor carries, or ``None``.
+    :param owner: The session family's owner, who is the credential owner.
+    :param root_owner: The root's bounded owner read, for callers that need it again.
+    """
+
+    project: Project
+    level_cap: int | None
+    owner: str
+    root_owner: BoundedSessionOwner | None = None
+
+
+def is_side_chat(conversation: Conversation) -> bool:
+    """Whether *conversation* is a side chat rather than an execution child."""
+    labels = conversation.labels or {}
+    return bool(
+        conversation.side_chat_parent_id
+        or labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+        or labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+    )
+
+
+def inherited_board(
+    factory: FactoryRuntime,
+    child: Conversation,
+    credential_owner: str | None,
+    *,
+    ancestry: Mapping[str, Conversation | None] | None = None,
+    owner_is_root: bool = False,
+) -> InheritedBoard:
+    """Resolve the board an unfiled execution child reaches through its parents.
+
+    Execution children are deliberately left unfiled so they follow their parent's
+    filing. They get only ordinary board work, never more than any ancestor could do:
+    every hop must be a live execution parent in the same session family, under the
+    same credential owner, with a readable cap, up to a root filed in an active project
+    that every filed parent shares; and the family must not be shared for editing with
+    anyone else.
+    Side chats are never execution children, so neither a side chat nor anything
+    started under one inherits. A child never inherits its parents' role bindings; see
+    :func:`agent_caller`.
+
+    The root's project and its live Factory gate come first; only then are the other
+    parents read, with just their cap and side-chat labels, and the family's owner and
+    grants read once.
+
+    :param ancestry: Full rows this request already read, reused instead of reading
+        a parent again. Rows read with a label projection must not be passed.
+    :param owner_is_root: The caller hasn't resolved an owner: the family's owner
+        becomes the credential owner instead of being compared with
+        *credential_owner*.
+    :raises OmnigentError: ``NOT_FOUND`` when the root isn't filed in an active project
+        or the lineage can't be followed to it; ``FORBIDDEN`` for an unreadable cap,
+        a changed credential owner or an edit-shared family.
+    """
+    from omnigent.server.factory_turn_cap import effective_level_cap
+
+    if child.project_id is not None or child.parent_conversation_id is None or is_side_chat(child):
+        raise not_found()
+    store = factory.conversation_store
+    if store is None or (credential_owner is None and not owner_is_root):
+        raise not_found()
+    # With Factory off everywhere, no parent row is worth reading.
+    if not factory.may_be_enabled():
+        raise not_found()
+    rows = ancestry or {}
+
+    def read(session_id: str) -> Conversation | None:
+        return rows.get(session_id) or factory.session_conversation(
+            session_id, label_keys=_INHERITED_LABELS
+        )
+
+    # Relays between sessions carry a sender's cap by comparing root projects, so a child
+    # works only on its root's board. Its live gate is checked before any other parent read.
+    root_id = child.root_conversation_id
+    root = read(root_id)
+    if root is None or root.project_id is None or root.root_conversation_id != root_id:
+        raise not_found()
+    project = factory.session_events_project(root.project_id)
+    if project is None:
+        raise not_found()
+    # Every hop up to the root is checked, so a filed parent never hides a higher cap.
+    caps: list[int] = []
+    current = child
+    for _ in range(MAX_INHERITED_LINEAGE):
+        parent_id = current.parent_conversation_id
+        if parent_id is None:
+            raise not_found()
+        parent = root if parent_id == root_id else read(parent_id)
+        if (
+            parent is None
+            or parent.archived
+            or parent.root_conversation_id != root_id
+            or is_side_chat(parent)
+            or parent.project_id not in (None, root.project_id)
+        ):
+            raise not_found()
+        try:
+            cap = effective_level_cap(parent.labels, forwarded=True)
+        except OmnigentError as exc:
+            raise OmnigentError(
+                f"A parent session's level cap can't be read. {exc.message}",
+                code=ErrorCode.FORBIDDEN,
+            ) from exc
+        if cap is not None:
+            caps.append(cap)
+        if parent.id == root_id:
+            break
+        current = parent
+    else:
+        raise not_found()
+    # Every parent shares the child's root, so the root's owner and grants cover them all.
+    bounded = store.get_session_owner_bounded(child.root_conversation_id, include_grants=True)
+    owner = bounded.user_id
+    if not bounded.complete or owner is None or (not owner_is_root and owner != credential_owner):
+        raise OmnigentError(
+            "The session owner cannot be resolved for this session's parents",
+            code=ErrorCode.FORBIDDEN,
+        )
+    if any(
+        grant.user_id != owner and level_satisfies(grant.level, LEVEL_EDIT)
+        for grant in bounded.grants or ()
+    ):
+        raise OmnigentError(
+            "A session shared for editing can't work on its parents' project",
+            code=ErrorCode.FORBIDDEN,
+        )
+    return InheritedBoard(project, lowest_level(*caps), owner, bounded)
+
+
+def lowest_level(*levels: int | None) -> int | None:
+    """The least privileged of *levels*, ignoring ``None``; ``None`` when all are."""
+    present = [level for level in levels if level is not None]
+    return min(present, key=level_rank) if present else None
 
 
 @dataclass(frozen=True)

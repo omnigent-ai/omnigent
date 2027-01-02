@@ -207,15 +207,48 @@ def _tool_download_reads_verbatim(
 
 
 async def _factory_tools_on(
-    request: Request, conv: Conversation, session_owner: Callable[[], Awaitable[str | None]]
+    request: Request,
+    conv: Conversation,
+    session_owner: Callable[[], Awaitable[str | None]],
+    *,
+    owner_lookup: list[str | None],
+    memory_owner_lookup: list[BoundedSessionOwner],
+    ancestry: dict[str, Conversation | None],
 ) -> bool:
-    """Whether to serve Factory tools to *conv*. Without registered tools it runs nothing."""
+    """Whether to serve Factory tools to *conv*. Without registered tools it runs nothing.
+
+    :param owner_lookup: The request's memoized owner, seeded here from an unfiled
+        child's family owner so later checks don't read it again.
+    :param memory_owner_lookup: The request's memoized bounded root owner, seeded
+        from the same read so memory discovery doesn't repeat it.
+    :param ancestry: Full rows the request's access check already read.
+    """
     factory = getattr(request.app.state, "factory", None)
     if factory is None or not factory.has_tool_providers():
         return False
     try:
-        owner = await session_owner()
-        return await asyncio.to_thread(factory.session_active, conv, owner)
+        if conv.project_id is None and conv.parent_conversation_id is not None:
+            # An unfiled execution child gets the tools its parents' board allows.
+            from omnigent.factory.access import inherited_board
+
+            known = bool(owner_lookup)
+            try:
+                inherited = await asyncio.to_thread(
+                    inherited_board,
+                    factory,
+                    conv,
+                    owner_lookup[0] if known else None,
+                    ancestry=ancestry,
+                    owner_is_root=not known,
+                )
+            except OmnigentError:
+                return False
+            if not known:
+                owner_lookup.append(inherited.owner)
+            if not memory_owner_lookup and inherited.root_owner is not None:
+                memory_owner_lookup.append(inherited.root_owner)
+            return True
+        return await asyncio.to_thread(factory.session_active, conv, await session_owner())
     except Exception:
         _logger.warning("Factory gate check failed for session %s", conv.id, exc_info=True)
         return False
@@ -351,12 +384,26 @@ def register_agent_routes(
             not found.
         """
 
+        from omnigent.factory.access import MAX_INHERITED_LINEAGE, LineageRows
+
+        # Rows the access check reads, reused by the Factory discovery below. Only as many
+        # as that walk can use are kept, and none when Factory can't be on anywhere.
+        factory = getattr(request.app.state, "factory", None)
+        ancestry = LineageRows(
+            0 if factory is None or not factory.may_be_enabled() else MAX_INHERITED_LINEAGE + 1
+        )
+
         def _read_for_user(user_id: str | None) -> tuple[Conversation, bool, Agent | None]:
             # One worker hop and one pool checkout: the access check, the edit
             # check that decides redaction, the session row and its agent.
             with shared_read_scope():
                 access = require_access_and_level_sync(
-                    user_id, session_id, LEVEL_READ, permission_store, conversation_store
+                    user_id,
+                    session_id,
+                    LEVEL_READ,
+                    permission_store,
+                    conversation_store,
+                    ancestry=ancestry,
                 )
                 conv = access.conversation
                 # The bundle can carry its author's credentials, so only EDIT
@@ -514,7 +561,14 @@ def register_agent_routes(
                 for key, value in conv.labels.items()
                 if key.startswith(MCP_SELECTION_PREFIX) and key != FACTORY_MCP_SELECTION
             }
-            if await _factory_tools_on(request, conv, session_owner):
+            if await _factory_tools_on(
+                request,
+                conv,
+                session_owner,
+                owner_lookup=owner_lookup,
+                memory_owner_lookup=memory_owner_lookup,
+                ancestry=ancestry,
+            ):
                 selection[FACTORY_MCP_SELECTION] = "1"
             selection_headers[MCP_SELECTION_HEADER] = json.dumps(selection)
         automations_available = getattr(request.app.state, "automations_available", None)
