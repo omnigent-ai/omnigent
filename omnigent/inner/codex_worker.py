@@ -20,6 +20,7 @@ from .sandbox import (
     create_private_tmpdir,
     get_backend,
     harness_sandbox_preparation,
+    pin_session_workspace,
     resolve_sandbox,
     validate_harness_sandbox,
     with_additional_read_roots,
@@ -92,6 +93,7 @@ def prepare_codex_catalog_probe(
     if os_env is None or (os_env.sandbox is not None and os_env.sandbox.type == "none"):
         raise OSError("brokered Codex catalog probe requires an active sandbox")
     with harness_sandbox_preparation():
+        cwd = pin_session_workspace(os_env, cwd)
         policy = resolve_sandbox(os_env, cwd)
         if not policy.active:
             raise OSError("brokered Codex catalog probe requires an active sandbox")
@@ -155,6 +157,7 @@ def prepare_codex_worker(
         )
 
     with harness_sandbox_preparation():
+        cwd = pin_session_workspace(os_env, cwd)
         policy = resolve_sandbox(os_env, cwd)
         if not policy.active:
             raise OSError("Codex worker requires an active sandbox for the requested policy")

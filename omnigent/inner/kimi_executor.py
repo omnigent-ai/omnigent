@@ -99,7 +99,7 @@ from omnigent.inner.kimi_acp_executor import (
 )
 from omnigent.llms._usage_observer import notify_from_dict as _notify_usage_from_dict
 
-from .sandbox import harness_sandbox_preparation, validate_harness_sandbox
+from .sandbox import harness_sandbox_preparation, pin_session_workspace, validate_harness_sandbox
 
 _logger = logging.getLogger(__name__)
 
@@ -720,7 +720,7 @@ class KimiExecutor(Executor):
         if os_env is None:
             return self._binary_path
         with harness_sandbox_preparation():
-            cwd = Path(self._cwd or os.getcwd()).resolve(strict=False)
+            cwd = pin_session_workspace(os_env, Path(self._cwd or os.getcwd()))
             validate_harness_sandbox(os_env, "Kimi", cwd=cwd)
             sandbox_spec = os_env.sandbox or OSEnvSandboxSpec()
             if sandbox_spec.type == "none":

@@ -920,6 +920,20 @@ class OSEnvSandboxSpec:
         ]
 
 
+@dataclass(frozen=True)
+class WorkspacePin:
+    """The workspace directory a sandboxed session launches into, as first seen.
+
+    ``path`` is the resolved path. A later launch that resolves the workspace
+    to any other path is a link swap and is refused. A directory replaced in place keeps
+    its path, so ``device``/``inode`` are recorded for diagnosis only and not compared.
+    """
+
+    path: str
+    device: int
+    inode: int
+
+
 @dataclass
 class OSEnvSpec:
     """Configuration for an operating system environment.
