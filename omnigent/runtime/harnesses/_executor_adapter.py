@@ -80,6 +80,10 @@ from omnigent.server.schemas import (
 
 _logger = logging.getLogger(__name__)
 
+# Enough to read a script on the card. ``pending_elicitations`` compares two openings of one
+# prompt within 8,192 characters, and the tool's name counts twice.
+_CARD_PREVIEW_MAX_CHARS = 5_000
+
 # Observed tool calls use "in_progress" (distinct from "action_required" for server-dispatched).
 _OBSERVED_TOOL_CALL_STATUS = "in_progress"
 _COMPLETED_TOOL_CALL_STATUS = "completed"
@@ -1082,13 +1086,15 @@ class ExecutorAdapter(HarnessApp):
         Approve/Reject; with *ask_user_question* it renders that question form;
         without either, the usual binary card.
         """
-        # Build a concise preview: truncate long args so the UI widget
-        # stays readable. 300 chars matches AP's policy-engine preview.
         try:
             preview = json.dumps(tool_input, ensure_ascii=False)
         except (TypeError, ValueError):
             preview = repr(tool_input)
-        preview = preview[:300]
+        # A question form shows its questions itself, and carries them a second time.
+        limit = 300 if ask_user_question else _CARD_PREVIEW_MAX_CHARS
+        if len(preview) > limit:
+            # The whole call runs, so the user must see that this isn't all of it.
+            preview = f"{preview[:limit]}… [{len(preview) - limit} more characters not shown]"
 
         label = self._harness_label
         # Extra field, stamped only when present so other cards serialize unchanged.
